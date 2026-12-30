@@ -1,36 +1,39 @@
+use core::convert::identity;
 use core::iter;
-use std::{collections::HashMap, sync::Arc, sync::nonpoison::Mutex};
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 
 use bytes::Bytes;
-use futures::{FutureExt, Stream, TryStreamExt, future, future::BoxFuture, stream, stream::BoxStream};
+use futures::{FutureExt, TryStreamExt, future, future::BoxFuture, stream::BoxStream};
+use itertools::{Either, Itertools};
 use oci_client::manifest::{IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest};
-use sha2::{Sha256, digest::Update};
-use tokio::sync::OnceCell;
 
-use crate::errors::{RegistryError, digest};
-use crate::manifest::{Manifest, ManifestDocument, Variant, decode_oci, encoded};
-use crate::{credentials::Host, platforms, reference::PinnedImage, repository::Repository};
+use crate::connection::repeated;
+use crate::credentials::Host;
+use crate::errors::RegistryError;
+use crate::manifest::{Document, Manifest, Variant, decode_oci};
+use crate::platforms;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) type BlobStream = BoxStream<'static, Result<Bytes, RegistryError>>;
 
-pub(crate) trait ContentSource: Sync {
-    fn repository(&self) -> Option<&Reference> { None }
+pub(crate) trait Content: Sync {
+    fn manifest(&self, id: &Digest) -> impl Future<Output = Result<Document, RegistryError>> + Send;
 
-    fn manifest(&self, id: &Digest) -> impl Future<Output = Result<ManifestDocument, RegistryError>> + Send;
-
-    fn referrers(&self, _subject: &Digest, _artifact_type: Option<&str>) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send { async { Ok(Vec::new()) } }
+    fn referrers(&self, subject: &Digest) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send;
 
     fn blob(&self, id: &Digest) -> impl Future<Output = Result<BlobStream, RegistryError>> + Send;
 
+    fn mount_source(&self, _: &Host) -> Option<&Reference> { None }
+
     fn bytes(&self, id: &Digest) -> impl Future<Output = Result<Bytes, RegistryError>> + Send {
-        async { verified(self.blob(id).await?, id.clone()).map_ok(Vec::<u8>::from).try_concat().await.map(Bytes::from) }
+        async move { repeated(async || self.blob(id).await?.map_ok(Vec::<u8>::from).try_concat().await.map(Bytes::from)).await }
     }
 
-    fn variants<'read>(&'read self, document: &'read ManifestDocument) -> BoxFuture<'read, Result<Vec<Variant>, RegistryError>> {
+    fn variants<'read>(&'read self, document: &'read Document) -> BoxFuture<'read, Result<Vec<Variant>, RegistryError>> {
         async move {
             let variants = match &document.manifest {
                 Manifest::Image(image) if image.artifact_type().is_none() && matches!(image.config().media_type().as_ref(), IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE) => {
@@ -52,75 +55,35 @@ pub(crate) trait ContentSource: Sync {
     }
 }
 
-pub(crate) struct Transfer<'copy, S> {
-    source: &'copy S,
-    origin: Option<&'copy Reference>,
-    target: &'copy Repository<'copy>,
-    blobs: Mutex<HashMap<Digest, Arc<OnceCell<()>>>>,
-}
-
-impl<'copy, S: ContentSource> Transfer<'copy, S> {
-    pub(crate) async fn publish(source: &'copy S, target: &'copy Repository<'copy>, document: &ManifestDocument) -> Result<PinnedImage, RegistryError> {
-        let reference = &target.reference;
-        let origin = source.repository().filter(|origin| Host::from(*origin) == Host::from(reference));
-        match (reference.digest(), origin) {
-            (Some(expected), _) if expected != document.digest.as_ref() => Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: document.digest.clone() }),
-            (_, Some(origin)) if origin.repository() == reference.repository() => Ok(()),
-            (_, origin) => {
-                let transfer = Self { source, origin, target, blobs: Mutex::default() };
-                let (dependencies, referrers) = future::join(transfer.copy_dependencies(document), transfer.copy_referrers(&document.digest)).await;
-                dependencies.and(referrers)
-            }
-        }?;
-        target.write_manifest(reference.tag(), document).await?;
-        Ok(target.pin(document.digest.clone()))
-    }
-
-    fn copy_manifest<'part>(&'part self, id: &'part Digest) -> BoxFuture<'part, Result<(), RegistryError>> {
-        let copying = async {
-            let document = self.source.manifest(id).await?;
-            self.copy_dependencies(&document).await?;
-            match &document.manifest {
-                Manifest::Image(_) if self.target.find(&self.target.at_digest(id)).await?.is_some() => Ok(()),
-                Manifest::Image(_) | Manifest::Index(_) => self.target.write_manifest(None, &document).await,
-            }
-        };
-        future::join(copying, self.copy_referrers(id)).map(|(manifest, referrers)| manifest.and(referrers)).boxed()
-    }
-
-    async fn copy_dependencies(&self, document: &ManifestDocument) -> Result<(), RegistryError> {
-        match &document.manifest {
-            Manifest::Image(image) => all(iter::chain([image.config()], image.layers()).map(|part| self.copy_blob(part))).await,
-            Manifest::Index(index) => all(index.manifests().iter().map(|child| self.copy_manifest(child.digest()))).await,
-        }
-        .map(drop)
-    }
-
-    async fn copy_referrers(&self, subject: &Digest) -> Result<(), RegistryError> {
-        let artifacts = self.source.referrers(subject, None).await?;
-        all(artifacts.iter().map(|artifact| self.copy_manifest(artifact.digest()))).await?;
-        self.target.index_referrers(subject, &artifacts).await
-    }
-
-    async fn copy_blob(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
-        let copied = Arc::clone(self.blobs.lock().entry(descriptor.digest().clone()).or_default());
-        copied.get_or_try_init(|| self.target.copy_blob(descriptor, self.source, self.origin)).await.copied()
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn all<T>(pending: impl IntoIterator<Item = impl Future<Output = Result<T, RegistryError>>>) -> Result<Vec<T>, RegistryError> { future::join_all(pending).await.into_iter().collect() }
 
-pub(crate) fn verified(chunks: BlobStream, id: Digest) -> impl Stream<Item = Result<Bytes, RegistryError>> + Send {
-    stream::try_unfold((chunks, Sha256::default(), id), async |(mut rest, hash, expected)| match rest.try_next().await? {
-        Some(bytes) => {
-            let hash = hash.chain(&bytes);
-            Ok(Some((bytes, (rest, hash, expected))))
-        }
-        None => match encoded(hash) {
-            found if found == expected => Ok(None),
-            found => Err(RegistryError::Content { expected, found }),
-        },
-    })
+pub(crate) async fn walk<T, F: Future<Output = Result<(T, Vec<Digest>), RegistryError>>>(
+    roots: HashSet<Digest>,
+    read: impl Fn(Digest) -> F,
+) -> Result<(HashMap<Digest, T>, HashMap<Digest, RegistryError>), RegistryError> {
+    let (mut nodes, mut absent, mut pending) = (HashMap::new(), HashMap::new(), roots);
+    while !pending.is_empty() {
+        let reading = pending.drain().map(async |id| match read(id.clone()).await {
+            Err(failure) if failure.kind() == ErrorKind::NotFound => Ok(Either::Right((id, failure))),
+            answer => answer.map(|(node, next)| Either::Left(((id, node), next))),
+        });
+        let (found, missing): (Vec<_>, Vec<_>) = all(reading).await?.into_iter().partition_map(identity);
+        let (found, next): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+        nodes.extend(found);
+        absent.extend(missing);
+        pending = next.into_iter().flatten().filter(|id| !nodes.contains_key(id) && !absent.contains_key(id)).collect();
+    }
+    Ok((nodes, absent))
+}
+
+pub(crate) fn waves<'graph, T, I: IntoIterator<Item = &'graph Digest>>(nodes: &'graph HashMap<Digest, T>, named: impl Fn(&'graph T) -> I) -> Vec<Vec<&'graph T>> {
+    let mut left = nodes.iter().collect::<HashMap<_, _>>();
+    let next = || {
+        let inner = left.values().flat_map(|&node| named(node)).collect::<HashSet<_>>();
+        let wave = left.extract_if(|id, _| !inner.contains(id)).map(|(_, node)| node).collect::<Vec<_>>();
+        (!wave.is_empty()).then_some(wave)
+    };
+    iter::from_fn(next).collect()
 }

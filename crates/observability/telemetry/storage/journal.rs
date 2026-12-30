@@ -41,7 +41,7 @@ impl TelemetryStore {
     ) -> Result<(), StoreError> {
         let saved = self.position(journal).await?;
         let behind = entries.iter().rposition(|entry| entry.position.is_some() && entry.position == saved).map_or(entries, |last| entries.split_at(last + 1).1);
-        let whole = joined(behind);
+        let whole = whole_records(behind);
         let mut parts = vec![whole.as_slice()];
         while let Some(part) = parts.pop() {
             let receipt = Receipt { received, origin: received, checkpoint: part.iter().rev().find_map(|entry| entry.position.as_deref()).map(|position| (journal, position)), .. };
@@ -65,7 +65,7 @@ impl TelemetryStore {
     }
 }
 
-fn joined(entries: &[JournalEntry]) -> Vec<JournalEntry> {
+fn whole_records(entries: &[JournalEntry]) -> Vec<JournalEntry> {
     let mut heads = BTreeMap::<_, usize>::new();
     entries.iter().fold(Vec::with_capacity(entries.len()), |mut whole: Vec<JournalEntry>, JournalEntry { position, records }| {
         let index = whole.len();

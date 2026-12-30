@@ -6,149 +6,164 @@
 
 crate::declaration::record! {
     /// Image and network of a Compute Engine instance to create.
-    Launch;
+    Launch(
+        /// The source image resource path for the boot disk.
+        image: String,
+    ) {
+        /// Assign a public IPv4 address.
+        external_ip = "externalIp": bool;
+        /// An existing network resource path. Omit when a subnetwork identifies its network.
+        network: String;
+        /// An existing subnetwork resource path. Leave it out when a declared subnet lists this machine.
+        subnetwork: String;
+    }
 }
 
-impl Launch {
-    /// Assign a public IPv4 address.
-    pub fn external_ip(self, external_ip: bool) -> Self { Self(self.0.with("externalIp", crate::declaration::Content::flag(external_ip))) }
-
-    /// The source image resource path for the boot disk.
-    pub fn image(self, image: impl Into<String>) -> Self { Self(self.0.with("image", crate::declaration::Content::text(image))) }
-
-    /// An existing network resource path. Omit when a subnetwork identifies its network.
-    pub fn network(self, network: impl Into<String>) -> Self { Self(self.0.with("network", crate::declaration::Content::text(network))) }
-
-    /// An existing subnetwork resource path. Leave it out when a declared subnet lists this machine.
-    pub fn subnetwork(self, subnetwork: impl Into<String>) -> Self { Self(self.0.with("subnetwork", crate::declaration::Content::text(subnetwork))) }
-}
-
-crate::declaration::handle! {
-    /// A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
-    Compute = crate::declaration::Kind { builder: "compute", tag: Some("google.compute"), identity: None, shared: None, segment: None, child: None };
-}
-
-impl Compute {
-    /// Credential variable prefix for Google Cloud.
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-
-    /// Image and network of the instance to create.
-    pub fn launch(self, launch: impl Into<Launch>) -> Self { Self(self.0.with("launch", Launch::into_content(launch.into()))) }
-
-    /// The Compute Engine machine type name.
-    pub fn machine_type(self, machine_type: impl Into<String>) -> Self { Self(self.0.with("machineType", crate::declaration::Content::text(machine_type))) }
-
-    /// The Google Cloud project ID.
-    pub fn project(self, project: impl Into<String>) -> Self { Self(self.0.with("project", crate::declaration::Content::text(project))) }
-
-    /// The Compute Engine zone.
-    pub fn zone(self, zone: impl Into<String>) -> Self { Self(self.0.with("zone", crate::declaration::Content::text(zone))) }
-}
-
-crate::declaration::handle! {
-    /// Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams.
-    CloudSql = crate::declaration::Kind { builder: "cloudSql", tag: Some("google.cloudSql"), identity: None, shared: None, segment: None, child: None };
-}
-
-impl CloudSql {
-    /// Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
-    pub fn admits(self, admits: impl IntoIterator<Item = impl Into<crate::Admission>>) -> Self { Self(self.0.extended("admits", admits.into_iter().map(|item| crate::Admission::into_content(item.into())))) }
-
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-
-    /// The Google Cloud project ID.
-    pub fn project(self, project: impl Into<String>) -> Self { Self(self.0.with("project", crate::declaration::Content::text(project))) }
-
-    /// The Google Cloud region.
-    pub fn region(self, region: impl Into<String>) -> Self { Self(self.0.with("region", crate::declaration::Content::text(region))) }
-
-    /// The Cloud SQL instance tier.
-    pub fn tier(self, tier: impl Into<String>) -> Self { Self(self.0.with("tier", crate::declaration::Content::text(tier))) }
-}
-
-crate::declaration::handle! {
-    /// Google Cloud VPC network of a project. Each of its subnets states a region.
-    Vpc = crate::declaration::Kind { builder: "vpc", tag: Some("google.vpc"), identity: None, shared: None, segment: None, child: None };
-}
-
-impl Vpc {
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-}
-
-crate::declaration::handle! {
-    /// A Google Secret Manager version holding a JSON object of string values.
-    SecretManager = crate::declaration::Kind { builder: "secretManager", tag: Some("google.secretManager"), identity: None, shared: None, segment: None, child: None };
-}
-
-impl SecretManager {
-    /// Credential variable prefix. Omit to allow Google Application Default Credentials.
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-
-    /// API endpoint for a regional secret. Omit to use the global endpoint.
-    pub fn endpoint(self, endpoint: impl Into<String>) -> Self { Self(self.0.with("endpoint", crate::declaration::Content::text(endpoint))) }
-
-    /// Version number or alias. Omit to read latest.
-    pub fn version(self, version: impl Into<String>) -> Self { Self(self.0.with("version", crate::declaration::Content::text(version))) }
-}
-
-crate::declaration::handle! {
-    /// Existing Google Cloud Storage bucket.
-    Storage = crate::declaration::Kind { builder: "storage", tag: Some("google.storage"), identity: None, shared: None, segment: None, child: None };
-}
-
-impl Storage {
-    /// Credential variable prefix for the bucket's account.
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-}
-
-crate::declaration::handle! {
-    /// Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
-    Dns = crate::declaration::Kind { builder: "dns", tag: Some("google.dns"), identity: Some("id"), shared: None, segment: None, child: None };
-}
-
-impl Dns {
-    /// Native ID of an existing object to take over. The engine then manages it as one it created.
-    pub fn adopt(self, adopt: impl Into<String>) -> Self { Self(self.0.with("adopt", crate::declaration::Content::text(adopt))) }
-
-    /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-    pub fn aliases(self, aliases: impl IntoIterator<Item = impl Into<String>>) -> Self { Self(self.0.extended("aliases", aliases.into_iter().map(|item| crate::declaration::Content::text(item)))) }
-
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-
-    /// Native ID of an object to read. The engine uses it and never changes or removes it.
-    pub fn existing(self, existing: impl Into<String>) -> Self { Self(self.0.with("existing", crate::declaration::Content::text(existing))) }
-
-    /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-    pub fn mark(self, mark: impl Into<String>) -> Self { Self(self.0.with("mark", crate::declaration::Content::text(mark))) }
-
-    pub fn project(self, project: impl Into<String>) -> Self { Self(self.0.with("project", crate::declaration::Content::text(project))) }
-
-    /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-    pub fn protect(self, protect: bool) -> Self { Self(self.0.with("protect", crate::declaration::Content::flag(protect))) }
+crate::declaration::choice! {
+    /// Region or zone that keeps the files of a Filestore instance.
+    Location {
+        /// Keep the files in several zones of a region, such as `europe-west3`.
+        fn region(region: String);
+        /// Keep the files in one zone, such as `europe-west3-a`.
+        fn zone(zone: String);
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-/// A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
-#[track_caller]
-pub fn compute() -> Compute { Compute(crate::declaration::Declaration::new(&Compute::KIND)) }
+crate::declaration::handle! {
+    /// A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
+    pub fn compute(
+        /// The Google Cloud project ID.
+        project: String,
+        /// The Compute Engine zone.
+        zone: String,
+        /// The Compute Engine machine type name.
+        machine_type = "machineType": String,
+    ) -> Compute {
+        kind { tag: "google.compute" }
+        options {
+            /// Credential variable prefix for Google Cloud.
+            credential: String;
+            /// Image and network of the instance to create.
+            launch: Launch;
+        }
+    }
+}
 
-/// Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams.
-#[track_caller]
-pub fn cloud_sql() -> CloudSql { CloudSql(crate::declaration::Declaration::new(&CloudSql::KIND)) }
+crate::declaration::handle! {
+    /// Filestore instance in a Google Cloud project.
+    pub fn filestore(
+        /// The Google Cloud project ID.
+        project: String,
+        /// Region or zone that keeps the files.
+        location: Location,
+    ) -> Filestore {
+        kind { tag: "google.filestore" }
+        options {
+            /// Native ID of an existing object to take over. The engine then manages it as one it created.
+            adopt: String;
+            /// Credential variable prefix for Google Cloud.
+            credential: String;
+            /// Native ID of an object to read. The engine uses it and never changes or removes it.
+            existing: String;
+            /// Provisioned IOPS, for a tier and size that take them. Omit to let the size decide.
+            iops: i64;
+            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+            mark: String;
+            /// An existing network resource path to mount the instance from. Leave it out when a declared network holds the machines that mount it.
+            network: String;
+            /// Name of an allocated address range for private services access. Omit to peer the instance with the network directly.
+            reserved_range = "reservedRange": String;
+            /// Capacity. Required for a new instance. A larger size grows it.
+            size: String;
+            /// Service tier as Google names it, such as `ENTERPRISE`. Omit for the regional tier in a region and the zonal one in a zone.
+            tier: String;
+        }
+    }
+}
 
-/// Google Cloud VPC network of a project. Each of its subnets states a region.
-#[track_caller]
-pub fn vpc(project: impl Into<String>) -> Vpc { Vpc(crate::declaration::Declaration::new(&Vpc::KIND).with("project", crate::declaration::Content::text(project))) }
+crate::declaration::handle! {
+    /// Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
+    pub fn cloud_sql(
+        /// The Google Cloud project ID.
+        project: String,
+        /// The Google Cloud region.
+        region: String,
+        /// The Cloud SQL instance tier.
+        tier: String,
+    ) -> CloudSql {
+        kind { tag: "google.cloudSql" }
+        options {
+            /// Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
+            admits: [crate::Admission];
+            credential: String;
+        }
+    }
+}
 
-/// A Google Secret Manager version holding a JSON object of string values.
-#[track_caller]
-pub fn secret_manager(secret: impl Into<String>) -> SecretManager { SecretManager(crate::declaration::Declaration::new(&SecretManager::KIND).with("secret", crate::declaration::Content::text(secret))) }
+crate::declaration::handle! {
+    /// Google Cloud VPC network of a project. Each of its subnets states a region.
+    pub fn vpc(project: String) -> Vpc {
+        kind { tag: "google.vpc" }
+        options {
+            credential: String;
+        }
+    }
+}
 
-/// Existing Google Cloud Storage bucket.
-#[track_caller]
-pub fn storage(bucket: impl Into<String>) -> Storage { Storage(crate::declaration::Declaration::new(&Storage::KIND).with("bucket", crate::declaration::Content::text(bucket))) }
+crate::declaration::handle! {
+    /// A Google Secret Manager version holding a JSON object of string values.
+    pub fn secret_manager(
+        /// Full secret resource name, such as projects/my-project/secrets/application.
+        secret: String,
+    ) -> SecretManager {
+        kind { tag: "google.secretManager" }
+        options {
+            /// Credential variable prefix. Omit to allow Google Application Default Credentials.
+            credential: String;
+            /// API endpoint for a regional secret. Omit to use the global endpoint.
+            endpoint: String;
+            /// Version number or alias. Omit to read latest.
+            version: String;
+        }
+    }
+}
 
-/// Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
-#[track_caller]
-pub fn dns(domain: impl Into<String>) -> Dns { Dns(crate::declaration::Declaration::new(&Dns::KIND).with("id", crate::declaration::Content::address("zone", domain))) }
+crate::declaration::handle! {
+    /// Existing Google Cloud Storage bucket.
+    pub fn storage(
+        /// Provider-assigned bucket name.
+        bucket: String,
+    ) -> Storage {
+        kind { tag: "google.storage" }
+        options {
+            /// Credential variable prefix for the bucket's account.
+            credential: String;
+        }
+    }
+}
+
+crate::declaration::handle! {
+    /// Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
+    pub fn dns(
+        /// Domain of the zone. The document writes it as `zone:<domain>`.
+        domain = "id": String => address("zone"),
+        project: String,
+    ) -> Dns {
+        kind { tag: "google.dns" }
+        options {
+            /// Native ID of an existing object to take over. The engine then manages it as one it created.
+            adopt: String;
+            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+            aliases: [String];
+            credential: String;
+            /// Native ID of an object to read. The engine uses it and never changes or removes it.
+            existing: String;
+            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+            mark: String;
+            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+            protect: bool;
+        }
+    }
+}

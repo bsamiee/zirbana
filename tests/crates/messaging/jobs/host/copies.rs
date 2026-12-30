@@ -1,5 +1,4 @@
-use core::error::Error;
-use core::time::Duration;
+use core::{assert_matches, error::Error, time::Duration};
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
@@ -7,7 +6,7 @@ use sqlx::PgPool;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_jobs::postgres::schema::{Discarded, History, Schema, StreamStorage};
-use zirbana_jobs::{Cron, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, PositiveDuration, Postgres, WorkerConfig};
+use zirbana_jobs::{Cron, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, Pause, PositiveDuration, Postgres, WorkerConfig};
 use zirbana_jobs_tests::postgres::{installed, local, remote, stream};
 use zirbana_jobs_tests::work;
 use zirbana_postgres_tests::{SharedServer, unique};
@@ -32,24 +31,24 @@ impl Original {
         let pool = installed(server, "original", &[local(ORDERS), stream(EVENTS, StreamStorage::default()), remote(MAIL)]).await?;
         let jobs = Postgres::new(pool.clone(), schema.clone());
         let worker = jobs.queue(ORDERS.to_owned(), WorkerConfig::default());
-        let paid = schema.send(&pool, ORDERS, &order("paid")?).await?;
+        let paid = schema.queue(ORDERS).typed().send(&pool, &order("paid")?).await?;
         work(&worker).await?.complete(Outcome::Completed).await?;
-        schema.send(&pool, ORDERS, &NewJob::new(&"declined")?).await?;
+        schema.queue(ORDERS).typed().send(&pool, &NewJob::new(&"declined")?).await?;
         work(&worker).await?.complete(Outcome::Failed { reason: None }).await?;
-        schema.send(&pool, ORDERS, &NewJob::new(&"unapproved")?).await?;
-        assert!(work(&worker).await?.wait("approved", PositiveDuration::week()).await?.is_none(), "an approval nobody sent");
+        schema.queue(ORDERS).typed().send(&pool, &NewJob::new(&"unapproved")?).await?;
+        assert_matches!(work(&worker).await?.wait("approved", PositiveDuration::week()).await, Err(Pause::Suspended), "an approval nobody sent");
         worker.close().await?;
-        let open = schema.send(&pool, ORDERS, &order("open")?).await?;
-        schema.signal(&pool, ORDERS, "shipped", &1).await?;
-        schema.send(&pool, MAIL, &NewJob::new(&"welcome")?).await?;
-        schema.send(&pool, EVENTS, &NewJob::new(&"read")?).await?;
+        let open = schema.queue(ORDERS).typed().send(&pool, &order("open")?).await?;
+        schema.queue(ORDERS).signal(&pool, "shipped", &1).await?;
+        schema.queue(MAIL).typed().send(&pool, &NewJob::new(&"welcome")?).await?;
+        schema.queue(EVENTS).typed().send(&pool, &NewJob::new(&"read")?).await?;
         for group in GROUPS {
             let reader = jobs.stream(EVENTS.to_owned(), group.to_owned(), InitialPosition::Start, WorkerConfig::default());
             work(&reader).await?.complete(Outcome::Completed).await?;
             reader.close().await?;
         }
         for number in 0..2 {
-            schema.send(&pool, EVENTS, &NewJob::new(&number)?).await?;
+            schema.queue(EVENTS).typed().send(&pool, &NewJob::new(&number)?).await?;
         }
         sqlx::query("ANALYZE").execute(&pool).await?;
         let name = pool.connect_options().get_database().ok_or("the original has a name")?.to_owned();
@@ -73,7 +72,7 @@ impl Original {
     }
 }
 
-fn order(key: &str) -> serde_json::Result<NewJob<&str>> { Ok(NewJob::new(&key)?.with_key(key.to_owned()).with_key_retention(PositiveDuration::week())) }
+fn order(key: &str) -> serde_json::Result<NewJob<&str>> { Ok(NewJob::new(&key)?.with_retained_key(key.to_owned(), PositiveDuration::week())) }
 
 fn discarded<const QUEUES: usize>(counts: [(&str, [u64; 4]); QUEUES]) -> BTreeMap<String, Discarded> {
     counts.map(|(queue, [jobs, dead_letters, messages, records])| (queue.to_owned(), Discarded { jobs, dead_letters, messages, records })).into()
@@ -91,10 +90,10 @@ async fn a_forked_copy_repeats_nothing_and_leaves_the_original_its_work() -> Res
     assert_ne!(origin(&original.copy).await?, origin(&original.pool).await?, "receivers tell the two apart");
     let is_passing = sqlx::query_scalar::<_, bool>("SELECT jobs.now() <= clock_timestamp()").fetch_one(&original.copy).await?;
     assert!(is_passing, "the time of the copy stands still until its server reaches the clock of the original");
-    assert_eq!(schema.send(&original.copy, ORDERS, &order("paid")?).await?, original.paid, "a finished job keeps its key");
-    let reopened = schema.send(&original.copy, ORDERS, &order("open")?).await?;
+    assert_eq!(schema.queue(ORDERS).typed().send(&original.copy, &order("paid")?).await?, original.paid, "a finished job keeps its key");
+    let reopened = schema.queue(ORDERS).typed().send(&original.copy, &order("open")?).await?;
     assert_ne!(reopened, original.open, "the key of a job that was left out is free");
-    schema.send(&original.copy, EVENTS, &NewJob::new(&"new")?).await?;
+    schema.queue(EVENTS).typed().send(&original.copy, &NewJob::new(&"new")?).await?;
     let copied = Postgres::new(original.copy.clone(), schema.clone());
     let orders = copied.queue(ORDERS.to_owned(), WorkerConfig::default());
     assert_eq!(work(&orders).await?.envelope().lease.id, reopened, "the copy's own job is its only one");

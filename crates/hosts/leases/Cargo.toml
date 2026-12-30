@@ -23,7 +23,6 @@ backon.workspace = true
 derive_more = { workspace = true, features = ["debug", "display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc", "async-await"] }
-jiff.workspace = true
 jsonrpsee-types.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -34,9 +33,10 @@ tokio = { workspace = true, features = ["macros", "net", "process", "sync", "tim
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
-zirbana-filesystem = { workspace = true, features = ["async-locks"] }
+zirbana-filesystem = { workspace = true, features = ["tokio"] }
 
 [dev-dependencies]
+rstest.workspace = true
 rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }

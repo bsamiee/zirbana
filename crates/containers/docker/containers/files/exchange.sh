@@ -1,5 +1,5 @@
-step=$1 mark=$2 removals=$3
-shift 3
+step=$1 mark=$2 removals=$3 replaces_folders=$4
+shift 4
 
 each() {
     action=$1 index=0
@@ -14,10 +14,13 @@ each() {
 
 exists() { test -e "$1" || test -h "$1"; }
 
-check() { ! test -d "$path" || { printf '%s: Is a directory\n' "$path" >&2 && false; }; }
+check() {
+    ! test -d "$path" || { "$replaces_folders" && test "$index" -ge "$removals"; } || { printf '%s: Is a directory\n' "$path" >&2 && false; }
+}
 
 keep() {
-    case $(exists "$beside.former" || exists "$beside.absent" || ! test -d "$folder" || { exists "$path" && echo former || echo absent; }) in
+    case $(exists "$beside.former" || exists "$beside.absent" || ! test -d "$folder" || { test -d "$path" && echo folder; } || { exists "$path" && echo former; } || echo absent) in
+        folder) mv -- "$path" "$beside.former" ;;
         former) ln -- "$path" "$beside.former" 2>/dev/null || cp -pP -- "$path" "$beside.former" ;;
         absent) : >"$beside.absent" ;;
     esac
@@ -32,11 +35,12 @@ change() {
 
 restore() {
     { ! exists "$beside.absent" || rm -f -- "$path" "$beside.absent"; } &&
+        { ! test -d "$beside.former" || rm -f -- "$path"; } &&
         { ! exists "$beside.former" || { mv -f -- "$beside.former" "$path" && rm -f -- "$beside.former"; }; }
 }
 
 forget() {
-    rm -f -- "$beside.next" "$beside.former" "$beside.absent" &&
+    rm -rf -- "$beside.next" "$beside.former" "$beside.absent" &&
         { test "$index" -ge "$removals" || rmdir -p -- "$folder" 2>/dev/null || :; }
 }
 

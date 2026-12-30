@@ -6,12 +6,12 @@ with declared as materialized (
 ), wanted as materialized (
     select name, is_text, is_usable, case when is_usable then set_config(name, value, true) end as value from declared
 ), stored as (
-    select lower(split_part(entry, '=', 1)) as name, substring(entry from strpos(entry, '=') + 1) as value
-    from pg_db_role_setting join pg_database d on d.oid = setdatabase, unnest(setconfig) entry where datname = current_database() and setrole = 0
+    select lower(option_name) as name, option_value as value
+    from pg_db_role_setting join pg_database d on d.oid = setdatabase, pg_options_to_table(setconfig) where datname = current_database() and setrole = 0
 )
 select (select string_agg(name, ', ' order by name) from wanted where not is_usable),
        (select string_agg(case
             when w.name is null then format('ALTER DATABASE %I RESET %I', current_database(), name)
             when is_text then format('SELECT pg_catalog.set_config(%L, %L, true); ALTER DATABASE %I SET %I FROM CURRENT', name, w.value, current_database(), name)
             else format('ALTER DATABASE %I SET %I TO %L', current_database(), name, w.value) end, '; ')
-        from stored s full join wanted w using (name) where s.value is distinct from w.value)
+        from stored s full join wanted w using (name) where s.value is distinct from w.value and (w.name is not null or $2))

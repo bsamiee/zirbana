@@ -8,8 +8,7 @@ use std::io::{self, ErrorKind};
 
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
-use zirbana_leases::Pool;
-use zirbana_leases::pool::{Occupancy, Shared, State};
+use zirbana_leases::pool::{Drain, Occupancy, Pool, Shared, State};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -173,5 +172,22 @@ async fn a_member_who_finds_the_resource_broken_opens_another_for_all_who_follow
     assert_eq!([*former, *next, *last], [0, 1, 1]);
     drop((former, next));
     assert_eq!(pool.status(), BTreeMap::from([("notes", Occupancy { members: 1, state: State::Open })]));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_closes_what_is_open_and_keeps_what_does_not_close_for_the_next_time() -> Result<(), Box<dyn Error>> {
+    let folders = Folders { closings: Semaphore::new(Semaphore::MAX_PERMITS), .. };
+    let pool = Pool::new(&folders, GRACE);
+    let (member, left) = (pool.join("notes", async || folders.open("notes").await).await?, pool.join("letters", async || folders.open("letters").await).await?);
+    drop(left);
+    folders.refusal.set(Some(ErrorKind::ResourceBusy));
+    assert_eq!(pool.drain().await.iter().map(io::Error::kind).collect::<Vec<_>>(), [ErrorKind::ResourceBusy; 2]);
+    folders.refusal.set(None);
+    assert_eq!((pool.drain().await.len(), folders.contents.borrow().len()), (0, 0), "a second drain");
+    let another = pool.join("notes", async || folders.open("notes").await).await?;
+    drop(member);
+    assert_eq!(pool.status(), BTreeMap::from([("notes", Occupancy { members: 1, state: State::Open })]), "a member from before the drain leaves the one after it alone");
+    drop(another);
     Ok(())
 }

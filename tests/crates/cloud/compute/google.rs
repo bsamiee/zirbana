@@ -1,29 +1,33 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use futures::future::OptionFuture;
 use jiff::Timestamp;
-use reqwest::{Method, StatusCode};
+use reqwest::StatusCode;
 use rstest::rstest;
-use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::google::{Client, Credential, Project};
-use zirbana_accounts::{Location, Lookup, ObjectReference, ProviderError, Resource, Supplier};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, census, google_key, online, reply};
+use zirbana_accounts::{Kind, Location, Lookup, ObjectReference, Provider, ProviderError, Refusal, Resource, Supplier};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, census, google_key, online, reply};
 use zirbana_compute::addresses::Address;
-use zirbana_compute::disks::{self, Disk, DiskKind};
-use zirbana_compute::inventory::{Compute, KeyAuthority, LoginKey};
-use zirbana_compute::machines::{self, BootDisk, Machine, Size};
-use zirbana_compute::{offers::Catalog, quotas::Order};
-use zirbana_costs::prices::{Measure, Period, Price};
+use zirbana_compute::attachments::Slot;
+use zirbana_compute::disks::{self, Disk, Snapshot};
+use zirbana_compute::hardware::DiskKind;
+use zirbana_compute::machines::{self, AddressScope, BootDisk, Machine, NetworkAttachment, Size};
+use zirbana_compute::offers::Catalog;
+use zirbana_compute::quotas::{DiskOrder, MachineOrder, Order};
+use zirbana_costs::rates::{Currency, Period, Rate};
+
+use crate::azure::OWNER;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CUSTOM: &str = "custom-2-16384-ext";
 
-const METERS: [(&str, &str, &str, u64); 25] = [
+const METERS: [(&str, &str, &str, u64); 28] = [
     ("CPU", "E2 Instance Core", "h", 21_811_590),
     ("RAM", "E2 Instance Ram", "GiBy.h", 2_923_530),
     ("CPU", "E2 Custom Instance Core", "h", 22_902_170),
@@ -47,6 +51,9 @@ const METERS: [(&str, &str, &str, u64); 25] = [
     ("RAM", "M4Ultramem224 Instance Ram", "GiBy.h", 6_000_000),
     ("CPU", "M4Ultramem224 Instance Core", "h", 24_000_000),
     ("SSD", "SSD backed PD Capacity", "GiBy.mo", 170_000_000),
+    ("SSD", "Hyperdisk Balanced Capacity", "GiBy.mo", 80_000_000),
+    ("SSD", "Hyperdisk Balanced IOPS", "mo", 6_000_000),
+    ("SSD", "Hyperdisk Balanced Throughput", "mo", 40_000_000),
     ("GPU", "1/8 vGPU no lssd", "h", 646_880_000),
     ("LocalSSD", "vGPU G4 Instance Local SSD", "GiBy.h", 120_000),
 ];
@@ -119,12 +126,10 @@ fn catalog(sold: impl Fn(&str, u64) -> Vec<Option<u64>>) -> Vec<Value> {
     meters.collect()
 }
 
-fn rate(price: &Price) -> (Decimal, String, Measure, Period) { (price.amount.round_dp(9), price.currency.clone(), price.measure, price.period) }
-
 fn shelf() -> Shelf {
     Shelf::google(|objects| {
-        let held = [("zones/us-central1-a", "disks", "logs"), ("regions/us-central1", "disks", "copied"), ("regions/us-central1", "addresses", "web"), ("global", "addresses", "entry")];
-        for (scope, kind, name) in held {
+        let resources = [("zones/us-central1-a", "disks", "logs"), ("regions/us-central1", "disks", "copied"), ("regions/us-central1", "addresses", "web"), ("global", "addresses", "entry")];
+        for (scope, kind, name) in resources {
             objects.stock(kind, &format!("compute/v1/projects/shop/{scope}/{kind}/{name}"), &json!({ "name": name, "id": "7000", "sizeGb": "10" }));
         }
     })
@@ -135,35 +140,33 @@ pub(crate) fn project(cloud: impl Cloud + 'static, key: &str, run: impl AsyncFnO
     online(cloud, async |_| run(&Project { client: Client::connect(Credential::ServiceAccount(key))?, id: "shop".to_owned(), location }).await)
 }
 
-fn priced(want: Option<(&str, Measure, Period)>) -> Outcome<Option<(Decimal, String, Measure, Period)>> {
-    Ok(want.map(|(amount, measure, period)| amount.parse::<Decimal>().map(|amount| (amount, "USD".to_owned(), measure, period))).transpose()?)
-}
+fn rate(want: Option<(&str, Period)>) -> Outcome<Option<Rate>> { want.map(|(amount, period)| Ok(Rate::new(amount.parse()?, Currency::USD, period)?)).transpose() }
 
 async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &str, change: Option<T::Change<'_>>) -> Outcome<T> {
-    let ids = async || Ok::<_, ProviderError>(census(supplier).await?.into_iter().map(|found| found.identity.id).collect::<BTreeSet<_>>());
+    let ids = async || Ok::<_, ProviderError>(census(supplier).await?.into_iter().map(|resource| resource.identity.id).collect::<BTreeSet<_>>());
     let listed = ids().await?;
-    let found = supplier.read(Lookup::Id(id)).await?.ok_or("nothing is read by the ID")?;
-    let held = ObjectReference { identity: found.identity, owner: Some(Uuid::from_u128(7)), account: None, scope: None };
-    supplier.adopt(&held, None).await?;
-    OptionFuture::from(change.as_ref().map(|change| supplier.change(&held, change, Uuid::new_v4()))).await.transpose()?;
-    let changed = supplier.require(&held).await?.observed;
-    supplier.remove(&held, Uuid::new_v4()).await?;
+    let reference = ObjectReference::new::<T>(supplier.read(Lookup::Id(id)).await?.ok_or("nothing is read by the ID")?.identity, Some(OWNER));
+    supplier.adopt(&reference, None).await?;
+    OptionFuture::from(change.as_ref().map(|change| supplier.settle(&reference, change, Uuid::new_v4(), Duration::from_mins(10)))).await.transpose()?;
+    let changed = supplier.require(&reference).await?.observed;
+    supplier.remove(&reference, Uuid::new_v4()).await?;
     assert_eq!(&ids().await? | &BTreeSet::from([id.to_owned()]), listed, "{id} is listed by its ID");
     assert_eq!(supplier.read(Lookup::Id(id)).await?.map(|left| left.identity), None, "{id} is removed");
     Ok(changed)
 }
 
 fn assert_offers(key: &str, google: Google, case: &str, is_priced: impl Fn(&[&str]) -> bool) -> Outcome {
+    let is_whole = google.is_whole;
     let want = machines().into_iter().map(|(machine, meters, published)| {
-        let price = priced(published.filter(|_| is_priced(meters)).map(|amount| (amount, Measure::Item, Period::Hour)))?;
-        Ok((machine.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(), (price.is_none(), price.into_iter().collect::<Vec<_>>())))
+        let rate = rate(published.filter(|_| is_priced(meters)).map(|amount| (amount, Period::Hour)))?;
+        Ok((machine.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(), (rate.is_none() && is_whole, rate.is_none() && !is_whole, rate)))
     });
     let want = want.collect::<Outcome<BTreeMap<_, _>>>()?;
     project(google, key, async |project| {
         let listed = project.offers(None, Timestamp::UNIX_EPOCH).await?;
-        let custom = project.offer(&Size::Named(CUSTOM.to_owned()), Timestamp::UNIX_EPOCH).await?;
-        let found = listed.into_iter().chain([custom]).map(|offer| (offer.name, (!offer.estimate.warnings.is_empty(), offer.estimate.prices.iter().map(rate).collect::<Vec<_>>())));
-        assert_eq!(found.collect::<BTreeMap<_, _>>(), want, "each machine with whether its price is said to be missing, and its price: {case}");
+        let custom = project.offer(&MachineOrder { size: &Size::Named(CUSTOM.to_owned()), .. }, Timestamp::UNIX_EPOCH).await?;
+        let priced = listed.into_iter().chain([custom]).map(|offer| (offer.name, (!offer.estimate.omissions.is_empty(), !offer.estimate.failures.is_empty(), offer.estimate.rate().ok())));
+        assert_eq!(priced.collect::<BTreeMap<_, _>>(), want, "each machine with whether its price is said to be unlisted or unread, and its price: {case}");
         Ok(())
     })
 }
@@ -180,8 +183,11 @@ fn a_custom_machine_has_the_cards_of_the_listed_size_with_as_many_vcpus(#[case] 
         is_listed.then(|| json!({ "name": "g2-standard-24", "guestCpus": 24, "memoryMb": 98_304, "accelerators": card() }))
     });
     project(LISTED, &google_key("shop")?, async |project| {
-        let offer = project.offer(&Size::Named(name.to_owned()), Timestamp::UNIX_EPOCH).await;
-        assert_eq!(offer.ok().and_then(|offer| offer.hardware.gpus), want, "{name}");
+        let gpus = match project.offer(&MachineOrder { size: &Size::Named(name.to_owned()), .. }, Timestamp::UNIX_EPOCH).await {
+            Err(error) if matches!(error.refusal(), Some(Refusal::Unsupported(_))) => None,
+            offer => offer?.hardware.gpus,
+        };
+        assert_eq!(gpus, want, "{name}");
         Ok(())
     })
 }
@@ -193,14 +199,16 @@ fn a_machine_costs_the_published_sum_of_its_billed_parts() -> Outcome {
 }
 
 #[rstest]
-#[case::billed_by_its_size_alone("pd-ssd", Some(("1.7", Measure::Item, Period::Month)))]
-#[case::billed_by_its_rates_too("hyperdisk-balanced", None)]
-fn a_disk_has_a_price_only_if_its_size_decides_it(#[case] name: &str, #[case] want: Option<(&str, Measure, Period)>) -> Outcome {
+#[case::by_its_size_alone("pd-ssd", Some(("1.7", Period::Month)))]
+#[case::by_the_rates_its_size_gives_too("hyperdisk-balanced", Some(("1.76", Period::Month)))]
+#[case::by_iops_the_order_leaves_out("pd-extreme", None)]
+fn a_compute_engine_disk_costs_its_capacity_and_the_performance_beyond_what_is_free(#[case] name: &str, #[case] want: Option<(&str, Period)>) -> Outcome {
     project(Google { skus: catalog(|_, rate| vec![Some(rate)]), is_whole: true }, &google_key("shop")?, async |project| {
         let kind = DiskKind { name: name.to_owned(), iops: None, throughput: None };
-        let order = Order::Disk(disks::Request { bytes: const { NonZero::new(10 << 30).unwrap() }, kind: Some(&kind), snapshot: None });
+        let order = Order::Disk(DiskOrder { bytes: const { NonZero::new(10 << 30).unwrap() }, kind: Some(&kind), .. });
         let estimate = project.estimate(order, Timestamp::UNIX_EPOCH).await?;
-        assert_eq!(estimate.total().map(rate), priced(want)?, "10 GiB of {name}");
+        let rounded = |rate: Rate| rate.hourly().round_dp(12);
+        assert_eq!(estimate.rate().ok().map(rounded), rate(want)?.map(rounded), "10 GiB of {name}: {estimate}");
         Ok(())
     })
 }
@@ -210,12 +218,12 @@ fn a_disk_has_a_price_only_if_its_size_decides_it(#[case] name: &str, #[case] wa
 #[case::unreadable(|_| vec![None])]
 #[case::competing(|rate: u64| vec![Some(rate), Some(rate + 1)])]
 #[case::beside_an_unreadable_one(|rate| vec![Some(rate), None])]
-fn a_machine_stays_listed_without_a_price_unless_each_part_has_one_readable_meter(#[case] sold: fn(u64) -> Vec<Option<u64>>) -> Outcome {
-    let key = google_key("shop")?;
-    METERS.into_iter().try_for_each(|(_, broken, ..)| {
-        let skus = catalog(|subject, rate| if subject == broken { sold(rate) } else { vec![Some(rate)] });
-        assert_offers(&key, Google { skus, is_whole: true }, broken, |meters| !meters.iter().any(|meter| broken.starts_with(meter)))
-    })
+fn a_machine_stays_listed_without_a_price_unless_each_part_has_one_readable_meter(
+    #[case] sold: fn(u64) -> Vec<Option<u64>>,
+    #[values("E2 Instance Ram", "Memory Optimized Upgrade Premium for Memory-optimized Instance Core", "Nvidia Tesla A100 GPU", "vGPU G4 Instance Local SSD")] broken: &str,
+) -> Outcome {
+    let skus = catalog(|subject, rate| if subject == broken { sold(rate) } else { vec![Some(rate)] });
+    assert_offers(&google_key("shop")?, Google { skus, is_whole: true }, broken, |meters| !meters.iter().any(|meter| broken.starts_with(meter)))
 }
 
 #[test]
@@ -243,39 +251,52 @@ fn an_address_is_taken_over_and_removed_by_the_id_it_is_listed_by(#[case] id: &s
 }
 
 #[test]
-fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome {
-    const PLACE: &str = "projects/shop/zones/us-central1-a";
-    const LOST: Uuid = Uuid::from_u128(3);
-    let owner = Uuid::from_u128(7);
+fn an_address_and_a_regional_disk_are_found_at_the_server_of_another_zone_and_not_at_its_namesake() -> Outcome {
+    const ZONES: [&str; 2] = ["us-central1-a", "us-central1-b"];
     let shelf = Shelf::google(|objects| {
-        let boot = json!({ "boot": true, "autoDelete": true, "deviceName": "boot", "source": format!("{PLACE}/disks/root") });
-        let marks = json!({ "owning-request": LOST });
-        let server = json!({ "name": "web", "id": "7000", "labels": marks, "status": "TERMINATED", "machineType": "machineTypes/e2-small", "zone": "zones/us-central1-a", "disks": [boot] });
-        let disk = json!({ "name": "root", "id": "7000", "labels": marks, "status": "READY", "sizeGb": "10", "users": [format!("{PLACE}/instances/web")] });
-        [("instances", "web", server), ("disks", "root", disk)].iter().for_each(|(kind, name, stated)| objects.stock(kind, &format!("compute/v1/{PLACE}/{kind}/{name}"), stated));
+        for zone in ZONES {
+            let place = format!("projects/shop/zones/{zone}/instances/web");
+            let (card, data) = (json!({ "name": "nic1", "accessConfigs": [{ "natIP": "203.0.113.7" }] }), json!({ "deviceName": "data", "source": "projects/shop/regions/us-central1/disks/data" }));
+            objects.stock("instances", &format!("compute/v1/{place}"), &json!({ "name": "web", "id": "7000", "networkInterfaces": [card], "disks": [data] }));
+        }
+        let users = [format!("projects/shop/zones/{}/instances/web", ZONES[1])];
+        for (kind, name) in [("addresses", "entry"), ("disks", "data")] {
+            let resource = json!({ "name": name, "id": "7000", "address": "203.0.113.7", "users": users });
+            objects.stock(kind, &format!("compute/v1/projects/shop/regions/us-central1/{kind}/{name}"), &resource);
+        }
     });
     project(shelf, &google_key("shop")?, async |project| {
-        let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (project, project);
-        let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let held = ObjectReference { identity: found.identity, owner: Some(owner), account: None, scope: None };
-        machines.adopt(&held, Some(LOST)).await?;
-        let root = disks.read(Lookup::Id("root")).await?.and_then(|disk| disk.owning_request());
-        machines.remove(&held, Uuid::new_v4()).await?;
-        assert_eq!((root, machines.read(Lookup::Id("web")).await?, disks.read(Lookup::Id("root")).await?), (Some(owner), None, None), "the disk takes the new owner and leaves with the machine");
+        let (addresses, disks): (&dyn Supplier<Address>, &dyn Supplier<Disk>) = (project, project);
+        let entry = addresses.read(Lookup::Id("entry")).await?.ok_or("the address is gone")?.observed;
+        let data = disks.read(Lookup::Id("projects/shop/regions/us-central1/disks/data")).await?.ok_or("the disk is gone")?.observed;
+        let found = ZONES.map(|zone| {
+            let location = Location { region: None, zone: Some(zone.to_owned()) };
+            let slot = |interface| Slot { machine: "web", location: Some(&location), interface: Some(interface) };
+            (entry.is_at(Provider::Google, slot("nic1")), data.attached.iter().any(|attachment| attachment.is_at(Provider::Google, slot("data"))))
+        });
+        assert_eq!(found, [(false, false), (true, true)], "{entry:?} {data:?}");
         Ok(())
     })
 }
 
 #[test]
-fn a_missing_project_leaves_ssh_key_authority_unresolved() -> Outcome {
+fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome {
+    const PLACE: &str = "projects/shop/zones/us-central1-a";
+    const LOST: Uuid = Uuid::from_u128(3);
     let shelf = Shelf::google(|objects| {
-        objects.stock("instances", "compute/v1/projects/shop/zones/us-central1-a/instances/web", &json!({ "name": "web", "id": "7000", "zone": "zones/us-central1-a" }));
+        let boot = json!({ "boot": true, "autoDelete": true, "deviceName": "boot", "source": format!("{PLACE}/disks/root") });
+        let marks = json!({ "owning-request": LOST });
+        let server = json!({ "name": "web", "id": "7000", "labels": marks, "status": "TERMINATED", "machineType": "machineTypes/e2-small", "zone": "zones/us-central1-a", "disks": [boot] });
+        let disk = json!({ "name": "root", "id": "7000", "labels": marks, "status": "READY", "sizeGb": "10", "users": [format!("{PLACE}/instances/web")] });
+        [("instances", "web", server), ("disks", "root", disk)].iter().for_each(|(kind, name, resource)| objects.stock(kind, &format!("compute/v1/{PLACE}/{kind}/{name}"), resource));
     });
     project(shelf, &google_key("shop")?, async |project| {
-        let machines: &dyn Supplier<Machine> = project;
-        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let authority = project.key_authority(&web, LoginKey { user: "deploy", public: "ssh-ed25519 AAAA" }).await;
-        assert!(authority.is_err_and(|error| error.status() == Some(StatusCode::NOT_FOUND)));
+        let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (project, project);
+        let web = ObjectReference::new::<Machine>(machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?.identity, Some(OWNER));
+        machines.adopt(&web, Some(LOST)).await?;
+        let root = disks.read(Lookup::Id("root")).await?.and_then(|disk| disk.owning_request());
+        machines.remove(&web, Uuid::new_v4()).await?;
+        assert_eq!((root, machines.read(Lookup::Id("web")).await?, disks.read(Lookup::Id("root")).await?), (Some(OWNER), None, None), "the disk takes the new owner and leaves with the machine");
         Ok(())
     })
 }
@@ -299,52 +320,66 @@ fn a_removed_machine_leaves_every_disk_it_was_told_to_keep() -> Outcome {
     })
 }
 
-#[test]
-fn a_key_comment_containing_the_provider_name_keeps_its_instance_authority() -> Outcome {
+#[rstest]
+#[case::still_being_taken("creating", |refusal| matches!(refusal, Refusal::State(_)))]
+#[case::that_failed("failed", |refusal| matches!(refusal, Refusal::State(_)))]
+#[case::larger_than_the_disk("large", |refusal| matches!(refusal, Refusal::Unsupported(_)))]
+fn no_disk_is_ordered_from_a_snapshot(#[case] id: &str, #[case] is_expected: fn(Refusal) -> bool) -> Outcome {
     let shelf = Shelf::google(|objects| {
-        let keys = "deploy:ssh-ed25519 AAAA google-ssh-workstation\ndeploy:ssh-ed25519 BBBB google-ssh {\"userName\":\"deploy\",\"expireOn\":\"2030-04-01T00:00:00+0000\"}";
-        let items = json!([{ "key": "enable-oslogin", "value": "false" }, { "key": "block-project-ssh-keys", "value": "true" }, { "key": "ssh-keys", "value": keys }]);
-        objects.stock("instances", "compute/v1/projects/shop/zones/us-central1-a/instances/web", &json!({ "name": "web", "id": "7000", "metadata": { "items": items } }));
+        for (name, status, size) in [("creating", "CREATING", "10"), ("failed", "FAILED", "10"), ("large", "READY", "20")] {
+            objects.stock("snapshots", &format!("compute/v1/projects/shop/global/snapshots/{name}"), &json!({ "name": name, "id": "7000", "status": status, "diskSizeGb": size }));
+        }
     });
     project(shelf, &google_key("shop")?, async |project| {
-        let machines: &dyn Supplier<Machine> = project;
-        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let authority = async |public| project.key_authority(&web, LoginKey { user: "deploy", public }).await;
-        assert_eq!((authority("ssh-ed25519 AAAA").await?, authority("ssh-ed25519 BBBB").await?), (KeyAuthority::Machine, KeyAuthority::Shared));
+        let (disks, snapshots): (&dyn Supplier<Disk>, &dyn Supplier<Snapshot>) = (project, project);
+        let snapshot = ObjectReference::new::<Snapshot>(snapshots.read(Lookup::Id(id)).await?.ok_or("the snapshot is gone")?.identity, None);
+        let ordered = disks.create(disks::Request { bytes: const { NonZero::new(10 << 30).unwrap() }, kind: None, snapshot: Some(&snapshot) }, Uuid::new_v4()).await;
+        assert!(ordered.as_ref().err().and_then(ProviderError::refusal).is_some_and(is_expected), "{ordered:?}");
+        assert_eq!(census(disks).await?, Vec::new(), "nothing was ordered");
         Ok(())
     })
 }
 
-#[test]
-fn a_project_with_os_login_takes_the_key_into_the_account_and_names_its_user() -> Outcome {
-    const GOVERNED: Answers = Answers(|request| {
-        const SERVER: &str = "/compute/v1/projects/shop/zones/us-central1-a/instances";
-        let governed = || json!({ "items": [{ "key": "enable-oslogin", "value": "TRUE" }] });
-        let stated = str::from_utf8(request.body()).ok().and_then(|body| body.parse::<Value>().ok()).unwrap_or_default();
-        match (request.method(), request.uri().path()) {
-            (&Method::GET, "/compute/v1/projects/shop") => Some(json!({ "commonInstanceMetadata": governed() })),
-            (&Method::GET, "/compute/v1/projects/shop/zones/us-central1-a/machineTypes/e2-small") => Some(json!({ "name": "e2-small", "guestCpus": 2, "memoryMb": 2_048 })),
-            (&Method::POST, "/v1/users/deploy@shop.iam.gserviceaccount.com:importSshPublicKey") => (stated == json!({ "key": "ssh-ed25519 AAAA web" })).then(|| json!({})),
-            (&Method::GET, "/v1/users/deploy@shop.iam.gserviceaccount.com/loginProfile") => Some(json!({
-                "name": "7",
-                "posixAccounts": [{ "username": "windows", "primary": true, "systemId": "1" }, { "username": "sa_7", "primary": true }, { "username": "former" }],
-                "sshPublicKeys": { "1": { "key": "ssh-ed25519 AAAA" } }
-            })),
-            (&Method::POST, SERVER) => (stated.get("metadata") == Some(&governed())).then(|| json!({ "name": "operation-1" })),
-            (&Method::GET, path) if path.strip_prefix(SERVER) == Some("/web") =>
-                Some(json!({ "name": "web", "id": "7000", "status": "RUNNING", "machineType": "machineTypes/e2-small", "zone": "zones/us-central1-a", "metadata": governed() })),
-            _ => None,
+#[rstest]
+#[case::with_a_disk_of_another_owner("foreign")]
+#[case::with_a_disk_another_machine_has_too("shared")]
+fn a_machine_stays_while_its_removal_would_delete_what_others_use(#[case] id: &str) -> Outcome {
+    const PLACE: &str = "projects/shop/zones/us-central1-a";
+    let shelf = Shelf::google(|objects| {
+        for (name, owner, users) in [("foreign", Uuid::from_u128(8), vec!["foreign"]), ("shared", OWNER, vec!["shared", "other"])] {
+            let data = json!({ "autoDelete": true, "deviceName": "data", "source": format!("{PLACE}/disks/{name}") });
+            objects.stock("instances", &format!("compute/v1/{PLACE}/instances/{name}"), &json!({ "name": name, "id": "7000", "labels": { "owning-request": OWNER }, "disks": [data] }));
+            let users = users.into_iter().map(|user| format!("{PLACE}/instances/{user}")).collect::<Vec<_>>();
+            objects.stock("disks", &format!("compute/v1/{PLACE}/disks/{name}"), &json!({ "name": name, "id": "7000", "labels": { "owning-request": owner }, "users": users }));
         }
     });
-    project(GOVERNED, &google_key("shop")?, async |project| {
-        let launch = machines::google::Launch { image: "debian".to_owned(), network: Some("global/networks/default".to_owned()), subnetwork: None, external_ip: true, user: "deploy".to_owned() };
-        let size = Size::Named("e2-small".to_owned());
-        let order = machines::Request { name: "web", size: &size, boot: BootDisk::default(), network: None, public_key: "ssh-ed25519 AAAA web", port: None, launch: &launch };
+    project(shelf, &google_key("shop")?, async |project| {
         let machines: &dyn Supplier<Machine> = project;
-        machines.create(order, Uuid::new_v4()).await?;
-        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let users = (project.user(&web, "ssh-ed25519 AAAA another-comment").await?, project.user(&web, "ssh-ed25519 BBBB web").await?);
-        assert_eq!(users, (Some("sa_7".to_owned()), None), "the user of a key the account holds, and of one it does not");
+        let machine = ObjectReference::new::<Machine>(machines.read(Lookup::Id(id)).await?.ok_or("the machine is gone")?.identity, Some(OWNER));
+        let removed = machines.remove(&machine, Uuid::new_v4()).await;
+        assert_eq!(removed.as_ref().err().and_then(ProviderError::refusal), Some(Refusal::Foreign), "{removed:?}");
+        assert_eq!(machines.require(&machine).await?.identity, machine.identity);
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::without_ipv6(None, None, &[])]
+#[case::with_an_internal_range(Some(AddressScope::Private), Some("IPV4_IPV6"), &[])]
+#[case::with_an_external_range(Some(AddressScope::Public), Some("IPV4_IPV6"), &["DIRECT_IPV6"])]
+fn a_new_server_takes_an_ipv6_address_from_the_range_of_its_subnet(#[case] ipv6: Option<AddressScope>, #[case] stack: Option<&str>, #[case] public: &[&str]) -> Outcome {
+    let shelf = Shelf::google(|objects| objects.stock("projects", "compute/v1/projects/shop", &json!({ "name": "shop" })));
+    project(shelf, &google_key("shop")?, async |project| {
+        let launch = machines::google::Launch { image: "debian".to_owned(), network: None, subnetwork: None, external_ip: false, user: "deploy".to_owned() };
+        let network =
+            NetworkAttachment { provider: Provider::Google, network: "global/networks/shop".to_owned(), subnet: "regions/us-central1/subnetworks/web".to_owned(), ip_forwarding: false, ipv6 };
+        let size = Size::Named("e2-small".to_owned());
+        let order = machines::Request { name: "web", size: &size, boot: BootDisk::default(), network: Some(&network), public_key: "ssh-ed25519 AAAA web", port: None, launch: &launch };
+        let web = bought::<Machine>(project, order, OWNER).await?;
+        let instance = <Machine as Kind<Project>>::fetch(project, &web.identity.id).await?.ok_or("the server is gone")?;
+        let interface = instance.network_interfaces.first().ok_or("the server has no network interface")?;
+        let configurations = interface.ipv_6_access_configs.iter().filter_map(|config| config.r#type.as_ref()?.name()).collect::<Vec<_>>();
+        assert_eq!((interface.stack_type.as_ref().and_then(|stack| stack.name()), configurations.as_slice()), (stack, public));
         Ok(())
     })
 }

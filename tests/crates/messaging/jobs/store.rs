@@ -1,11 +1,10 @@
 use core::{future::ready, num::NonZero, time::Duration};
 
-use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::time::{self, timeout};
 use tokio::{task::yield_now, time::error::Elapsed};
 use uuid::Uuid;
-use zirbana_jobs::{DeadLetter, Delivery, GroupChange, JobStatus, JobsError, Lease, MemoryQueue, NewJob, Replay, ScheduleError, Worker, WorkerConfig};
+use zirbana_jobs::{DeadLetter, Delivery, GroupChange, JobStatus, JobsError, Lease, MemoryQueue, NewJob, Occurrence, Pause, Replay, ScheduleError, Worker, WorkerConfig};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,7 +30,7 @@ pub trait Store {
 
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>>;
 
-    fn replay(&self, id: Uuid, finished: Timestamp) -> impl Future<Output = Result<Replay, JobsError>>;
+    fn replay(&self, occurrence: Occurrence) -> impl Future<Output = Result<Replay, JobsError>>;
 
     fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>>;
 
@@ -59,9 +58,9 @@ impl Store for MemoryQueue {
 
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>> { ready(self.signal(name.to_owned(), &payload)) }
 
-    fn replay(&self, id: Uuid, finished: Timestamp) -> impl Future<Output = Result<Replay, JobsError>> { ready(Ok(self.replay(id, finished))) }
+    fn replay(&self, occurrence: Occurrence) -> impl Future<Output = Result<Replay, JobsError>> { ready(Ok(self.replay(occurrence))) }
 
-    fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> { ready(Ok(self.dead_letters(NonZero::<u16>::MAX))) }
+    fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> { ready(Ok(self.dead_letters(NonZero::<u16>::MAX.into()))) }
 
     fn cancel(&self, id: Uuid) -> impl Future<Output = Result<Option<bool>, JobsError>> { ready(Ok(Some(self.cancel(id)))) }
 
@@ -90,10 +89,12 @@ pub enum Failed {
     Idle(#[from] Elapsed),
     #[error("worker stopped while a job was awaited")]
     Stopped,
+    #[error(transparent)]
+    Pause(#[from] Pause),
     #[error("{0}")]
     Unlike(String),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn work(worker: &Worker) -> Result<Delivery, Failed> { timeout(Duration::from_secs(60), worker.poll(1)).await??.ok_or(Failed::Stopped) }
+pub async fn work(worker: &Worker) -> Result<Delivery<'static>, Failed> { timeout(Duration::from_secs(60), worker.poll(1)).await??.ok_or(Failed::Stopped) }

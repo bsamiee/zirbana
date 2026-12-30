@@ -1,12 +1,10 @@
 use core::error::Error;
-use core::iter;
-use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, process::Command};
 
 use rstest::rstest;
 use semver::Version;
 use zirbana_machine::Machine;
 use zirbana_machine::docker::Daemon::{Answering, Running, Stopped};
-use zirbana_machine::docker::{Change, Daemon, GROUP, Installation, Membership, with_group};
+use zirbana_machine::docker::{Change, Daemon, GROUP, Installation, Membership};
 use zirbana_ssh_tests::with_host;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -17,7 +15,9 @@ use zirbana_ssh_tests::with_host;
 #[case::running_with_an_old_login(Some("39.7.1"), true, Running, Membership::NextLogin, &[Change::Reconnect])]
 #[case::working_access_through_another_policy(Some("39.7.1"), true, Answering, Membership::Absent, &[])]
 #[case::reachable_prerelease(Some("39.7.1-rc.1"), true, Answering, Membership::Effective, &[Change::Update, Change::Start])]
-#[case::daemon_without_its_client(Some("39.7.1"), false, Running, Membership::Effective, &[Change::Update, Change::Start])]
+#[case::daemon_without_its_client(Some("39.7.1+dfsg1"), false, Running, Membership::Absent, &[Change::AddClient, Change::AddToGroup, Change::Reconnect])]
+#[case::stopped_daemon_without_its_client(Some("39.7.1+dfsg1"), false, Stopped, Membership::Effective, &[Change::AddClient, Change::Start])]
+#[case::old_daemon_without_its_client(Some("20.10.24+dfsg1"), false, Running, Membership::Effective, &[Change::Update, Change::Start])]
 fn docker_preparation_orders_the_missing_prerequisites(
     #[case] release: Option<&str>,
     #[case] cli: bool,
@@ -25,7 +25,7 @@ fn docker_preparation_orders_the_missing_prerequisites(
     #[case] membership: Membership,
     #[case] want: &[Change],
 ) -> Result<(), semver::Error> {
-    let state = Installation { release: release.map(Version::parse).transpose()?, cli, daemon, membership };
+    let state = Installation { release: release.map(Version::parse).transpose()?, cli, daemon, group: GROUP.to_owned(), membership };
     assert_eq!(state.changes(&Version::new(39, 7, 1)), want, "{state:?}");
     Ok(())
 }
@@ -48,22 +48,8 @@ async fn an_installation_is_read_from_every_form_docker_states_itself_in(
 ) -> Result<(), Box<dyn Error>> {
     let reply = move |_: &str| (0, facts.map(|fact| [fact, "\0"].concat()).concat().into_bytes());
     with_host(reply, async |client| {
-        assert_eq!(Installation::observe(&Machine::from(client), GROUP).await?, Installation { release: Some(release), cli: true, daemon, membership });
+        assert_eq!(Installation::observe(&Machine::from(client), GROUP).await?, Installation { release: Some(release), cli: true, daemon, group: GROUP.to_owned(), membership });
         Ok(())
     })
     .await
-}
-
-#[test]
-fn a_command_runs_again_under_sg_with_each_word_and_its_own_path_whole() -> io::Result<()> {
-    let path = "/usr/bin:/bin:/opt/trial tools:/opt/a'path";
-    let words = [b"it's".as_slice(), b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
-    let invocation = iter::chain([b"/bin/sh".as_slice(), b"-c", br#"printf '%s\0' "$PATH" "${GROUP_COMMAND-unset}" "$@""#, b"sh"], words).map(OsStr::from_bytes);
-    let rerun = with_group(GROUP, Some(OsStr::new(path)), invocation).map_err(io::Error::other)?;
-    let handed = rerun.get_args().last().unwrap_or_default();
-    let carried = rerun.get_envs().filter_map(|(name, value)| Some((name, value?)));
-    let printed = Command::new("/bin/sh").arg("-c").arg(handed).env_clear().env("PATH", "/var/empty").envs(carried).output()?;
-    let want = iter::chain([path.as_bytes(), b"unset"], words).flat_map(|word| [word, b"\0"]).flatten().copied().collect::<Vec<_>>();
-    assert_eq!((rerun.get_program(), printed.stdout), (OsStr::new("sg"), want), "`/bin/sh -c {handed:?}` under a login shell whose start set `PATH=/var/empty`");
-    Ok(())
 }

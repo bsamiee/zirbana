@@ -1,0 +1,22 @@
+[package]
+name = "zirbana-dns-tests"
+version.workspace = true
+edition.workspace = true
+description = "Name servers of a parent and its zones, and the resolver in front of them"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+fs-err.workspace = true
+hickory-resolver.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+tempfile.workspace = true
+zirbana-docker-tests.workspace = true
+
+[lints]
+workspace = true

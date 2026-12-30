@@ -1,11 +1,14 @@
-use core::{pin::pin, time::Duration};
+use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::StreamExt;
-use tokio::time::timeout;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+#[cfg(feature = "ssh")]
+use zirbana_machine::Machine;
+#[cfg(feature = "ssh")]
+use zirbana_machine::docker::{GROUP, Installation, RELEASE};
 
-use crate::client::{Docker, pauses};
+use crate::client::Docker;
 use crate::errors::DockerError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -44,32 +47,32 @@ impl Host {
         }
     }
 
-    pub async fn ping(self) -> Result<Docker, DockerError> {
-        let docker = Docker::connect(self)?;
-        docker.ping().await.map(|()| docker)
-    }
-
-    pub async fn wait(self, limit: Duration) -> Result<Docker, DockerError> {
-        let docker = Docker::connect(self)?;
-        let mut last = None;
-        let answering = async {
-            let mut pauses = pin!(pauses(Duration::from_secs(1)));
-            loop {
-                match docker.ping().await {
-                    Err(failure) if failure.is_disconnected() => last = Some(failure),
-                    answered => break answered,
-                }
-                pauses.next().await;
-            }
-        };
-        let answered = timeout(limit, answering).await;
-        answered.unwrap_or_else(|source| Err(last.unwrap_or_else(|| DockerError::TimedOut { subject: "ping".to_owned(), source }))).map(|()| docker)
+    pub(super) fn background_task(&self) -> Option<TaskTrackerToken> {
+        match self {
+            Self::Socket(_) | Self::VirtualMachine(_) => None,
+            #[cfg(feature = "ssh")]
+            Self::Ssh(client) => Some(client.background_task()),
+        }
     }
 
     pub async fn answer(self, within: Duration) -> Result<Docker, DockerError> {
-        match within {
-            Duration::ZERO => self.ping().await,
-            limit => self.wait(limit).await,
+        let docker = Docker::connect(self)?;
+        docker.answers(within).await.map(|()| docker)
+    }
+
+    #[cfg(feature = "ssh")]
+    pub async fn prepare(client: zirbana_ssh::Client, receipt: &Path, within: Duration) -> Result<zirbana_ssh::Client, DockerError> {
+        let answering = async |release: Option<&_>| {
+            let machine = Machine::from(client.clone());
+            let installation = Installation::observe(&machine, GROUP).await?;
+            let release = release.or(installation.release.as_ref()).unwrap_or(&RELEASE).clone();
+            let machine = installation.prepare(machine, &release, receipt, within).await?;
+            let client = machine.client().unwrap_or(&client).clone();
+            Docker::connect(Self::Ssh(client.clone()))?.daemon().await.map(|_| client)
+        };
+        match answering(None).await {
+            Err(DockerError::Outdated { .. }) => answering(Some(&RELEASE)).await,
+            settled => settled,
         }
     }
 }

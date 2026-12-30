@@ -12,7 +12,7 @@ use zirbana::names::VariableName;
 use zirbana::provider::Store;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::{ProviderError, aws, azure, cloudflare, digitalocean, github, google, hostinger};
+use zirbana_accounts::{ProviderError, aws, azure, cloudflare, digitalocean, github, google, hostinger, neon};
 use zirbana_mesh_networks::tailscale;
 
 use super::Secrets;
@@ -128,11 +128,19 @@ logins! {
         [source = "GOOGLE_EXTERNAL_ACCOUNT_JSON"] => google::Client::connect(google::Credential::ExternalAccount(source));
         [] => google::Client::connect(google::Credential::ApplicationDefault);
     }
+    GoogleCredential for<'source> google::Credential<'source> {
+        [key = "GOOGLE_SERVICE_ACCOUNT_JSON"] => Ok(google::Credential::ServiceAccount(key));
+        [source = "GOOGLE_EXTERNAL_ACCOUNT_JSON"] => Ok(google::Credential::ExternalAccount(source));
+        [] => Ok(google::Credential::ApplicationDefault);
+    }
     Hostinger for<'source> hostinger::Client {
         [token = "HOSTINGER_API_TOKEN"] => hostinger::Client::connect(token);
     }
     Incus for<'source> (&'source str, Option<&'source str>) {
         [identity = "INCUS_CLIENT_IDENTITY"; authority = "INCUS_SERVER_CA"] => Ok((identity, authority));
+    }
+    Neon for<'source> neon::Client {
+        [key = "NEON_API_KEY"] => neon::Client::connect(key);
     }
     Netbird for<'source> &'source str {
         [token = "NETBIRD_TOKEN"] => Ok(token);
@@ -254,6 +262,10 @@ fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable
 pub(crate) fn is_app_variable(name: &OsStr) -> bool { name.as_encoded_bytes().starts_with(VariableName::APP_PREFIX.as_bytes()) }
 
 pub(crate) fn machine_variable(machine: &Id<{ Kind::Machine }>) -> VariableName { variable(format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name().as_ref()))) }
+
+pub(crate) fn token_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(format!("ZIRBANA_CLUSTER_{}_TOKEN", AsShoutySnakeCase(cluster.name().as_ref()))) }
+
+pub(crate) fn cluster_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(format!("ZIRBANA_CLUSTER_{}_KUBECONFIG", AsShoutySnakeCase(cluster.name().as_ref()))) }
 
 #[expect(clippy::expect_used, reason = "A name or key in upper snake case after `ZIRBANA_` is a variable name")]
 fn variable(text: String) -> VariableName { VariableName::try_new(text).expect("a variable name") }

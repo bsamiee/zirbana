@@ -1,0 +1,39 @@
+[package]
+name = "zirbana-maintenance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Install the security updates of a Linux host, here or over SSH, and restart it when they need that"
+keywords = ["updates", "security", "linux", "ssh", "maintenance"]
+categories = ["os::linux-apis", "asynchronous"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "maintenance"
+path = "../../../tests/crates/hosts/maintenance/main.rs"
+
+[dependencies]
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["alloc"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-service-manager = { workspace = true, features = ["manager"] }
+zirbana-terminal = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+rstest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+zirbana-ssh-tests.workspace = true
+
+[lints]
+workspace = true

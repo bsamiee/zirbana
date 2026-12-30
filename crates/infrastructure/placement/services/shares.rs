@@ -2,10 +2,9 @@ use core::{fmt, iter, num::NonZero};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
-use serde::Serialize;
+use itertools::{Itertools, chain};
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
-use zirbana::project::{Rename, Renames};
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
 use zirbana::resource::postgres::{Extension, Limits, Structure};
@@ -16,6 +15,8 @@ use zirbana_postgres::installation::{Installation, InvalidSettings};
 use crate::postgres::{EngineRole, engine_role, installation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SHARES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Share {
@@ -30,7 +31,7 @@ pub struct Share {
 }
 
 impl Share {
-    pub fn sources(&self) -> impl Iterator<Item = &Address> { iter::chain([&self.owner], self.kind.received().map(|(message, _)| &message.name)) }
+    pub fn sources(&self) -> impl Iterator<Item = &Address> { iter::chain([&self.owner], self.kind.messages().filter(|message| message.delivery.is_stored()).map(|message| &message.name)) }
 
     #[must_use]
     pub fn object(&self) -> &str { self.origin.id().unwrap_or(&self.native_name) }
@@ -41,7 +42,7 @@ impl Share {
     pub fn logins(&self) -> impl Iterator<Item = (&Address, Cow<'_, str>)> {
         let roles = self.database().into_iter().flat_map(|_| EngineRole::VARIANTS).map(move |&role| Cow::Owned(engine_role(&self.native_name, role)));
         let own = iter::chain([Cow::Borrowed(self.native_name.as_str())], roles).map(move |login| (&self.owner, login));
-        own.chain(self.kind.received().flat_map(|(_, senders)| senders).map(|(owner, sender)| (owner, Cow::Borrowed(sender.role.as_str()))))
+        own.chain(self.kind.senders().map(|(owner, sender)| (owner, Cow::Borrowed(sender.role.as_str()))))
     }
 
     pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> {
@@ -62,8 +63,7 @@ pub enum ShareKind {
         settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
         structure: Option<Structure>,
         limits: Limits = Limits { .. },
-        queues: BTreeSet<MessageBinding> = BTreeSet::new(),
-        streams: BTreeSet<MessageBinding> = BTreeSet::new(),
+        messages: BTreeSet<MessageBinding> = BTreeSet::new(),
     },
     Bucket(BucketPolicy),
     Prefix,
@@ -71,32 +71,28 @@ pub enum ShareKind {
 }
 
 impl ShareKind {
-    pub fn messages(&self) -> impl Iterator<Item = &MessageBinding> {
-        match self {
-            Self::Database { queues, streams, .. } => Some(iter::chain(queues, streams)),
-            Self::Bucket(_) | Self::Prefix | Self::Identity(_) => None,
-        }
-        .into_iter()
-        .flatten()
-    }
+    pub fn messages(&self) -> impl Iterator<Item = &MessageBinding> { if let Self::Database { messages, .. } = self { Some(messages) } else { None }.into_iter().flatten() }
 
-    pub fn received(&self) -> impl Iterator<Item = (&MessageBinding, &BTreeMap<Address, DirectSender>)> { self.messages().filter_map(|message| Some((message, message.delivery.senders()?))) }
+    pub fn senders(&self) -> impl Iterator<Item = (&Address, &DirectSender)> { self.messages().flat_map(|message| message.delivery.senders()) }
 }
 
 impl fmt::Display for ShareKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_file_percent }, .. } => {
+            Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_files, unused_space }, messages } => {
                 let releases = extensions.iter().map(|extension| iter::chain([extension.name()], extension.version()).format(" "));
                 let extended = (!extensions.is_empty()).then(|| format!("extensions {}", releases.format(", ")));
                 let configured = settings.iter().map(|(name, value)| format!("PostgreSQL {name} = {value}"));
-                let temporary = temp_file_percent.map(|percent| format!("temporary files up to {percent}% of the free disk"));
-                let limited = iter::chain([format!("direct connections reserved {reserved_connections}")], temporary).join(", ");
-                let structured = structure.iter().map(|Structure { folder, allow, .. }| {
-                    let permitted = (!allow.is_empty()).then(|| format!("permits {}", allow.iter().format(", ")));
-                    iter::chain([format!("structure at {}", folder.display())], permitted).join(", ")
+                let temporary = temp_files.map(|part| format!("temporary files up to {part} of the free disk"));
+                let unused = (*unused_space != Limits::default().unused_space).then(|| format!("tables rewritten above {unused_space} of unused space"));
+                let limited = chain!([format!("direct connections reserved {reserved_connections}")], temporary, unused).join(", ");
+                let structured = structure.iter().map(|structure| {
+                    let permitted = structure.approved().into_iter().map(|hazard| format!("permits {hazard}"));
+                    let renamed = structure.renames.pairs().filter_map(|(former, renamed)| Some(format!("{former} becomes {}", renamed.path(former)?)));
+                    let partitioned = structure.partitions.keys().map(|table| format!("partitions of {table}"));
+                    chain!([format!("structure at {}", structure.folder.display())], renamed, permitted, partitioned).join(", ")
                 });
-                let messages = self.messages().map(|message| format!("{} {message}", message.name.kind()));
+                let messages = messages.iter().map(|message| format!("{} {message}", message.name.kind()));
                 extended.into_iter().chain(configured).chain([limited]).chain(structured).chain(messages).try_for_each(|line| writeln!(f, "    {line}"))
             }
             Self::Bucket(BucketPolicy { public, expire, lock, origins }) => {
@@ -110,7 +106,7 @@ impl fmt::Display for ShareKind {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
 pub struct BucketPolicy {
     pub public: bool,
     pub expire: Option<Days>,
@@ -118,54 +114,43 @@ pub struct BucketPolicy {
     pub origins: BTreeSet<WebOrigin>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+// --- [MESSAGES]
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
 #[display("{name} {delivery}")]
 pub struct MessageBinding {
     pub name: Address,
     #[serde(rename = "native")]
     pub native_name: String,
     #[serde(flatten)]
-    pub delivery: DeliveryMode,
+    pub delivery: Delivery,
 }
 
-impl MessageBinding {
-    pub fn renamed(self, renames: &Renames) -> Result<Self, Address> { Ok(Self { name: self.name.renamed(renames), delivery: self.delivery.renamed(renames)?, ..self }) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, Serialize, schemars::JsonSchema)]
-pub struct DirectSender {
-    pub role: String,
-    pub replicas: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
 #[serde(rename_all = "lowercase")]
-pub enum DeliveryMode {
+pub enum Delivery {
     #[display("stays here for {retention}, senders [{}]", senders.keys().format(", "))]
-    Stored { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Address, DirectSender> },
+    Queue { retention: Duration, senders: BTreeMap<Address, DirectSender> },
+    #[display("stays here for {retention}")]
+    Stream { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size> },
     #[display("lives with {_0}")]
     Forwarded(Id<{ Kind::App }>),
 }
 
-impl DeliveryMode {
+impl Delivery {
     #[must_use]
-    pub const fn senders(&self) -> Option<&BTreeMap<Address, DirectSender>> {
+    pub const fn is_stored(&self) -> bool {
         match self {
-            Self::Stored { senders, .. } => Some(senders),
-            Self::Forwarded(_) => None,
+            Self::Queue { .. } | Self::Stream { .. } => true,
+            Self::Forwarded(_) => false,
         }
     }
 
-    pub fn renamed(self, renames: &Renames) -> Result<Self, Address> {
-        match self {
-            Self::Forwarded(app) => Ok(Self::Forwarded(app.renamed(renames))),
-            Self::Stored { retention, partition, size, senders } => {
-                let mut moved = BTreeMap::new();
-                for (owner, sender) in senders {
-                    moved.try_insert(owner.renamed(renames), sender).map_err(|taken| taken.entry.key().clone())?;
-                }
-                Ok(Self::Stored { retention, partition, size, senders: moved })
-            }
-        }
-    }
+    pub fn senders(&self) -> impl Iterator<Item = (&Address, &DirectSender)> { if let Self::Queue { senders, .. } = self { Some(senders) } else { None }.into_iter().flatten() }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
+pub struct DirectSender {
+    pub role: String,
+    pub replicas: usize,
 }

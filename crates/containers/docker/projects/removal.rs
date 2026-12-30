@@ -1,11 +1,11 @@
 use core::pin::{Pin, pin};
 use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeSet, HashMap};
-use std::{error::Report, io, path::Path};
+use std::{error::Report, io};
 
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, Network};
+use bollard::models::{ContainerCreateBody, Network};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions};
 use futures::{Stream, StreamExt, future};
 use nonempty_collections::NEVec;
@@ -15,11 +15,10 @@ use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
 use validated::Validated;
 use zirbana_registry::sha256;
 
-use crate::client::{Docker, hosts::SYSTEM_SOCKET, joined, pauses, within};
-use crate::containers::{exec::Attached, health::NotReady, temporary::IMAGES};
-use crate::containers::{id_of, is_active, labels, summary_id};
-use crate::errors::{Conflict, ConflictOwner, DockerError, combine_failures};
-use crate::projects::{Label, Namespace, Project, filters, run_bounded};
+use crate::client::{Docker, filters, joined, pauses, run_bounded, within};
+use crate::containers::{Container, attachment::Attached, summary_id};
+use crate::errors::{DockerError, NotReady, combine_failures};
+use crate::ownership::{Conflict, ConflictOwner, Label, Namespace, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,7 +91,7 @@ impl Heartbeat {
         let mut retry = pin!(pauses(self.interval));
         loop {
             let connecting = async {
-                self.docker.container(&self.container).await?.filter(is_active).ok_or_else(|| DockerError::missing(&self.container))?;
+                self.docker.container(&self.container).await?.filter(Container::is_active).ok_or_else(|| DockerError::missing(&self.container))?;
                 let AttachContainerResults { input, output } = self.docker.attach(&self.container, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
                 Connection::new(input, output).renew().await
             };
@@ -129,7 +128,7 @@ impl Connection {
             let reason = match self.send(&serde_json::to_string(&filter)?).await? {
                 Some(0) => continue,
                 Some(status) => NotReady::Failed { command: "curl".to_owned(), status, output: None },
-                None => NotReady::Exited,
+                None => NotReady::Exited { exit: None, output: None },
             };
             return Err(DockerError::NotReady { name: name.to_owned(), reason });
         }
@@ -151,40 +150,19 @@ impl Connection {
 
 impl Docker {
     pub async fn reaper(&self, scope: Scope<'_>, reconnection_timeout: Duration) -> Result<Reaper, DockerError> {
-        let (host, standard) = (self.host().engine_socket(), Path::new(SYSTEM_SOCKET));
-        let reconnection_timeout = reconnection_timeout.max(Duration::from_secs(1));
-        match self.start_reaper(host, scope, reconnection_timeout).await {
-            Err(refused) if host != standard => {
-                tracing::info!(socket = %host.display(), error = %Report::new(refused), "no reaper runs behind this socket, so the engine's standard one is tried");
-                self.start_reaper(standard, scope, reconnection_timeout).await
-            }
-            started => started,
-        }
-    }
-
-    async fn start_reaper(&self, socket: &Path, scope: Scope<'_>, reconnection_timeout: Duration) -> Result<Reaper, DockerError> {
-        let name = scope.reaper_name()?;
+        let (name, reconnection_timeout) = (scope.reaper_name()?, reconnection_timeout.max(Duration::from_secs(1)));
         let labels = scope.namespace.keyed(Scope { session: scope.session.or(Some(&name)), ..scope }.labels()).collect();
-        let image = self.acquire(&IMAGES.curl, None).await?.id.to_string();
-        let socket = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
-        let body = ContainerCreateBody {
-            image: Some(image),
-            user: Some("0".to_owned()),
+        let program = ContainerCreateBody {
             entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
             env: Some(vec![format!("RECONNECTION_TIMEOUT={:.3}", reconnection_timeout.as_secs_f64())]),
-            stdin_once: Some(false),
             labels: Some(labels),
-            host_config: Some(HostConfig { network_mode: Some("none".to_owned()), mounts: Some(vec![socket]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let Attached { id, input, output } = self.start_attached(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }, body).await?;
-        match Connection::new(input, output).register(&name, scope.dependents_first()).await {
-            Ok(connection) => {
-                let heartbeat = Heartbeat { docker: self.unfenced(), container: id, interval: reconnection_timeout / 5 };
-                Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat.keep(connection))), loss: None })
-            }
-            Err(failure) => DockerError::cleaned(Err(failure), self.remove(&id).await),
-        }
+        let registered = |Attached { input, output, .. }: Attached| Connection::new(input, output).register(&name, scope.dependents_first());
+        let options = CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() };
+        let (container, connection) = self.start_with_engine(options, program, registered).await?;
+        let heartbeat = Heartbeat { docker: self.unfenced(), container, interval: reconnection_timeout / 5 };
+        Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat.keep(connection))), loss: None })
     }
 }
 
@@ -206,11 +184,11 @@ impl Docker {
 
     pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
         let name = scope.reaper_name()?;
-        if let Some(held) = self.container(&name).await?
-            && scope.labels().all(|(label, value)| scope.namespace.value(labels(&held), label) == Some(value))
-            && scope.namespace.value(labels(&held), Label::Session) == Some(scope.session.unwrap_or(&name))
+        if let Some(reaper) = self.container(&name).await?
+            && scope.labels().all(|(label, value)| scope.namespace.value(reaper.labels(), label) == Some(value))
+            && scope.namespace.value(reaper.labels(), Label::Session) == Some(scope.session.unwrap_or(&name))
         {
-            self.stop_and_remove(id_of(&held)?).await?;
+            self.stop_and_remove(&reaper.id).await?;
         }
         let [managed, every] = scope.dependents_first();
         self.remove_containers(managed, bound).await.unwrap_or_else(|failures| {
@@ -254,8 +232,8 @@ impl Docker {
     pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         match self.container(id).await? {
             None => Ok(()),
-            Some(held) if is_durable(project, labels(&held)) => self.stop_and_remove(id_of(&held)?).await,
-            Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) }.into()),
+            Some(container) if is_durable(project, container.labels()) => self.stop_and_remove(&container.id).await,
+            Some(foreign) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(Some(foreign.id)) }.into()),
         }
     }
 

@@ -7,13 +7,13 @@ use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Win
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_terminal::{console::Console, process::ExitStatus, raw_mode::Terminal};
 
-use crate::client::Client;
+use crate::connection::Connection;
 use crate::errors::SshError;
 use crate::sessions::Program;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Client {
+impl Connection {
     pub async fn attach<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin>(
         &self,
         command: Option<&[OsString]>,

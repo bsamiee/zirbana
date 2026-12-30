@@ -1,14 +1,17 @@
-use core::{fmt, future::ready, iter, ops::RangeInclusive};
-use std::collections::{BTreeMap, BTreeSet};
+use core::ops::{Add, RangeInclusive};
+use core::{fmt, future::ready, iter};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use futures::TryStreamExt;
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, DEPLOYMENT_ID, HTTP_ROUTE, SERVER_ADDRESS, SERVICE_VERSION, SESSION_ID};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::Transaction;
+use sqlx_sqlite::Sqlite;
 
-use super::{BatchFilter, Page, Query, QueryKind, Request, StoredBatch, joined, labelled, measured};
-use crate::metrics::{Instrument, Point, Reading, points};
+use super::{BatchFilter, Filter, Page, Query, QueryKind, Scope, Selection, StoredBatch, label_list, list, quantity};
+use crate::metrics::{Histogram, Instrument, Point, Reading, families, points};
 use crate::signals::{attributes::labels, timestamp};
 use crate::storage::{StoreError, TelemetryStore};
 use crate::{ServiceIdentity, Signal};
@@ -49,11 +52,29 @@ impl StoredSeries {
 impl fmt::Display for StoredSeries {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let endpoint = [SERVER_ADDRESS, HTTP_ROUTE].map(|attribute| self.resource.get(attribute).and_then(Value::as_str).unwrap_or_default()).concat();
-        out.write_str(&joined(" · ", [joined(" ", [self.name.clone(), labelled(&self.attributes)]), ServiceIdentity::find(|key| self.resource.get(key)?.as_str()).to_string(), endpoint]))?;
-        self.samples.iter().try_for_each(|sample| {
-            let rate = sample.rate.map(|rate| format!("{} per second", measured(Some(format!("{rate:.5e}").parse().unwrap_or(rate)), &self.unit)));
-            write!(out, "\n    {}", joined(" · ", [format!("{} (age {:#})", sample.at, sample.age), measured(sample.value, &self.unit), rate.unwrap_or_default()]))
-        })
+        out.write_str(&list(" · ", [list(" ", [self.name.clone(), label_list(&self.attributes)]), origin(&self.resource).to_string(), endpoint]))?;
+        self.samples.iter().try_for_each(|sample| write!(out, "\n    {}", sample.text(&self.unit)))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CopyFilter {
+    pub metric: String,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CopyUsage {
+    #[serde(flatten)]
+    pub service: ServiceIdentity,
+    pub unit: String,
+    pub reading: Option<Sample>,
+}
+
+impl fmt::Display for CopyUsage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reading = self.reading.map_or_else(|| "no reading".to_owned(), |sample| sample.text(&self.unit));
+        out.write_str(&list(" · ", [self.service.container.clone().unwrap_or_default(), self.service.to_string(), reading]))
     }
 }
 
@@ -68,97 +89,203 @@ pub struct Sample {
     pub rate: Option<f64>,
 }
 
-#[derive(Clone, Copy)]
-struct Observation {
-    receipt: (Timestamp, i64),
-    start: Option<Timestamp>,
-    value: Option<f64>,
+impl Sample {
+    fn text(&self, unit: &str) -> String {
+        let rate = self.rate.map(|rate| format!("{} per second", quantity(Some(format!("{rate:.5e}").parse().unwrap_or(rate)), unit)));
+        list(" · ", [format!("{} (age {:#})", self.at, self.age), quantity(self.value, unit), rate.unwrap_or_default()])
+    }
 }
 
-#[derive(Default)]
-struct Collected {
-    series: BTreeMap<String, (StoredSeries, BTreeMap<Timestamp, Observation>)>,
-    omitted: BTreeSet<String>,
+// --- [HISTORY]
+
+pub(super) trait Cumulative: Clone {
+    fn since(&self, earlier: &Self) -> Self;
 }
 
-impl Collected {
-    fn with(mut self, StoredBatch { sequence, received, batch, .. }: &StoredBatch, metric: Option<&str>, period: &RangeInclusive<Timestamp>, limit: usize) -> Self {
-        for (resource, sent) in batch.metrics() {
-            let resource = labels(resource);
-            let is_asked = |reading: &Reading<'_>| metric.is_none_or(|asked| asked == sent.name || asked == reading.name);
-            for reading in points(sent).flat_map(Point::readings).filter(is_asked) {
-                let attributes = reading.labels();
-                let Reading { point, name, unit, instrument, value, .. } = reading;
-                let key = serde_json::to_string(&(&name, &resource, &attributes, unit, instrument)).unwrap_or_default();
-                let at = timestamp(point.time_unix_nano).unwrap_or(*received);
-                if period.contains(&at) && !self.omitted.contains(&key) {
-                    let opened = || StoredSeries { name: name.into_owned(), unit: unit.to_owned(), instrument, resource: resource.clone(), attributes, samples: Vec::new() };
-                    let (_, observed) = self.series.entry(key).or_insert_with(|| (opened(), BTreeMap::new()));
-                    let observation = Observation { receipt: (*received, *sequence), start: timestamp(point.start_time_unix_nano), value };
-                    let latest = observed.entry(at).or_insert(observation);
-                    *latest = if latest.receipt < observation.receipt { observation } else { *latest };
-                }
-                if self.series.len() > limit {
-                    self.omitted.extend(self.series.pop_last().map(|(last, _)| last));
-                }
-            }
-        }
-        self
+impl Cumulative for f64 {
+    fn since(&self, earlier: &Self) -> Self { if self < earlier { *self } else { self - earlier } }
+}
+
+impl Cumulative for Histogram {
+    fn since(&self, earlier: &Self) -> Self { self.growth(earlier) }
+}
+
+pub(super) struct Series<V> {
+    pub(super) name: String,
+    unit: String,
+    instrument: Instrument,
+    pub(super) resource: BTreeMap<String, Value>,
+    pub(super) attributes: BTreeMap<String, Value>,
+    pub(super) measurements: BTreeMap<Timestamp, Measurement<V>>,
+}
+
+pub(super) struct Measurement<V> {
+    pub(super) receipt: (Timestamp, i64),
+    pub(super) start: Option<Timestamp>,
+    pub(super) value: Option<V>,
+}
+
+pub(super) struct Increase<V> {
+    pub(super) prior: Option<Timestamp>,
+    pub(super) begun: Option<Timestamp>,
+    pub(super) amount: V,
+}
+
+impl<V> Series<V> {
+    pub(super) fn latest_batch(&self) -> i64 { self.measurements.values().map(|measurement| measurement.receipt.1).max().unwrap_or_default() }
+}
+
+impl<V: Cumulative> Series<V> {
+    pub(super) fn increases(&self, from: Timestamp) -> BTreeMap<Timestamp, Increase<V>> {
+        let readings = || self.measurements.iter().filter_map(|(at, measurement)| Some((*at, measurement.start, measurement.value.as_ref()?)));
+        let priors = iter::once(None).chain(readings().map(|(at, _, value)| Some((at, value))));
+        let increases = readings().zip(priors).filter_map(|((at, start, value), prior)| {
+            let begun = start.filter(|start| (from..=at).contains(start));
+            let amount = match (self.instrument, prior) {
+                (Instrument::Delta, _) => value.clone(),
+                (Instrument::Counter, Some((before, _))) if begun.is_some_and(|start| start > before) => value.clone(),
+                (Instrument::Counter, Some((_, earlier))) => value.since(earlier),
+                (Instrument::Counter, None) => begun.map(|_| value.clone())?,
+                (Instrument::Gauge | Instrument::UpDownCounter | Instrument::UpDownDelta, _) => return None,
+            };
+            Some((at, Increase { prior: prior.map(|(before, _)| before), begun, amount }))
+        });
+        increases.collect()
+    }
+}
+
+impl Series<f64> {
+    fn samples(&self, since: Timestamp, step: i128, now: Timestamp) -> Vec<Sample> {
+        let (increases, readings) = (self.increases(since), self.measurements.iter().map(|(at, measurement)| (*at, measurement.value)).collect::<Vec<_>>());
+        let slot = |at: Timestamp| at.duration_since(since).as_nanos() / step;
+        let samples = readings.chunk_by(|(left, _), (right, _)| slot(*left) == slot(*right)).filter_map(|readings| {
+            let (at, value) = *readings.last()?;
+            let growth = readings.iter().filter_map(|(at, _)| increases.get(at).and_then(|increase| Some([increase.amount, at.duration_since(increase.prior.or(increase.begun)?).as_secs_f64()])));
+            let [amount, elapsed] = growth.fold([0.0; 2], |[grew, passed], [more, longer]| [grew + more, passed + longer]);
+            Some(Sample { at, age: now.duration_since(at), value, rate: (elapsed > 0.0).then_some(amount / elapsed) })
+        });
+        samples.collect()
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Reading<'_> {
+impl<V> Reading<'_, V> {
     pub(in crate::storage) fn labels(&self) -> BTreeMap<String, Value> {
         let quantile = self.quantile.map(|quantile| ("quantile".to_owned(), quantile.into()));
         iter::chain(labels(self.point.attributes), quantile).collect()
     }
 }
 
-impl Request for Query<SeriesFilter> {
-    type Response = Page<StoredSeries>;
+pub(super) fn origin(resource: &BTreeMap<String, Value>) -> ServiceIdentity { ServiceIdentity::find(|key| resource.get(key)?.as_str().filter(|value| !value.is_empty())) }
 
-    const KIND: QueryKind = QueryKind::Series;
+// --- [COLLECTION]
 
-    async fn answer(&self, store: &TelemetryStore, now: Timestamp) -> Result<Page<StoredSeries>, StoreError> {
-        let SeriesFilter { metric, step } = &self.filter;
-        let mut scope = store.scope(self, now, None, None).await?;
-        let [since, until] = [scope.selection.since, scope.selection.until].map(Timestamp::from);
-        let step = step.map_or_else(|| until.duration_since(since).as_nanos() + 1, |step| step.as_nanos());
-        (step > 0).ok_or_else(|| StoreError::Query("a step is longer than zero".to_owned()))?;
-        let (period, limit) = (since..=until, self.limit().get() as usize);
-        let metrics = BatchFilter { signal: Some(Signal::Metrics), metric: metric.clone(), ..BatchFilter::default() };
-        let collected = scope.batches(&metrics)?.try_fold(Collected::default(), |collected, stored| ready(Ok(collected.with(&stored, metric.as_deref(), &period, limit))));
-        let Collected { series, omitted } = collected.await?;
-        let slot = |at: Timestamp| at.duration_since(since).as_nanos() / step;
-        let records = series.into_values().map(|(series, observed)| StoredSeries { samples: sampled(series.instrument, &observed, slot, now), ..series }).collect::<Vec<_>>();
-        let total = (records.len() + omitted.len()) as u64;
-        Ok(scope.page(records, total))
+impl Selection<'_> {
+    pub(super) async fn series<V: Send>(
+        &self,
+        snapshot: &mut Transaction<'static, Sqlite>,
+        metrics: &[&str],
+        limit: usize,
+        read: impl for<'batch> Fn(Point<'batch>) -> Vec<Reading<'batch, V>> + Send + Sync,
+    ) -> Result<(Vec<Series<V>>, u64), StoreError> {
+        let (filter, period) = (BatchFilter { signal: Some(Signal::Metrics), ..BatchFilter::default() }, Timestamp::from(self.since)..=Timestamp::from(self.until));
+        let batches = self.batches(snapshot, &filter, metrics)?;
+        let series = batches.try_fold(BTreeMap::new(), |series, stored| ready(Ok(with_batch(series, &stored, &period, limit, &read)))).await?;
+        let omitted = series.values().filter(|series| series.is_none()).count() as u64;
+        Ok((series.into_values().flatten().collect(), omitted))
     }
 }
 
-fn sampled(instrument: Instrument, observed: &BTreeMap<Timestamp, Observation>, slot: impl Fn(Timestamp) -> i128, now: Timestamp) -> Vec<Sample> {
-    let priors = iter::once(None).chain(observed.iter().map(Some));
-    let grown = observed.iter().zip(priors).map(|((&at, &Observation { start, value, .. }), prior)| {
-        let growth = prior.and_then(|(&before, known)| {
-            let increase = match instrument {
-                Instrument::Delta => value?,
-                Instrument::Counter => match (value?, known.value?) {
-                    (value, counted) if value < counted || start.is_some_and(|start| start > before) => value,
-                    (value, counted) => value - counted,
-                },
-                Instrument::Gauge | Instrument::UpDownCounter | Instrument::UpDownDelta => return None,
-            };
-            Some([increase, at.duration_since(before).as_secs_f64()])
+fn with_batch<V>(
+    mut series: BTreeMap<String, Option<Series<V>>>,
+    StoredBatch { sequence, received, batch, .. }: &StoredBatch,
+    period: &RangeInclusive<Timestamp>,
+    limit: usize,
+    read: &impl for<'batch> Fn(Point<'batch>) -> Vec<Reading<'batch, V>>,
+) -> BTreeMap<String, Option<Series<V>>> {
+    for (resource, metric) in batch.metrics() {
+        let resource = labels(resource);
+        for reading in points(metric).flat_map(read) {
+            let attributes = reading.labels();
+            let Reading { point, name, unit, instrument, value, .. } = reading;
+            let at = timestamp(point.time_unix_nano).unwrap_or(*received);
+            let key = serde_json::to_string(&(&name, &resource, &attributes, unit, instrument)).unwrap_or_default();
+            let opened = || Some(Series { name: name.into_owned(), unit: unit.to_owned(), instrument, resource: resource.clone(), attributes, measurements: BTreeMap::new() });
+            let measurement = Measurement { receipt: (*received, *sequence), start: timestamp(point.start_time_unix_nano), value };
+            if period.contains(&at)
+                && let Some(series) = series.entry(key).or_insert_with(opened)
+            {
+                match series.measurements.entry(at) {
+                    Entry::Occupied(latest) if latest.get().receipt >= measurement.receipt => (),
+                    entry => _ = entry.insert_entry(measurement),
+                }
+            }
+        }
+    }
+    series.values_mut().skip(limit).for_each(|surplus| *surplus = None);
+    series
+}
+
+// --- [QUERIES]
+
+impl Filter for SeriesFilter {
+    type Record = StoredSeries;
+
+    const KIND: QueryKind = QueryKind::Series;
+
+    async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<StoredSeries>, StoreError> {
+        let Self { metric, step } = &query.filter;
+        let (mut snapshot, selection) = store.select(query, now, Scope { after: query.after, .. }).await?;
+        let [since, until] = [selection.since, selection.until].map(Timestamp::from);
+        let step = step.map_or_else(|| until.duration_since(since).as_nanos() + 1, |step| step.as_nanos());
+        (step > 0).ok_or_else(|| StoreError::Query("a step is longer than zero".to_owned()))?;
+        let (limit, metrics) = (query.limit().get() as usize, metric.as_deref().into_iter().flat_map(families).collect::<Vec<_>>());
+        let read = selection.series(&mut snapshot, &metrics, limit, |point| {
+            point.readings().filter(|reading| metric.as_deref().is_none_or(|metric| reading.name == metric || reading.point.metric.name == metric)).collect()
         });
-        (at, value, growth)
-    });
-    let grown = grown.collect::<Vec<_>>();
-    let slots = grown.chunk_by(|(left, ..), (right, ..)| slot(*left) == slot(*right)).filter_map(|readings| {
-        let (at, value, _) = *readings.last()?;
-        let [increase, elapsed] = readings.iter().filter_map(|(.., growth)| *growth).fold([0.0; 2], |[grew, passed], [more, longer]| [grew + more, passed + longer]);
-        Some(Sample { at, age: now.duration_since(at), value, rate: (elapsed > 0.0).then_some(increase / elapsed) })
-    });
-    slots.collect()
+        let (series, omitted) = read.await?;
+        let records = series.into_iter().map(|series| {
+            let samples = series.samples(since, step, now);
+            let Series { name, unit, instrument, resource, attributes, .. } = series;
+            StoredSeries { name, unit, instrument, resource, attributes, samples }
+        });
+        let records = records.collect::<Vec<_>>();
+        let total = records.len() as u64 + omitted;
+        Ok(selection.page(records, total))
+    }
+}
+
+impl Filter for CopyFilter {
+    type Record = CopyUsage;
+
+    const KIND: QueryKind = QueryKind::Copies;
+
+    async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<CopyUsage>, StoreError> {
+        let (mut snapshot, selection) = store.select(query, now, Scope { .. }).await?;
+        let copies = sqlx::query_as::<_, ServiceIdentity>(include_str!("copies.sql")).bind(selection.parameters(&query.filter)?);
+        let copies = copies.bind(query.after.unwrap_or_default()).fetch_all(&mut *snapshot).await?;
+        let (since, metric) = (selection.since.into(), query.filter.metric.as_str());
+        let metrics = families(metric).collect::<Vec<_>>();
+        let (series, _) = selection.series(&mut snapshot, &metrics, usize::MAX, |point| point.readings().filter(|reading| reading.name == metric).collect()).await?;
+        let mut readings = BTreeMap::<_, Vec<_>>::new();
+        for series in &series {
+            let copy = ServiceIdentity { session: None, instance: None, version: None, ..origin(&series.resource) };
+            readings.entry(copy).or_default().extend(series.samples(since, 1, now).pop());
+        }
+        let unit = series.first().map_or_default(|series| series.unit.clone());
+        let usage = copies.into_iter().map(|service| {
+            let reading = readings.get(&service).and_then(|parts| total(parts));
+            CopyUsage { service, unit: unit.clone(), reading }
+        });
+        let (usage, limit) = (usage.collect::<Vec<_>>(), query.limit().get() as usize);
+        let count = usage.len() as u64;
+        Ok(selection.page(usage.into_iter().take(limit).collect(), count))
+    }
+}
+
+fn total(parts: &[Sample]) -> Option<Sample> {
+    let latest = parts.iter().max_by_key(|part| part.at)?;
+    let sum = |measure: fn(&Sample) -> Option<f64>| parts.iter().filter_map(measure).reduce(Add::add);
+    Some(Sample { value: sum(|part| part.value), rate: sum(|part| part.rate), ..*latest })
 }

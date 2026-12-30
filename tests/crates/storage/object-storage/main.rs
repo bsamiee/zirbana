@@ -3,9 +3,13 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod archives;
+mod authorities;
+mod buckets;
+mod container;
+mod documents;
 mod emptying;
 mod holders;
 mod host;
-mod keys;
 mod multipart_uploads;
-mod reconciliation;
+mod transfers;
+mod users;

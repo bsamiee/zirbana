@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import psycopg
 from app_resources import queries
+from psycopg.types.range import Range
 
 URL = os.environ["DATABASE_URL"]
 
@@ -44,10 +45,12 @@ async def read() -> None:
 
 with psycopg.connect(URL) as connection:
     carry(connection)
+    assert queries.db.clear(connection).rowcount == 2
+    carry(connection)
     [first, _] = queries.db.import_.stream(connection)
     assert (first["media"], first["sides"], first["medium"]) == (["tape", None, "7-inch"], [4, None], "7-inch")
-    row = queries.db.overlap(connection, [[1, 2], [3, None]], None, [3], 7).fetchone()
-    assert row == {"grid": [[1, 2], [3, None]], "at": None, "has_three": True, "rounded": Decimal(7)}
+    row = queries.db.overlap(connection, [[1, 2], [3, None]], None, [3], 7, Range(1, 4, "[]")).fetchone()
+    assert row == {"grid": [[1, 2], [3, None]], "at": None, "has_three": True, "rounded": Decimal(7), "span": Range(1, 5)}
     with psycopg.RawServerCursor(connection, "large", row_factory=queries.db.import_.rows) as cursor:
         assert cursor.execute(*queries.db.import_.statement()).fetchone() == first
 asyncio.run(read())

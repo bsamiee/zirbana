@@ -1,0 +1,93 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "delivery": { "github.delivery": { "production": "environment:production", "preview": { "environment": "environment:production", "lifetime": "1d", "data": { "refused": "environment:requested" } } } },
+    "local": {
+        "volumes": [
+            { "id": "volume:uploads", "access": { "refused": "shared" } },
+            { "id": "volume:dataset", "access": { "versions": { "keep": "30d" } } },
+            { "id": "volume:rows", "storage": { "refused": "disk:data" } },
+            { "id": "volume:history", "storage": { "refused": "shared-filesystem:media" } }
+        ],
+        "instances": [{ "service": "postgres", "id": "instance:main", "volume": "volume:uploads" }]
+    },
+    "environments": [
+        {
+            "id": "environment:production",
+            "machines": [
+                { "id": "machine:files", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "debian-13-x64" } } }, "connection": { "user": "deploy" } },
+                { "id": "machine:quote", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }
+            ],
+            "clusters": [{ "id": "cluster:main", "distribution": { "kubernetes": {} } }],
+            "backup": {
+                "store": { "aws.s3": { "bucket": "archives" } },
+                "schedule": { "every": "1d", "keep": "7d", "within": { "refused": "25h" } },
+                "continuous": { "keep": "3d" },
+                "deletion": { "credential": "PRUNE", "on": { "refused": "machine:ghost" } },
+                "sanitized": { "refused": { "every": "1d", "keep": "7d", "within": { "refused": "25h" } } }
+            },
+            "disks": [
+                { "id": "disk:data", "on": "machine:files", "size": "10 GB", "filesystem": "xfs" },
+                { "id": "disk:raw", "on": "machine:files", "size": "10 GB" },
+                { "id": "disk:apart", "on": "machine:files", "size": "10 GB", "filesystem": "xfs", "detached": true },
+                { "id": "disk:quoted", "on": "machine:quote", "size": "10 GB", "filesystem": "ext4" }
+            ],
+            "sharedFilesystems": [
+                { "related": { "id": "shared-filesystem:media", "source": { "nfs": { "disk": { "related": "disk:data" } } } } },
+                { "refused": { "id": "shared-filesystem:media", "source": { "nfsExport": { "location": "nas.example.com:/media" } } } },
+                { "id": "shared-filesystem:again", "source": { "nfs": { "disk": { "refused": "disk:data" } } } },
+                { "id": "shared-filesystem:quoted", "source": { "nfs": { "disk": { "refused": "disk:quoted" } } } },
+                { "id": "shared-filesystem:blank", "source": { "nfs": { "disk": { "refused": "disk:raw" } } } },
+                { "id": "shared-filesystem:apart", "source": { "nfs": { "disk": { "refused": "disk:apart" } } } },
+                { "id": "shared-filesystem:lost", "source": { "nfs": { "disk": { "refused": "disk:gone" } } } },
+                { "id": "shared-filesystem:archive", "source": { "nfsExport": { "location": "nas.example.com:/archive" } } },
+                { "id": "shared-filesystem:assets", "source": { "aws.efs": { "region": "eu-central-1", "throughput": { "provisioned": 256 }, "subnets": ["subnet-1", "subnet-2"] } } },
+                { "id": "shared-filesystem:zoned", "source": { "aws.efs": { "region": "eu-central-1", "zone": "eu-central-1a", "subnets": { "refused": ["subnet-1", "subnet-2"] } } } },
+                { "id": "shared-filesystem:share", "source": { "azure.files": { "subscription": "s", "region": "westus2", "resourceGroup": "g", "size": "32 GiB" } } },
+                { "id": "shared-filesystem:unmeasured", "source": { "azure.files": { "refused": { "subscription": "s", "region": "westus2", "resourceGroup": "g" } } } },
+                { "id": "shared-filesystem:kept", "source": { "google.filestore": { "project": "p", "location": { "region": "europe-west3" }, "adopt": "projects/p/locations/europe-west3/instances/kept" } } },
+                { "id": "shared-filesystem:read", "source": { "google.filestore": { "project": "p", "location": { "region": "europe-west3" }, "existing": "projects/p/locations/europe-west3/instances/read" } } },
+                { "id": "shared-filesystem:unsized", "source": { "google.filestore": { "refused": { "project": "p", "location": { "zone": "europe-west3-a" } } } } }
+            ],
+            "volumes": [
+                { "id": "volume:rows", "storage": "disk:data" },
+                { "id": "volume:attached", "storage": { "refused": "disk:data" } },
+                { "id": "volume:history", "storage": "shared-filesystem:archive" },
+                { "id": "volume:dataset", "storage": "shared-filesystem:media", "access": { "versions": { "keep": "30d" } } },
+                { "id": "volume:uploads", "storage": "shared-filesystem:assets", "access": "shared", "owner": "1000:1000", "mode": "0770" },
+                { "id": "volume:keys", "storage": "shared-filesystem:assets", "access": { "refused": "shared" } },
+                { "id": "volume:scratch", "access": { "refused": "shared" } },
+                { "id": "volume:claimed", "size": "20 GiB", "access": "shared" },
+                { "refused": { "id": "volume:unmeasured" } },
+                { "id": "volume:measured", "storage": "shared-filesystem:archive", "size": { "refused": "20 GiB" } },
+                { "id": "volume:models", "storage": "disk:data", "access": { "refused": { "versions": { "keep": "30d" } } } },
+                { "id": "volume:stray", "storage": { "refused": "shared-filesystem:gone" } },
+                { "id": "volume:adrift", "storage": { "refused": "disk:gone" } },
+                { "id": "volume:unformatted", "storage": { "refused": "disk:raw" } }
+            ],
+            "place": [
+                { "workload": "volume:attached", "on": "cluster:main" },
+                { "workload": "volume:claimed", "on": "cluster:main" },
+                { "workload": "volume:unmeasured", "on": "cluster:main" }
+            ],
+            "instances": [
+                { "service": "postgres", "id": "instance:main", "volume": "volume:rows" },
+                { "service": "bucket", "id": "instance:objects", "volume": "volume:history" },
+                { "service": "kv", "id": "instance:keys", "volume": "volume:keys" }
+            ]
+        },
+        {
+            "id": "environment:requested",
+            "machines": [{ "id": "machine:prune", "capacity": { "ssh": { "host": "prune.internal" } } }],
+            "backup": { "store": { "aws.s3": { "bucket": "requested" } }, "deletion": { "credential": "PRUNE", "on": { "refused": "machine:prune" } } }
+        },
+        {
+            "id": "environment:nested",
+            "backup": {
+                "store": { "s3Compatible": { "bucket": "archives", "endpoint": { "related": "https://objects.example.com/storage/v1/s3" }, "region": "eu-west-1" } },
+                "continuous": { "refused": { "keep": "1d", "baseBackups": { "full": { "refused": "12h" } } } },
+                "deletion": { "credential": "PRUNE" }
+            }
+        }
+    ]
+}

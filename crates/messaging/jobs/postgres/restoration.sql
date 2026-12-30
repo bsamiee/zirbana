@@ -1,51 +1,19 @@
-with positions as (
-    select origin, queue, outbox_position as position, false as acknowledged from jobs.inbox
-    union all
-    select null, queue, position, false from jobs.outbox
-    union all
-    select null, queue, position, true from jobs.outbox where acknowledged_at is not null and accepted_position is not null
-), numbered as (
-    select origin, queue, acknowledged, position, position - dense_rank() over (partition by origin, queue, acknowledged order by position) as run
-    from positions
-), spans as (
-    select origin, queue, acknowledged, min(position) as first, max(position) as last from numbered group by origin, queue, acknowledged, run
-), retained as (
-    select origin, queue, acknowledged, max(last) as position, jsonb_agg(jsonb_build_array(first, last) order by first) as ranges
-    from spans group by origin, queue, acknowledged
+with received as (
+    select r.origin, r.queue, range_agg(int8range(r.outbox_position, r.outbox_position, '[]')) as positions from jobs.inbox r group by r.origin, r.queue
+), sent as (
+    select o.queue, range_agg(int8range(o.position, o.position, '[]')) as positions, min(o.position) filter (where o.acknowledged_at is null and o.conflicted_at is null) as pending
+    from jobs.outbox o group by o.queue
 )
-select jsonb_build_object(
-    'origin', (select origin from jobs.installation),
-    'incoming', coalesce((select jsonb_object_agg(origin, position) from jobs.inbox_position), '{}'),
-    'pruned', coalesce((select jsonb_object_agg(h.origin, to_jsonb(h)->'pruned') from jobs.inbox_position h where to_jsonb(h)->'pruned' is not null), '{}'),
-    'retained', coalesce((
-        select jsonb_object_agg(origin, queues) from (
-            select origin, jsonb_object_agg(queue, ranges) as queues from retained where origin is not null group by origin
-        ) incoming
-    ), '{}'),
-    'receipts', coalesce((
-        select jsonb_object_agg(origin, queues) from (
-            select origin, jsonb_object_agg(queue, position) as queues from (
-                select origin, queue, max(position) as position from (
-                    select origin, queue, position from retained where origin is not null
-                    union all select h.origin, p.queue, p.position::bigint from jobs.inbox_position h
-                        cross join lateral jsonb_each_text(to_jsonb(h)->'pruned') p(queue, position)
-                ) receipts group by origin, queue
-            ) latest group by origin
-        ) incoming
-    ), '{}'),
-    'outgoing', coalesce((
-        select jsonb_object_agg(q.name, jsonb_build_object(
-            'destination', coalesce(q.remote_database, q.remote_app),
-            'retained', coalesce(sent.ranges, '[]'),
-            'acknowledged', coalesce(acknowledged.ranges, '[]'),
-            'sent', greatest(q.pruned_through, sent.position),
-            'pending', (select min(o.position) from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null),
-            'accepted', greatest((select max(o.accepted_position) from jobs.outbox o where o.queue = q.name), (to_jsonb(q)->>'pruned_accepted_position')::bigint, 0),
-            'pruned', greatest(q.pruned_through, q.receipts_pruned_through),
-            'pruned_accepted', (to_jsonb(q)->>'pruned_accepted_position')::bigint
-        )) from jobs.queue q
-        left join retained sent on sent.queue = q.name and sent.origin is null and not sent.acknowledged
-        left join retained acknowledged on acknowledged.queue = q.name and acknowledged.acknowledged
-        where q.remote_app <> ''
-    ), '{}')
-)
+select json_build_object(
+    'origin', i.origin,
+    'stored', coalesce((select json_object_agg(q.name, array(select jsonb_object_keys(q.former))) from jobs.queue q where q.stored), '{}'),
+    'frozen', array(select q.name from jobs.queue q where not q.stored and q.receiver = q.moving order by q.name),
+    'incoming', coalesce((select json_object_agg(h.origin, coalesce((
+            select json_object_agg(k.queue, json_build_object('accepted', coalesce((h.accepted->>k.queue)::bigint, 0), 'pruned', coalesce((h.pruned->>k.queue)::bigint, 0),
+                                                              'positions', array(select array[lower(s), upper(s) - 1] from received r cross join lateral unnest(r.positions) s where (r.origin, r.queue) = (h.origin, k.queue) order by lower(s))))
+            from (select jsonb_object_keys(h.accepted || h.pruned) as queue union select r.queue from received r where r.origin = h.origin) k), '{}')) from jobs.inbox_position h), '{}'),
+    'outgoing', coalesce((select json_object_agg(q.name, json_build_object(
+            'receiver', case when q.receiver = i.origin then q.moving else q.receiver end, 'pruned', greatest(q.pruned_through, q.receipts_pruned_through), 'pruned_accepted', q.pruned_accepted_position, 'pending', s.pending,
+            'positions', array(select array[lower(p), upper(p) - 1] from unnest(s.positions) p order by lower(p))))
+        from jobs.queue q left join sent s on s.queue = q.name where not q.stored), '{}'))
+from jobs.installation i

@@ -1,111 +1,81 @@
-use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use url::{Host, Url};
-use zirbana::hosting::ServiceKind;
-use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
-use zirbana::values::View;
+use url::Host;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_postgres::connection::{Pool, Tls};
 use zirbana_postgres::installation::POOLER;
+use zirbana_reachability::paths::{self, Socket, Transport, Trust};
 
-use super::Credential;
-use crate::PlanError;
-use crate::catalog::{Routing, ServiceEngine, interface, ports};
-use crate::errors::{IssuedValue, service};
+use super::{certificate, origin};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub enum Access<'network> {
-    Loopback,
-    Bridge { proxy: Option<&'network Name> },
-    Private { proxy: Option<&'network Name>, hosts: &'network BTreeMap<Name, IpAddr> },
-    Host { hosts: &'network BTreeMap<Name, IpAddr>, trust: &'network str },
-}
-
-impl Access<'_> {
-    pub const TRUST: &str = "/etc/ssl/";
-
-    #[must_use]
-    pub fn authorities(self, kept: &BTreeMap<Name, Serving<'_>>) -> BTreeMap<String, String> {
-        let trusted = kept.iter().filter_map(|(name, served)| match served.endpoint {
-            ServiceEndpoint::Database(DatabaseEndpoint { tls: Tls::Verified { authority }, .. })
-            | ServiceEndpoint::KeyValue(zirbana_valkey::Endpoint { tls: zirbana_valkey::Tls::Authority(authority), .. }) => Some((self.authority(name), authority.clone())),
-            ServiceEndpoint::Database(_) | ServiceEndpoint::KeyValue(_) | ServiceEndpoint::Bucket(_) | ServiceEndpoint::Machine(_) | ServiceEndpoint::Unselected => None,
-        });
-        trusted.collect()
-    }
-
-    #[must_use]
-    pub fn authority(self, instance: &Name) -> String {
-        let trust = match self {
-            Self::Host { trust, .. } => trust,
-            Self::Loopback | Self::Bridge { .. } | Self::Private { .. } => Self::TRUST,
-        };
-        format!("{trust}{instance}.pem")
-    }
-
-    pub(super) fn peer(self, view: View<'_>, workload: &Address, peers: &BTreeMap<Address, (Host<String>, NonZero<u16>)>) -> Result<(Host<String>, NonZero<u16>), PlanError> {
-        if let Some(peer) = peers.get(workload) {
-            return Ok(peer.clone());
-        }
-        let refused = |reason: &str| PlanError::unconnected(workload.clone().into(), reason);
-        let listening = match workload.segments() {
-            [Segment::App(app), Segment::Process(name)] => view.document.app(app).and_then(|app| {
-                let process = app.process(name)?;
-                Some((format!("{}.{name}", app.id.name()), app.serving_port(process)?, process.port))
-            }),
-            _ => {
-                let mut containers = view.environment.map_or(&view.document.local.containers, |environment| &environment.containers).iter();
-                containers.find(|container| Address::from(&container.id) == *workload).and_then(|container| Some((container.id.name().to_string(), container.port?, None)))
-            }
-        };
-        let (alias, serving, published) = listening.ok_or_else(|| refused("is not declared with a port to listen on"))?;
-        match self {
-            Self::Bridge { .. } | Self::Private { .. } => Ok((Host::Domain(alias), serving)),
-            Self::Host { .. } => published.map(|port| (Host::Ipv4(Ipv4Addr::LOCALHOST), port)).ok_or_else(|| refused("has no fixed port on this host. State its `port`")),
-            Self::Loopback => Err(PlanError::unissued(workload.clone(), IssuedValue::Address)),
-        }
-    }
-
-    pub fn sockets(
-        self,
-        category: ServiceKind,
-        instance: &Name,
-        engine: ServiceEngine,
-        published: &BTreeMap<NonZero<u16>, NonZero<u16>>,
-    ) -> Result<Option<Vec<(Host<String>, NonZero<u16>)>>, PlanError> {
-        let (address, proxy) = match self {
-            Self::Loopback => (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None),
-            Self::Bridge { proxy } => (None, proxy),
-            Self::Private { proxy, hosts } => (hosts.get(instance).copied(), proxy),
-            Self::Host { hosts, .. } => (Some(hosts.get(instance).copied().unwrap_or_else(|| Ipv4Addr::LOCALHOST.into())), None),
-        };
-        let outward = match (address, interface(category).routing) {
-            (Some(IpAddr::V4(address)), _) => Some(Host::Ipv4(address)),
-            (Some(IpAddr::V6(address)), _) => Some(Host::Ipv6(address)),
-            (None, Routing::Direct) => None,
-            (None, Routing::Proxied) => {
-                let proxy = proxy.ok_or_else(|| PlanError::unconnected(service(instance), "requires a proxy on this network"))?;
-                Some(Host::Domain(proxy.to_string()))
-            }
-        };
-        let containers = [instance.to_string(), format!("{instance}-{POOLER}")];
-        let reached = ports(engine).iter().zip(containers).map(|(&listens, container)| match &outward {
-            Some(host) => published.get(&listens).map(|&port| (host.clone(), port)),
-            None => Some((Host::Domain(container), listens)),
-        });
-        Ok(reached.collect())
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, strum::EnumTryAs)]
 pub enum Endpoint {
     Database(DatabaseEndpoint),
     KeyValue(zirbana_valkey::Endpoint),
-    Bucket(BucketEndpoint),
+    Bucket(zirbana_object_storage::Endpoint),
+}
+
+impl Endpoint {
+    #[must_use]
+    pub fn new(category: ServiceKind, reached: &BTreeMap<String, paths::Endpoint>) -> Option<Self> {
+        let is_assigned = reached.values().all(|endpoint| endpoint.socket.is_some());
+        let (_, server) = reached.iter().find(|(name, _)| *name != POOLER).filter(|_| is_assigned)?;
+        let (Socket { host, port }, transport) = (server.socket.clone()?, &server.transport);
+        match category {
+            ServiceKind::Queue | ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) => {
+                let tls = match transport {
+                    Transport::Plain => Tls::Disabled,
+                    Transport::Tls(Trust::Unverified) => Tls::Require,
+                    Transport::Tls(Trust::Public) => Tls::PublicRoots,
+                    Transport::Tls(Trust::Authority(authority)) => Tls::Authority(authority.clone()),
+                    Transport::Tls(Trust::Server(authority)) => Tls::Server(authority.clone()),
+                };
+                let pooler = reached.get(POOLER).and_then(|pooler| pooler.socket.clone());
+                Some(Self::Database(DatabaseEndpoint { host, port, tls, pool: pooler.map(|Socket { host, port }| Pool::PgBouncer { host, port }) }))
+            }
+            ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv) => {
+                let tls = match transport {
+                    Transport::Plain => zirbana_valkey::Tls::Disabled,
+                    Transport::Tls(Trust::Unverified) => zirbana_valkey::Tls::Unverified,
+                    Transport::Tls(Trust::Public) => zirbana_valkey::Tls::Platform,
+                    Transport::Tls(Trust::Authority(authority) | Trust::Server(authority)) => zirbana_valkey::Tls::Authority(authority.clone()),
+                };
+                Some(Self::KeyValue(zirbana_valkey::Endpoint { host, port, tls }))
+            }
+            ServiceKind::Resource(ResourceKind::Bucket) => {
+                let endpoint = zirbana_object_storage::Endpoint::compatible(&origin(transport, &host, port), zirbana_object_storage::REGION);
+                Some(Self::Bucket(zirbana_object_storage::Endpoint { authority: certificate(transport).map(str::to_owned), ..endpoint }))
+            }
+            ServiceKind::Resource(ResourceKind::Identity) | ServiceKind::ReverseProxy | ServiceKind::Process => None,
+        }
+    }
+
+    pub(super) const fn socket(&self) -> Option<(&Host<String>, NonZero<u16>)> {
+        match self {
+            Self::Database(DatabaseEndpoint { host, port, .. }) | Self::KeyValue(zirbana_valkey::Endpoint { host, port, .. }) => Some((host, *port)),
+            Self::Bucket(_) => None,
+        }
+    }
+
+    pub(super) fn is_encrypted(&self) -> bool {
+        match self {
+            Self::Database(endpoint) => endpoint.tls != Tls::Disabled,
+            Self::KeyValue(endpoint) => endpoint.tls != zirbana_valkey::Tls::Disabled,
+            Self::Bucket(endpoint) => endpoint.url.starts_with("https:"),
+        }
+    }
+
+    pub(super) fn authority(&self) -> Option<&str> {
+        match self {
+            Self::Database(endpoint) => endpoint.tls.authority(),
+            Self::KeyValue(zirbana_valkey::Endpoint { tls: zirbana_valkey::Tls::Authority(authority), .. }) => Some(authority),
+            Self::Bucket(endpoint) => endpoint.authority.as_deref(),
+            Self::KeyValue(zirbana_valkey::Endpoint { tls: zirbana_valkey::Tls::Disabled | zirbana_valkey::Tls::Platform | zirbana_valkey::Tls::Unverified, .. }) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,43 +86,11 @@ pub struct DatabaseEndpoint {
     pub pool: Option<Pool>,
 }
 
-#[derive(Debug, Clone)]
-pub struct BucketEndpoint {
-    pub url: Url,
-    pub region: String,
-    pub is_virtual_hosted: bool = false,
-    pub checksums: Checksums = Checksums::Required,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Checksums {
-    #[display("WHEN_REQUIRED")]
-    Required,
-    #[display("WHEN_SUPPORTED")]
-    Supported,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ServiceEndpoint<'kept> {
-    Machine(&'kept BTreeMap<NonZero<u16>, NonZero<u16>>),
-    Database(&'kept DatabaseEndpoint),
-    KeyValue(&'kept zirbana_valkey::Endpoint),
-    Bucket(&'kept BucketEndpoint),
-    Unselected,
-}
-
-impl<'kept> From<&'kept Endpoint> for ServiceEndpoint<'kept> {
-    fn from(endpoint: &'kept Endpoint) -> Self {
-        match endpoint {
-            Endpoint::Database(endpoint) => Self::Database(endpoint),
-            Endpoint::KeyValue(endpoint) => Self::KeyValue(endpoint),
-            Endpoint::Bucket(endpoint) => Self::Bucket(endpoint),
-        }
+impl DatabaseEndpoint {
+    #[must_use]
+    pub fn alike(servers: Vec<Vec<Self>>) -> Option<Vec<Self>> {
+        let is_common = |tls: &Tls| servers.iter().all(|offered| offered.iter().any(|endpoint| endpoint.tls == *tls));
+        let common = servers.first().map_or(Some(Tls::Disabled), |offered| offered.iter().map(|endpoint| &endpoint.tls).find(|tls| is_common(tls)).cloned())?;
+        servers.into_iter().map(|offered| offered.into_iter().find(|endpoint| endpoint.tls == common)).collect()
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct Serving<'kept> {
-    pub endpoint: ServiceEndpoint<'kept>,
-    pub credentials: BTreeMap<&'kept str, Credential<'kept>>,
 }

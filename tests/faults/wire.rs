@@ -17,14 +17,14 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use tokio_util::{codec::LengthDelimitedCodec, net::Listener, task::AbortOnDropHandle};
 
-use crate::Line;
+use crate::Failpoint;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct FaultConnector {
     upstream: SharedHttpConnector,
-    line: Arc<Line>,
+    point: Arc<Failpoint>,
 }
 
 impl HttpConnector for FaultConnector {
@@ -32,8 +32,8 @@ impl HttpConnector for FaultConnector {
         match request.method() {
             "GET" | "HEAD" => self.upstream.call(request),
             _ => {
-                let (upstream, line) = (self.upstream.clone(), Arc::clone(&self.line));
-                HttpConnectorFuture::new(async move { line.request(async { upstream.call(request).await }, || ConnectorError::io(io::Error::from(io::ErrorKind::ConnectionReset).into())).await })
+                let (upstream, point) = (self.upstream.clone(), Arc::clone(&self.point));
+                HttpConnectorFuture::new(async move { point.request(async { upstream.call(request).await }, || ConnectorError::io(io::Error::from(io::ErrorKind::ConnectionReset).into())).await })
             }
         }
     }
@@ -58,8 +58,8 @@ where
     }
 }
 
-async fn while_connected(line: Arc<Line>, transfer: impl Future<Output = io::Result<()>>) -> io::Result<()> {
-    if line.lives() { transfer.await } else { line.until_killed(transfer).await.transpose().map(drop) }
+async fn while_connected(point: Arc<Failpoint>, transfer: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    if point.is_crash() { point.run(transfer).await.transpose().map(drop) } else { transfer.await }
 }
 
 // --- [UNIX_SOCKETS]
@@ -84,26 +84,30 @@ pub async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()
     Ok((endpoint, JoinSet::from_iter([requests])))
 }
 
-pub fn sdk(client: SharedHttpClient, line: &Arc<Line>) -> SharedHttpClient {
-    let line = Arc::clone(line);
-    http_client_fn(move |settings, components| SharedHttpConnector::new(FaultConnector { upstream: client.http_connector(settings, components), line: Arc::clone(&line) }))
+pub fn sdk(client: SharedHttpClient, point: &Arc<Failpoint>) -> SharedHttpClient {
+    let point = Arc::clone(point);
+    http_client_fn(move |settings, components| SharedHttpConnector::new(FaultConnector { upstream: client.http_connector(settings, components), point: Arc::clone(&point) }))
 }
 
-pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
+pub fn http(socket: &Path, upstream: &Path, point: &Arc<Failpoint>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
     let upstream = upstream.to_owned();
-    Ok(http_proxy(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), Arc::clone(line), is_effect))
+    Ok(http_proxy(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), Arc::clone(point), is_effect))
 }
 
-pub async fn http_over_tcp(upstream: SocketAddr, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<(SocketAddr, AbortOnDropHandle<io::Result<()>>)> {
+pub async fn http_over_tcp(
+    upstream: SocketAddr,
+    point: &Arc<Failpoint>,
+    is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static,
+) -> io::Result<(SocketAddr, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    Ok((listener.local_addr()?, http_proxy(listener, move || TcpStream::connect(upstream), Arc::clone(line), is_effect)))
+    Ok((listener.local_addr()?, http_proxy(listener, move || TcpStream::connect(upstream), Arc::clone(point), is_effect)))
 }
 
 fn http_proxy<L, D>(
     listener: L,
     connect: impl Fn() -> D + Clone + Send + Sync + 'static,
-    line: Arc<Line>,
-    intercept: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static,
+    point: Arc<Failpoint>,
+    is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static,
 ) -> AbortOnDropHandle<io::Result<()>>
 where
     L: Listener<Io: Send + Unpin + 'static, Addr: Send> + Send + 'static,
@@ -114,17 +118,17 @@ where
     let server = serve(listener, move |stream| {
         let drivers = Arc::new(Mutex::new(JoinSet::new()));
         let multiplexed = Arc::new(OnceCell::new());
-        let (connect, line, intercept, active) = (connect.clone(), Arc::clone(&line), intercept.clone(), Arc::clone(&drivers));
+        let (connect, point, is_effect, active) = (connect.clone(), Arc::clone(&point), is_effect.clone(), Arc::clone(&drivers));
         let proxy = service_fn(move |mut request: Request<Incoming>| {
-            let selected = intercept(request.method(), request.uri());
-            let (connect, line, active) = (connect.clone(), Arc::clone(&line), Arc::clone(&active));
+            let is_effect = is_effect(request.method(), request.uri());
+            let (connect, point, active) = (connect.clone(), Arc::clone(&point), Arc::clone(&active));
             let multiplexed = Arc::clone(&multiplexed);
             async move {
                 let client = request.extensions_mut().remove::<OnUpgrade>();
                 let send = forward_request(connect, request, &multiplexed, &active);
-                let mut response = if selected { line.request(send, || io::Error::from(io::ErrorKind::ConnectionReset)).await } else { send.await }?;
+                let mut response = if is_effect { point.request(send, || io::Error::from(io::ErrorKind::ConnectionReset)).await } else { send.await }?;
                 let upgrade = client.zip(response.extensions_mut().remove::<OnUpgrade>());
-                active.lock().await.extend(upgrade.map(|ends| while_connected(line, tunnel(ends))));
+                active.lock().await.extend(upgrade.map(|ends| while_connected(point, tunnel(ends))));
                 Ok::<_, io::Error>(response)
             }
         });
@@ -182,18 +186,18 @@ async fn tunnel((client, upstream): (OnUpgrade, OnUpgrade)) -> io::Result<()> {
 
 // --- [POSTGRESQL]
 
-pub async fn postgres(upstream: String, line: &Arc<Line>) -> io::Result<(u16, AbortOnDropHandle<io::Result<()>>)> {
+pub async fn postgres(upstream: String, point: &Arc<Failpoint>) -> io::Result<(u16, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
-    let replies = Arc::clone(line);
+    let answers = Arc::clone(point);
     let proxy = serve(listener, move |mut client| {
-        let (replies, upstream) = (Arc::clone(&replies), upstream.clone());
+        let (answers, upstream) = (Arc::clone(&answers), upstream.clone());
         async move {
             let mut server = TcpStream::connect(upstream).await?;
             client.set_nodelay(true)?;
             server.set_nodelay(true)?;
             let ((mut client_read, client_write), (server_read, mut server_write)) = (client.split(), server.split());
-            let mut responses = pin!(forward_responses(server_read, client_write, &replies));
+            let mut responses = pin!(forward_responses(server_read, client_write, &answers));
             tokio::select! {
                 received = &mut responses => received,
                 sent = copy(&mut client_read, &mut server_write) => {
@@ -204,16 +208,16 @@ pub async fn postgres(upstream: String, line: &Arc<Line>) -> io::Result<(u16, Ab
             }
         }
     });
-    Ok((port, AbortOnDropHandle::new(tokio::spawn(while_connected(Arc::clone(line), proxy)))))
+    Ok((port, AbortOnDropHandle::new(tokio::spawn(while_connected(Arc::clone(point), proxy)))))
 }
 
-async fn forward_responses(server: impl AsyncRead + Unpin, mut client: impl AsyncWrite + Unpin, line: &Line) -> io::Result<()> {
+async fn forward_responses(server: impl AsyncRead + Unpin, mut client: impl AsyncWrite + Unpin, point: &Failpoint) -> io::Result<()> {
     let mut messages = LengthDelimitedCodec::builder().length_field_offset(1).length_adjustment(1).num_skip(0).max_frame_length(usize::MAX).new_read(server);
     let mut batch = Vec::new();
     while let Some(message) = messages.try_next().await? {
         batch.extend_from_slice(&message);
         match message.first() {
-            Some(b'Z') => line.call(ready(Ok(())), || io::ErrorKind::ConnectionReset).await?,
+            Some(b'Z') => point.call(ready(Ok(())), || io::ErrorKind::ConnectionReset).await?,
             Some(b'R' | b'A' | b'G' | b'H' | b'W' | b'd' | b'c') => (),
             _ => continue,
         }

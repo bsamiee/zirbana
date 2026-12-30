@@ -1,5 +1,5 @@
 use zirbana_declarations::{
-    App, Container, Extension, Instance, Machine, Process, ProcessRun, Queue, ResourceKind, app, aws, container, instance, join, machine, node, postgres, queue, receive, secret, setting,
+    App, Container, Extension, Instance, Machine, Process, ProcessRun, Queue, ResourceKind, Unnamed, app, aws, container, instance, join, machine, node, postgres, queue, receive, secret, setting,
 };
 
 pub struct Parts {
@@ -19,34 +19,33 @@ impl Parts {
             .settings("work_mem", 4096)
             .settings("statement_timeout", "2s")
             .settings("jit", false)
-            .extensions(["btree_gin"])
-            .extensions([Extension::new("vector", "0.8.7")])
+            .extensions(("btree_gin", Extension::version("vector", "0.8.7")))
             .structure("./sql/ledger");
-        let bills = queue().database(&main).name("invoices");
+        let bills = queue("invoices").database(&main);
         let accounts = app("billing", node("./apps/billing"))
-            .process("work", Process::new().port(4000).entry(["work.js"]))
-            .resource("imports", queue().database(&archive))
-            .resource("invoices", receive(&bills).database(&books))
-            .resource("warehouse", archive)
-            .resource("ledger", books);
+            .processes("work", Process::new().port(4000).entry(["work.js"]))
+            .resources("imports", queue(Unnamed).database(&archive))
+            .resources("invoices", receive(&bills).database(&books))
+            .resources("warehouse", archive)
+            .resources("ledger", books);
 
         let (area, work) = (setting("eu"), accounts.select("work"));
         let store = app("shop", node("./apps/shop").env("MODE", "standard"))
-            .process("fill", Process::new().run(ProcessRun::seed(&main)))
-            .process("web", Process::new().port(3000))
-            .setting("beta", false)
-            .setting("retries", 3)
-            .setting("region", &area)
+            .processes("fill", Process::new().run(ProcessRun::seed(&main)))
+            .processes("web", Process::new().port(3000))
+            .settings("beta", false)
+            .settings("retries", 3)
+            .settings("region", &area)
             .env("TITLE", join!(&area, " at ", work.host(), ":", work.port()))
             .env("DATABASE_URL", main.pool_url())
-            .resource("billing", work)
-            .resource("invoices", bills)
-            .resource("db", &main);
+            .resources("billing", work)
+            .resources("invoices", bills)
+            .resources("db", &main);
 
-        let letters = queue().name("letters");
-        let post = app("mail", node("./apps/mail")).setting("region", store.select(&area)).resource("letters", receive(&letters));
-        let index = container("search").env("REGION", area).env("TOKEN", secret("SEARCH_TOKEN")).env("SOURCE", store.select(&main).url()).image("busybox:1.37.0");
-        let host = machine("primary", aws::ec2().zone("us-east-1a").region("us-east-1").instance_type("c8g.large"));
+        let letters = queue("letters");
+        let post = app("mail", node("./apps/mail")).settings("region", store.select(&area)).resources("letters", receive(&letters));
+        let index = container("search", "busybox:1.37.0").env("REGION", area).env("TOKEN", secret("SEARCH_TOKEN")).env("SOURCE", store.select(&main).url());
+        let host = machine("primary", aws::ec2("c8g.large", "us-east-1").zone("us-east-1a"));
         Self { accounts, store, post, letters, host, index }
     }
 }

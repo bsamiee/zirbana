@@ -11,7 +11,7 @@ use zirbana::project::{Document, Version};
 use zirbana_bindings::{Builders, Language};
 use zirbana_project_tests::samples::documents;
 
-use crate::programs::{Failure, Program, ROOT, Runtime, output_text};
+use crate::programs::{Failure, Program, ROOT, Runtime, assert_lines, output_text, spellings};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -70,39 +70,44 @@ throw new Error('the last line');";
     Ok(())
 }
 
-#[test]
-fn the_packages_include_what_the_schema_renders() -> Result<(), Failure> {
-    let schema = Document::schema();
-    let builders = Builders::compile(&schema).map_err(|errors| errors.first().to_string())?;
-    let packages = [
-        (Language::TypeScript, "sdks/typescript/zirbana", "zirbana"),
-        (Language::Python, "sdks/python/zirbana", "zirbana"),
-        (Language::CSharp, "sdks/dotnet/Zirbana.Definition", "Zirbana.Definition"),
-        (Language::Rust, "crates/definition/declarations", "zirbana-declarations"),
-    ];
-    for (language, package, name) in packages {
-        for (path, source) in builders.render(language, name, Version::VERSION) {
-            let packaged = Path::new(ROOT).join(package).join(path);
-            assert!(fs_err::read_to_string(&packaged)? == source, "`cargo xtask generate` writes another {}", packaged.display());
-        }
-    }
-    Ok(())
-}
-
 #[rstest]
 fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> Result<(), Failure> {
     let definitions = Path::new(ROOT).join("tests/fixtures/definitions/queue-homes");
     let wanted = zirbana::decoding::read::<Value>(fs_err::read_to_string(definitions.join("document.json"))?.replace("<version>", Version::VERSION).as_bytes())?;
     let (moved, sites) = language.evaluate(&definitions.join("moved"), "backend")?;
     assert_eq!(ordered(moved), ordered(wanted));
-    let written = sites.get("/local/instances/0").map(|(file, _)| file.as_str());
-    assert_eq!(written, Some(language.filename("parts").as_str()), "a record stands where its builder was called, inside a function as well");
-    Ok(())
+    let starts = match language {
+        Runtime::TypeScript => [("parts.ts", "export const shared"), ("backend.ts", "const live"), ("backend.ts", "export default backend")],
+        Runtime::Python => [("parts.py", "return instance("), ("backend.py", "live = "), ("backend.py", "project = ")],
+    };
+    Ok(assert_lines(&sites, &definitions.join("moved"), starts)?)
 }
 
 #[rstest]
 fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> io::Result<()> {
     language.assert_typed(&Path::new(ROOT).join("tests/fixtures/definitions/queue-homes/moved"), &["backend", "misuse"])
+}
+
+#[rstest]
+#[case::typescript(
+    Runtime::TypeScript,
+    "const ledger = granted.database('studio/production/app:books/database:db');
+const shop = app('shop', node('shop'), { resources: { orders: postgres() }, env: { LEDGER: ledger.readUrl } });
+export default backend('shop', shop, environment('production', override(shop, { resources: { orders: ledger } })));"
+)]
+#[case::python(
+    Runtime::Python,
+    "ledger = granted.database('studio/production/app:books/database:db')
+shop = app('shop', node('shop'), resources={'orders': postgres()}, env={'LEDGER': ledger.read_url})
+project = backend('shop', shop, environment('production', override(shop, resources={'orders': ledger})))"
+)]
+fn what_another_backend_grants_is_read_and_bound_by_its_address(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
+    let (document, sites) = language.evaluate_statements(statements)?;
+    let read = json!({ "output": { "from": "studio/production/app:books/database:db", "field": "readUrl" } });
+    let found = ["/apps/0/env/LEDGER", "/environments/0/overrides/0/resources/orders"].map(|place| document.pointer(place).cloned());
+    assert_eq!(found, [Some(read), Some(json!({ "granted": "studio/production/app:books/database:db" }))]);
+    assert_eq!(sites.get("/environments/0/overrides/0/resources/orders/granted").map(|(_, line)| *line), Some(2), "the call that states the address");
+    Ok(())
 }
 
 #[rstest]
@@ -119,7 +124,7 @@ home = route(api)
 project = backend('studio', api, app('web', node('web'), resources={'api': api}), environment('live', home), environment('preview', home))"
 )]
 fn an_app_without_processes_stands_for_the_one_it_implies_wherever_it_is_passed(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
-    let document = language.evaluate_statements(statements)?;
+    let (document, _) = language.evaluate_statements(statements)?;
     let found = ["/apps/1/resources/api/process", "/environments/0/routes/0/target", "/environments/1/routes/0/target"].map(|place| document.pointer(place).and_then(Value::as_str));
     assert_eq!(found, [Some("app:api/process:web"); 3], "one route stated in two environments stands in both");
     Ok(())
@@ -141,7 +146,7 @@ to = ['shop/production']
 project = backend('studio', api, environment('live', grant(db, to=to), grant(api.resource(db), to=to)))"
 )]
 fn a_resource_outside_its_app_stands_at_the_address_of_its_object(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
-    let document = language.evaluate_statements(statements)?;
+    let (document, _) = language.evaluate_statements(statements)?;
     let found = ["/environments/0/grants/0/from", "/environments/0/grants/1/from"].map(|place| document.pointer(place).and_then(Value::as_str));
     assert_eq!(found, [Some("app:api/database:db"); 2]);
     Ok(())
@@ -166,7 +171,7 @@ site = app('site', node('site'), env={{'TLS': api.resource(shared).tls}})
 project = backend('studio', api, site, environment('live', grant(shared, to=['shop/production']), grant(api.resource(shared), to=['shop/production'])))"
         ),
     };
-    let document = language.evaluate_statements(&statements)?;
+    let (document, _) = language.evaluate_statements(&statements)?;
     let found = ["/environments/0/grants/0/from", "/environments/0/grants/1/from", "/apps/1/env/TLS/output/from"].map(|place| document.pointer(place).and_then(Value::as_str));
     let (object, login) = (format!("{kind}:media"), format!("app:api/{kind}:files"));
     assert_eq!(found, [&object, &object, &login].map(|address| Some(address.as_str())));
@@ -272,11 +277,11 @@ fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] lang
             "cache": { "x-builder": { "builder": [] }, "properties": {} },
         },
     }),
-    &["`App` takes `nmae` by position", "`cache` makes a second builder", "`Backend` refers to `proces`", "`Backend` refers to `Region`"]
+    &["`App` takes `nmae` by position", "`cache` makes a second builder", "`Backend.owner` refers to `proces`", "`Backend.region` refers to `Region`"]
 )]
 #[case::fields_beside_flattened_variants(
     json!({ "title": "Backend", "properties": {}, "$defs": { "App": { "properties": { "name": { "type": "string" } }, "anyOf": [{ "type": "string" }] } } }),
-    &["`$defs.App` states no type or more than one"]
+    &["`App` flattens an enum or a map"]
 )]
 #[case::parameters_a_language_spells_alike(
     json!({
@@ -298,7 +303,23 @@ fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] lang
         "`Group` gives two parameters the name `declarations` in Python",
     ]
 )]
-#[case::text_or_null(json!({ "title": "Backend", "properties": { "region": { "type": ["string", "null"] } } }), &["`properties.region` states no type or more than one"])]
+#[case::a_list_beside_another_value(
+    json!({
+        "title": "Backend",
+        "x-builder": { "builder": [] },
+        "properties": { "on": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "integer" } }] } },
+    }),
+    &["`BackendOn` holds a list or a map beside other values"]
+)]
+#[case::a_list_of_lists(
+    json!({
+        "title": "Backend",
+        "x-builder": { "builder": [] },
+        "properties": { "grid": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } } },
+    }),
+    &["`Backend` holds a list of lists or a map of maps"]
+)]
+#[case::text_or_null(json!({ "title": "Backend", "properties": { "region": { "type": ["string", "null"] } } }), &["`Backend.region` admits an empty value"])]
 fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] schema: Value, #[case] wanted: &[&str]) -> Result<(), Failure> {
     let schema = schemars::Schema::try_from(schema)?;
     let faults = Builders::compile(&schema).map(|_| ()).map_err(|errors| errors.iter().map(ToString::to_string).collect_vec());
@@ -309,33 +330,19 @@ fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] s
 #[rstest]
 #[case::typescript(Language::TypeScript, "sdks/typescript/zirbana", &["values.ts", "package.json"], &[
     "node", "--input-type=module", "-e",
-    "import { backend, delete_, none } from './definition.ts';
-console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {}, rules: [delete_('a'), none('b')] })));",
+    "import { backend, delete_, github, none } from './definition.ts';
+console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {}, rules: [delete_('a'), none('b')],
+    partitions: [{ every: '1d' }, { every: 7 }], ports: ['http', 7], labels: { a: ['http', 7], b: 'http' }, delivery: github('c') })));",
 ])]
 #[case::python(Language::Python, "sdks/python/zirbana", &["python/zirbana/_values.py", "python/zirbana/_lists.py"], &[
     "python3", "-B", "-c",
-    "import json; from zirbana import Rest, Window, backend, delete, none
-stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')])
+    "import json; from zirbana import Rest, Window, backend, delete, github, none
+stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')],
+    partitions=[{'every': '1d'}, {'every': 7}], ports=['http', 7], labels={'a': ['http', 7], 'b': 'http'}, delivery=github('c'))
 print(json.dumps(stated, default=lambda held: {held._tag: held._record} if held._tag else held._record))",
 ])]
 fn a_field_reaches_the_record_under_any_name(#[case] language: Language, #[case] sdk: &str, #[case] runtime: &[&str], #[case] program: &[&str]) -> Result<(), Failure> {
-    let rule = |tag: &str| {
-        let payload = json!({ "properties": { "in": { "type": "string" } }, "required": ["in"] });
-        json!({ "x-builder": { "builder": ["in"] }, "properties": { tag: payload }, "required": [tag] })
-    };
-    let schema = schemars::Schema::try_from(json!({
-        "title": "Backend",
-        "x-builder": { "builder": ["max-size"] },
-        "properties": {
-            "2fa": { "type": "boolean" }, "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" },
-            "rules": { "items": { "$ref": "#/$defs/Rule" } }, "window": { "$ref": "#/$defs/Window" }
-        },
-        "required": ["max-size"],
-        "$defs": {
-            "Rest": { "type": "object" }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
-            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
-        }
-    }))?;
+    let (schema, wanted) = spellings()?;
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let rendered = Builders::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0");
     let packaged = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?)));
@@ -348,8 +355,6 @@ fn a_field_reaches_the_record_under_any_name(#[case] language: Language, #[case]
     let (executable, arguments) = program.split_first().ok_or("a program has a runtime")?;
     let output = Command::new(executable).args(arguments).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
     let record = zirbana::decoding::read::<Value>(&output.stdout).ok();
-    let rules = json!([{ "delete": { "in": "a" } }, { "none": { "in": "b" } }]);
-    let wanted = json!({ "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": rules });
     assert_eq!(record, Some(wanted), "{}", output_text(&output));
     Ok(())
 }

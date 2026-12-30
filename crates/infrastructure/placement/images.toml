@@ -1,4 +1,5 @@
 cloudflared = "docker.io/cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4"
+file_tools = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979"
 postgres = "ghcr.io/bsamiee/zirbana-postgres:19@sha256:f691df23f843c60d479d0301fc65bbeaa75c9fafb3829ac2f2b86c2d477353f7"
 postgres_spatial = "ghcr.io/bsamiee/zirbana-postgres:19-spatial@sha256:4b94a81ca568ecec4ed66025d480b4cf0beddd02692077e8d0c594d3b2766c99"
 redis = "public.ecr.aws/docker/library/redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71"

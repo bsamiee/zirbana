@@ -10,14 +10,17 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site};
+use crate::file::MountPath;
 use crate::names::{Folder, text};
+use crate::reference::{Id, Kind};
+use crate::registry::parse_image_reference;
+use crate::resource::connection::Client;
 use crate::schema::{Annotation, builder, record};
 use crate::values::ProgramEnvironment;
-use crate::volume::MountPath;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::From)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::From, crate::Rewrite)]
 #[schemars(!from, description = "Application source to build, static files to serve, or an existing container image.")]
 #[serde(rename_all = "lowercase", from = "Tagged")]
 pub enum Source {
@@ -67,6 +70,13 @@ impl Source {
         }
     }
 
+    pub(crate) const fn client(&self) -> Client {
+        match self {
+            Self::Files(_) => Client::Public,
+            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => Client::Confidential,
+        }
+    }
+
     pub(crate) const fn is_javascript(&self) -> bool { matches!(self, Self::Files(_) | Self::Base(Base::Node(_))) }
 
     #[must_use]
@@ -85,6 +95,14 @@ impl Source {
             Self::Dockerfile(source) => source.context.clone().or_else(|| source.path.parent()),
             Self::Image(_) => None,
         }
+    }
+
+    pub fn context_apps(&self) -> impl Iterator<Item = (&ContextName, &Id<{ Kind::App }>)> {
+        let contexts = if let Self::Dockerfile(source) = self { Some(&source.contexts) } else { None };
+        contexts.into_iter().flatten().filter_map(|(name, context)| match context {
+            BuildContext::App(app) => Some((name, app)),
+            BuildContext::Folder(_) | BuildContext::Image(_) => None,
+        })
     }
 
     fn project(&self, at: &Site) -> Option<(Site, &Base)> {
@@ -166,12 +184,14 @@ impl Base {
 
 macro_rules! package {
     (@input $input:ident for $output:ident, $extra:ident: $extension:ty, $($field:ident: $type:ty $(= $default:expr)? $(=> $decode:literal)?),+) => {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct $input {
-            $($(#[serde(default)] ${ignore($default)})? $(#[serde(deserialize_with = $decode)])? $field: $type,)+
-            #[serde(default)]
-            $extra: $extension,
+        ::pastey::paste! {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct $input {
+                $($(#[serde(default = "<Package as crate::schema::Declared<" ${index(1)} ">>::default")] ${ignore($default)})? $(#[serde(deserialize_with = $decode)])? $field: $type,)+
+                #[serde(default)]
+                $extra: $extension,
+            }
         }
 
         impl From<$input> for $output {
@@ -195,6 +215,9 @@ package! {
     path: Folder,
     #[schemars(description = "Custom build command run after installing dependencies. Replaces the default build command.", with = "Option<Vec<String>>", length(min = 1))]
     build: Option<NEVec<String>> = None,
+    #[schemars(description = "Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own \
+        reads the whole project, and every edit there builds the app again.")]
+    inputs: Option<Vec<Folder>> = None,
     #[schemars(description = "Cache directories relative to the repository root, preserved between builds.")]
     cache: Vec<Folder> = Vec::new(),
     #[schemars(transform = Annotation::Public)]
@@ -249,6 +272,8 @@ text! {
     BinaryName(named "a Cargo binary, such as `worker`: ASCII letters, digits, `_` and `-`, with no `-` first", "[A-Za-z0-9_][A-Za-z0-9_-]*");
 }
 
+crate::Rewrite! { BinaryName }
+
 #[record]
 #[schemars(description = "Static files served from the repository or from a build output directory.")]
 pub struct Files {
@@ -279,6 +304,8 @@ pub struct Dockerfile {
     pub path: Folder,
     #[schemars(description = "Build context relative to the repository root. Defaults to the Dockerfile's folder.")]
     pub context: Option<Folder> = None,
+    #[schemars(description = "Further inputs by the name that `FROM` and `COPY --from` read. A name the Dockerfile uses for an image or a stage takes its place.")]
+    pub contexts: BTreeMap<ContextName, BuildContext> = BTreeMap::new(),
     #[schemars(description = "Dockerfile stage to export. Defaults to the final stage.")]
     pub target: Option<String> = None,
     #[schemars(transform = Annotation::Public)]
@@ -292,6 +319,26 @@ pub struct Dockerfile {
     pub secrets: ProgramEnvironment = BTreeMap::new(),
     #[schemars(description = "What `up` builds and which source it keeps outside the image. By default each edit builds the image.")]
     pub develop: Option<Development> = None,
+}
+
+text! {
+    ContextName(
+        named "the name of a build context, such as `assets` or `docker.io/library/alpine`: lowercase letters, digits and `.`, `_`, `-`, `/` or `:` between them",
+        "[a-z0-9]+(?:[._/:-]+[a-z0-9]+)*"
+    );
+}
+
+crate::Rewrite! { ContextName }
+
+#[record]
+#[schemars(description = "Input of a Dockerfile beside its context.")]
+pub enum BuildContext {
+    #[schemars(description = "Image that another app of this backend builds or names, for the same platform.")]
+    App(Id<{ Kind::App }>),
+    #[schemars(description = "Folder relative to the repository root.")]
+    Folder(Folder),
+    #[schemars(description = "Existing container image pinned by digest.", with = "String")]
+    Image(ImageDigest),
 }
 
 #[record]
@@ -323,7 +370,7 @@ pub struct Image {
     pub reference: ImageDigest,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display, crate::Rewrite)]
 #[display("{reference}")]
 pub struct ImageDigest {
     pub reference: Reference,
@@ -339,39 +386,6 @@ impl FromStr for ImageDigest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
-#[schemars(with = "String", description = "Repository of an image registry without a tag or digest, such as `ghcr.io/acme/shop`.")]
-#[display("{}/{}", _0.registry(), _0.repository())]
-pub struct ImageRepository(Reference);
-
-impl FromStr for ImageRepository {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let is_bare = !text.contains('@') && text.rsplit_once('/').is_some_and(|(_, name)| !name.contains(':'));
-        let named = parse_image_reference(text).ok().filter(|_| is_bare).map(|(reference, _)| Self(reference));
-        named.ok_or_else(|| InvalidValue::withheld("an image repository, such as `ghcr.io/acme/shop`: a registry and a lowercase path, with no tag, digest or credential"))
-    }
-}
-
-text! {
-    RegistryHost(withheld "a registry host as an image names it, such as `registry.internal:5000`: in lowercase, with a dot or a port, and with no scheme, path or credential")
-        where |host: &str| host == host.to_ascii_lowercase() && parse_image_reference(&format!("{host}/image")).is_ok_and(|(reference, _)| reference.registry() == host);
-    RootCertificate(
-        withheld "the content of a PEM file with certificates, which starts with `-----BEGIN CERTIFICATE-----`",
-        r"(?:\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----)+\s*"
-    );
-}
-
-#[record]
-#[schemars(description = "How the engine and the Docker of each machine connect to an image registry.")]
-pub enum RegistryConnection {
-    #[schemars(description = "Unencrypted HTTP, which also sends the registry's credential in the clear.")]
-    Http,
-    #[schemars(description = "HTTPS with a certificate of the authority in this PEM file, stated by its content.")]
-    Authority(RootCertificate),
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn check_build_values(root: &Site, env: &ProgramEnvironment, secrets: &ProgramEnvironment) -> Vec<Refusal> {
@@ -380,15 +394,4 @@ fn check_build_values(root: &Site, env: &ProgramEnvironment, secrets: &ProgramEn
     let owned = names.filter(|(_, name)| ENGINE.contains(&name.as_ref())).map(|(field, name)| root.key(field).key(name).refuse(format!("the engine sets `{name}` in every build")));
     let public = secrets.keys().filter(|name| env.contains_key(*name));
     owned.chain(public.map(|name| root.key("secrets").key(name).refuse(format!("`env` gives `{name}` a value that everyone who can read the image sees. Remove it there")))).collect()
-}
-
-pub(crate) fn parse_image_reference(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
-    let read = || {
-        let reference = text.parse::<Reference>().ok()?;
-        let digest = reference.digest().map(str::parse::<Digest>).transpose().ok()?;
-        let is_reachable = reference.registry().rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<NonZero<u16>>().is_ok());
-        let is_lowercase = !reference.repository().bytes().any(|byte| byte.is_ascii_uppercase());
-        (is_reachable && is_lowercase).then_some((reference, digest))
-    };
-    read().ok_or_else(|| InvalidValue::withheld("an image with its name in lowercase, such as `ghcr.io/acme/shop:1.2` or `nginx@sha256:<64 hexadecimal digits>`"))
 }

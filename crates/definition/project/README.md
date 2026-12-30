@@ -37,7 +37,7 @@ Fields are public, and `#![feature(default_field_values)]` fills those you leave
 
 Use `values::Expression` for settings, variables and files. An `Output` names its producer by address, such as `app:shop/database:db`. `Expression::Json` and `Expression::Toml` hold a `Tree`, whose leaves are expressions that keep their type.
 
-`values::View` reads a document as one environment sees it. `View::programs` lists each process, container and daemon there, and the command and build of each app. Their inputs follow settings, overrides and local values. `Content::sources` lists the secrets and fields that remain, each with its place. Pass `Content::text` or `Content::bytes` a function that answers those sources to get what a variable or a file holds. It is `None` where the supplier has no value. If a process waits on itself, `compile` points to each reference in the cycle.
+`values::View` reads a document as one environment sees it. `View::programs` lists each process, container and daemon there, and the command and build of each app. Their inputs follow settings, overrides and local values. `Content::sources` lists the secrets and fields that remain, each with its place. Pass `Content::text` or `Content::bytes` a function that answers those sources to get what a variable or a file holds. It is `None` where the supplier has no value. If a process waits on itself, `compile` points to each reference in the cycle. `Document::service_host` says what runs a service instance in an environment: a supplier, or machines by the placement rule for it. `Standbys::servers` counts the machines it takes.
 
 Definitions that the `zirbana` command runs are in TypeScript, Python, C# or Rust, where a team writes them with [`zirbana-declarations`](../declarations/README.md). Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
 
@@ -52,7 +52,7 @@ use std::fs;
 use zirbana::Document;
 use zirbana::decoding::read;
 use zirbana::diagnostics::SourceMap;
-use zirbana::project::DocumentError;
+use zirbana::DocumentError;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let positions = read::<SourceMap>(&fs::read("positions.json")?)?;
@@ -71,6 +71,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 `decode` accepts documents from [compatible SDK versions](../../../docs/design/definition.md). It stops at the first unknown field or malformed value, and `SourceMap::shape` finds the line of that error. Rows of `positions.json` are a path, a file and a line, as in `[["apps", 0], "backend.ts", 12]`.
 
+`read` takes in the whole text before it fills your type. That way it refuses a key stated twice, and names the place of a wrong value. It cannot fill a field of the type `serde_json::value::RawValue`. For a type with such a field, such as a dead letter of `zirbana-jobs`, use `serde_json::from_slice`.
+
 `Document::schema` returns a JSON Schema for editors and code generators such as [`zirbana-bindings`](../bindings/README.md). It describes the form alone, so a document that fits it can still break a rule of `compile`.
 
 `schema::Annotation::Outputs` lists the fields of each kind of declaration that supplies values, with their encodings and the word of its address. A database URL carries credentials, while a process URL is plain text. Use `Encoding::is_public` to select the fields of a static site's connections.
@@ -79,4 +81,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 If your program records what it made, store the `reference::Address` of each declaration, such as `app:shop/database:db`. `Document::declarations` lists them for an environment, with their protection and the ID at the supplier. To name an object that another backend recorded, store a `reference::RecordedAddress`, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. It can end with the ID of a revision. `Binding::Granted` and an `Output` take one.
 
-When a declaration lists former addresses in `aliases`, use `Document::renames` before comparing records with the new document. Otherwise a renamed database looks like a removed one beside a new, empty one. `Renames::current` translates one address. Import `project::Rename` to call `renamed` on an app or environment. It updates typed references and preserves literal text, resource keys and former addresses.
+When a declaration lists former addresses in `aliases`, use `Document::renames` before comparing records with the new document. Otherwise a renamed database looks like a removed one beside a new, empty one. `Renames::current` translates one address. For a whole app, environment or record, call `renames.apply(|renaming| record.rewritten(renaming))`. Each `Address` and `Id` in it follows, and the answer names the addresses that moved. If records would meet at one address, it is a `Collision` instead. Text, resource keys, former addresses and a `reference::RecordedName` stay as they were.
+
+Derive `zirbana::Rewrite` for a record of your own and import `reference::Rewrite`. If a field has a type that does not say which addresses it holds, the record does not compile. Implement `reference::Rewriter` to change something else in declarations and records, such as every URL before you print them.

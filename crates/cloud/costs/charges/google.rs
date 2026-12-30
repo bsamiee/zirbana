@@ -1,21 +1,24 @@
 use core::ops::{ControlFlow, Range};
 
 use async_trait::async_trait;
-use futures::{StreamExt, future::join, stream};
+use futures::{Stream, StreamExt, TryFutureExt, stream, stream::BoxStream};
 use google_cloud_bigquery_v2::{
     client::JobService,
-    model::{ErrorProto, QueryRequest},
+    model::{ErrorProto, JobReference, QueryParameter, QueryParameterType, QueryParameterValue, QueryRequest},
 };
 use google_cloud_billing_v1::client::CloudBilling;
 use google_cloud_wkt::Struct;
-use itertools::Itertools;
-use jiff::{Timestamp, ToSpan, civil::Date};
+use jiff::{Timestamp, civil::Date};
 use serde::Deserialize;
 use zirbana_accounts::google::Project;
 use zirbana_accounts::http::{pages, parse};
-use zirbana_accounts::{Deadline, Owner, Pending, Provider, ProviderError, STEP_LIMIT};
+use zirbana_accounts::{Deadline, Limits, Owner, Pending, Provider, ProviderError, Scope};
 
-use super::{Billing, Charge, ProjectBilling, Statement};
+use super::{Billing, Charge, Entry, ProjectBilling};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const QUERY: &str = "query the billing export";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,7 +29,7 @@ pub struct Export {
 }
 
 #[derive(Deserialize)]
-struct Entry {
+struct Row {
     #[serde(rename = "billingAccountId")]
     account: Option<String>,
     #[serde(flatten)]
@@ -37,82 +40,93 @@ struct Entry {
 
 #[async_trait]
 impl Billing for Export {
-    async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
-        let Self { project, table } = self;
-        let billing = async {
-            let billing = project.client.open(CloudBilling::builder()).await?;
-            billing.get_project_billing_info().set_name(format!("projects/{}", project.id)).send().await.map_err(ProviderError::sdk(Provider::Google, "read the project's billing account"))
+    fn supplier(&self) -> Provider { Provider::Google }
+
+    fn entries(&self, period: Range<Date>, _: Timestamp) -> Vec<BoxStream<'_, Result<Entry, ProviderError>>> {
+        let charges = match &self.table {
+            Some(table) => charges(&self.project, table, period).boxed(),
+            None => stream::iter([Ok(Entry::Omission("every charge, as nobody named the BigQuery table of the billing export".to_owned()))]).boxed(),
         };
-        let export = async {
-            let table = table.as_deref().ok_or_else(|| Provider::Google.refuse("the billing export", "name its BigQuery table to read charges"))?;
-            let jobs = project.client.open(JobService::builder()).await?;
-            let failed = ProviderError::sdk(Provider::Google, "query the billing export");
-            let limit = i64::try_from(STEP_LIMIT.as_millis()).unwrap_or(i64::MAX);
-            let request = QueryRequest::new().set_query(query(&project.id, table, &period)).set_use_legacy_sql(false).set_job_timeout_ms(limit);
-            let response = jobs.query().set_project_id(&project.id).set_query_request(request).send().await.map_err(&failed)?;
-            let read = async |token: &str| {
-                let job = response.job_reference.as_ref().ok_or_else(|| ProviderError::incomplete(Provider::Google, "the query of the billing export"))?;
-                let results = jobs.get_query_results().set_project_id(&job.project_id).set_job_id(&job.job_id).set_location(job.location.as_deref().unwrap_or(&response.location));
-                results.set_page_token(token).send().await.map_err(&failed)
-            };
-            let unfinished = || {
-                let reason = format!("BigQuery was still running the query after {} minutes. A shorter period reads less of the export", STEP_LIMIT.as_secs() / 60);
-                ProviderError::sdk(Provider::Google, "query the billing export")(reason)
-            };
-            let observe = async || {
-                let answer = read("").await?;
-                match answer.job_complete {
-                    Some(true) => Ok(ControlFlow::Break((answer.rows, answer.errors, answer.page_token))),
-                    Some(false) => Ok(ControlFlow::Continue(Pending { reason: unfinished(), after: None })),
-                    None => Err(ProviderError::incomplete(Provider::Google, "the billing query status")),
-                }
-            };
-            let (rows, errors, token) = match response.job_complete {
-                Some(true) => (response.rows, response.errors, response.page_token),
-                _ => Deadline::after(STEP_LIMIT).poll(observe, |last| last.unwrap_or_else(unfinished)).await?,
-            };
-            let following = (!token.is_empty()).then(|| {
-                pages(Provider::Google, token, async |page: String| {
-                    let answer = read(&page).await?;
-                    Ok((entries(answer.rows, answer.errors), Ok(Some(answer.page_token).filter(|next| !next.is_empty()))))
-                })
-            });
-            let rows = stream::iter(entries(rows, errors)).chain(stream::iter(following).flatten().map(Result::flatten));
-            Ok::<_, ProviderError>(rows.collect::<Vec<_>>().await)
-        };
-        let (billing, charges) = Box::pin(join(billing, export)).await;
-        let (account, project_billing, billing_failure) = match billing {
-            Ok(info) => (Some(info.billing_account_name), Some(ProjectBilling { project_id: info.project_id, billing_enabled: info.billing_enabled }), None),
-            Err(error) => (None, None, Some(error)),
-        };
-        let charges = charges.unwrap_or_else(|error| vec![Err(error)]);
-        let accounts = charges.iter().filter_map(|item| item.as_ref().ok()?.account.as_deref()).filter(|id| !id.is_empty()).unique().collect::<Vec<_>>();
-        let (account, mixed) = match accounts.as_slice() {
-            [] => (account.filter(|account| !account.is_empty()), None),
-            [id] => (Some(format!("billingAccounts/{id}")), None),
-            ids => (None, Some(Provider::Google.refuse(format_args!("billing accounts {}", ids.iter().format(", ")), "the export spans multiple billing accounts"))),
-        };
-        let charges = charges.into_iter().map(|item| item.map(|entry| entry.charge)).chain([billing_failure, mixed].into_iter().flatten().map(Err));
-        Ok(Statement { project_billing, ..Statement::new(Provider::Google, account, period, charges) })
+        vec![billing(&self.project).boxed(), charges]
     }
 }
 
-fn entries(rows: Vec<Struct>, errors: Vec<ErrorProto>) -> impl Iterator<Item = Result<Entry, ProviderError>> {
-    let warnings = errors.into_iter().map(|error| Err(ProviderError::sdk(Provider::Google, "query the billing export")(format!("{}: {}", error.reason, error.message))));
-    rows.into_iter().map(|row| charge(&row)).chain(warnings)
+fn billing(project: &Project) -> impl Stream<Item = Result<Entry, ProviderError>> + Send + '_ {
+    let read = async move {
+        let client = project.client.open(CloudBilling::builder()).await?;
+        let info = client.get_project_billing_info().set_name(format!("projects/{}", project.id)).send().await;
+        let info = info.map_err(ProviderError::sdk(Provider::Google, "read the project's billing account"))?;
+        let account = Some(info.billing_account_name).filter(|account| !account.is_empty()).map(Entry::Account);
+        Ok::<_, ProviderError>(stream::iter(account.into_iter().chain([Entry::Project(ProjectBilling { project_id: info.project_id, billing_enabled: info.billing_enabled })]).map(Ok)))
+    };
+    read.try_flatten_stream()
 }
 
-fn charge(row: &Struct) -> Result<Entry, ProviderError> {
+fn charges(project: &Project, table: &str, period: Range<Date>) -> impl Stream<Item = Result<Entry, ProviderError>> + Send {
+    let read = async move {
+        let jobs = project.client.open(JobService::builder()).await?;
+        let limits = project.limits();
+        let timeout = i64::try_from(limits.step.as_millis()).unwrap_or(i64::MAX);
+        let request = request(&project.id, table, &period).set_job_timeout_ms(timeout);
+        let started = jobs.query().set_project_id(&project.id).set_query_request(request).send().await.map_err(ProviderError::sdk(Provider::Google, QUERY))?;
+        let (read, next) = match started.job_complete {
+            Some(true) => (rows(&started.rows, started.errors), Some(started.page_token).filter(|next| !next.is_empty())),
+            Some(false) | None => (Vec::new(), Some(String::new())),
+        };
+        let further = match next {
+            None => stream::empty().left_stream(),
+            Some(next) => {
+                let job = started.job_reference.ok_or_else(|| ProviderError::incomplete(Provider::Google, "the query of the billing export"))?;
+                let location = job.location.clone().unwrap_or(started.location);
+                pages(Provider::Google, next, move |token| page(limits, jobs.clone(), job.clone(), location.clone(), token).map_ok(|(rows, next)| (rows, Ok(next)))).right_stream()
+            }
+        };
+        Ok(stream::iter(read).map(Ok).chain(further))
+    };
+    read.try_flatten_stream().flat_map(|row| {
+        stream::iter(match row.flatten() {
+            Ok(Row { charge: Charge { sub_account_id: None, description, .. }, .. }) =>
+                vec![Ok(Entry::Omission(format!("{}, which the billing account pays for no project", description.unwrap_or_default())))],
+            Ok(Row { account, charge }) => account.map(|id| Entry::Account(format!("billingAccounts/{id}"))).into_iter().chain([Entry::Charge(charge)]).map(Ok).collect(),
+            Err(error) => vec![Err(error)],
+        })
+    })
+}
+
+async fn page(limits: Limits, jobs: JobService, job: JobReference, location: String, token: String) -> Result<(Vec<Result<Row, ProviderError>>, Option<String>), ProviderError> {
+    let unfinished = || {
+        let reason = format!("BigQuery was still running the query after {:?}. A shorter period reads less of the export", limits.step);
+        ProviderError::sdk(Provider::Google, QUERY)(reason)
+    };
+    let observe = async || {
+        let results = jobs.get_query_results().set_project_id(&job.project_id).set_job_id(&job.job_id).set_location(&location).set_page_token(&token);
+        let answer = results.send().await.map_err(ProviderError::sdk(Provider::Google, QUERY))?;
+        match answer.job_complete {
+            Some(true) => Ok(ControlFlow::Break(answer)),
+            Some(false) => Ok(ControlFlow::Continue(Pending { reason: unfinished(), after: None })),
+            None => Err(ProviderError::incomplete(Provider::Google, "the billing query status")),
+        }
+    };
+    let answer = Deadline::with(limits.step, limits.pauses).poll(observe, |last| last.unwrap_or_else(unfinished)).await?;
+    Ok((rows(&answer.rows, answer.errors), Some(answer.page_token).filter(|next| !next.is_empty())))
+}
+
+fn rows(cells: &[Struct], errors: Vec<ErrorProto>) -> Vec<Result<Row, ProviderError>> {
+    let failures = errors.into_iter().map(|error| Err(ProviderError::sdk(Provider::Google, QUERY)(format!("{}: {}", error.reason, error.message))));
+    cells.iter().map(row).chain(failures).collect()
+}
+
+fn row(cells: &Struct) -> Result<Row, ProviderError> {
     let unreadable = "read a billing export row";
-    let cell = row.get("f").and_then(|cells| cells.get(0)?.get("v")?.as_str()).ok_or_else(|| ProviderError::sdk(Provider::Google, unreadable)("the row is empty"))?;
+    let cell = cells.get("f").and_then(|cells| cells.get(0)?.get("v")?.as_str()).ok_or_else(|| ProviderError::sdk(Provider::Google, unreadable)("the row is empty"))?;
     parse(cell.as_bytes()).map_err(ProviderError::sdk(Provider::Google, unreadable))
 }
 
-fn query(project: &str, table: &str, period: &Range<Date>) -> String {
+fn request(project: &str, table: &str, period: &Range<Date>) -> QueryRequest {
     let table = table.replace('`', "");
     let resource = if table.contains(".gcp_billing_export_resource_") { "COALESCE(resource.global_name, resource.name)" } else { "CAST(NULL AS STRING)" };
-    let partitions = if table.contains(".gcp_billing_export_") { format!("AND _PARTITIONTIME >= TIMESTAMP(\"{}\") ", period.start.saturating_sub(1.day())) } else { String::new() };
-    format!(
+    let partitions = if table.contains(".gcp_billing_export_") { "AND _PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP(@first_day), INTERVAL 1 DAY) " } else { "" };
+    let query = format!(
         "SELECT TO_JSON_STRING(charge) FROM (\
          SELECT billingAccountId, chargePeriodStart, share.category AS chargeCategory, CAST(SUM(share.cost) AS STRING) AS billedCost, billingCurrency, \
          CAST(SUM(share.quantity) AS STRING) AS consumedQuantity, share.unit AS consumedUnit, serviceName, skuId, chargeDescription, regionId, resourceId, owner, subAccountId \
@@ -122,12 +136,16 @@ fn query(project: &str, table: &str, period: &Range<Date>) -> String {
          (SELECT SUM(CAST(amount AS NUMERIC)) FROM UNNEST(credits) WHERE type IN ('PROMOTION', 'CREDIT_TYPE_UNSPECIFIED')) AS promotion, \
          CAST(usage.amount_in_pricing_units AS NUMERIC) AS quantity, usage.pricing_unit AS unit, currency AS billingCurrency, service.description AS serviceName, sku.id AS skuId, \
          sku.description AS chargeDescription, location.region AS regionId, {resource} AS resourceId, \
-         (SELECT ANY_VALUE(value) FROM UNNEST(labels) WHERE key = {key:?}) AS owner, project.id AS subAccountId \
-         FROM `{table}` WHERE project.id = {project:?} {partitions}AND usage_start_time >= TIMESTAMP(\"{start}\") AND usage_start_time < TIMESTAMP(\"{end}\")), \
+         (SELECT ANY_VALUE(value) FROM UNNEST(labels) WHERE key = @owner_label) AS owner, project.id AS subAccountId \
+         FROM `{table}` WHERE (project.id = @project OR project.id IS NULL) {partitions}AND usage_start_time >= TIMESTAMP(@first_day) AND usage_start_time < TIMESTAMP(@end_day)), \
          UNNEST([STRUCT(category AS category, cost AS cost, quantity AS quantity, unit AS unit), STRUCT('Credit', promotion, CAST(NULL AS NUMERIC), CAST(NULL AS STRING))]) AS share \
-         WHERE share.cost IS NOT NULL GROUP BY ALL) AS charge",
-        key = Owner::KEY,
-        start = period.start,
-        end = period.end,
-    )
+         WHERE share.cost IS NOT NULL AND (subAccountId IS NOT NULL OR share.cost != 0) GROUP BY ALL) AS charge"
+    );
+    let parameter = |name: &str, kind: &str, value: &str| {
+        let (kind, value) = (QueryParameterType::new().set_type(kind), QueryParameterValue::new().set_value(value));
+        QueryParameter::new().set_name(name).set_parameter_type(kind).set_parameter_value(value)
+    };
+    let days = [("first_day", period.start), ("end_day", period.end)].map(|(name, day)| parameter(name, "DATE", &day.to_string()));
+    let names = [("project", project), ("owner_label", Owner::KEY)].map(|(name, text)| parameter(name, "STRING", text));
+    QueryRequest::new().set_query(query).set_use_legacy_sql(false).set_parameter_mode("NAMED").set_query_parameters(days.into_iter().chain(names))
 }

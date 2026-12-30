@@ -1,40 +1,42 @@
-use core::num::NonZero;
-use std::collections::BTreeMap;
+use core::{iter, num::NonZero};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, nonpoison::Mutex};
+use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Connection, HostIdentity, Identity, Machine, Reach, ServerConnection};
-use zirbana::names::{Host, Name, UserName};
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::names::{Host, UserName};
+use zirbana::reference::{ComputeTarget, Id, Kind};
 use zirbana_accounts::{Lookup, Observation, Refusal};
 use zirbana_compute::machines::{self, AddressScope, PowerState};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::outputs::Exposed;
 use zirbana_ssh::authentication::{Auth, private_key, public_key};
 use zirbana_ssh::host_keys::{HostKeys, Trust};
-use zirbana_ssh::{AlgorithmKind, Client, ClientConfig, ConnectionGroup, SshError};
+use zirbana_ssh::keys::PublicKey;
+use zirbana_ssh::{AlgorithmKind, Client, ClientConfig, Destination, SshError};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::compute::provider;
 use crate::accounts::credentials::{Secret, machine_variable};
-use crate::accounts::suppliers::Identities;
+use crate::host::Server;
 use crate::machines::servers::unsupported;
 use crate::operator::Operator;
+use crate::state::Identities;
+use crate::state::availability::Availability;
+use crate::state::work::Rewrite;
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedKey {
     identity: Fingerprint,
@@ -57,53 +59,31 @@ impl PartialEq for ManagedKey {
     fn eq(&self, other: &Self) -> bool { self.identity == other.identity && self.user == other.user && self.secret.expose_secret() == other.secret.expose_secret() }
 }
 
-struct Endpoint {
-    host: Host,
-    port: NonZero<u16>,
-    user: UserName,
-    auth: Auth,
-}
-
-#[derive(Debug, Default)]
-struct Session {
-    trust: Option<Trust>,
-    opening: Arc<OnceCell<Result<Client, Arc<DeploymentError>>>>,
-}
-
-impl From<Client> for Session {
-    fn from(client: Client) -> Self { Self { trust: None, opening: Arc::new(OnceCell::new_with(Some(Ok(client)))) } }
-}
-
-impl Session {
-    fn renew(&mut self, is_current: impl Fn(&Client) -> bool) -> (Option<Trust>, Arc<OnceCell<Result<Client, Arc<DeploymentError>>>>) {
-        match self.opening.get() {
-            Some(Ok(client)) if client.is_closed() || !is_current(client) => *self = Self { trust: Some(Trust::Recorded(client.host_key().clone())), opening: Arc::default() },
-            Some(Err(_)) => self.opening = Arc::default(),
-            Some(Ok(_)) | None => (),
-        }
-        (self.trust.clone(), Arc::clone(&self.opening))
-    }
-}
-
 #[derive(derive_more::Debug)]
 pub(crate) struct Connections<'environment> {
     #[debug(skip)]
     pub(crate) operator: &'environment Operator<'environment>,
     pub(crate) project: &'environment Project,
     pub(crate) environment: &'environment Environment,
-    group: ConnectionGroup,
-    jumps: BTreeMap<&'environment Id<{ Kind::Machine }>, Mutex<Session>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{on} could not be reached")]
+pub(crate) struct Unreached {
+    pub on: ComputeTarget,
+    pub source: DeploymentError,
+}
+
+pub(crate) fn unreached(on: &ComputeTarget, source: DeploymentError) -> DeploymentError { DeploymentError::foreign(source.class(), Unreached { on: on.clone(), source }) }
+
 impl Connections<'_> {
-    pub(crate) fn resuming(self, opened: impl Fn(&Name) -> Option<Client>) -> Self {
-        let jumps = self.jumps.into_iter().map(|(id, session)| (id, opened(id.name()).map_or(session, |client| Mutex::new(client.into())))).collect();
-        Self { jumps, ..self }
+    pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
+        let availability = state.availability(machine);
+        availability.retains_work().ok_or_else(|| unsupported(machine, format!("it is {availability}")))?;
+        self.open(machine, state.into()).await
     }
 
-    pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<Client, DeploymentError> { self.open(machine, state.into()).await }
-
-    pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { Ok(Docker::connect(zirbana_docker::Host::from(&self.client(machine, state).await?))?) }
+    pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { self.operator.engine(&self.client(machine, state).await?) }
 
     // --- [SUPPLIERS]
 
@@ -126,106 +106,129 @@ impl Connections<'_> {
         Ok(Some(server))
     }
 
-    // --- [SESSIONS]
+    // --- [CONNECTIONS]
 
-    pub(crate) async fn open(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> {
-        let server = self.server(machine, identities).await?;
-        self.open_at(machine, server.as_ref(), identities).await
-    }
+    pub(crate) async fn open(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> { self.connect(machine, None, identities).await }
 
     pub(super) async fn open_server(&self, machine: &Machine, server: &Observation<machines::Machine>, state: &Snapshot) -> Result<Client, DeploymentError> {
-        self.open_at(machine, Some(server), state.into()).await
+        self.connect(machine, Some(server), state.into()).await
     }
 
-    async fn open_at(&self, machine: &Machine, server: Option<&Observation<machines::Machine>>, identities: Identities<'_>) -> Result<Client, DeploymentError> {
-        let endpoint = self.endpoint(machine, server, identities.state).await?;
-        let is_current = |client: &Client| (client.host(), client.port(), client.user()) == (endpoint.host.as_ref(), endpoint.port, endpoint.user.as_ref());
-        self.session(machine, is_current, async |trust| self.connect(machine, &endpoint, trust, identities).await).await
-    }
-
-    async fn session(&self, machine: &Machine, is_current: impl Fn(&Client) -> bool, open: impl AsyncFnOnce(Option<Trust>) -> Result<Client, DeploymentError>) -> Result<Client, DeploymentError> {
-        let Some(session) = self.jumps.get(&machine.id) else { return open(None).await };
-        let (trust, opening) = session.lock().renew(is_current);
-        Ok(opening.get_or_init(async || open(trust).await.map_err(Arc::new)).await.clone()?)
-    }
-
-    async fn connect(&self, machine: &Machine, Endpoint { host, port, user, auth }: &Endpoint, presented: Option<Trust>, identities: Identities<'_>) -> Result<Client, DeploymentError> {
-        let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
-        let (trust, basis) = match (identity, presented, identities.state.hosts.get(machine.id.name()), machine.reach()) {
-            (Some(HostIdentity::Key(key)), ..) => (Trust::Keys(HostKeys { keys: vec![public_key(key.as_ref())?], .. }), "`connection.host` states"),
-            (Some(HostIdentity::Authority(key)), ..) => (Trust::Keys(HostKeys { authorities: vec![public_key(key.as_ref())?], .. }), "`connection.host` states"),
-            (None, Some(trust), ..) => (trust, "it presented earlier in this run, which `connection.host` replaces"),
-            (None, None, Some(key), _) => (Trust::Recorded(public_key(key)?), "an earlier run recorded, which `connection.host` replaces"),
-            (None, None, None, Reach::Created(_)) => (Trust::Created, "`known_hosts` leaves unrevoked"),
-            (None, None, None, Reach::Direct(..) | Reach::Found(_) | Reach::Priced) => (Trust::Unknown, "`known_hosts` holds, which `connection.host` replaces"),
+    async fn connect(&self, machine: &Machine, observed: Option<&Observation<machines::Machine>>, identities: Identities<'_>) -> Result<Client, DeploymentError> {
+        let name = machine.id.name();
+        let resolving = async {
+            let read = match observed {
+                Some(_) => None,
+                None => self.server(machine, identities).await?,
+            };
+            self.destination(machine, observed.or(read.as_ref()), identities).await
         };
-        let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, (host, *port), identities)))).await.transpose()?;
-        let options = ClientConfig {
+        let opened = self.operator.pool.open(self.identity(machine, identities)?, resolving).await;
+        opened.map_err(|error: DeploymentError| match &error {
+            DeploymentError::Ssh(failure) if matches!(**failure, SshError::HostKey { .. }) => {
+                let basis = match (&machine.connection.host, identities.state.hosts.get(name)) {
+                    (Some(_), _) => "`connection.host` states",
+                    (None, Some(_)) => "an earlier run recorded, which `connection.host` replaces",
+                    (None, None) => "`known_hosts` and this run hold, which `connection.host` replaces",
+                };
+                error.during(format!("match the host key of `{name}` with what {basis}"))
+            }
+            _ => error,
+        })
+    }
+
+    fn identity(&self, machine: &Machine, identities: Identities<'_>) -> Result<Server, DeploymentError> {
+        let address = match machine.reach() {
+            Reach::Direct(host, login) => Some((host.clone(), login.port)),
+            Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
+        };
+        let way = iter::successors(Some(machine), |hop| self.declared(hop.connection.jump.as_ref()?, identities.state));
+        let meshed = way.map(|hop| match hop.reach() {
+            Reach::Created(_) | Reach::Found(_) => identities.state.mesh_address(hop.id.name()),
+            Reach::Direct(..) | Reach::Priced => None,
+        });
+        let user = machine.reach().login().map(|login| login.user);
+        let login = Fingerprint::of(&(address, meshed.collect::<Vec<_>>(), user, &machine.origin, &machine.connection, ManagedKey::of(machine, identities.state)))?;
+        let held = identities.acquired(&(&machine.id).into(), &machine.origin, provider(&machine.capacity))?;
+        Ok(Server { project: self.project.name.clone(), machine: machine.id.name().clone(), supplied: held.map(|held| held.identity), login })
+    }
+
+    async fn destination(&self, machine: &Machine, server: Option<&Observation<machines::Machine>>, identities: Identities<'_>) -> Result<Destination, DeploymentError> {
+        let (host, login) = match (machine.reach(), server) {
+            (Reach::Direct(host, login), _) => (host.clone(), login),
+            (Reach::Created(login) | Reach::Found(login), Some(server)) => (address(machine, server, &login, identities.state)?, login),
+            (Reach::Created(_) | Reach::Found(_), None) => return Err(unsupported(machine, "the server is awaiting provisioning")),
+            (Reach::Priced, _) => return Err(unsupported(machine, format!("{} has no SSH transport", machine.capacity))),
+        };
+        let config = self.config(machine, (&host, login), server, identities.state).await?;
+        let jump = OptionFuture::from(machine.connection.jump.as_ref().map(|jump| Box::pin(self.open_jump(jump, identities)))).await.transpose()?;
+        Ok(Destination { config, jump })
+    }
+
+    pub(crate) fn declared<'known>(&'known self, machine: &Id<{ Kind::Machine }>, state: &'known Snapshot) -> Option<&'known Machine> {
+        let applied = state.declared.iter().flat_map(|environment| &environment.machines);
+        iter::chain(&self.environment.machines, applied).find(|declared| declared.id == *machine)
+    }
+
+    async fn open_jump(&self, jump: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Client, DeploymentError> {
+        let machine = self.declared(jump, identities.state).ok_or_else(|| DeploymentError::Unplanned { name: jump.name().clone() })?;
+        let opened = match identities.state.availability(machine) {
+            down @ (Availability::Off { .. } | Availability::Lost { .. }) => Err(unsupported(machine, format!("it is {down}"))),
+            Availability::Absent | Availability::Ordered { .. } | Availability::Active | Availability::Cordoned { .. } => self.open(machine, identities).await,
+        };
+        opened.map_err(|error| error.at(&machine.id))
+    }
+
+    async fn config(&self, machine: &Machine, (host, login): (&Host, ServerConnection), server: Option<&Observation<machines::Machine>>, state: &Snapshot) -> Result<ClientConfig, DeploymentError> {
+        let auth = self.login(machine, state).await?;
+        let user = match (ManagedKey::of(machine, state), server) {
+            (Some(managed), _) => managed.user.clone(),
+            (None, None) => login.user,
+            (None, Some(server)) => {
+                let account = self.accounts(machine).await?.compute(&machine.capacity, None).await?;
+                let user = account.compute().user(server, &auth.public_key().to_string()).await?;
+                user.map(|user| user.parse::<UserName>()).transpose()?.unwrap_or(login.user)
+            }
+        };
+        let Connection { timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
+        let config = ClientConfig {
             host: host.as_ref().into(),
-            port: *port,
+            port: login.port,
             user: user.as_ref().into(),
-            auth: auth.clone(),
-            trust,
-            known_hosts: self.known_hosts().into(),
-            jump,
+            auth,
+            trust: self.trust(machine, (host, login.port), state).await?,
             timeout: (*timeout).into(),
             keepalive: Some((*keepalive).into()),
             unanswered: (*unanswered).into(),
             ..
         };
-        let options = ClientConfig { max_sessions: sessions.map_or(options.max_sessions, Into::into), ..options };
-        let options = prefer(options, algorithms).map_err(|error| DeploymentError::from(error).during(format!("read `connection.algorithms` of `{}`", machine.id.name())))?;
-        self.group.open(options).await.map_err(|error| match error {
-            SshError::HostKey { .. } => DeploymentError::from(error).during(format!("match the host key of `{}` with what {basis}", machine.id.name())),
-            error => error.into(),
-        })
-    }
-
-    async fn through(&self, jump: &Id<{ Kind::Machine }>, (host, port): (&Host, NonZero<u16>), identities: Identities<'_>) -> Result<Client, DeploymentError> {
-        let machine = self.environment.machines.iter().find(|machine| machine.id == *jump).ok_or_else(|| DeploymentError::Unplanned { name: jump.name().clone() })?;
-        let user: Option<&str> = ManagedKey::of(machine, identities.state).map(|key| key.user.as_ref());
-        let is_current = |client: &Client| user.is_none_or(|user| user == client.user());
-        let opening = self.session(machine, is_current, async |trust| {
-            let server = self.server(machine, identities).await?;
-            self.connect(machine, &self.endpoint(machine, server.as_ref(), identities.state).await?, trust, identities).await
-        });
-        opening.await.map_err(|error| match error {
-            DeploymentError::Shared(cause) if matches!(&*cause, DeploymentError::Ssh(failure) if failure.is_retryable()) =>
-                SshError::Unreached { host: host.to_string(), port, source: io::Error::other(cause) }.into(),
-            error => error.at(Address::from(&machine.id)),
-        })
-    }
-
-    async fn endpoint(&self, machine: &Machine, server: Option<&Observation<machines::Machine>>, state: &Snapshot) -> Result<Endpoint, DeploymentError> {
-        let auth = self.login(machine, state).await?;
-        let managed = ManagedKey::of(machine, state).map(|key| key.user.clone());
-        match (machine.reach(), server) {
-            (Reach::Direct(host, login), _) => Ok(Endpoint { host: host.clone(), port: login.port, user: managed.unwrap_or(login.user), auth }),
-            (Reach::Created(login) | Reach::Found(login), Some(server)) => {
-                let host = address(machine, server, &login)?;
-                let user = match managed {
-                    Some(user) => user,
-                    None => {
-                        let account = self.accounts(machine).await?.compute(&machine.capacity, None).await?;
-                        let user = account.compute().user(server, &auth.public_key().to_string()).await?;
-                        user.map(|user| user.parse::<UserName>()).transpose()?.unwrap_or(login.user)
-                    }
-                };
-                Ok(Endpoint { host, port: login.port, user, auth })
-            }
-            (Reach::Created(_) | Reach::Found(_), None) => Err(unsupported(machine, "the server is awaiting provisioning")),
-            (Reach::Priced, _) => Err(unsupported(machine, format!("{} has no SSH transport", machine.capacity))),
-        }
+        let config = ClientConfig { max_sessions: sessions.map_or(config.max_sessions, Into::into), ..config };
+        prefer(config, algorithms).map_err(|error| DeploymentError::from(error).during(format!("read `connection.algorithms` of `{}`", machine.id.name())))
     }
 
     // --- [HOST_KEYS]
 
     fn known_hosts(&self) -> [PathBuf; 2] { [self.operator.host.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()] }
 
+    async fn trust(&self, machine: &Machine, (host, port): (&Host, NonZero<u16>), state: &Snapshot) -> Result<Trust, DeploymentError> {
+        let host = Arc::<str>::from(host.as_ref());
+        let revoked = HostKeys::read_revoked(self.known_hosts(), host.clone(), port).await?;
+        let recorded = state.hosts.get(machine.id.name()).map(|key| public_key(key)).transpose()?;
+        let known = HostKeys::read(self.known_hosts(), host, port);
+        Ok(match (&machine.connection.host, recorded, machine.reach()) {
+            (Some(HostIdentity::Key(key)), ..) => Trust::Keys(HostKeys { keys: vec![public_key(key.as_ref())?], revoked, .. }),
+            (Some(HostIdentity::Authority(key)), ..) => Trust::Keys(HostKeys { authorities: vec![public_key(key.as_ref())?], revoked, .. }),
+            (None, Some(key), _) if is_among(&revoked, &key) => Trust::Keys(known.await?),
+            (None, Some(key), _) => Trust::Keys(HostKeys { keys: vec![key], revoked, .. }),
+            (None, None, Reach::Created(_)) => Trust::FirstUse { revoked },
+            (None, None, Reach::Direct(..) | Reach::Found(_) | Reach::Priced) => known.await?.or_first_use(),
+        })
+    }
+
     pub(crate) async fn enroll(&self, claim: &Claim, machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
-        let (name, host_key) = (machine.id.name(), self.enrolled(machine, state, connection).await?);
-        if state.hosts.get(name) != Some(&host_key) {
-            claim.update(|draft| Ok::<_, DeploymentError>(draft.hosts.insert(name.clone(), host_key.clone()))).await?;
+        let host_key = self.enrolled(machine, state, connection).await?;
+        if state.hosts.get(&machine.id) != Some(&host_key) {
+            claim.update(|draft| Ok::<_, DeploymentError>(draft.hosts.insert(machine.id.clone(), host_key.clone()))).await?;
         }
         Ok(host_key)
     }
@@ -233,8 +236,8 @@ impl Connections<'_> {
     pub(crate) async fn enrolled(&self, machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
         let presented = connection.host_key().to_string();
         let Some(recorded) = state.hosts.get(machine.id.name()).filter(|recorded| machine.connection.host.is_none() && **recorded != presented) else { return Ok(presented) };
-        let known = HostKeys::read(self.known_hosts(), connection.host().into(), connection.port()).await?;
-        known.revokes(public_key(recorded)?.key_data()).then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
+        let revoked = HostKeys::read_revoked(self.known_hosts(), connection.host().into(), connection.port()).await?;
+        is_among(&revoked, &public_key(recorded)?).then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
     }
 
     // --- [AUTHENTICATION]
@@ -257,7 +260,10 @@ impl Connections<'_> {
         match machine.connection.identity.as_ref().filter(|_| managed.is_none()) {
             None => Ok(private().await?.into()),
             Some(Identity::Certificate { certificate }) => Auth::certificate(private().await?, certificate.as_ref()).map_err(unusable),
-            Some(Identity::Agent { key, socket }) => Auth::agent(socket.as_deref().map(Path::new), key.as_ref().map(AsRef::as_ref), machine.connection.timeout.into()).await.map_err(unusable),
+            Some(Identity::Agent { key, socket }) => {
+                let key = key.as_ref().map(|key| public_key(key.as_ref())).transpose()?;
+                Auth::agent(socket.as_deref().map(Path::new), key.as_ref(), machine.connection.timeout.into()).await.map_err(unusable)
+            }
         }
     }
 }
@@ -265,25 +271,31 @@ impl Connections<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    pub(crate) fn connections<'opened>(&'opened self, environment: &'opened Environment) -> Connections<'opened> {
-        let jumps = environment.machines.iter().filter_map(|machine| Some((machine.connection.jump.as_ref()?, Mutex::default()))).collect();
-        Connections { operator: self, project: &self.project, environment, group: self.group.clone(), jumps }
-    }
+    pub(crate) const fn connections<'opened>(&'opened self, environment: &'opened Environment) -> Connections<'opened> { Connections { operator: self, project: &self.project, environment } }
 }
+
+fn address(machine: &Machine, Observation { identity, observed, .. }: &Observation<machines::Machine>, login: &ServerConnection, state: &Snapshot) -> Result<Host, DeploymentError> {
+    (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {} is {}", identity.id, observed.state)))?;
+    let scope = scope(login);
+    let address = match (observed.address(scope), scope) {
+        (None, Some(AddressScope::Private) | None) => state.mesh_address(machine.id.name()),
+        (address, _) => address,
+    };
+    let unaddressed = || {
+        let family = scope.map_or_else(String::new, |scope| format!("{scope} "));
+        let source = io::Error::new(io::ErrorKind::AddrNotAvailable, format!("neither its provider nor its mesh lists a {family}address for it"));
+        SshError::Unreached { host: identity.id.clone(), port: login.port, source }
+    };
+    Ok(address.ok_or_else(unaddressed)?.to_string().parse()?)
+}
+
+pub(super) fn scope(login: &ServerConnection) -> Option<AddressScope> { login.private.map(|is_private| if is_private { AddressScope::Private } else { AddressScope::Public }) }
 
 pub(crate) fn enrolled_user(state: &Snapshot, machine: &Machine) -> Option<UserName> {
     ManagedKey::of(machine, state).map(|key| key.user.clone()).or_else(|| machine.reach().login().map(|login| login.user))
 }
 
-fn address(machine: &Machine, Observation { identity, observed, .. }: &Observation<machines::Machine>, login: &ServerConnection) -> Result<Host, DeploymentError> {
-    (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {} is {}", identity.id, observed.state)))?;
-    let scope = login.private.map(|is_private| if is_private { AddressScope::Private } else { AddressScope::Public });
-    let unaddressed = || {
-        let family = scope.map_or_else(String::new, |scope| format!("{scope} "));
-        SshError::Unreached { host: identity.id.clone(), port: login.port, source: io::Error::new(io::ErrorKind::AddrNotAvailable, format!("its provider lists no {family}address for it")) }
-    };
-    Ok(observed.address(scope).ok_or_else(unaddressed)?.to_string().parse()?)
-}
+fn is_among(revoked: &[PublicKey], key: &PublicKey) -> bool { revoked.iter().any(|revoked| revoked.key_data() == key.key_data()) }
 
 fn prefer(options: ClientConfig, Algorithms { key_exchange, host_key, cipher, mac, compression }: &Algorithms) -> Result<ClientConfig, SshError> {
     let options = options.prefer(&AlgorithmKind::Kex, key_exchange)?.prefer(&AlgorithmKind::Key, host_key)?;

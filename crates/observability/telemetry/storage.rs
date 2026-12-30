@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
@@ -59,13 +60,24 @@ pub enum StoreError {
     Receiver(#[source] Box<dyn core::error::Error + Send + Sync>),
     #[error("the compressed {signal} batch exceeds its retention limit of {limit} bytes")]
     Oversized { signal: Signal, limit: u64 },
-    #[error("telemetry delivery {sequence} was evicted or claimed by another sender before settlement")]
+    #[error("telemetry delivery {sequence} was claimed by another sender before settlement")]
     Displaced { sequence: i64 },
     #[error("query the observation store: {error}")]
     Database {
         #[source]
         error: sqlx::Error,
     },
+}
+
+impl StoreError {
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Query(_) | Self::Oversized { .. } => ErrorKind::InvalidInput,
+            Self::Displaced { .. } => ErrorKind::Interrupted,
+            _ => ErrorKind::Other,
+        }
+    }
 }
 
 impl From<sqlx::Error> for StoreError {
@@ -77,6 +89,11 @@ impl TelemetryStore {
     pub fn new(path: &Path) -> Self {
         let database = Database::new(path, include_str!("storage.sql")).with_derived_schema(include_str!("storage/index.sql"));
         Self { database, arrivals: watch::Sender::new(0) }
+    }
+
+    pub async fn identity(&self) -> Result<Uuid, StoreError> {
+        let Text(identity) = sqlx::query_scalar("SELECT identity FROM telemetry_store").fetch_one(self.database.writer().await?).await?;
+        Ok(identity)
     }
 
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
@@ -101,7 +118,7 @@ impl TelemetryStore {
             expire_and_commit(transaction, now).await?;
             return Ok(None);
         }
-        let limit = sqlx::query_scalar::<_, Option<u64>>("SELECT bytes FROM telemetry_limit WHERE signal = ?").bind(signal).fetch_one(&mut *transaction).await?;
+        let limit = sqlx::query_scalar::<_, Option<u64>>("SELECT bytes FROM retention WHERE subject = ?").bind(signal).fetch_one(&mut *transaction).await?;
         let bytes = payload.len() as u64;
         limit.filter(|limit| bytes > *limit).map_or(Ok(()), |limit| Err(StoreError::Oversized { signal: batch.signal(), limit }))?;
         let stored = sqlx::query_as::<_, (i64, bool)>(
@@ -121,12 +138,14 @@ impl TelemetryStore {
             index_batch(&mut transaction, sequence, &rows).await?;
         }
         let owed = sqlx::query(
-            "INSERT INTO telemetry_delivery (batch, signal, destination, bytes, replica)
-             SELECT ?1, ?2, value, ?3, value IN (SELECT destination FROM telemetry_replica) FROM json_each(?4)
-             WHERE NOT EXISTS (SELECT 1 FROM telemetry_delivery WHERE batch = ?1 AND destination = value AND NOT history)
-             ON CONFLICT DO NOTHING",
+            "
+            INSERT OR IGNORE INTO telemetry_destination (name, signal) SELECT value, ?2 FROM json_each(?4);
+            DELETE FROM telemetry_delivery
+            WHERE batch = ?1 AND destination IN (SELECT value FROM json_each(?4)) AND (outcome = 'copied' OR (outcome = 'relayed' AND NOT ?5));
+            INSERT OR IGNORE INTO telemetry_delivery (batch, signal, destination, bytes) SELECT ?1, ?2, value, ?3 FROM json_each(?4);
+            ",
         );
-        owed.bind(sequence).bind(signal).bind(bytes.cast_signed()).bind(Json(destinations)).execute(&mut *transaction).await?;
+        owed.bind(sequence).bind(signal).bind(bytes.cast_signed()).bind(Json(destinations)).bind(refresh).execute(&mut *transaction).await?;
         expire_and_commit(transaction, now).await?;
         self.arrivals.send_modify(|latest| *latest = sequence.max(*latest));
         Ok(is_new.then_some(sequence))
@@ -179,8 +198,8 @@ pub use self::database::{Database, UnixNanos};
 pub use self::delivery::{Export, ExportFailure, RefusedBatch};
 pub use self::journal::JournalEntry;
 pub use self::queries::{
-    BatchFilter, ErrorFilter, ErrorGroup, Exception, Latency, LatencyChange, Omitted, Page, Query, QueryKind, Request, RouteFilter, RouteStatistics, Sample, SeriesFilter, ServiceFilter, StoredBatch,
-    StoredSeries, Trace, TraceEvent, TraceFilter, TraceSpan,
+    BatchFilter, CopyFilter, CopyUsage, ErrorFilter, ErrorGroup, Exception, Filter, Latency, Omitted, Outcomes, Page, Query, QueryKind, ReleaseFilter, ReleaseStatistics, Request, RequestPeriod,
+    RequestSource, RouteFilter, RouteStatistics, Sample, SeriesFilter, ServiceFilter, StoredBatch, StoredSeries, Trace, TraceEvent, TraceFilter, TraceSpan,
 };
-pub use self::queue::{QueueQuery, QueueStatus, Queues};
+pub use self::queue::{QueueQuery, QueueStatus, Queues, Subscription};
 pub use self::retention::Retention;

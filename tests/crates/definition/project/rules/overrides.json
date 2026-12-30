@@ -1,0 +1,107 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:shop",
+            "source": { "node": { "path": "./shop" } },
+            "resources": { "db": { "postgres": {} }, "files": { "bucket": {} }, "cache": { "cache": {} }, "inbox": { "receive": { "queue": { "name": "uploads" } } } },
+            "settings": { "logLevel": "info", "retries": 3, "limit": 3, "stripeKey": { "secret": {} }, "proxy": { "output": { "from": "app:shop/process:web", "field": "port" } }, "metrics": { "output": { "from": "app:shop/process:web", "field": "port" } } },
+            "processes": { "web": { "port": 3000 } }
+        },
+        {
+            "id": "app:mail",
+            "source": { "node": { "path": "./mail" } },
+            "resources": { "media": { "bucket": { "name": "media" } }, "shared": { "bucket": { "name": "shared" } } },
+            "processes": { "fill": { "run": "release" } }
+        },
+        {
+            "id": "app:press",
+            "source": { "node": { "path": "./press" } },
+            "resources": {
+                "db": { "postgres": {} },
+                "log": { "stream": {} },
+                "media": { "bucket": { "name": "media" } },
+                "shared": { "bucket": { "name": "shared" } },
+                "login": { "identity": {} },
+                "store": { "process": "app:shop/process:web" }
+            }
+        },
+        {
+            "id": "app:books",
+            "source": { "node": { "path": "./books" } },
+            "resources": {
+                "ledger": {
+                    "postgres": {
+                        "structure": "sql",
+                        "extensions": ["vector"],
+                        "settings": { "TimeZone": "UTC" },
+                        "limits": { "reservedConnections": 2, "tempFiles": 0.2 }
+                    }
+                },
+                "db": { "postgres": { "structure": "sql", "extensions": ["vector"], "settings": { "TimeZone": "UTC" }, "limits": { "tempFiles": 0.2 } } },
+                "notes": { "postgres": {} }
+            }
+        },
+        { "id": "app:idle", "source": { "node": { "path": "./idle" } } },
+        { "id": "app:pg", "source": { "node": { "path": "./pg" } }, "resources": { "views": { "cache": {} } } },
+        {
+            "id": "app:feed",
+            "source": { "node": { "path": "./feed", "env": { "MIRROR": { "output": { "from": "app:feed/cache:mirror", "field": "host" } }, "HOST": { "refused": { "output": { "from": "app:feed/cache:news", "field": "host" } } } } } },
+            "resources": { "news": { "cache": {} }, "mirror": { "cache": {} } },
+            "env": { "HOST": { "output": { "from": "app:feed/cache:news", "field": "host" } } }
+        },
+        { "id": "app:board", "source": { "files": { "folder": "./board" } }, "settings": { "server": { "refused": { "output": { "from": "app:feed/cache:news", "field": "host" } } } } },
+        { "id": "app:desk", "source": { "node": { "path": "./desk" } }, "resources": { "db": { "postgres": { "structure": "./sql" } }, "sessions": { "kv": {} }, "files": { "bucket": {} } } }
+    ],
+    "local": {
+        "overrides": [
+            {
+                "app": "app:shop",
+                "resources": {
+                    "db": { "refused": { "endpoint": { "owner": "billing", "schema": "reconcile", "fields": { "url": { "secret": { "name": "STAGING_DB" } }, "host": { "secret": { "name": "STAGING_HOST" } }, "port": { "refused": "x" }, "bucket": { "refused": "x" } } } } },
+                    "inbox": { "refused": { "endpoint": { "owner": "billing", "fields": {} } } }
+                }
+            },
+            {
+                "app": "app:desk",
+                "resources": {
+                    "db": { "endpoint": { "owner": "studio/staging", "fields": { "url": { "secret": { "name": "STAGING_DB" } }, "authority": { "refused": "/etc/ssl/staging.pem" } } } },
+                    "sessions": { "endpoint": { "owner": "billing", "fields": { "url": { "join": { "parts": ["redis://", { "refused": { "output": { "from": "app:desk/kv:sessions", "field": "host" } } }] } } } } },
+                    "files": { "endpoint": { "owner": "billing", "schema": { "refused": "reconcile" }, "fields": { "refused": { "endpoint": "https://objects.example", "bucket": "desk" } } } }
+                }
+            },
+            { "app": "app:feed", "resources": { "news": { "endpoint": { "owner": "billing", "fields": { "url": { "secret": { "name": "NEWS" } } } } }, "mirror": { "endpoint": { "owner": "billing", "fields": { "url": "redis://cache.example.com/0" } } } } },
+            { "app": "app:pg", "rollout": { "refused": { "steps": [0.5] } }, "resources": { "views": { "refused": { "granted": "other/production/app:web/cache:views@67e55044-10b1-426f-9247-bb680e5fe0c8" } } } }
+        ]
+    },
+    "environments": [
+        {
+            "id": "environment:production",
+            "apps": ["app:shop", "app:mail", "app:press", "app:books"],
+            "overrides": [
+                {
+                    "related": {
+                        "app": "app:shop",
+                        "settings": { "logLevel": "warn", "limit": { "localValue": { "value": { "refused": 9007199254740992 }, "local": 3 } }, "retries": { "refused": "3" }, "stripeKey": { "refused": "sk" }, "theme": { "refused": "dark" }, "proxy": 9000, "metrics": { "refused": 70000 } },
+                        "resources": { "db": { "refused": { "existing": "shop" } }, "cache": { "refused": { "adopt": "shop" } }, "ghost": { "refused": { "adopt": "shop" } } }
+                    }
+                },
+                { "app": "app:mail", "rollout": { "refused": { "steps": [0.5] } }, "resources": { "media": { "related": { "existing": "media" } }, "shared": { "existing": "shared" } } },
+                {
+                    "app": "app:press",
+                    "resources": {
+                        "db": { "adopt": "press" },
+                        "media": { "refused": { "adopt": "media" } },
+                        "shared": { "existing": "shared" },
+                        "login": { "granted": { "refused": "other/production/app:web/identity:login@67e55044-10b1-426f-9247-bb680e5fe0c8" } },
+                        "store": { "granted": { "refused": "other/production/app:web/process:web@67e55044-10b1-426f-9247-bb680e5fe0c8" } }
+                    }
+                },
+                { "app": "app:books", "resources": { "ledger": { "existing": "postgres" }, "db": { "refused": { "adopt": "postgres" } }, "notes": { "granted": { "refused": "other/production/app:web/bucket:notes@67e55044-10b1-426f-9247-bb680e5fe0c8" } } } },
+                { "app": { "refused": "app:idle" } },
+                { "refused": { "app": "app:shop" } }
+            ]
+        }
+    ]
+}

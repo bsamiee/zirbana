@@ -2,6 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
+import type * as definition from "#definition";
 import { build, type Declared } from "#values";
 
 /** Image and network of an EC2 instance to create. */
@@ -18,15 +19,18 @@ export type Launch = {
     readonly subnet?: string;
 };
 
+/** Throughput mode of an EFS filesystem. */
+export type Throughput = "elastic" | "bursting" | { readonly provisioned: number };
+
 export type Ec2Options = {
-    /** Credential variable prefix for the AWS account. */
-    readonly credential?: string;
     /** The EC2 instance type, such as `c8g.large`. */
     readonly instanceType: string;
-    /** Image and network of the instance to create. */
-    readonly launch?: Launch;
     /** The AWS region. */
     readonly region: string;
+    /** Credential variable prefix for the AWS account. */
+    readonly credential?: string;
+    /** Image and network of the instance to create. */
+    readonly launch?: Launch;
     /** An Availability Zone in that region. Omit it to discover all zone offerings. */
     readonly zone?: string;
 };
@@ -40,30 +44,62 @@ function ec2(...stated: unknown[]): unknown {
     return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
 }
 
+export type EfsOptions = {
+    /** The AWS region. */
+    readonly region: string;
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Daily backups that AWS keeps and charges for. Omit to leave them to AWS, which makes them for a filesystem in a single `zone`. The `backup` of an environment is separate and writes archives of its own. */
+    readonly automaticBackups?: boolean;
+    /** Credential variable prefix for the AWS account. */
+    readonly credential?: string;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
+    /** IDs of existing security groups, whose rules decide who connects to the filesystem. Leave it out when declared subnets list the machines that mount it. */
+    readonly securityGroups?: ReadonlyArray<string>;
+    /** IDs of existing subnets to mount the filesystem from, one per Availability Zone. Leave it out when declared subnets list the machines that mount it. */
+    readonly subnets?: ReadonlyArray<string>;
+    /** Throughput of the filesystem. Defaults to `elastic`. */
+    readonly throughput?: Throughput;
+    /** An Availability Zone in that region that alone keeps the files. Omit to keep them in several zones. */
+    readonly zone?: string;
+};
+
+/** Amazon EFS filesystem in an AWS region. It grows and shrinks with its files. */
+export interface Efs extends Declared<"aws.efs"> {}
+
+/** Amazon EFS filesystem in an AWS region. It grows and shrinks with its files. */
+function efs(options: EfsOptions): Efs;
+function efs(...stated: unknown[]): unknown {
+    return build({"builder":"aws.efs","kind":"FilesystemSource","tag":"aws.efs"}, stated);
+}
+
 export type RdsOptions = {
+    /** The AWS region. */
+    readonly region: string;
     /** The RDS database instance class. */
     readonly class: string;
     readonly credential?: string;
-    /** The AWS region. */
-    readonly region: string;
     /** IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. Omit to use the default group of the VPC, which admits its own members alone. */
     readonly securityGroups?: ReadonlyArray<string>;
 };
 
-/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams. */
+/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files. */
 export interface Rds extends Declared<"aws.rds"> {}
 
-/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams. */
+/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files. */
 function rds(options: RdsOptions): Rds;
 function rds(...stated: unknown[]): unknown {
     return build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
 }
 
 export type ObjectStorageOptions = {
-    /** Credential variable prefix for the provider account. */
-    readonly credential?: string;
     /** Provider region for the bucket. */
     readonly region: string;
+    /** Credential variable prefix for the provider account. */
+    readonly credential?: string;
 };
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
@@ -75,9 +111,7 @@ function objectStorage(...stated: unknown[]): unknown {
     return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
 }
 
-export type VpcOptions = {
-    readonly credential?: string;
-};
+export type VpcOptions = { readonly credential?: string };
 
 /** Amazon VPC in one region. */
 export interface Vpc extends Declared<"aws.vpc"> {}
@@ -130,7 +164,7 @@ export type Route53Options = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#definition").Address>;
+    readonly aliases?: ReadonlyArray<definition.Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -155,4 +189,4 @@ function route53(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"aws.route53","identity":["id","zone"],"kind":"Zone","tag":"aws.route53"}, stated);
 }
 
-export const aws = { ec2, rds, objectStorage, vpc, secretsManager, s3, route53 };
+export const aws = { ec2, efs, rds, objectStorage, vpc, secretsManager, s3, route53 };

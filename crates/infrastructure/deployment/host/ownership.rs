@@ -9,21 +9,26 @@ use std::path::Path;
 
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
+use url::Url;
 use uuid::Uuid;
+use zirbana::daemon::ROUTER;
+use zirbana::environment::Environment;
 use zirbana::errors::InvalidValue;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL, ProcessReference, Segment, ZoneId};
-use zirbana_docker::projects::Namespace;
-use zirbana_docker::{Label, Project};
+use zirbana_docker::{Label, Namespace, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::POOLER;
+use zirbana_telemetry::TelemetryServer;
 
 use crate::host::paths::{EngineHome, Location, path_digest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const NAMESPACE: Namespace = Namespace::new("zirbana");
+
+pub(crate) const TELEMETRY_ALIAS: &str = "telemetry.internal";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,6 +37,7 @@ pub const NAMESPACE: Namespace = Namespace::new("zirbana");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
 #[strum(serialize_all = "kebab-case")]
 pub enum WorkloadLabel {
+    Backend,
     Component,
     Liveness,
     ServiceEngine,
@@ -54,6 +60,7 @@ pub enum Component {
 pub enum ServiceRole {
     Server,
     Pooler,
+    Router,
 }
 
 impl Component {
@@ -65,6 +72,9 @@ impl Component {
 
     #[must_use]
     pub fn label(&self) -> (String, String) { (NAMESPACE.key(WorkloadLabel::Component), self.to_string()) }
+
+    #[must_use]
+    pub const fn is_copy(&self) -> bool { matches!(self, Self::Process { replica: Some(_), .. }) }
 }
 
 impl From<&Component> for Address {
@@ -91,6 +101,7 @@ impl TryFrom<&Address> for Component {
             [Segment::Container(name)] => name.clone().try_into().map(Self::Container),
             [Segment::Instance(instance)] => service(instance, ServiceRole::Server),
             [Segment::Instance(instance), Segment::Container(name)] if name.as_ref() == POOLER => service(instance, ServiceRole::Pooler),
+            [Segment::Instance(instance), Segment::Container(name)] if name.as_ref() == ROUTER => service(instance, ServiceRole::Router),
             [Segment::Ingress] => Ok(Self::Ingress),
             [Segment::Zone(domain), Segment::Tunnel] => domain.clone().try_into().map(Self::Tunnel),
             _ => Err(InvalidValue::new("the address of what a container runs, such as `app:shop/process:web/replica:1`", value.to_string())),
@@ -123,6 +134,7 @@ impl ServiceRole {
         match self {
             Self::Server => instance.to_string(),
             Self::Pooler => format!("{instance}-{POOLER}"),
+            Self::Router => format!("{}-{POOLER}", router(instance)),
         }
     }
 
@@ -133,6 +145,7 @@ impl ServiceRole {
         match self {
             Self::Server => None,
             Self::Pooler => Some(Segment::Container(literal!(Name, POOLER))),
+            Self::Router => Some(Segment::Container(literal!(Name, ROUTER))),
         }
     }
 }
@@ -144,9 +157,20 @@ impl ServiceRole {
 #[must_use]
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
 
-pub(crate) fn preview_project(backend: &Name, environment: &Name) -> Project {
-    let project = Project::new(NAMESPACE, format!("{backend}.preview.{environment}"));
-    Project { network_peers: [ingress_project(&project).name.clone()].into(), ..project }
+pub(crate) fn declared_project(backend: &Name, environment: &Environment) -> Project {
+    let name = environment.id.name();
+    if environment.preview {
+        let project = Project::new(NAMESPACE, format!("{backend}.preview.{name}"));
+        Project { network_peers: [ingress_project(&project).name.clone()].into(), ..project }
+    } else {
+        let project = project(backend, name);
+        Project { journal: environment.is_observed().then(|| journal_labels(&project).into()), ..project }
+    }
+}
+
+pub(crate) fn journal_labels(project: &Project) -> [String; 3] {
+    let namespace = &project.namespace;
+    [namespace.key(Label::Name), namespace.key(WorkloadLabel::Component), namespace.key(WorkloadLabel::Release)]
 }
 
 pub(crate) fn ingress_project(project: &Project) -> Cow<'_, Project> {
@@ -157,6 +181,8 @@ pub(crate) fn ingress_project(project: &Project) -> Cow<'_, Project> {
 }
 
 pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.name.as_bytes()) }
+
+pub(crate) fn forwarding(project: &Project) -> String { Uuid::new_v5(&owner(project), b"forwarding").simple().to_string() }
 
 #[must_use]
 pub fn checkout(backend: &Name, root: &Path) -> Project { Project { folder: Some(root.display().to_string()), ..project(backend, &checkout_environment(root)) } }
@@ -183,6 +209,13 @@ fn checkout_environment(root: &Path) -> Name {
     let environment = (0..=spelled.len()).rev().find_map(|end| Name::try_new(format!("{}-{digest}", spelled.get(..end)?.trim_end_matches('-'))).ok());
     environment.expect("a checkout's name")
 }
+
+#[expect(clippy::expect_used, reason = "a host and a port form a URL")]
+pub(crate) fn telemetry_endpoint() -> Url { format!("http://{TELEMETRY_ALIAS}:{}", TelemetryServer::PORT).parse().expect("the URL of the receiver of a session") }
+
+// --- [SERVICES]
+
+pub(crate) fn router(instance: &Name) -> String { format!("{instance}-{ROUTER}") }
 
 // --- [LABELS]
 

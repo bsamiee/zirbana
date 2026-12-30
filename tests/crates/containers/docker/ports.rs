@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::{io, net::TcpListener};
 
-use zirbana_docker::containers::ports::{lasting, reserve};
+use zirbana_docker::ports::{lasting, reserve};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

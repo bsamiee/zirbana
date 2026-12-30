@@ -1,15 +1,11 @@
 use core::error::Error;
-use core::net::Ipv4Addr;
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use itertools::Itertools;
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
 use zirbana_machine::Machine;
-use zirbana_machine::commands::{Privilege, shell};
+use zirbana_machine::commands::shell;
 use zirbana_machine::facts::Host;
-use zirbana_machine::facts::network::Socket;
 use zirbana_machine::facts::storage::Filesystem;
 use zirbana_ssh_tests::Container;
 
@@ -17,7 +13,7 @@ use zirbana_ssh_tests::Container;
 
 #[tokio::test]
 async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Result<(), Box<dyn Error>> {
-    const STATED: &str = r#". /etc/os-release
+    const READINGS: &str = r#". /etc/os-release
         echo "/kernel $(uname -r)"; echo "/architecture $(dpkg --print-architecture)"; echo "/bootId $(cat /proc/sys/kernel/random/boot_id)"
         echo "/distribution/id $ID"; echo "/distribution/version $VERSION_ID"; echo "/cpus $(getconf _NPROCESSORS_ONLN)"
         awk '/^Mem[TA]/ {printf "/memory/%s %.0f\n", /Total/ ? "totalBytes" : "availableBytes", $2 * 1024}' /proc/meminfo
@@ -39,9 +35,9 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
     let (container, _) = Container::start().await?;
     container.configure("MaxSessions 3", "")?;
     let machine = Machine::from(container.connect().await?);
-    machine.exec(shell("cat /proc/meminfo >/srv/meminfo && mount --bind /srv/meminfo /proc/meminfo", [""; 0]), &[], Privilege::Root).await?;
-    let stated = async || Ok::<_, Box<dyn Error>>(String::from_utf8(machine.exec(shell(STATED, [""; 0]), &[], Privilege::User).await?)?);
-    let (before, host, after) = (stated().await?, Host::observe(&machine).await?, stated().await?);
+    machine.root().exec(shell("cat /proc/meminfo >/srv/meminfo && mount --bind /srv/meminfo /proc/meminfo")).await?;
+    let readings = async || Ok::<_, Box<dyn Error>>(String::from_utf8(machine.exec(shell(READINGS)).await?)?);
+    let (before, host, after) = (readings().await?, Host::observe(&machine).await?, readings().await?);
     let report = serde_json::to_value(&host)?;
     let strays = before.lines().filter(|line| {
         let (fact, earlier) = line.split_once(' ').unwrap_or_default();
@@ -53,7 +49,7 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
         }
     });
     assert_eq!(strays.collect::<Vec<_>>(), [""; 0], "each fact lies between\n{before}\nand\n{after}\nin {report:#}");
-    let devices = host.activity.filesystems.0?.into_iter().map(|held| held.device).filter(|device| device.starts_with("/dev/"));
+    let devices = host.activity.filesystems.0?.into_iter().map(|filesystem| filesystem.device).filter(|device| device.starts_with("/dev/"));
     assert_eq!(devices.duplicates().collect::<Vec<_>>(), [""; 0], "a disk counts once in {report:#}");
     Ok(())
 }
@@ -67,34 +63,29 @@ async fn a_closed_source_loses_its_own_facts_alone_and_a_full_mount_takes_no_byt
         ("/proc/loadavg", &["/load"]),
         ("/usr/bin/stat", &["/activity/filesystems"]),
     ];
+    const ODD_NAMES: &str = r#"
+        for source in 'my #data' other; do
+            target=$(test "$source" = other && printf '/srv/\377' || printf '/srv/a #b')
+            mkdir -- "$target" && mount -t tmpfs "$source" "$target" || exit
+        done"#;
     let (_container, client) = Container::start().await?;
     let machine = Machine::from(client);
-    machine.exec(shell("install -m 000 /dev/null /srv/closed", [""; 0]), &[], Privilege::Root).await?;
+    machine.root().exec(shell("install -m 000 /dev/null /srv/closed")).await?;
     for (source, facts) in SOURCES {
-        machine.exec(["mount", "--bind", "/srv/closed", source], &[], Privilege::Root).await?;
+        machine.root().exec(["mount", "--bind", "/srv/closed", source]).await?;
         let report = serde_json::to_value(Host::observe(&machine).await?)?;
-        machine.exec(["umount", source], &[], Privilege::Root).await?;
+        machine.root().exec(["umount", source]).await?;
         let lost = facts.iter().filter(|fact| report.pointer(&format!("{fact}/error")).is_some()).count();
         let every = report.to_string().matches(r#""error":"#).count();
         assert_eq!([lost, every], [facts.len(); 2], "without `{source}`: {report:#}");
     }
     for (options, is_writable) in [("size=64k", true), ("size=64k,ro", false), ("size=64k,nr_inodes=1", false), ("size=64k", true), ("remount,bind,ro", false)] {
-        machine.exec(["mount", "-t", "tmpfs", "-o", options, "small", "/mnt"], &[], Privilege::Root).await?;
+        machine.root().exec(["mount", "-t", "tmpfs", "-o", options, "small", "/mnt"]).await?;
         let filesystem = Filesystem::observe(&machine, Path::new("/mnt")).await?;
         assert_eq!(filesystem.writable_bytes() > 0, is_writable, "{options}: {filesystem:?}");
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn sockets_name_the_program_that_listens_and_the_one_that_is_connected() -> Result<(), Box<dyn Error>> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let server = listener.local_addr()?;
-    let connected = TcpStream::connect(server).await?;
-    let (_accepted, client) = listener.accept().await?;
-    let sockets = Socket::observe(&Machine::Local).await?;
-    let own = sockets.into_iter().filter(|socket| socket.program.as_ref().is_some_and(|program| program.pid == std::process::id()));
-    let want = [(server, None), (client, Some(server)), (server, Some(client))];
-    assert_eq!(own.map(|socket| (socket.address, socket.peer)).collect::<BTreeSet<_>>(), want.into(), "{connected:?}");
+    machine.root().exec(shell(ODD_NAMES)).await?;
+    let filesystem = Filesystem::observe(&machine, Path::new("/srv/a #b")).await?;
+    assert_eq!((filesystem.device.as_str(), filesystem.mount.as_path()), ("my #data", Path::new("/srv/a #b")), "beside a mount whose name is no UTF-8");
     Ok(())
 }

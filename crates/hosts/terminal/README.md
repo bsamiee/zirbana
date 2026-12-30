@@ -12,22 +12,40 @@ zirbana-terminal = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 
 ## [01]-[CHOOSE]
 
-| [INDEX] | [CALL]                               | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                    |
-| :-----: | :----------------------------------- | :--------------------------------------- | :------------------------------------------------ |
-|  [01]   | `process::run`, `Streams::Inherited` | Streams of the caller or of the command  | Killed at once with all processes below it        |
-|  [02]   | `process::run`, `Streams::Copied`    | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
-|  [03]   | `process::Process`                   | Pipes, which the caller reads and writes | Killed at once with its process group             |
-|  [04]   | `console::Console`                   | User's terminal, for a remote program    | Decided by the transport                          |
+| [INDEX] | [CALL]                               | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                |
+| :-----: | :----------------------------------- | :--------------------------------------- | :-------------------------------------------- |
+|  [01]   | `process::run`, `Streams::Inherited` | Streams of the caller or of the command  | `TERM` to all processes, `KILL` after `grace` |
+|  [02]   | `process::run`, `Streams::Copied`    | Pipes, copied to writers of the caller   | `TERM` to all processes, `KILL` after `grace` |
+|  [03]   | `process::Process`                   | Pipes, which the caller reads and writes | Killed at once with its process group         |
+|  [04]   | `console::Console`                   | User's terminal, for a remote program    | Decided by the transport                      |
 
 `run` takes a Tokio `Command`, and `Streams` says who has its input and output. Give pipes to `Streams::Copied` or `Process`, as `Streams::Inherited` reads none. A stop future that is ready beforehand ends `run` before it looks for the program.
 
-Use `Streams::Copied` for a program that needs time to clean up. It sets the process group and the standard streams of the command, writes your input and copies both outputs. On interruption, it drains output until the program exits or `grace` expires and kills any remaining group members. If either writer fails, `run` stops the group and returns the error. When a program ends by itself, its descendants can keep running.
+With `Streams::Copied`, `run` gives the program a process group of its own, writes your input and copies both outputs. If either writer fails, `run` kills the program and returns the error. After a stop, it copies output until the program has ended or `grace` is over.
 
-Dropping the future kills the program as a stop does, without waiting for it. If the caller dies, a watchdog sends `TERM` and, after `grace`, `KILL`. It needs `sh` and `sleep`.
+### [01.1]-[PROCESSES_BELOW_A_PROGRAM]
 
-- With `Streams::Copied`, the watchdog leads the process group of the program. Processes that leave the group escape its signals
-- With `Streams::Inherited`, the program shares your process group, so the [watchdog](process/tree.sh) follows the process tree. It finds processes that changed parents by an unlinked file they all inherit, on Linux in `/proc`, on macOS with `lsof`, `awk` and `ps`
-- `Process` has no watchdog
+Stop a program, and `run` ends every process below it, whatever the program did to detach them.
+
+| [INDEX] | [EVENT]                                     | [PROCESSES_BELOW_THE_PROGRAM]                                  |
+| :-----: | :------------------------------------------ | :------------------------------------------------------------- |
+|  [01]   | Stop future finishes                        | `TERM`, `KILL` after `grace`. `run` returns once they are gone |
+|  [02]   | Future of `run` is dropped, also in `grace` | `KILL` at once. Nobody waits for them                          |
+|  [03]   | Your own process is killed                  | `TERM`, `KILL` after `grace`                                   |
+|  [04]   | Writer of `Streams::Copied` fails           | `KILL` at once. `run` returns the error once they are gone     |
+|  [05]   | Program ends by itself                      | They keep running, as after a command in a shell               |
+
+Row 05 lets a command start a daemon on purpose, such as a build server or a database. For a program whose workers must go with it, keep it in the foreground and stop it.
+
+- On Linux, `run` starts the program below a [supervisor](process/supervisor.rs), a second process of your own program
+- On macOS, a [watchdog](process/watchdog.sh) in `sh` finds the processes with `lsof`, `awk` and `ps`
+- Processes of another user get their signals through `sudo -n`. If that needs a password, they keep running
+- Programs that a service manager or container engine starts on request, as with `systemd-run`, are not below yours. End them there
+- Programs of a `Process` have neither, so they outlive a caller that is killed
+
+On Linux, the kernel makes the supervisor the parent of each process that loses its own, so daemons stay in reach. It exits with the status of the program, and the program dies with it. This needs `/proc` and the system call `close_range` of Linux 5.9. Where a container refuses that call, `run` returns an error.
+
+On macOS, the watchdog finds the program, what is below it, and what still has a file that all of them inherit. Processes that close this file and lose their parent keep running.
 
 ## [02]-[RUN_ON_A_TERMINAL]
 
@@ -55,8 +73,7 @@ async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
 With inherited streams, the program shares your process group. The controlling terminal sends Ctrl+C and Ctrl+\\ to the foreground group. While you and the program share that foreground group, `run` skips forwarding `INT` and `QUIT` to avoid duplicate delivery. Send either signal directly to the program or the group if you need to interrupt it there. With no controlling terminal, `run` forwards both signals to the program.
 
 - `run` forwards `TERM` to the program. It preserves an inherited choice to ignore `HUP` and avoids repeating a terminal hangup
-- Registered signals no longer end your own process after `run`. Wait for them with `signals::wait_for_signal`
-- Processes can survive cleanup if they close the descriptor and lose their link to a tracked parent, or run as another user
+- Registered signals no longer end your own process after `run`. Wait for one with `signals::wait_for_signal`, or for each with `signals::Signals`
 
 ## [03]-[RUN_WITH_PIPES]
 
@@ -72,17 +89,17 @@ async fn revision() -> io::Result<Vec<u8>> {
 }
 ```
 
-`success` requires exit status 0, and its error holds a `CommandError` with what the program wrote to standard error. `output` returns any status. To talk to a program while it runs, read and write the `Process` as a stream. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
+`success` requires exit status 0, and its error holds a `CommandError` with what the program wrote to standard error. `CommandError::kind` knows the statuses 126 and 127, by which a shell reports a program it may not run or cannot find. `output` returns any status. To talk to a program while it runs, read and write the `Process` as a stream. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
 
 - Ctrl+C does not reach these programs, as each has a process group of its own. Drop the `Process` to stop one
-- Commands that start with `sudo` are killed through `sudo -n`. If that needs a password, they run on
+- Programs of another user, such as those under `sudo`, are killed through `sudo -n`. If that needs a password, they keep running
 - Standard error keeps its first and last 512 KiB. Standard output is held whole in memory
 
 ## [04]-[INTERACTIVE_SESSIONS]
 
 `Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own.
 
-While a session runs, the terminal is in raw mode. The console restores its settings when the session ends, fails, panics or is dropped. A successful session returns any error restoring the settings. A failed session keeps its original error. After `SIGKILL` the terminal stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. End its guards in reverse order.
+While a session runs, the terminal is in raw mode. The console restores its settings when the session ends, fails, panics or is dropped. A successful session returns any error restoring the settings. A failed session keeps its original error. After `SIGKILL` the terminal stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. The terminal stays raw until its last guard ends.
 
 ## [05]-[STREAMS]
 
@@ -128,11 +145,16 @@ Only the thread of the status lines writes to the terminal, so no program waits 
 
 Without a terminal, `show` prints nothing and writers pass each line on as the program printed it. No program waits for the reader of a pipe: lines stay in memory until they are read, and dropping `StatusLines` waits for that. Write what must reach a log file through a writer. `TERM=dumb` stands for a terminal without status lines and colors.
 
-- Hold the guard of `pause` while a child or a prompt has the terminal. Later output follows once you drop the guard, which can outlive its status lines
+- Hold the guard of `pause` while a child or a prompt has the terminal. Later output follows once you drop the guard
+- Guards of `pause` can outlive their status lines
 - Ctrl+Z clears the lines before the program stops, and they return once it runs in the foreground again. A panic message prints in their place
 - Dropping `StatusLines` prints what is left and clears the lines. Writers keep working
 - Drop the status lines before you open others, as each process has one set. Text a user types shows over the first line until the next change
 
 ## [07]-[TOOLS]
 
-Feature `program` adds `program::run`, the `main` of a command line tool. It parses arguments with `clap`, prints an error with its causes and the next command, and returns an exit status of `sysexits`.
+Each failure of the library is a `TerminalError` with the operation and its cause. `TerminalError::kind` says what it asks of the caller, in the words of `std::io::ErrorKind`.
+
+Feature `program` adds `program::run`, the `main` of a command line tool. It parses arguments with `clap`, prints an error with its causes and the next command, and returns the exit status your `Failure` names, such as one of `sysexits`. `program::Runtime` starts Tokio on one thread or a pool, and `program::log` sends the events of `tracing` to a writer.
+
+`process::line` quotes the words of a command for a message or a shell. `process::with_group` builds the command that runs yours again in a group the user joined after login, through `sg`.

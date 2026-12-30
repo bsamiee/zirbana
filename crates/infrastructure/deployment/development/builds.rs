@@ -10,136 +10,152 @@ use secrecy::SecretSlice;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::{self, ImageDigest};
-use zirbana::reference::{Address, ProcessReference, Segment};
-use zirbana_build::{Development, Reaction, WorkingTree};
-use zirbana_registry::sha256;
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana_build::{Archives, Development, Reaction, VariableName, WorkingTree};
+use zirbana_filesystem::locks::Lock;
 
-use super::cleanup::discard_unneeded;
+use super::cleanup::discard_builds;
 use super::environment::{Lease, LocalEnvironment, Reached};
 use super::revision::Revision;
 use crate::DeploymentError;
-use crate::application::archives::Archives;
-use crate::application::image::{BuildValues, Runnable, Sources, load, pull};
+use crate::application::image::{Runnable, load, pull};
+use crate::application::sources::{BuildValues, Sources};
 use crate::host::Run;
-use crate::host::paths::EngineHome;
+use crate::host::paths::{EngineHome, Location};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Artifact {
+    pub app: Id<{ Kind::App }>,
+    pub reaction: Reaction,
+}
+
+impl Artifact {
+    pub(super) fn new(app: &App, process: &Process, reloads: bool) -> Self {
+        let reaction = match &process.develop {
+            Some(_) if reloads => Reaction::Reload,
+            Some(_) | None => Reaction::Restart,
+        };
+        Self { app: app.id.clone(), reaction }
+    }
+
+    pub(super) fn address(&self) -> Address { Address::from(&self.app).child(Segment::Artifacts) }
+}
+
 pub(crate) struct Prepared {
-    pub images: BTreeMap<Reaction, Runnable>,
+    pub image: Runnable,
     pub source: Digest,
+    _held: Option<Lock>,
 }
 
 pub(super) struct Source {
-    pub digest: Digest,
     pub tasks: BTreeMap<Address, String>,
-    pub files: Vec<PathBuf>,
+    pub files: Arc<[PathBuf]>,
     work: Work,
 }
 
+impl Source {
+    pub(super) fn digest(&self) -> &Digest { self.work.digest() }
+}
+
 impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool { (&self.digest, &self.tasks) == (&other.digest, &other.tasks) }
+    fn eq(&self, other: &Self) -> bool { (self.digest(), &self.tasks) == (other.digest(), &other.tasks) }
 }
 
 enum Work {
     Image(ImageDigest),
-    Build { developments: BTreeMap<Reaction, Development>, secrets: BTreeMap<String, SecretSlice<u8>> },
+    Build { development: Box<Development>, secrets: BTreeMap<VariableName, SecretSlice<u8>> },
 }
 
 impl Work {
-    fn digest(&self) -> Digest {
+    fn digest(&self) -> &Digest {
         match self {
-            Self::Image(image) => image.digest.clone(),
-            Self::Build { developments, .. } => sha256(developments.values().map(Development::digest).join("\n").as_bytes()),
+            Self::Image(image) => &image.digest,
+            Self::Build { development, .. } => development.digest(),
         }
     }
 
-    fn revision(&self, reaction: Reaction) -> Option<&Digest> {
-        match self {
-            Self::Image(image) => Some(&image.digest),
-            Self::Build { developments, .. } => developments.get(&reaction).map(Development::digest),
-        }
-    }
-
-    const fn developments(&self) -> Option<&BTreeMap<Reaction, Development>> {
+    fn development(&self) -> Option<&Development> {
         match self {
             Self::Image(_) => None,
-            Self::Build { developments, .. } => Some(developments),
+            Self::Build { development, .. } => Some(development),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn artifacts(app: &App) -> Address { Address::from(&app.id).child(Segment::Artifacts) }
-
 impl LocalEnvironment<'_> {
-    pub(super) const fn reaction(&self, process: &Process) -> Reaction {
-        match (&process.develop, &self.connections) {
-            (Some(_), None) => Reaction::Reload,
-            (Some(_), Some(_)) | (None, _) => Reaction::Restart,
-        }
-    }
+    pub(super) fn artifact(&self, app: &App, process: &Process) -> Artifact { Artifact::new(app, process, self.connections.is_none()) }
 
-    fn reactions(&self, app: &App) -> BTreeMap<Reaction, &ProcessReference> {
+    fn artifacts(&self, app: &App) -> BTreeMap<Artifact, &ProcessReference> {
         let selected = self.selected.processes.iter().map(|run| &run.process).filter(|selected| selected.app == app.id);
-        selected.filter_map(|selected| Some((self.reaction(app.process(&selected.process)?), selected))).collect()
+        selected.filter_map(|selected| Some((self.artifact(app, app.process(&selected.process)?), selected))).collect()
     }
 
-    pub(super) async fn sources(&self, tree: WorkingTree, lease: &Lease, earlier: Option<&Revision>) -> Result<BTreeMap<Address, Result<Source, Arc<DeploymentError>>>, DeploymentError> {
+    pub(super) async fn sources(&self, tree: WorkingTree, lease: &Lease, earlier: Option<&Revision>) -> Result<BTreeMap<Artifact, Result<Source, Arc<DeploymentError>>>, DeploymentError> {
         let (document, Reached { docker, daemon, .. }) = (self.document, &lease.reached);
-        let (resolved, refused): (Vec<_>, Vec<_>) = self.apps().partition_map(|app| match BuildValues::resolve(self.values(), app, &self.app_values(app, &self.recorded)) {
+        let (resolved, refused): (Vec<_>, Vec<_>) = self.apps().partition_map(|app| match BuildValues::resolve(self.values(), app, |app| self.app_values(app, &self.recorded)) {
             Ok(values) => Either::Left((app, values)),
-            Err(failure) => Either::Right((artifacts(app), Err(Arc::new(self.sourced(failure))))),
+            Err(failure) => Either::Right((app, Arc::new(self.sourced(failure)))),
         });
+        let refused = refused.into_iter().flat_map(|(app, failure)| self.artifacts(app).into_keys().map(move |artifact| (artifact, Err(Arc::clone(&failure)))));
         let values = resolved.iter().map(|(app, values)| (*app, values)).collect::<Vec<_>>();
         let sources = Sources::open(self.host, document, &values, self.bound, ready(Ok(tree.clone()))).await?;
         let reading = resolved.iter().map(async |(app, values)| {
-            let read = async {
-                let (work, files) = match &app.source {
-                    source::Source::Image(image) => (Work::Image(image.reference.clone()), Vec::new()),
-                    source::Source::Base(_) | source::Source::Files(_) | source::Source::Dockerfile(_) => {
-                        let writing = self.connections.is_none().then(|| sources.write(&document.apps, app));
-                        let files = OptionFuture::from(writing).await.transpose()?.unwrap_or_default();
-                        let earlier = earlier.and_then(|earlier| earlier.source(&artifacts(app))?.work.developments());
-                        let developments = sources.develop(&document.backend, (app, self.reactions(app)), (docker, &daemon.platform), earlier, values).await?;
-                        (Work::Build { developments, secrets: values.secrets.clone() }, files)
-                    }
-                };
-                let releases = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Release));
-                let tasks = releases.map(async |(name, process)| {
-                    let inputs = match process.inputs.as_slice() {
-                        [] => work.revision(self.reaction(process)).map(ToString::to_string),
-                        inputs => Some(tree.scope(inputs.iter().map(|path| path.to_path_buf()).collect()).await?.tree().to_string()),
+            let writing = (self.connections.is_none() && !matches!(app.source, source::Source::Image(_))).then(|| sources.write(&document.apps, app));
+            let written = OptionFuture::from(writing).await.transpose().map_err(|failure| Arc::new(self.sourced(failure)));
+            let written = written.map(|files| Arc::<[PathBuf]>::from(files.unwrap_or_default()));
+            let reading = self.artifacts(app).into_iter().map(async |(artifact, process)| {
+                let read = async |files| {
+                    let work = match &app.source {
+                        source::Source::Image(image) => Work::Image(image.reference.clone()),
+                        source::Source::Base(_) | source::Source::Files(_) | source::Source::Dockerfile(_) => {
+                            let earlier = earlier.and_then(|earlier| earlier.source(&artifact)?.work.development());
+                            let development = sources.develop(&document.backend, (app, artifact.reaction, process), (docker, &daemon.platform), earlier, values).await?;
+                            Work::Build { development: Box::new(development), secrets: values.secrets.clone() }
+                        }
                     };
-                    Ok::<_, DeploymentError>(inputs.map(|inputs| (Address::from(&app.id).child(Segment::Process(name.clone())), inputs)))
-                });
-                let tasks = join_all(tasks).await.into_iter().filter_map(Result::transpose).collect::<Result<_, _>>()?;
-                Ok(Source { digest: work.digest(), tasks, files, work })
-            };
-            (artifacts(app), read.await.map_err(|failure| Arc::new(self.sourced(failure))))
+                    let releases = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Release) && self.artifact(app, process) == artifact);
+                    let tasks = releases.map(async |(name, process)| {
+                        let inputs = match process.inputs.as_slice() {
+                            [] => work.digest().to_string(),
+                            inputs => tree.scope(inputs.iter().map(|path| path.to_path_buf()).collect()).await?.tree().to_string(),
+                        };
+                        Ok::<_, DeploymentError>((Address::from(&app.id).child(Segment::Process(name.clone())), inputs))
+                    });
+                    let tasks = join_all(tasks).await.into_iter().collect::<Result<_, _>>()?;
+                    Ok::<_, DeploymentError>(Source { tasks, files, work })
+                };
+                let source = match written.clone() {
+                    Ok(files) => read(files).await.map_err(|failure| Arc::new(self.sourced(failure))),
+                    Err(failure) => Err(failure),
+                };
+                (artifact, source)
+            });
+            join_all(reading).await
         });
-        Ok(join_all(reading).await.into_iter().chain(refused).collect())
+        Ok(join_all(reading).await.into_iter().flatten().chain(refused).collect())
     }
 
-    pub(super) async fn build(&self, run: &Run, lease: &Lease, artifact: &Address, Source { digest, work, .. }: &Source) -> Result<Prepared, DeploymentError> {
-        let app = self.apps().find(|app| artifacts(app) == *artifact).ok_or(DeploymentError::Unresolved("the app of an artifact"))?;
+    pub(super) async fn build(&self, run: &Run, lease: &Lease, artifact: &Artifact, source: &Source) -> Result<Prepared, DeploymentError> {
+        let app = self.document.app(artifact.app.name()).ok_or(DeploymentError::Unresolved("the app of an artifact"))?;
         let Reached { docker, daemon, .. } = &lease.reached;
-        let docker = docker.clone().observed(run.observer(artifact));
+        let docker = docker.clone().observed(run.observer(&artifact.address()));
         let engine = (&docker, &daemon.platform);
-        let archives = Archives { home: EngineHome::User(&self.host.home), project: &self.stack.project };
-        let building = run.bounded(async || match work {
-            Work::Image(image) => Ok([(Reaction::Restart, pull(engine, self.registries.client(self.document, self.host, None)?, image).await?)].into()),
-            Work::Build { developments, secrets } => {
+        let project = &self.stack.project;
+        let archives = Archives::new(EngineHome::User(&self.host.home).path(Location::Revisions { project: &project.name }));
+        let building = run.bounded(async || match &source.work {
+            Work::Image(image) => pull(engine, self.registries.client(self.document, self.host, None)?, image).await.map(|image| (image, None)),
+            Work::Build { development, secrets } => {
                 let registry = self.registries.client(self.document, self.host, Some(&app.source))?;
-                load(engine, registry, (archives, app), developments, secrets).await
+                load(engine, registry, (project, app), (development, &archives), secrets).await.map(|(image, held)| (image, Some(held)))
             }
         });
-        Ok(Prepared { images: building.await.map_err(|failure| self.sourced(failure))?, source: digest.clone() })
+        let (image, held) = building.await.map_err(|failure| self.sourced(failure))?;
+        Ok(Prepared { image, source: source.digest().clone(), _held: held })
     }
 
-    pub(super) async fn discard(&self, lease: &Lease, prepared: &BTreeMap<Address, Arc<Prepared>>) -> Result<(), DeploymentError> {
-        let needed = prepared.values().flat_map(|prepared| prepared.images.values()).map(|image| image.reference.digest.clone()).collect::<Vec<_>>();
-        discard_unneeded(EngineHome::User(&self.host.home), &lease.reached.docker, &self.stack.project, &needed, self.bound).await
-    }
+    pub(super) async fn discard(&self, lease: &Lease) -> Result<(), DeploymentError> { discard_builds(&lease.reached.docker, EngineHome::User(&self.host.home), &self.stack.project, self.bound).await }
 }

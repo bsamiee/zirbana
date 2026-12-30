@@ -1,0 +1,232 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:pages",
+            "source": { "files": { "folder": "./pages" } },
+            "files": { "/public/key": { "refused": "x" } },
+            "processes": { "web": { "files": { "/public/own": { "refused": "x" } }, "api": { "refused": { "openapi": { "document": "openapi.yaml" } } } } }
+        },
+        {
+            "id": "app:keys",
+            "source": { "node": { "path": "./keys" } },
+            "files": { "/etc/keys": { "refused": "x" }, "/etc/keys/tls.pem": { "related": { "content": "x", "owner": "keys:tls" } }, "/etc/own": { "secret": {} } },
+            "processes": { "web": { "files": { "/etc/own": { "secret": { "name": "KEY" } }, "/etc/unnamed": { "refused": { "secret": {} } } } } }
+        },
+        {
+            "id": "app:docs",
+            "source": { "related": { "files": { "folder": "./shop" } } },
+            "resources": { "events": { "stream": {} }, "api": { "refused": { "process": "app:shop/process:web" } } },
+            "processes": { "web": { "entry": { "refused": ["serve"] } }, "fill": { "run": { "refused": "release" } } },
+            "settings": { "title": "Docs", "toJSON": { "refused": "x" }, "token": { "refused": { "secret": {} } }, "tokens": { "refused": { "join": { "parts": ["a", { "output": { "from": "app:docs/setting:token", "field": "value" } }] } } } }
+        },
+        {
+            "id": "app:shop",
+            "source": { "related": { "node": { "path": "./shop", "env": { "SOURCE_DATE": "0" } } } },
+            "resources": {
+                "db": { "related": { "postgres": { "queries": "./queries" } } },
+                "ledger": {
+                    "postgres": {
+                        "extensions": { "refused": ["vector", { "name": "vector", "version": "0.8.1" }, "pg_trgm"] },
+                        "settings": { "jit": false, "hba_file": { "refused": "/tmp/hba" } }
+                    }
+                },
+                "cache": { "related": { "cache": {} } },
+                "history": { "stream": {} },
+                "events": { "related": { "stream": { "database": { "refused": "cache" } } } },
+                "jobs": { "queue": { "refused": {} } },
+                "letters": { "related": { "queue": { "name": "letters", "message": { "type": "string" }, "database": "db" } } },
+                "uploads": { "refused": { "related": { "queue": { "name": "uploads", "keep": "3d", "database": "db" } } } },
+                "images": { "related": { "bucket": { "name": "images", "public": true } } },
+                "invoices": { "bucket": { "name": "invoices", "lock": true } }
+            },
+            "settings": { "db": { "refused": "main" }, "eventsApp": { "refused": "3d" }, "Ca_che": { "refused": "on" }, "dbPool": 9007199254740991, "limit": { "refused": -9007199254740992 } },
+            "processes": {
+                "web": { "port": 3000, "api": { "openapi": { "document": "openapi.json", "print": ["node", "describe.ts"] } } },
+                "admin": { "port": 3011, "api": { "openapi": { "document": "admin.yaml", "print": { "refused": ["node", "admin.ts"] } } } },
+                "stock": { "port": 3012, "api": { "grpc": { "protos": "./proto" } }, "keep": { "ready": { "grpc": "/stock.v1.Stock" } } },
+                "relay": { "api": { "refused": { "grpc": { "protos": "./proto" } } } },
+                "fill": { "api": { "refused": { "grpc": { "protos": "./proto" } } }, "run": { "seed": "db" }, "timeout": "10m", "inputs": { "refused": ["./shop/seeds"] }, "develop": { "refused": ["pnpm", "dev"] } },
+                "import": { "run": { "seed": { "refused": "cache" } }, "port": { "refused": 4000 }, "keep": { "ready": { "refused": { "tcp": 4000 } } } }
+            }
+        },
+        {
+            "id": "app:tiler",
+            "source": {
+                "rust": {
+                    "path": "./tiler",
+                    "cache": ["tiler/cache", { "refused": "tiler" }],
+                    "env": {
+                        "SOURCE": "main",
+                        "API": { "output": { "from": "app:shop/process:web", "field": "publicUrl" } },
+                        "PEER": { "refused": { "output": { "from": "app:shop/process:web", "field": "url" } } },
+                        "STORE": { "refused": { "output": { "from": "app:tiler/database:db", "field": "host" } } },
+                        "TOKEN": { "refused": { "secret": {} } },
+                        "ORIGIN": { "refused": { "join": { "parts": ["postgres://tiler:", { "output": { "from": "app:tiler/database:db", "field": "password" } }, "@staging"] } } },
+                        "SOURCE_DATE_EPOCH": { "refused": "0" },
+                        "TARGETARCH": { "refused": "arm64" }
+                    },
+                    "secrets": {
+                        "CARGO_REGISTRIES_STUDIO_TOKEN": { "secret": {} },
+                        "DATABASE_URL": { "join": { "parts": ["postgres://tiler:", { "secret": { "name": "STAGING_PASSWORD" } }, "@staging"] } },
+                        "READER": { "refused": { "output": { "from": "app:tiler/database:db", "field": "readUrl" } } },
+                        "CACHE_URL": { "refused": { "output": { "from": "app:tiler/cache:tiles", "field": "url" } } },
+                        "SOURCE": { "refused": { "secret": {} } },
+                        "TARGETPLATFORM": { "refused": { "secret": {} } }
+                    }
+                }
+            },
+            "resources": {
+                "db": { "postgres": { "queries": "./queries" } },
+                "images": { "refused": { "bucket": { "name": "images" } } },
+                "invoices": { "bucket": { "name": "invoices", "lock": true } },
+                "inbox": { "refused": { "receive": { "queue": { "name": "uploads" } } } },
+                "thumbs": { "related": { "receive": { "queue": { "name": "thumbs" } } } },
+                "orders": { "refused": { "queue": { "name": "orders" } } }
+            }
+        },
+        {
+            "id": "app:mail",
+            "source": { "refused": { "python": { "path": "shop" } } },
+            "resources": {
+                "db": { "postgres": {} },
+                "thumbs": { "refused": { "receive": { "queue": { "name": "thumbs" } } } },
+                "letters": { "refused": { "receive": { "queue": { "name": "letters", "message": { "type": "integer" } } } } },
+                "shop": { "process": "app:shop/process:web" },
+                "ghost": { "refused": { "process": "app:ghost/process:web" } },
+                "worker": { "refused": { "process": "app:shop/process:worker" } },
+                "seeding": { "refused": { "process": "app:shop/process:fill" } }
+            }
+        },
+        {
+            "id": "app:desk",
+            "source": { "dotnet": { "path": "./desk/Desk.csproj" } },
+            "resources": { "load": { "refused": { "cache": {} } } },
+            "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x", "first": { "refused": { "output": { "from": "app:desk/setting:second", "field": "value" } } }, "second": { "join": { "parts": ["a", { "refused": { "output": { "from": "app:desk/setting:first", "field": "value" } } }] } }, "third": { "output": { "from": "app:desk/setting:loader", "field": "value" } }, "port": { "refused": { "localValue": { "value": 1, "local": "1" } } }, "key": { "localValue": { "value": { "secret": {} }, "local": "test" } } }
+        },
+        { "id": { "refused": "app:pg" }, "source": { "node": { "path": "./pg" } }, "resources": { "db": { "postgres": {} } } },
+        { "id": "app:press", "source": { "dotnet": { "path": { "refused": "./services/press" } } } },
+        { "id": "app:guide", "source": { "refused": { "files": { "folder": "shop" } } } },
+        { "id": "app:resize", "source": { "rust": { "path": "./media", "bin": "resize" } } },
+        { "id": "app:encode", "source": { "rust": { "path": "media", "bin": "encode" } } },
+        { "id": "app:index", "source": { "related": { "rust": { "path": "./search", "bin": "index" } } } },
+        { "id": "app:query", "source": { "refused": { "rust": { "path": "search" } } } },
+        { "id": "app:crawl", "source": { "related": { "rust": { "path": "./crawl", "bin": "crawl" } } } },
+        { "id": "app:fetch", "source": { "refused": { "rust": { "path": "crawl", "bin": "crawl" } } } },
+        {
+            "id": "app:left",
+            "source": { "node": { "path": "./left" } },
+            "resources": { "right": { "refused": { "refused": { "process": "app:right/process:web" } } } },
+            "env": { "TOKEN": { "refused": { "output": { "from": "app:left/setting:token", "field": "value" } } } },
+            "processes": { "web": { "port": 3001, "env": { "TOKEN": "web" } }, "jobs": { "port": 3010, "env": { "TOKEN": "jobs" } } }
+        },
+        {
+            "id": "app:right",
+            "source": { "node": { "path": "./right" } },
+            "resources": {
+                "left": { "refused": { "process": "app:left/process:web" } },
+                "jobs": { "refused": { "process": "app:left/process:jobs" } },
+                "mail": { "receive": { "queue": { "name": "mail" } } },
+                "own": { "refused": { "process": "app:right/process:web" } }
+            },
+            "processes": { "web": { "port": 3002 } }
+        },
+        {
+            "id": "app:pair",
+            "source": { "node": { "path": "./pair" } },
+            "resources": { "api": { "process": "app:pair/process:api" }, "sent": { "refused": { "queue": { "name": "mail" } } } },
+            "processes": {
+                "api": { "port": 3003, "keep": { "ready": { "http": "/health" } } },
+                "web": { "port": 3004, "keep": { "ready": { "tcp": 3004 } } },
+                "work": { "keep": { "ready": { "refused": { "http": "/health" } }, "drain": { "refused": "30m" } } },
+                "watch": { "timeout": { "refused": "5m" }, "develop": ["pnpm", "dev"], "keep": { "ready": { "http": ":9100/health" } } }
+            }
+        },
+        {
+            "id": "app:release",
+            "source": { "node": { "path": "./release" } },
+            "resources": { "api": { "refused": { "process": "app:release/process:api" } } },
+            "processes": { "api": { "port": 3005 }, "publish": { "run": "release", "inputs": ["./release/migrations"] } }
+        },
+        {
+            "id": "app:legacy",
+            "source": {
+                "dockerfile": {
+                    "path": "./legacy/Dockerfile",
+                    "develop": { "target": "tools", "sync": { "legacy/src": "/app/src", "legacy": "/app", "shared/src": { "refused": "/app/shared" } } }
+                }
+            },
+            "processes": { "web": { "develop": ["npm", "run", "dev"] } }
+        },
+        {
+            "id": "app:packed",
+            "source": { "dockerfile": { "path": "./packed/Dockerfile" } },
+            "resources": { "db": { "postgres": { "queries": { "refused": "./queries" } } } },
+            "processes": { "web": { "develop": { "refused": ["npm", "run", "dev"] } } }
+        },
+        {
+            "id": "app:directory",
+            "source": { "node": { "path": "./directory" } },
+            "resources": {
+                "api": { "process": "app:store/process:api" },
+                "web": { "process": "app:store/process:web" },
+                "worker": { "refused": { "process": "app:store/process:worker" } }
+            }
+        },
+        {
+            "id": "app:relay",
+            "source": { "node": { "path": "./relay" } },
+            "settings": { "port": 3025 },
+            "env": {
+                "KEYSTORE": { "refused": { "base64": { "value": "not base64" } } },
+                "SEARCH": { "refused": { "output": { "from": "container:ghost", "field": "url" } } },
+                "HOST": { "refused": { "output": { "from": "machine:ghost", "field": "host" } } },
+                "ORIGIN": { "refused": { "output": { "from": "route:ghost.example.com", "field": "url" } } },
+                "LIST": { "toml": { "value": { "refused": { "array": [] } } } },
+                "PORT": { "refused": { "base64": { "value": { "output": { "from": "app:relay/setting:port", "field": "value" } } } } },
+                "RULES": {
+                    "toml": {
+                        "value": {
+                            "object": {
+                                "limits": { "array": [1, { "refused": 9223372036854775808 }, 0.5] },
+                                "output": { "object": { "login": { "refused": { "output": { "from": "app:relay/setting:login", "field": "value" } } } } },
+                                "proxy": { "refused": null }
+                            }
+                        }
+                    }
+                },
+                "STATE": { "json": { "value": { "object": { "proxy": null, "size": 9223372036854775808, "token": { "refused": { "secret": {} } } } } } }
+            }
+        },
+        {
+            "id": "app:store",
+            "source": { "node": { "path": "./store" } },
+            "env": { "WORKER_URL": { "refused": { "output": { "from": "app:store/process:worker", "field": "url" } } }, "HOST": { "output": { "from": "app:store/process:api", "field": "host" } } },
+            "processes": {
+                "api": { "port": 3006 },
+                "web": { "port": 3007 },
+                "worker": {},
+                "publish": {
+                    "run": "release",
+                    "env": {
+                        "ENDPOINTS": {
+                            "join": {
+                                "parts": [
+                                    { "output": { "from": "app:store/process:api", "field": "publicUrl" } },
+                                    { "join": { "parts": [",", { "refused": { "output": { "from": "app:store/process:web", "field": "password" } } }] } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ],
+    "environments": [
+        { "id": "environment:everything" },
+        { "id": "environment:listed", "apps": [{ "related": "app:resize" }, { "refused": "app:ghost" }, { "refused": "app:resize" }] },
+        { "id": "environment:preview", "apps": ["app:left", "app:pair"] },
+        { "id": "environment:production", "apps": ["app:mail", "app:shop", "app:left", "app:right"] }
+    ]
+}

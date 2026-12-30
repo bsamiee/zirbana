@@ -1,0 +1,274 @@
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
+use oci_spec::image::Platform;
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde_json::Value;
+use tokio::sync::OnceCell;
+use zirbana::app::App;
+use zirbana::app::source::{Base, BuildContext, Crate, Files, ImageDigest, NodePackage, Package, Source};
+use zirbana::errors::Site;
+use zirbana::names::{self, Name};
+use zirbana::project::Document;
+use zirbana::reference::ProcessReference;
+use zirbana::values::ProgramEnvironment;
+use zirbana_build::{Application, BaseImages, Capture, Content, Development, Ecosystem, EcosystemError, Evaluation, Evaluator, Reaction, SourceError, SystemPackages, VariableName, WorkingTree};
+use zirbana_configuration::{ProjectError, Reader, SourceTree};
+use zirbana_docker::{Daemon, Docker, DockerError};
+use zirbana_filesystem::Cache;
+use zirbana_registry::PinnedImage;
+
+use super::generated_files::{place, render, source_tree};
+use crate::DeploymentError;
+use crate::definition::values::{Suppliers, Values, plain_variables};
+use crate::development::configuration::{interfaces, readings};
+use crate::errors::both;
+use crate::host::docker::LocalEngine;
+use crate::host::ownership::{NAMESPACE, WorkloadLabel};
+use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::{Host, Sql};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub(crate) struct BuildValues {
+    pub arguments: BTreeMap<Name, BTreeMap<VariableName, String>>,
+    pub secrets: BTreeMap<VariableName, SecretSlice<u8>>,
+}
+
+impl BuildValues {
+    pub(crate) fn resolve<'held, S: Suppliers>(values: Values<'held>, app: &'held App, suppliers: impl Fn(&App) -> S) -> Result<Self, DeploymentError> {
+        values.document.built_apps(app).into_iter().try_fold(Self::default(), |Self { mut arguments, mut secrets }, app| {
+            let ([public, mounts], suppliers) = (values.build(app), suppliers(app));
+            arguments.insert(app.id.name().clone(), named(plain_variables(public.resolve(&suppliers)?.variables))?);
+            secrets.extend(named(mounts.contents(&suppliers)?)?);
+            Ok(Self { arguments, secrets })
+        })
+    }
+}
+
+struct Located {
+    reader: Result<Reader, ProjectError>,
+    secrets: BTreeMap<names::VariableName, SecretString>,
+    generated: OnceCell<Vec<(String, String)>>,
+}
+
+pub(crate) struct Sources {
+    host: Host,
+    document: Document,
+    bound: NonZero<usize>,
+    working: WorkingTree,
+    evaluator: Evaluator,
+    local: OnceCell<(Docker, Daemon)>,
+    located: BTreeMap<Name, Located>,
+}
+
+impl Sources {
+    pub(crate) fn tree(&self) -> impl core::fmt::Display { self.working.tree() }
+
+    pub(super) fn identity(&self, app: &Name) -> Result<Value, serde_json::Error> { serde_json::to_value((self.tree().to_string(), self.located.get(app).and_then(|located| located.generated.get()))) }
+
+    pub(crate) async fn open(
+        host: &Host,
+        document: &Document,
+        sources: &[(&App, &BuildValues)],
+        bound: NonZero<usize>,
+        working: impl Future<Output = Result<WorkingTree, SourceError>>,
+    ) -> Result<Self, DeploymentError> {
+        let read = sources.iter().flat_map(|&(app, values)| document.built_apps(app).into_iter().map(move |app| (app, values))).unique_by(|(app, _)| app.id.clone());
+        let (apps, values): (Vec<_>, BTreeMap<_, _>) = read.map(|(app, values)| (app, (app.id.name(), values))).unzip();
+        let readings = EngineHome::User(&host.home).path(Location::Directory(Directory::Readings));
+        let evaluator = Evaluator { cache: Cache::new(readings, host.root.clone()), namespace: NAMESPACE, .. };
+        let queries = host.sql.is_none().then(|| Sql::capture(host, apps.iter().copied(), |database| database.queries.is_some()));
+        let (working, queries) = tokio::join!(working, OptionFuture::from(queries));
+        let (working, view) = working?.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
+        let view_root = fs_err::tokio::canonicalize(view.path()).await?;
+        let mounted = |app: &App, id: &names::VariableName| str::from_utf8(values.get(app.id.name())?.secrets.get::<str>(id.as_ref())?.expose_secret()).ok();
+        let locating = async {
+            link_node_modules(host, &view_root, &apps, bound).await;
+            let tree = SourceTree { build_root: Some(&view_root), ..source_tree(host, bound) };
+            tree.locate(apps.iter().copied(), mounted).await
+        };
+        let evaluated = document.apps.iter().filter_map(|app| app.source.base()).filter(|base| matches!(base, Base::Dotnet(_) | Base::Rust(_)));
+        let applications = evaluated.filter_map(|base| application(String::new(), base, BTreeMap::new()).ok());
+        let retaining = evaluator.retain(&working, applications);
+        let (located, retained) = tokio::join!(locating, retaining);
+        drop(retained.inspect_err(|error| tracing::warn!(%error, "could not retain build readings")));
+        let located = located?.into_iter().map(|(app, reader)| {
+            let secrets = SourceTree::reader_secrets(app).filter_map(|id| Some((id.clone(), SecretString::from(mounted(app, id)?))));
+            (app.id.name().clone(), Located { reader, secrets: secrets.collect(), generated: OnceCell::new() })
+        });
+        let located = located.collect();
+        let host = Host { sql: queries.map(Arc::new).or_else(|| host.sql.clone()), ..host.clone() };
+        Ok(Self { host, document: document.clone(), bound, working, evaluator, local: OnceCell::new(), located })
+    }
+
+    pub(super) async fn generated(&self, app: &App) -> Result<&[(String, String)], DeploymentError> {
+        let name = app.id.name();
+        let rendering = self.located.get(name).map(|Located { reader, secrets, generated }| {
+            generated.get_or_try_init(async || {
+                let reader = reader.as_ref().map_err(|error| (name.clone(), error.clone()))?;
+                let readers = [(app, reader)];
+                let (described, undescribed) = interfaces(&self.document, &self.host, self.bound, |process| app.calls(process)).await;
+                let secret = |_: &App, id: &names::VariableName| secrets.get(id).map(ExposeSecret::expose_secret);
+                let (readings, unread) = Box::pin(readings(&self.host, &readers, described, self.bound, secret)).await;
+                let (files, ()) = both(render(&self.document, &readers, &readings), DeploymentError::all(undescribed.into_iter().chain(unread)))?;
+                let files =
+                    files.into_iter().map(|(_, path, text)| Ok((path.into_os_string().into_string().map_err(|path| io::Error::new(ErrorKind::InvalidFilename, path.display().to_string()))?, text)));
+                files.collect::<Result<Vec<_>, DeploymentError>>()
+            })
+        });
+        Ok(OptionFuture::from(rendering).await.transpose()?.map_or_default(Vec::as_slice))
+    }
+
+    pub(crate) async fn write(&self, declared: &[App], app: &App) -> Result<Vec<PathBuf>, DeploymentError> {
+        let files = self.generated(app).await?.iter().map(|(path, text)| (app, PathBuf::from(path), text.clone()));
+        Ok(place(&self.host, declared, files).await?.files)
+    }
+
+    pub(crate) async fn capture(&self, backend: &Name, app: &App, engine: Option<(&Docker, &Platform)>, values: &BuildValues) -> Result<Capture, DeploymentError> {
+        let image = self.image(backend, app, values).await?;
+        self.working.capture(&image, async |evaluation: Evaluation<'_>| self.evaluate(engine, evaluation, values).await).await
+    }
+
+    pub(crate) async fn develop(
+        &self,
+        backend: &Name,
+        (app, reaction, process): (&App, Reaction, &ProcessReference),
+        engine: (&Docker, &Platform),
+        earlier: Option<&Development>,
+        values: &BuildValues,
+    ) -> Result<Development, DeploymentError> {
+        let image = &self.image(backend, app, values).await?;
+        let refused = (reaction == Reaction::Reload && !image.reloads())
+            .then(|| Site::from(process).key("develop").refuse("has no recipe for a development server yet. Without it, each edited version takes over once it is ready"));
+        refused.map_or(Ok(()), Err)?;
+        self.working.develop(image, engine.1, reaction, earlier, async |evaluation: Evaluation<'_>| self.evaluate(Some(engine), evaluation, values).await).await
+    }
+
+    async fn context(&self, backend: &Name, context: &BuildContext, values: &BuildValues) -> Result<zirbana_build::BuildContext, DeploymentError> {
+        let pinned = |ImageDigest { reference, digest }: &ImageDigest| zirbana_build::BuildContext::Image(PinnedImage::new(reference, digest.clone()));
+        Ok(match context {
+            BuildContext::App(used) => {
+                let used = self.document.app(used.name()).ok_or_else(|| missing(used))?;
+                match &used.source {
+                    Source::Image(source) => pinned(&source.reference),
+                    Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => {
+                        let zirbana_build::Image { content, generated, .. } = Box::pin(self.image(backend, used, values)).await?;
+                        zirbana_build::BuildContext::App { content: Box::new(content), generated }
+                    }
+                }
+            }
+            BuildContext::Folder(folder) => zirbana_build::BuildContext::Folder(folder.to_path_buf()),
+            BuildContext::Image(image) => pinned(image),
+        })
+    }
+
+    async fn image(&self, backend: &Name, app: &App, values: &BuildValues) -> Result<zirbana_build::Image, DeploymentError> {
+        let arguments = values.arguments.get(app.id.name()).cloned().unwrap_or_default();
+        let application = |base| application(backend.to_string(), base, arguments.clone());
+        let content = match &app.source {
+            Source::Image(source) => return Err(missing(&source.reference).into()),
+            Source::Base(base) => Content::Application(application(base)?),
+            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(application).transpose()? },
+            Source::Dockerfile(source) => Content::Dockerfile(zirbana_build::Dockerfile {
+                path: source.path.to_path_buf(),
+                context: source.context.as_ref().map(|context| context.to_path_buf()),
+                contexts: stream::iter(&source.contexts)
+                    .then(async |(name, context)| Ok::<_, DeploymentError>((name.to_string(), self.context(backend, context, values).await?)))
+                    .try_collect()
+                    .await?,
+                target: source.target.clone(),
+                develop: source.develop.as_ref().map(|develop| zirbana_build::DevelopmentStage {
+                    target: develop.target.clone(),
+                    sync: develop.sync.iter().map(|(folder, place)| (folder.to_path_buf(), place.to_string())).collect(),
+                }),
+                arguments: arguments.clone(),
+                secrets: mount_ids(&source.secrets)?,
+            }),
+        };
+        let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Backend), backend.to_string())]);
+        Ok(zirbana_build::Image { content, generated: self.generated(app).await?.iter().cloned().collect(), labels })
+    }
+
+    async fn evaluate(&self, engine: Option<(&Docker, &Platform)>, evaluation: Evaluation<'_>, BuildValues { secrets, .. }: &BuildValues) -> Result<Vec<u8>, DeploymentError> {
+        let (docker, platform) = match engine {
+            Some(engine) => engine,
+            None => self.local().await?,
+        };
+        Ok(self.evaluator.run(docker, platform, evaluation, secrets).await?)
+    }
+
+    async fn local(&self) -> Result<(&Docker, &Platform), DeploymentError> {
+        let opening = self.local.get_or_try_init(async || {
+            let docker = LocalEngine::find(EngineHome::User(&self.host.home))?.connect().await?;
+            let daemon = docker.daemon().await?;
+            Ok::<_, DeploymentError>((docker, daemon))
+        });
+        opening.await.map(|(docker, daemon)| (docker, &daemon.platform))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn missing(subject: &impl ToString) -> DockerError { DockerError::Missing { subject: subject.to_string() } }
+
+fn named<T>(values: impl IntoIterator<Item = (String, T)>) -> Result<BTreeMap<VariableName, T>, EcosystemError> { values.into_iter().map(|(name, value)| Ok((name.parse()?, value))).collect() }
+
+async fn link_node_modules(host: &Host, view: &Path, apps: &[&App], bound: NonZero<usize>) {
+    let packages = apps.iter().filter_map(|app| match app.source.base() {
+        Some(Base::Node(node)) => Some(&*node.package.path),
+        _ => None,
+    });
+    let workspace = host.workspace();
+    let link = async |directory: &Path| {
+        let (folder, original) = (view.join(directory), workspace.join(directory));
+        let installed = original.join("node_modules");
+        let same_package = async {
+            let manifest = |root: &Path| fs_err::tokio::read(root.join("package.json"));
+            matches!(tokio::join!(manifest(&folder), manifest(&original)), (Ok(captured), Ok(current)) if captured == current)
+        };
+        let available = fs_err::tokio::metadata(&installed).await.is_ok_and(|entry| entry.is_dir())
+            && fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view))
+            && (workspace == host.root || same_package.await);
+        let linking = async { fs_err::tokio::symlink(std::path::absolute(&installed)?, folder.join("node_modules")).await };
+        match OptionFuture::from(available.then_some(linking)).await {
+            Some(Err(error)) if error.kind() != ErrorKind::AlreadyExists => tracing::warn!(path = %folder.display(), %error, "could not link node_modules for configuration discovery"),
+            _ => (),
+        }
+    };
+    stream::iter(packages.flat_map(Path::ancestors).unique()).for_each_concurrent(bound.get(), link).await;
+}
+
+fn ecosystem(base: &Base) -> Ecosystem {
+    match base {
+        Base::Node(NodePackage { package: Package { path, .. }, include_workspace_root }) => Ecosystem::Node { folder: path.to_path_buf(), include_workspace_root: *include_workspace_root },
+        Base::Python(Package { path, .. }) => Ecosystem::Python { folder: path.to_path_buf() },
+        Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.as_ref().map(ToString::to_string) },
+        Base::Dotnet(Package { path, .. }) => Ecosystem::Dotnet { project: path.to_path_buf() },
+    }
+}
+
+fn application(project: String, base: &Base, arguments: BTreeMap<VariableName, String>) -> Result<Application, EcosystemError> {
+    let Package { build, inputs, cache, secrets, images, packages, .. } = base.package();
+    let pinned = |image: &ImageDigest| PinnedImage::new(&image.reference, image.digest.clone());
+    Ok(Application {
+        project,
+        ecosystem: ecosystem(base),
+        command: build.clone(),
+        inputs: inputs.as_ref().map(|inputs| inputs.iter().map(|path| path.to_path_buf()).collect()),
+        cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
+        arguments,
+        secrets: mount_ids(secrets)?,
+        images: images.as_ref().map(|images| BaseImages { builder: pinned(&images.builder), runtime: pinned(&images.runtime) }),
+        packages: packages.as_ref().map_or_default(|packages| SystemPackages { builder: packages.builder.iter().cloned().collect(), runtime: packages.runtime.iter().cloned().collect() }),
+    })
+}
+
+fn mount_ids(secrets: &ProgramEnvironment) -> Result<BTreeSet<VariableName>, EcosystemError> { secrets.keys().map(|id| Ok(id.as_ref().parse()?)).collect() }

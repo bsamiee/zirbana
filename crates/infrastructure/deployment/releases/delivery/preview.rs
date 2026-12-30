@@ -9,43 +9,49 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
+use zirbana::delivery::{Delivery, PreviewPolicy};
 use zirbana::environment::Environment;
-use zirbana::machine::{Machine, Reach, upkeep::Upkeep};
+use zirbana::machine::upkeep::{Recovery, Upkeep};
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::provider::github::{Delivery, PreviewPolicy};
 use zirbana::reference::{Address, Id, Origin, ResourceOptions, Segment};
 use zirbana::route::{Edge, Route, Visibility};
 use zirbana::secrets::Sources;
+use zirbana::values::View;
 use zirbana_code_hosts::Commit;
-use zirbana_placement::services::{Hosting, NativeNames};
-use zirbana_provisioning::execution::Execution;
+use zirbana_placement::services::{Hosting, Instance, NativeNames};
+use zirbana_provisioning::execution::{Execution, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_state::{Scope, StateFailure};
 
-use super::{ReconcileError, records::Journal, with_claim};
+use super::{ReconcileError, ReleaseState, records::Journal, with_claim};
 use crate::DeploymentError;
-use crate::accounts::suppliers::Suppliers;
 use crate::changes::change;
 use crate::changes::execution::Executor;
+use crate::continuity::branches::shares_storage;
+use crate::errors::{Surrounding, refused};
 use crate::host::{Host, Run};
 use crate::machines::connections::Connections;
-use crate::network::ingress::{self, dns};
+use crate::network::ingress::{Entrances, dns};
 use crate::operator::Operator;
 use crate::plan::{Original, Proposal};
 use crate::releases::Applied;
+use crate::releases::steps::Steps;
 use crate::retirement::report::{Outcome, Settlement, Target};
 use crate::retirement::{self, Selection};
+use crate::services::external::ExternalRequest;
+use crate::state::invocations::Ledger;
+use crate::state::work::{Infrastructure, Work};
 use crate::state::{Claim, ClaimStore, Observation, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Preview {
+pub struct Preview {
     pub source: Commit,
     pub pull: NonZero<u64>,
     pub expires: Timestamp,
@@ -61,7 +67,7 @@ pub(crate) struct Active<Identity = Uuid> {
     pub(super) template: Name,
     pub(super) preview: Preview,
     generation: u64,
-    pub(super) deployments: BTreeSet<NonZero<u64>>,
+    pub(super) deployment: Option<NonZero<u64>>,
     stage: Stage,
     urls: BTreeSet<String>,
     production: Name,
@@ -69,7 +75,12 @@ pub(crate) struct Active<Identity = Uuid> {
 }
 
 impl<Identity> Active<Identity> {
-    pub(super) fn address(&self) -> Address { Segment::Environment(self.name().clone()).into() }
+    fn address(&self) -> Address { Segment::Environment(self.name().clone()).into() }
+
+    pub(super) fn failing(&self) -> impl Fn(DeploymentError) -> DeploymentError + use<Identity> {
+        let (name, address) = (self.name().clone(), self.address());
+        move |error| error.within(Some(Surrounding::preview(&name))).at(address.clone())
+    }
 
     pub(super) const fn name(&self) -> &Name { self.environment.id.name() }
 }
@@ -137,7 +148,7 @@ impl fmt::Display for Summary {
 pub(super) struct State {
     previews: zirbana_state::Snapshot<Name, Active>,
     storage: ClaimStore,
-    index: zirbana_state::Environment,
+    index: zirbana_state::Partition,
     production: Name,
 }
 
@@ -151,7 +162,7 @@ pub async fn list(run: &Run, document: &Document, production: &Name, host: &Host
 pub async fn remove(run: &Run, document: &Document, production: &Name, preview: &Name, host: &Host) -> Result<Option<retirement::Applied>, DeploymentError> {
     let state = State::read(run, document, production, host).await?;
     match state.delivered(document, None).find(|active| active.name() == preview) {
-        Some(active) => Box::pin(state.retire(run, document, host, active, None, None)).await,
+        Some(active) => Box::pin(state.retire(run, document, host, active, None, None)).await.map_err(active.failing()),
         None => Ok(None),
     }
 }
@@ -171,7 +182,7 @@ pub(crate) fn environments(previews: &zirbana_state::Snapshot<Name, Active>) -> 
     previews.iter().map(|(name, active)| (name.clone(), active.environment.clone())).collect()
 }
 
-async fn index(document: &Document, host: &Host) -> Result<zirbana_state::Environment, DeploymentError> { Ok(ClaimStore::declared(document, host, index_environment(document)).await?.preview_index()) }
+async fn index(document: &Document, host: &Host) -> Result<zirbana_state::Partition, DeploymentError> { Ok(ClaimStore::declared(document, host, index_environment(document)).await?.preview_index()) }
 
 pub(crate) async fn gateway<T>(operator: &Operator<'_>, stop: impl Future, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let Some(preview) = operator.environment.filter(|environment| environment.preview) else { return Box::pin(work()).await };
@@ -200,10 +211,19 @@ impl State {
         })
     }
 
-    pub(super) async fn source(&self) -> Result<Option<Commit>, DeploymentError> { Ok(self.storage.read(&self.production).await?.applied().and_then(|applied| applied.source)) }
+    pub(super) async fn source(&self) -> Result<Option<Commit>, DeploymentError> { Ok(self.storage.read(&self.production).await?.releases.applied().and_then(|applied| applied.source)) }
 
     pub(super) fn ready(&self, target: &Name, preview: Preview, publication: Uuid) -> Option<&Active> {
         self.previews.get(target).filter(|active| active.preview == preview && active.stage == Stage::Ready { publication: Some(publication) })
+    }
+
+    pub(super) fn release(&self, target: &Name, preview: Preview, publication: Uuid) -> ReleaseState {
+        let is_open = || self.previews.get(target).is_some_and(|active| active.preview == preview && active.stage == Stage::Preparing);
+        match self.ready(target, preview, publication) {
+            Some(active) => ReleaseState::Serving(active.endpoint()),
+            None if is_open() => ReleaseState::Open,
+            None => ReleaseState::Absent,
+        }
     }
 
     async fn keep_ready(&self, run: &Run, host: &Host, active: &Active) -> Result<(), DeploymentError> {
@@ -235,9 +255,9 @@ impl State {
         (trusted, candidate, prior(&self.previews, candidate.preview).collect::<Vec<_>>())
     }
 
-    pub(super) fn original<'document>(&self, document: &'document Document, template: &Name) -> Option<Original<'document>> {
+    pub(super) fn original<'document>(&self, document: &'document Document, template: &Name, preview: Preview) -> Option<Original<'document>> {
         let PreviewPolicy { data, schedules, .. } = policy(document, &self.production, template)?;
-        Some(Original { document, environment: data.as_ref()?.name(), schedules: *schedules })
+        Some(Original { document, environment: data.as_ref()?.name(), schedules: *schedules, expires: preview.expires })
     }
 
     pub(super) fn stage(&self, document: &Document, template: &Name, preview: Preview) -> Result<(Document, Active<()>), DeploymentError> {
@@ -252,7 +272,7 @@ impl State {
             template: template.clone(),
             preview,
             generation: prior(&self.previews, preview).map(|active| active.generation).max().unwrap_or_default().saturating_add(1),
-            deployments: current.map_or_default(|active| active.deployments.clone()),
+            deployment: current.and_then(|active| active.deployment),
             stage: Stage::Preparing,
             urls: urls(&staged, document),
             production: self.production.clone(),
@@ -284,17 +304,15 @@ impl State {
             delivery.current(run, trusted, preview).await?;
             let (stamp, deployment) = publication.unzip();
             let id = current.map_or_else(|| claim.id(), |active| active.id);
-            let preparing = Active { id, deployments: candidate.deployments.into_iter().chain(deployment).collect(), ..candidate };
+            let preparing = Active { id, deployment: deployment.or(candidate.deployment), ..candidate };
             claim.set(name.clone(), Some(preparing.clone())).await?;
             preview.require_live(Timestamp::now())?;
-            let release = super::promotion(preview.source, &proposal, stamp);
+            let release = super::delivered(preview.source, &proposal, stamp);
             let applied = Box::pin(proposal.apply_resolved(run, Some(release))).await?;
-            if !applied.outcome.failures.is_empty() || !applied.outcome.withheld.is_empty() {
+            if !applied.outcome.is_complete() {
                 return Ok((applied, preparing));
             }
-            delivery.current(run, trusted, preview).await?;
-            let deployments = deployment.map_or(preparing.deployments, |id| BTreeSet::from([id]));
-            let ready = Active { deployments, stage: Stage::Ready { publication: stamp }, ..preparing };
+            let ready = Active { stage: Stage::Ready { publication: stamp }, ..preparing };
             claim.set(name.clone(), Some(ready.clone())).await?;
             Ok((applied, ready))
         });
@@ -347,7 +365,7 @@ impl State {
                     let resources = environment.claim::<Address, Snapshot>(Scope::everything(), &holder).await?;
                     let resetting = async {
                         claim.require_current().await?;
-                        crate::application::workloads::reset(&environment, &holder).await
+                        Ledger::of(&environment).reset(&holder).await
                     };
                     match resetting.await {
                         Ok(()) => resources.reset().await?,
@@ -387,19 +405,16 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
         });
         releasing.await?;
         let state = &claim.state();
-        let suppliers = Suppliers { connections, claim, state, .. };
-        let open = state.records.iter().filter_map(|(address, record)| Some((address, record.open().filter(|order| order.action != Action::Remove)?)));
-        let (routes, others): (Vec<_>, Vec<_>) = open.partition(|(address, _)| matches!(address.segments(), [Segment::Route(_)]));
-        for (route, order) in routes {
-            dns::close(claim, route, order).await?;
-        }
-        let ordered = others.into_iter().filter(|(address, _)| is_tunnel(address)).map(|(tunnel, order)| order.resumed(tunnel.clone()));
-        DeploymentError::all(performed(run, &suppliers, claim, ordered.collect()).await?.into_values().filter_map(Result::err))?;
-        let published = ingress::publications(state)?.into_iter().map(|(_, publication)| publication.gateway).collect::<BTreeSet<_>>();
-        let serves = |machine: &&Machine| published.contains(&machine.id) || state.record(&Address::from(&machine.id).child(Segment::Ingress)).is_some();
+        let steps = Steps { run, connections, claim, state, ingress: None, .. };
+        let open =
+            state.records.iter().filter(|(address, _)| is_supplied(state, address)).filter_map(|(address, record)| Some((address, record.open().filter(|order| order.action != Action::Remove)?)));
+        let ordered = open.map(|(address, order)| order.resumed(address.clone()));
+        DeploymentError::all(performed(run, &steps, ordered.collect()).await?.into_values().filter_map(Result::err))?;
+        let entrances = Entrances::new(connections, claim);
+        let serves = |machine: &&Machine| state.entrance(&machine.id).is_some() || state.record(&Address::from(&machine.id).child(Segment::Ingress)).is_some();
         for machine in named.machines.iter().filter(serves) {
             let docker = claim.fenced(connections.docker(machine, state).await?);
-            gateway(&operator, run.interrupted(), async || ingress::close(&docker, &operator.project, &machine.id, state, run.parallel).await).await?;
+            gateway(&operator, run.interrupted(), async || entrances.close(&docker, &machine.id).await).await?;
         }
         Ok(())
     });
@@ -410,7 +425,7 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
     let emptying = operator.claimed(run, whole, &command, async |claim| {
         index.require_current().await?;
         let state = &claim.state();
-        let suppliers = Suppliers { connections, claim, state, .. };
+        let steps = Steps { run, connections, claim, state, ingress: None, .. };
         let is_reached = |machine: &&Machine| !outcomes.iter().any(|held| held.target == Target::Resource((&machine.id).into()) && matches!(held.settlement, Settlement::Unavailable(_)));
         let emptied = run.bounded(async || {
             let emptying = stream::iter(named.machines.iter().filter(is_reached)).map(async |machine| {
@@ -420,28 +435,33 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
             Ok::<_, DeploymentError>(emptying.buffer_unordered(run.parallel.get()).collect::<Vec<_>>().await.concat())
         });
         let emptied = emptied.await?;
-        let routed = dns::routed_resources(state, |_| true)?;
-        let created = state.standing().filter(|address| is_tunnel(address)).map(|tunnel| Ok::<_, DeploymentError>((tunnel, state.is_adopted(tunnel)?)));
-        let created = created.filter_ok(|(_, is_adopted)| !is_adopted).map_ok(|(tunnel, _)| tunnel).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
-        let (pending, ready): (Vec<_>, Vec<_>) = created.into_iter().partition(|tunnel| routed.contains(*tunnel));
+        let routed = dns::routed_resources(state, |_| true);
+        let created = state.records.keys().filter(|address| is_supplied(state, address) && !state.is_adopted(address));
+        let created = created.filter(|address| state.work(address).is_some() || state.lone_order(address).is_some());
+        let (pending, ready): (Vec<_>, Vec<_>) = created.partition(|address| routed.contains(*address));
         let pending = pending.into_iter().map(|tunnel| Outcome { target: Target::Resource(tunnel.clone()), settlement: Settlement::Unavailable("waiting for DNS withdrawal".to_owned()) });
-        let changes = ready.into_iter().map(|tunnel| change(state, tunnel.clone(), Action::Remove, Value::Null));
-        let closed = performed(run, &suppliers, claim, changes.collect()).await?;
-        let closed = closed.into_iter().map(|(tunnel, result)| removed(Target::Resource(tunnel), result));
+        let changes = ready.into_iter().map(|address| change(state, address.clone(), Action::Remove, Work::None));
+        let closed = performed(run, &steps, changes.collect()).await?;
+        let closed = closed.into_iter().map(|(address, result)| removed(Target::Resource(address), result));
         let outcomes = outcomes.into_iter().filter(|held| !matches!(held.target, Target::Volume { .. })).chain(emptied).chain(pending).chain(closed);
         Ok(retirement::Applied { outcomes: outcomes.collect(), failures })
     });
     emptying.await
 }
 
-fn is_tunnel(address: &Address) -> bool { matches!(address.segments(), [Segment::Zone(_), Segment::Tunnel]) }
+fn is_supplied(state: &Snapshot, address: &Address) -> bool { matches!(address.segments(), [Segment::Zone(_), Segment::Tunnel]) || state.hosted_server(address).is_some() }
 
-async fn performed(run: &Run, suppliers: &Suppliers<'_>, claim: &Claim, changes: Vec<Change<Address, Value>>) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
+async fn performed(run: &Run, steps: &Steps<'_>, changes: Vec<Change<Infrastructure>>) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
     let mut results = changes.iter().map(|change| (change.address.clone(), Ok(()))).collect::<BTreeMap<_, _>>();
-    let performing = Executor { run, claim, .. }.execute(Graph::new(changes, [])?, async |step| Box::pin(suppliers.perform(step, None)).await);
-    let Execution { failed, withheld, .. } = performing.await.uninterrupted()?;
-    results.extend(withheld.into_keys().map(|address| (address, Err(DeploymentError::Unresolved("preview tunnel operations")))));
-    results.extend(failed.into_iter().map(|(address, failure)| (address, Err(failure))));
+    let performing = Executor { run, claim: steps.claim, .. }.execute(Graph::new(changes, [])?, async |step| {
+        let address = &step.change.address;
+        Box::pin(steps.perform(step, None, None)).await?.ok_or_else(|| refused(address, "names nothing a supplier holds"))
+    });
+    let Execution { unfinished, .. } = performing.await.uninterrupted()?;
+    results.extend(unfinished.into_iter().map(|(address, unfinished)| match unfinished {
+        Unfinished::Pending(failure) | Unfinished::Failed(failure) => (address, Err(failure)),
+        Unfinished::Withheld(_) => (address, Err(DeploymentError::Unresolved("removal of what suppliers hold for the preview"))),
+    }));
     Ok(results)
 }
 
@@ -472,20 +492,45 @@ fn staged(document: &Document, production: &Name, template: &Name, name: Name, p
     let original = crate::definition::target::environment(document, template)?;
     let placement = crate::definition::target::placement(document, original, &NativeNames::default())?;
     let is_self_contained = original.assets().next().is_none() && original.retire_machines.is_empty() && original.networks.is_empty() && original.backup.is_none();
+    let promoted = crate::definition::target::environment(document, production)?;
+    let entrances = |environment: &Environment| {
+        let routes = environment.addressed_routes(&document.apps).0;
+        let ingress = environment.public_ingress(routes.iter().map(|(_, route)| route));
+        let entered = ingress.into_iter().flat_map(|ingress| ingress.machines().cloned()).collect::<BTreeSet<_>>();
+        environment.machines.iter().filter(|machine| entered.contains(&machine.id)).cloned().collect::<Vec<_>>()
+    };
+    let is_same = |(held, other): (&Machine, &Machine)| match (held.reach(), other.reach()) {
+        (Reach::Direct(held, _), Reach::Direct(other, _)) => held == other,
+        _ => held.origin.id().is_some_and(|id| other.origin.id() == Some(id)),
+    };
+    let archives = policy(document, production, template).and_then(|policy| document.environment(policy.data.as_ref()?.name())?.backup.as_ref()?.branches.as_ref());
+    let is_served = |instance: &Instance<Hosting<_>>| match &instance.hosting {
+        Hosting::Provider { offering, .. } => archives.is_some_and(|archives| shares_storage(offering, archives)),
+        Hosting::Machines { .. } | Hosting::Unserved(_) => true,
+    };
+    let shares_entrance = entrances(original).iter().cartesian_product(&entrances(promoted)).any(is_same);
     let requirements = [
         (template != production, "to differ from the environment that delivery promotes"),
         (original.machines.iter().all(|machine| matches!(machine.reach(), Reach::Direct(..) | Reach::Found(_))), "machines that exist and answer over SSH"),
         (is_self_contained, "no disks, snapshots, addresses, images, networks, backups or machines to retire"),
         (placement.routes.is_empty() || original.ingress.is_some(), "an ingress to serve its routes"),
+        (!shares_entrance, "an entrance on another machine than production, as both need ports 80 and 443 there, or routes behind a tunnel"),
         (placement.routes.iter().all(|route| route.route.visibility == Visibility::Public), "public routes reachable without the template's private network"),
         (placement.resources.daemons.is_empty(), "containers in place of daemons"),
-        (placement.resources.instances.iter().all(|instance| !matches!(instance.placed.hosting, Hosting::Provider(_))), "services that run on its own machines"),
+        (placement.resources.instances.iter().all(is_served), "services that run on its own machines, or PostgreSQL at Neon where the `backup` of its `data` keeps `branches` in the same region"),
     ];
     let lacking = requirements.into_iter().find(|(is_met, _)| !is_met);
     lacking.map_or(Ok(()), |(_, requirement)| Err(ReconcileError::Template { template: template.clone(), requirement }))?;
     let shared = document.declarations(Some(original)).into_iter().find(|held| !matches!(held.address.root(), Segment::Machine(_) | Segment::Zone(_)) && *held.origin != Origin::Create);
     shared.map_or(Ok(()), |held| Err(ReconcileError::Shared(held.address)))?;
-    let machines = original.machines.iter().map(|machine| Machine { origin: machine.origin.observing(), options: ResourceOptions { .. }, upkeep: Upkeep { .. }, ..machine.clone() }).collect();
+    let mut reconciled = ExternalRequest::declared(View { document, environment: Some(original) }).filter(|bound| bound.reconciled().is_some());
+    reconciled.next().map_or(Ok(()), |bound| Err(ReconcileError::Shared(bound.address)))?;
+    let machines = original
+        .machines
+        .iter()
+        .filter(|machine| machine.is_permanent())
+        .map(|machine| Machine { origin: machine.origin.observing(), options: ResourceOptions { .. }, upkeep: Upkeep { .. }, ..machine.clone() })
+        .collect();
     let routes = original.routes.iter().map(|route| {
         let edge = route.edge.clone().map(|Edge::Tunnel(tunnel)| Edge::Tunnel(zirbana::provider::cloudflare::Tunnel { origin: Origin::Create, options: ResourceOptions { .. }, ..tunnel }));
         Route { zone: route.zone.as_ref().map(zirbana::provider::DnsZone::observing), edge, options: ResourceOptions { .. }, ..route.clone() }
@@ -499,6 +544,7 @@ fn staged(document: &Document, production: &Name, template: &Name, name: Name, p
         preview: true,
         secrets: Sources { application: Some(application.clone()), suppliers: Some(sources.suppliers.clone()), state: Some(state.clone()), .. },
         maintenance: None,
+        recovery: Recovery::Manual,
         operators: Vec::new(),
         collection: None,
         monitoring: None,
@@ -508,27 +554,28 @@ fn staged(document: &Document, production: &Name, template: &Name, name: Name, p
         zone: original.zone.as_ref().map(zirbana::provider::DnsZone::observing),
         routes: routes.collect(),
         machines,
+        machine_pools: Vec::new(),
         ..original.clone()
     };
     let preview_routes = placement
         .routes
         .iter()
         .filter_map(|route| {
-            let preview = environment.route_address(&route.route).transpose()?;
-            Some(preview.map(|preview| (route.address.fqdn.clone(), preview.fqdn)))
+            let preview = environment.hostname(&route.route).transpose()?;
+            Some(preview.map(|preview| (route.hostname.clone(), preview)))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let mut hosts = document.environments.iter().flat_map(|named| named.addressed_routes(&document.apps).0);
-    let occupied = hosts.find(|(_, route)| preview_routes.values().contains(&route.address.fqdn));
+    let occupied = hosts.find(|(_, route)| preview_routes.values().contains(&route.hostname));
     if let Some((_, route)) = occupied {
-        return Err(DeploymentError::Unsupported { target: environment.id.name().clone(), reason: format!("{} already serves a declared environment", route.address.fqdn) });
+        return Err(DeploymentError::Unsupported { target: environment.id.name().clone(), reason: format!("{} already serves a declared environment", route.hostname) });
     }
     Ok(Environment { preview_routes, ..environment })
 }
 
 fn project(document: &Document, environment: Environment) -> Document {
     let state = Some(document.secret_sources(index_environment(document)).state.clone());
-    Document { environments: vec![environment], delivery: None, network: None, secrets: Sources { state, ..document.secrets.clone() }, ..document.clone() }
+    Document { environments: vec![environment], delivery: None, mesh: None, secrets: Sources { state, ..document.secrets.clone() }, ..document.clone() }
 }
 
 fn urls(environment: &Environment, document: &Document) -> BTreeSet<String> {
@@ -536,9 +583,9 @@ fn urls(environment: &Environment, document: &Document) -> BTreeSet<String> {
         .addressed_routes(&document.apps)
         .0
         .into_iter()
-        .map(|(_, route)| {
+        .filter_map(|(_, route)| {
             let path = route.route.path.as_ref().map_or("/", AsRef::as_ref);
-            format!("{}{path}", crate::definition::values::public_url(environment, &route))
+            crate::definition::values::public_url(environment, &route).ok().map(|url| format!("{url}{path}"))
         })
         .collect()
 }

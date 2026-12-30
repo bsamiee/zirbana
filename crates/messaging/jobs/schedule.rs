@@ -1,4 +1,4 @@
-use core::{str::FromStr, time::Duration};
+use core::{iter, str::FromStr, time::Duration};
 
 use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
@@ -47,6 +47,12 @@ impl TryFrom<Span> for PositiveDuration {
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("`{0:#}` is not a span of time above zero in whole microseconds, up to a thousand years and with no month or year")]
 pub struct DurationError(pub Span);
+
+#[cfg(feature = "bindings")]
+#[derive(schemars::JsonSchema)]
+#[schemars(inline, extend("format" = "microseconds", "pattern" = "^[0-9]+us$"))]
+#[expect(dead_code, reason = "Stands for a duration in the schema of the worker protocol")]
+pub(crate) struct Microseconds(String);
 
 #[cfg(feature = "runtime")]
 pub(crate) struct NonnegativeDuration;
@@ -135,10 +141,25 @@ impl Cron {
     }
 
     #[must_use]
-    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_previous_occurrence(&at.to_zoned_datetime(self.zone.clone()), true).ok().map(|slot| slot.timestamp()) }
+    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> {
+        let second = Timestamp::from_second(at.as_second()).ok()?;
+        self.expression.find_previous_occurrence(&second.to_zoned_datetime(self.zone.clone()), true).ok().map(|slot| slot.timestamp())
+    }
+
+    #[must_use]
+    pub fn preceding(&self, at: Timestamp) -> Option<Timestamp> { self.newest(at.checked_sub(SignedDuration::from_nanos(1)).ok()?) }
 
     #[must_use]
     pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_next_occurrence(&at.to_zoned_datetime(self.zone.clone()), false).ok().map(|slot| slot.timestamp()) }
+
+    pub fn due(&self, missed: MissedTimes, last: Option<Timestamp>, since: Timestamp, now: Timestamp) -> impl Iterator<Item = Timestamp> {
+        let first = match missed {
+            MissedTimes::All => last.map_or_else(|| self.newest(since), |last| self.following(last)),
+            MissedTimes::Newest => self.newest(now).filter(|slot| Some(*slot) > last),
+            MissedTimes::Skip => self.newest(now).filter(|slot| Some(*slot) > last.max(Some(since))),
+        };
+        iter::successors(first, |slot| self.following(*slot)).take_while(move |slot| *slot <= now)
+    }
 }
 
 impl FromStr for Cron {

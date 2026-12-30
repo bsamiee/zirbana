@@ -1,0 +1,105 @@
+[package]
+name = "zirbana-volumes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Volumes on disks and NFS for Linux machines: recorded owners, published versions, snapshots and restores, with an NFS server and orders at Amazon EFS, Filestore and Azure Files"
+keywords = ["nfs", "volumes", "efs", "filestore", "azure-files"]
+categories = ["api-bindings", "filesystem"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "volumes"
+path = "../../../tests/crates/storage/volumes/main.rs"
+required-features = ["aws", "azure", "google", "machine"]
+
+[features]
+archives = ["dep:digest-io", "dep:hex", "dep:sha2", "dep:tar"]
+aws = ["suppliers", "dep:aws-sdk-ec2", "dep:aws-sdk-efs", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types-convert", "dep:rust_decimal", "dep:serde_json", "dep:uuid", "zirbana-accounts/aws-compute", "zirbana-accounts/aws-quotas", "zirbana-costs/aws-prices"]
+azure = ["suppliers", "dep:serde_json", "dep:uuid", "zirbana-accounts/azure", "zirbana-costs/azure"]
+google = ["suppliers", "dep:google-cloud-filestore-v1", "dep:google-cloud-gax", "dep:google-cloud-wkt", "dep:uuid", "zirbana-accounts/google-filestore", "zirbana-accounts/google-quotas", "zirbana-costs/google"]
+machine = [
+    "archives",
+    "dep:fs-err",
+    "dep:futures",
+    "dep:itertools",
+    "dep:jiff",
+    "dep:nonempty-collections",
+    "dep:rustls-pki-types",
+    "dep:rustls-webpki",
+    "dep:secrecy",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:strum",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:uuid",
+    "dep:zirbana-certificates",
+    "dep:zirbana-machine",
+    "dep:zirbana-service-manager",
+    "dep:zirbana-terminal",
+    "schemars/uuid1",
+]
+suppliers = ["dep:async-trait", "dep:bytesize", "dep:futures", "dep:itertools", "dep:jiff", "dep:zirbana-accounts", "dep:zirbana-costs"]
+
+[dependencies]
+async-trait = { workspace = true, optional = true }
+aws-sdk-ec2 = { workspace = true, optional = true }
+aws-sdk-efs = { workspace = true, optional = true }
+aws-sdk-servicequotas = { workspace = true, optional = true }
+aws-smithy-types-convert = { workspace = true, optional = true }
+bytesize = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display"] }
+digest-io = { workspace = true, optional = true }
+fs-err = { workspace = true, optional = true }
+futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
+google-cloud-filestore-v1 = { workspace = true, optional = true }
+google-cloud-gax = { workspace = true, optional = true }
+google-cloud-wkt = { workspace = true, optional = true }
+hex = { workspace = true, features = ["std"], optional = true }
+itertools = { workspace = true, features = ["use_std"], optional = true }
+jiff = { workspace = true, features = ["serde", "std"], optional = true }
+nonempty-collections = { workspace = true, features = ["serde"], optional = true }
+rust_decimal = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+rustls-webpki = { workspace = true, optional = true }
+schemars = { workspace = true, features = ["derive", "std"] }
+secrecy = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+serde_with.workspace = true
+sha2 = { workspace = true, optional = true }
+strum = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"], optional = true }
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "v4", "v5"], optional = true }
+
+zirbana-accounts = { workspace = true, optional = true }
+zirbana-certificates = { workspace = true, optional = true }
+zirbana-costs = { workspace = true, features = ["accounts"], optional = true }
+zirbana-machine = { workspace = true, features = ["ssh"], optional = true }
+zirbana-service-manager = { workspace = true, features = ["manager"], optional = true }
+zirbana-terminal = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+reqwest.workspace = true
+rstest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
+uuid = { workspace = true, features = ["v4"] }
+zirbana-accounts-tests.workspace = true
+zirbana-docker-tests.workspace = true
+zirbana-ssh-tests.workspace = true
+
+[lints]
+workspace = true

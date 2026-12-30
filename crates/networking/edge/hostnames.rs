@@ -1,51 +1,39 @@
-use std::collections::BTreeSet;
+use serde::{Deserialize, Serialize};
+use zirbana_accounts::ProviderError;
+use zirbana_certificates::{Domain, InvalidName};
 
-use itertools::Itertools;
-use reqwest::Method;
-use serde::Deserialize;
-use url::Host;
-use zirbana_accounts::{Provider, ProviderError, Refusal, cloudflare::Client};
+use crate::PROVIDER;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct Certificate {
-    hosts: Vec<String>,
-    status: String,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::AsRef, derive_more::Display)]
+#[as_ref(str)]
+#[serde(from = "Option<String>")]
+pub(crate) struct Hostname(String);
+
+impl Hostname {
+    const EVERY: &str = "*";
+
+    pub(crate) fn parse(name: &str) -> Result<Self, ProviderError> {
+        match name {
+            Self::EVERY => Ok(Self::default()),
+            name => domain(name).map(|domain| Self(domain.to_string())),
+        }
+    }
+
+    pub(crate) fn is_every(&self) -> bool { self.0 == Self::EVERY }
+
+    pub(crate) fn covers(&self, name: &Self) -> bool { self.0.strip_prefix('*').map_or(self == name, |suffix| name.0.ends_with(suffix)) }
+}
+
+impl Default for Hostname {
+    fn default() -> Self { Self(Self::EVERY.to_owned()) }
+}
+
+impl From<Option<String>> for Hostname {
+    fn from(name: Option<String>) -> Self { name.filter(|name| !name.is_empty()).map_or_else(Self::default, |name| Self::parse(&name).unwrap_or(Self(name))) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn hostname(name: &str, provider: Provider) -> Result<String, ProviderError> {
-    let (wildcard, domain) = name.strip_prefix("*.").map_or(("", name), |domain| ("*.", domain));
-    match Host::parse(domain.strip_suffix('.').unwrap_or(domain)) {
-        Ok(Host::Domain(domain)) if !domain.contains('*') => Ok(format!("{wildcard}{domain}")),
-        _ => Err(provider.refuse(name, "a hostname is a domain name, with `*` as its first label alone")),
-    }
-}
-
-pub async fn check_certificate(client: &Client, (zone, domain): (&str, &str), host: &str) -> Result<(), ProviderError> {
-    let provider = Provider::Cloudflare;
-    let (apex, name) = (hostname(domain, provider)?, hostname(host, provider)?);
-    let parent = name.split_once('.').map(|(_, parent)| parent);
-    if name == apex || parent == Some(apex.as_str()) {
-        return Ok(());
-    }
-    let read = async |path: &[&str]| {
-        let result = client.list::<Certificate>(|| client.request(Method::GET, path.iter().copied())).await;
-        let certificates = result.map_err(ProviderError::unread(format_args!("the certificate of {host}, for which its token needs `SSL and Certificates Read`,")))?;
-        let active = certificates.into_iter().filter(|certificate| certificate.status == "active");
-        active.flat_map(|certificate| certificate.hosts).map(|host| hostname(&host, provider)).collect::<Result<BTreeSet<_>, _>>()
-    };
-    let covers = |hosts: &BTreeSet<String>| hosts.contains(&name) || parent.is_some_and(|suffix| hosts.contains(&format!("*.{suffix}")));
-    let issued = read(&["zones", zone, "ssl", "certificate_packs"]).await?;
-    if covers(&issued) {
-        return Ok(());
-    }
-    let uploaded = read(&["zones", zone, "custom_certificates"]).await?;
-    covers(&uploaded).ok_or_else(|| {
-        let hosts = issued.union(&uploaded).join(", ");
-        let names = if hosts.is_empty() { "nothing" } else { &hosts };
-        provider.refuse(format_args!("{host} beside certificates for {names}"), Refusal::Unsupported("none of them covers it, and visitors get a TLS error"))
-    })
-}
+pub(crate) fn domain(name: &str) -> Result<Domain, ProviderError> { name.parse().map_err(|_: InvalidName| PROVIDER.refuse(name, "a hostname is a domain name, with `*` as its first label alone")) }

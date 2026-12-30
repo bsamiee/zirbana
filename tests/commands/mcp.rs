@@ -2,26 +2,35 @@ use core::{assert_matches, error::Error, fmt::Debug, pin::pin, time::Duration};
 use std::io::{self, ErrorKind};
 use std::process::Stdio;
 
-use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities, ClientConfig, GetTaskParams, Implementation, ProtocolVersion, TaskPayload};
+use futures::{StreamExt, TryStreamExt, stream};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities, ClientConfig, GetTaskParams, Implementation, ProtocolVersion, ReadResourceRequestParams,
+    ResourceContents, TaskPayload, Tool,
+};
 use rmcp::service::{RoleClient, RunningService, serve_client};
 use rmcp::task_manager::DEFAULT_POLL_INTERVAL_MS;
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
-use rstest::rstest;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sysexits::ExitCode;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
+use url::Url;
 use uuid::Uuid;
-use zirbana::{literal, names::Name, project::Document};
-use zirbana_deployment::FailureClass;
+use zirbana::{literal, names::Name, project::Document, reference::LOCAL};
 use zirbana_deployment::plan::drift;
-use zirbana_deployment::releases::runs::{RunHandle, RunReport, RunState};
+use zirbana_deployment::releases::runs::{RunReport, RunState};
+use zirbana_deployment::requests::backups::{BackupCreate, BackupList, BackupRemove, BackupRestore, BackupTest};
 use zirbana_deployment::requests::development::Config;
-use zirbana_deployment::requests::{CapturedStream, CapturedText, Execution, Failure, Interruption, Operation, OperationResult};
+use zirbana_deployment::requests::releases::Plan;
+use zirbana_deployment::requests::rotation::Rotate;
+use zirbana_deployment::requests::telemetry::{Query, Serve};
+use zirbana_deployment::requests::{CapturedStream, CapturedText, Declaration, Execution, Interruption, Operation, OperationResult};
+use zirbana_deployment::{Failure, FailureClass};
 use zirbana_state::Holder;
 
-use super::{CommandOutput, ProcessFifo, ProcessTree, Project, WITHIN, parse_json};
+use super::{CommandOutput, ProcessFifo, ProcessTree, Project, Submission, WITHIN, parse_json};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,7 +40,7 @@ fn production() -> Value { json!({ "environments": [{ "id": "environment:product
 
 fn request(tool: &str, arguments: &Value) -> CallToolRequestParams { CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments.as_object().cloned().unwrap_or_default()) }
 
-fn answered<T: DeserializeOwned>(answer: CallToolResult) -> Result<(Option<bool>, OperationResult<T, CallToolRequestParams>), Box<dyn Error>> { Ok((answer.is_error, answer.into_typed()?)) }
+fn answered<T: DeserializeOwned>(answer: CallToolResult) -> Result<(Option<bool>, OperationResult<T>), Box<dyn Error>> { Ok((answer.is_error, answer.into_typed()?)) }
 
 struct Client {
     server: Child,
@@ -48,7 +57,7 @@ impl Client {
         Ok(Self { server, connection: serve_client(config, pipes).await.map_err(io::Error::other)? })
     }
 
-    async fn call<T: DeserializeOwned>(&self, tool: &str, arguments: &Value) -> Result<(Option<bool>, OperationResult<T, CallToolRequestParams>), Box<dyn Error>> {
+    async fn call<T: DeserializeOwned>(&self, tool: &str, arguments: &Value) -> Result<(Option<bool>, OperationResult<T>), Box<dyn Error>> {
         answered(self.connection.call_tool(request(tool, arguments)).await?)
     }
 
@@ -83,9 +92,10 @@ async fn an_unreachable_machine_leaves_the_same_partial_plan_as_the_command() ->
         plan: Map<String, Value>,
     }
 
+    let web = json!({ "id": "machine:web", "capacity": { "ssh": { "host": "127.0.0.1", "port": 1 } }, "connection": { "identity": { "sshAgent": {} } } });
     let project = Project::declaring(&json!({
         "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } } }],
-        "environments": [{ "id": "environment:production", "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }] }]
+        "environments": [{ "id": "environment:production", "machines": [web] }]
     }))?;
     let printed: PartialPlan = CommandOutput::capture(&mut project.engine(&["plan", "production", "--json"]))?.report(ExitCode::Unavailable)?;
     let answer = Client::start(&project).await?.call::<PartialPlan>("plan", &json!({ "environment": "production" })).await?;
@@ -97,52 +107,82 @@ async fn an_unreachable_machine_leaves_the_same_partial_plan_as_the_command() ->
     Ok(())
 }
 
-#[rstest]
-#[case::rollback("rollback", json!({ "environment": "production", "apply": true }))]
-#[case::repeat("repeat", json!({ "task": "app:web/process:migrate", "environment": "production", "apply": true }))]
-#[case::destroy("destroy", json!({ "environment": "production", "apply": true }))]
-#[case::archive("backup-remove", json!({ "environment": "production", "instance": "main", "database": "shop_db", "archive": "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55", "apply": true }))]
-#[case::overwrite("plan", json!({ "environment": "production", "out": "backend.ts" }))]
-#[case::local("plan", json!({ "environment": "local", "out": "new.json" }))]
 #[tokio::test(flavor = "local")]
-async fn an_invalid_plan_request_is_refused_before_the_definition_runs(#[case] tool: &str, #[case] arguments: Value) -> Result<(), Box<dyn Error>> {
+async fn a_client_can_apply_nothing_unseen_and_misname_nothing_unnoticed() -> Result<(), Box<dyn Error>> {
+    fn known<O: Operation>(arguments: Value) -> Result<(String, Value), serde_json::Error> { O::deserialize(&arguments).map(|_| (O::ID.to_owned(), arguments)) }
+
     let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
-    let answer = Client::start(&project).await?.call::<Value>(tool, &arguments).await?;
-    assert_matches!(
-        (&answer, fs_err::exists(project.path("evaluated"))?, fs_err::exists(project.path("new.json"))?),
-        ((Some(true), OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, .. }) }), false, false)
-    );
+    let client = Client::start(&project).await?;
+    let database = json!({ "instance": "main", "name": "shop" });
+    let requests = [
+        ("destroy".to_owned(), json!({ "environment": "production", "apply": true })),
+        ("plan".to_owned(), json!({ "environment": "production", "directory": "site" })),
+        ("plan".to_owned(), json!({ "environment": "production", "in": { "folder": "site" } })),
+        ("apply".to_owned(), json!({ "environment": "production", "app": ["app:web"] })),
+        known::<Plan>(json!({ "environment": "production", "out": "backend.ts" }))?,
+        known::<Plan>(json!({ "environment": LOCAL, "out": "new.json" }))?,
+        known::<BackupRestore>(json!({ "environment": "production", "archive": Uuid::nil() }))?,
+        known::<BackupRestore>(json!({ "environment": "production", "resource": "machine:web/bucket:media" }))?,
+        known::<BackupRestore>(json!({ "environment": "production", "resource": "bucket:product_images" }))?,
+        known::<BackupRestore>(json!({ "environment": "production", "resource": "app:shop/bucket:product-images" }))?,
+        known::<BackupRestore>(json!({ "environment": "production", "instance": "main", "database": "shop", "withdraw": true }))?,
+        known::<BackupCreate>(json!({ "environment": "production", "resource": "volume:uploads", "database": database }))?,
+        known::<BackupList>(json!({ "environment": "production", "sanitized": true, "database": database }))?,
+        known::<BackupList>(json!({ "environment": "production", "resource": "volume:uploads", "database": database }))?,
+        known::<BackupRemove>(json!({ "environment": "production", "resource": "volume:uploads", "archive": Uuid::nil(), "instance": "main" }))?,
+        known::<BackupTest>(json!({ "environment": "production", "resource": "volume:uploads", "instance": "main" }))?,
+        known::<BackupTest>(json!({ "live": "app:shop/database:db", "archive": Uuid::nil() }))?,
+        known::<Rotate>(json!({ "environment": "production", "addresses": ["instance:main"], "withdraw": true }))?,
+        known::<Query>(json!({ "shared": "production", "history": "observations.sqlite3" }))?,
+        known::<Query>(json!({ "baseline": "1f0c" }))?,
+        known::<Query>(json!({ "deployment": "2a1d", "baseline": "1f0c", "before": 7 }))?,
+    ];
+    let asking = stream::iter(requests).then(async |(tool, arguments)| {
+        let answer = client.call::<Value>(&tool, &arguments).await?;
+        let is_refused = matches!(&answer, (Some(true), OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, run: None, .. }) }));
+        let has_effect = fs_err::exists(project.path("evaluated"))? || fs_err::exists(project.path("new.json"))?;
+        Ok::<_, Box<dyn Error>>((!is_refused || has_effect).then(|| format!("{tool} {arguments}: {answer:?}")))
+    });
+    let accepted = asking.try_collect::<Vec<_>>().await?.into_iter().flatten().collect::<Vec<_>>();
+    assert!(accepted.is_empty(), "{accepted:#?}");
+    let sound = client.call::<Value>(Plan::ID, &json!({ "environment": "production" })).await?;
+    assert!(fs_err::exists(project.path("evaluated"))?, "a sound request reaches the definition: {sound:?}");
     Ok(())
 }
 
-#[rstest]
-#[case::plan("plan")]
-#[case::destroy("destroy")]
 #[tokio::test(flavor = "local")]
-async fn a_plan_can_replace_an_earlier_plan_but_preserves_other_documents(#[case] tool: &str) -> Result<(), Box<dyn Error>> {
+async fn a_saved_plan_replaces_plans_alone_and_is_applied_as_it_was_reviewed() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(&production())?;
-    let (settings, out) = (project.path("settings.json"), project.path("release.json"));
-    fs_err::write(&settings, "{}")?;
-    fs_err::File::create(&out)?;
     let client = Client::start(&project).await?;
-    let (_, refused) = client.call::<Value>(tool, &json!({ "environment": "production", "out": "settings.json" })).await?;
-    assert_matches!(refused, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, .. }) });
-    assert_eq!(fs_err::read_to_string(settings)?, "{}");
-    for replaced in ["an empty file", "an earlier plan"] {
-        client.completed::<Value>(tool, &json!({ "environment": "production", "out": out })).await?;
-        assert!(parse_json(&fs_err::read_to_string(&out)?)?.is_object(), "after {replaced}");
+    let saving = |out: &str| json!({ "environment": "production", "out": out });
+    fs_err::write(project.path("settings.json"), "{}")?;
+    for (tool, out, other) in [("plan", "release.json", json!({ "apps": ["app:web"] })), ("destroy", "removal.json", json!({ "parallel": 2 }))] {
+        fs_err::File::create(project.path(out))?;
+        let (_, overwriting) = client.call::<Value>(tool, &saving("settings.json")).await?;
+        assert_matches!(overwriting, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, .. }) }, "{tool}");
+        for replaced in ["an empty file", "an earlier plan"] {
+            client.completed::<Value>(tool, &saving(out)).await?;
+            assert!(parse_json(&fs_err::read_to_string(project.path(out))?)?.is_object(), "{tool} after {replaced}");
+        }
+        let changed = [json!({ "plan": out }), other].into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>();
+        let (_, applied) = client.call::<Value>("apply", &changed).await?;
+        assert_matches!(applied, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, run: None, .. }) }, "{changed}");
     }
-    Ok(())
+    assert_eq!(fs_err::read_to_string(project.path("settings.json"))?, "{}");
+    client.completed::<Value>("apply", &json!({ "plan": "release.json" })).await.map(drop)
 }
 
 #[tokio::test(flavor = "local")]
-async fn a_saved_plan_takes_no_other_choice_of_apps() -> Result<(), Box<dyn Error>> {
-    let project = Project::declaring(&production())?;
-    let client = Client::start(&project).await?;
-    client.completed::<Value>("plan", &json!({ "environment": "production", "out": "release.json" })).await?;
-    let (_, chosen) = client.call::<Value>("apply", &json!({ "plan": "release.json", "apps": ["app:web"] })).await?;
-    assert_matches!(chosen, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, run: None, .. }) });
-    client.completed::<Value>("apply", &json!({ "plan": "release.json" })).await?;
+async fn every_tool_says_in_the_same_words_where_a_call_works() -> Result<(), Box<dyn Error>> {
+    let project = Project::new(&[])?;
+    let tools = Client::start(&project).await?.connection.list_all_tools().await?;
+    let arguments = |tool: &Tool| tool.input_schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+    let shared = tools.iter().find(|tool| tool.name == "down").map(arguments).ok_or("no tool ends what a client holds")?;
+    let other = tools.iter().filter(|tool| {
+        let own = arguments(tool);
+        shared.iter().any(|(name, stated)| own.get(name) != Some(stated))
+    });
+    assert_eq!(other.map(|tool| &*tool.name).collect::<Vec<_>>(), [""; 0], "tools with an argument of their own in place of one in {shared:?}");
     Ok(())
 }
 
@@ -151,7 +191,7 @@ async fn a_saved_plan_takes_no_other_choice_of_apps() -> Result<(), Box<dyn Erro
 #[tokio::test(flavor = "local")]
 async fn a_call_brings_its_own_definition_to_a_folder_without_one() -> Result<(), Box<dyn Error>> {
     let definition = Document::new(literal!(Name, "tools"));
-    let evaluated = Client::start(&Project::new(&[])?).await?.completed::<Document>(Config::NAME, &json!({ "definition": definition })).await?;
+    let evaluated = Client::start(&Project::new(&[])?).await?.completed::<Document>(Config::ID, &json!({ "in": { "definition": definition } })).await?;
     assert_eq!(evaluated, definition);
     Ok(())
 }
@@ -160,12 +200,6 @@ async fn a_call_brings_its_own_definition_to_a_folder_without_one() -> Result<()
 
 #[tokio::test(flavor = "local")]
 async fn a_new_connection_can_use_the_recovery_call_of_a_detached_run() -> Result<(), Box<dyn Error>> {
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
-    enum Submission {
-        Receipt(RunHandle),
-    }
-
     #[derive(Debug, Deserialize)]
     struct Inspection {
         environment: Name,
@@ -174,17 +208,54 @@ async fn a_new_connection_can_use_the_recovery_call_of_a_detached_run() -> Resul
 
     let project = Project::new(&[("site/backend.ts", r#"export default { schema: "<version>", backend: "tools", environments: [{ id: "environment:production" }] };"#)])?;
     let _claim = project.claim("production").await?;
-    let Submission::Receipt(value) = Client::start(&project).await?.completed("apply", &json!({ "environment": "production", "directory": "site", "detach": true })).await?;
+    let Submission::Receipt(value) = Client::start(&project).await?.completed("apply", &json!({ "environment": "production", "in": { "directory": "site", "timeout": "5s" }, "detach": true })).await?;
     let observer = Client::start(&project).await?;
-    let RunReport { run, status, .. } = observer.completed::<RunReport<CallToolRequestParams>>("run-follow", &json!({ "environment": value.environment, "id": value.id, "directory": "site" })).await?;
+    let RunReport { run, status, .. } = observer.completed::<RunReport>("run-follow", &json!({ "environment": value.environment, "id": value.id, "in": { "directory": "site" } })).await?;
     let next = match status {
         RunState::Failed { failure: Failure { next: Some(next), .. } } => next,
         other => return Err(format!("expected a recovery call for {value}, received {other:?}").into()),
     };
-    let (_, inspection) = answered::<Inspection>(observer.connection.call_tool(next.clone()).await?)?;
+    let (_, inspection) = answered::<Inspection>(observer.connection.call_tool(serde_path_to_error::deserialize(json!(next))?).await?)?;
     assert_eq!((run.id, &run.environment), (value.id, &value.environment), "following {value}");
     assert_matches!(&inspection, OperationResult::Completed { result: Inspection { environment, holders } }
         if environment == &value.environment && holders.len() == 1, "{next:?}");
+    Ok(())
+}
+
+// --- [SESSIONS]
+
+#[tokio::test(flavor = "local")]
+async fn what_a_client_starts_in_a_folder_serves_until_the_next_start_or_its_end() -> Result<(), Box<dyn Error>> {
+    #[derive(Debug, Deserialize)]
+    struct Dashboard {
+        url: Url,
+    }
+
+    #[derive(Deserialize)]
+    struct Stopped {
+        ended: bool,
+    }
+
+    let project = Project::new(&[("logs/.keep", "")])?;
+    let folder = fs_err::canonicalize(project.path("logs"))?;
+    let client = Client::start(&project).await?;
+    let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    let start = async || client.completed::<Dashboard>(Serve::ID, &json!({ "in": { "directory": "logs" }, "bind": address, "history": "observations.sqlite3" })).await;
+    let end = async || client.completed::<Stopped>("down", &json!({ "in": { "directory": "logs" } })).await.map(|Stopped { ended }| ended);
+    let is_reached = async || TcpStream::connect(address).await.is_ok();
+    let sessions = async || -> Result<Value, Box<dyn Error>> {
+        let read = client.connection.read_resource(ReadResourceRequestParams::new("zirbana://sessions")).await?;
+        match read.contents.as_slice() {
+            [ResourceContents::TextResourceContents { text, .. }] => Ok(parse_json(text)?),
+            other => Err(format!("expected one text, received {other:?}").into()),
+        }
+    };
+
+    let [first, Dashboard { url }] = [start().await?, start().await?];
+    assert_eq!((url.authority(), is_reached().await), (address.to_string().as_str(), true), "{first:?}, then {url}");
+    assert_eq!(sessions().await?, json!({ (folder.display().to_string()): { (Serve::ID): { "running": { "url": url } } } }));
+    assert_eq!([end().await?, end().await?], [true, false]);
+    assert_eq!((is_reached().await, sessions().await?), (false, json!({})), "{url}");
     Ok(())
 }
 

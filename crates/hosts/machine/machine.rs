@@ -1,16 +1,33 @@
-use core::net::{IpAddr, SocketAddr};
+use core::{error::Error, net::SocketAddr, time::Duration};
 use std::borrow::Cow;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::error::Report;
+use std::io::{self, ErrorKind};
 
-use crate::commands::{Privilege, shell};
+use backon::{BackoffBuilder, ExponentialBuilder};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
+#[cfg(feature = "ssh")]
+use tokio_util::either::Either;
+
 use crate::errors::MachineError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Privilege {
+    User,
+    Root,
+}
+
 #[derive(Debug, Clone)]
-pub enum Machine {
+pub struct Machine {
+    pub(crate) transport: Transport,
+    pub(crate) privilege: Privilege,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Transport {
     Local,
     #[cfg(feature = "ssh")]
     Ssh(zirbana_ssh::Client),
@@ -18,79 +35,131 @@ pub enum Machine {
 
 #[cfg(feature = "ssh")]
 impl From<zirbana_ssh::Client> for Machine {
-    fn from(client: zirbana_ssh::Client) -> Self { Self::Ssh(client) }
+    fn from(client: zirbana_ssh::Client) -> Self { Self { transport: Transport::Ssh(client), privilege: Privilege::User } }
 }
 
 impl Machine {
+    pub const LOCAL: Self = Self { transport: Transport::Local, privilege: Privilege::User };
+
+    // --- [PRIVILEGE]
+
+    #[must_use]
+    pub fn root(&self) -> Self { self.with_privilege(Privilege::Root) }
+
+    #[must_use]
+    pub fn with_privilege(&self, privilege: Privilege) -> Self {
+        let is_root = match &self.transport {
+            Transport::Local => rustix::process::geteuid().is_root(),
+            #[cfg(feature = "ssh")]
+            Transport::Ssh(client) => client.user() == "root",
+        };
+        let privilege = if is_root { Privilege::User } else { privilege };
+        Self { transport: self.transport.clone(), privilege }
+    }
+
+    pub(crate) const fn is_this_process(&self) -> bool { self.is_local() && matches!(self.privilege, Privilege::User) }
+
+    // --- [CONNECTION]
+
+    #[must_use]
+    pub const fn is_local(&self) -> bool { matches!(self.transport, Transport::Local) }
+
     #[cfg(feature = "ssh")]
-    pub fn into_client(self) -> Result<zirbana_ssh::Client, MachineError> {
-        match self {
-            Self::Local => Err(self.failed("offer an SSH connection to itself", None)),
-            Self::Ssh(client) => Ok(client),
+    #[must_use]
+    pub const fn client(&self) -> Option<&zirbana_ssh::Client> {
+        match &self.transport {
+            Transport::Local => None,
+            Transport::Ssh(client) => Some(client),
         }
     }
 
     #[must_use]
     pub fn host(&self) -> Cow<'_, str> {
-        match self {
-            Self::Local => rustix::system::uname().nodename().to_string_lossy().into_owned().into(),
+        match &self.transport {
+            Transport::Local => rustix::system::uname().nodename().to_string_lossy().into_owned().into(),
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => client.host().into(),
+            Transport::Ssh(client) => client.host().into(),
         }
     }
 
-    pub async fn user(&self) -> Result<String, MachineError> {
-        match self {
-            Self::Local => {
-                let name = String::from_utf8(self.exec(["id", "-un"], &[], Privilege::User).await?);
-                name.map(|name| name.trim_ascii().to_owned()).map_err(|source| self.malformed("login user", Some(source.into())))
-            }
+    pub async fn current(&self) -> Result<Self, MachineError> {
+        match &self.transport {
+            Transport::Local => Ok(self.clone()),
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(client.user().to_owned()),
-        }
-    }
-
-    pub async fn home(&self) -> Result<PathBuf, MachineError> {
-        let home = PathBuf::from(OsString::from_vec(self.exec(shell(r#"printf '%s' "$HOME""#, [""; 0]), &[], Privilege::User).await?));
-        home.is_absolute().then_some(home).ok_or_else(|| self.malformed("absolute login home", None))
-    }
-
-    pub async fn ssh_connection(&self) -> Result<Option<(SocketAddr, SocketAddr)>, MachineError> {
-        let connection = self.exec(shell(r#"printf '%s' "$SSH_CONNECTION""#, [""; 0]), &[], Privilege::User).await?;
-        let read = || {
-            let [source, source_port, target, target_port] = str::from_utf8(&connection).ok()?.split_ascii_whitespace().next_chunk().ok()?;
-            let socket = |address: &str, port: &str| Some(SocketAddr::new(address.parse::<IpAddr>().ok()?.to_canonical(), port.parse().ok()?));
-            Some((socket(source, source_port)?, socket(target, target_port)?))
-        };
-        match connection.as_slice() {
-            [] if matches!(self, Self::Local) => Ok(None),
-            _ => read().map(Some).ok_or_else(|| self.malformed("SSH connection addresses", None)),
+            Transport::Ssh(client) => Ok(Self { transport: Transport::Ssh(client.current().await.map_err(MachineError::Ssh)?), ..*self }),
         }
     }
 
     pub async fn reconnect(&self) -> Result<Self, MachineError> {
-        match self {
-            Self::Local => Ok(Self::Local),
+        match &self.transport {
+            Transport::Local => Ok(self.clone()),
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(Self::Ssh(client.reconnect().await?)),
+            Transport::Ssh(client) => Ok(Self { transport: Transport::Ssh(client.reconnect().await?), ..*self }),
         }
     }
 
     #[must_use]
     pub fn is_disconnected(&self) -> bool {
-        match self {
-            Self::Local => false,
+        match &self.transport {
+            Transport::Local => false,
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => client.is_closed(),
+            Transport::Ssh(client) => client.is_closed(),
         }
     }
 
+    pub async fn connect(&self, address: SocketAddr) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + use<>, MachineError> {
+        match &self.transport {
+            Transport::Local => {
+                let failed = |source: io::Error| self.failed(format!("connect to {address}"), Some(source.into()));
+                let connected = Some(TcpStream::connect(address).await.map_err(failed)?).filter(|stream| stream.local_addr().ok() != Some(address));
+                let stream = connected.ok_or_else(|| failed(ErrorKind::ConnectionRefused.into()))?;
+                cfg_select! {
+                    feature = "ssh" => Ok(Either::Left(stream)),
+                    _ => Ok(stream),
+                }
+            }
+            #[cfg(feature = "ssh")]
+            Transport::Ssh(client) => Ok(Either::Right(client.direct(address.into()).await?)),
+        }
+    }
+
+    // --- [ERRORS]
+
     #[must_use]
-    pub fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
+    pub fn malformed(&self, subject: impl Into<String>, source: Option<Box<dyn Error + Send + Sync>>) -> MachineError {
         MachineError::Malformed { host: self.host().into_owned(), subject: subject.into(), source }
     }
 
-    pub(crate) fn failed(&self, operation: impl Into<String>, source: Option<Box<dyn core::error::Error + Send + Sync>>) -> MachineError {
+    #[must_use]
+    pub fn failed(&self, operation: impl Into<String>, source: Option<Box<dyn Error + Send + Sync>>) -> MachineError {
         MachineError::Failed { host: self.host().into_owned(), operation: operation.into(), source }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn poll<T, Attempt: Future<Output = Result<T, MachineError>>>(
+    host: String,
+    operation: &str,
+    within: Duration,
+    mut attempt: impl FnMut() -> Attempt,
+    is_pending: impl Fn(&MachineError) -> bool,
+) -> Result<T, MachineError> {
+    const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+    let mut pending = None;
+    let polling = async {
+        let mut pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(250)).with_max_delay(LONGEST_PAUSE).with_jitter().without_max_times().build();
+        loop {
+            match attempt().await {
+                Err(failure) if is_pending(&failure) => pending = Some(Report::new(failure).to_string()),
+                settled => break settled,
+            }
+            sleep(pauses.next().unwrap_or(LONGEST_PAUSE)).await;
+        }
+    };
+    let settled = timeout(within, polling).await;
+    settled.unwrap_or_else(|_| {
+        let operation = pending.map_or_else(|| operation.to_owned(), |pending| format!("{operation}, last with {pending}"));
+        Err(MachineError::Timeout { host, operation })
+    })
 }

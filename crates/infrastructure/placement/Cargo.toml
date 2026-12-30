@@ -19,7 +19,6 @@ schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 bytesize.workspace = true
 validated.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
@@ -32,7 +31,10 @@ tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 url = { workspace = true, features = ["serde"] }
 zirbana.workspace = true
+zirbana-costs.workspace = true
+zirbana-object-storage.workspace = true
 zirbana-postgres.workspace = true
+zirbana-reachability.workspace = true
 zirbana-service-manager.workspace = true
 zirbana-valkey.workspace = true
 

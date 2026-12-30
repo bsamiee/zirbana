@@ -7,6 +7,6 @@ try {
     const { environment, executable } = new Engine();
     process.execve?.(executable, [executable, ...process.argv.slice(2)], { ...process.env, ...environment });
 } catch (error) {
-    console.error('error:', (error as Error).message);
+    console.error('error:', Error.isError(error) ? error.message : error);
     process.exitCode = 69;
 }

@@ -20,7 +20,6 @@ use tokio::time::{Instant, timeout_at};
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::literal;
-use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
@@ -290,9 +289,13 @@ impl Sampler<'_> {
                 Err(error) => vec![self.subject([]).failed("docker", error)],
             }
         };
-        let (host, contained, hosted, daemons, certificates) =
-            tokio::join!(self.host(attempted), Box::pin(contained), self.hosted(&sources.hosted), Box::pin(self.daemons(&sources.daemons)), self.edge_certificates(&sources.routes));
-        MachineSample { host, readings: chain!(contained, hosted, daemons, certificates).collect() }
+        let supervised = async {
+            let restarts = self.restarts(&sources.daemons).await;
+            (self.daemons(&sources.daemons, restarts.as_ref().ok()).await, self.restarted(restarts))
+        };
+        let (host, contained, hosted, (daemons, restarts), certificates) =
+            tokio::join!(self.host(attempted), Box::pin(contained), self.hosted(&sources.hosted), Box::pin(supervised), self.edge_certificates(&sources.routes));
+        MachineSample { host, readings: chain!(contained, hosted, daemons, restarts, certificates).collect() }
     }
 
     async fn host(&self, attempted: Timestamp) -> Reading {
@@ -316,7 +319,7 @@ pub(crate) fn machine_service(namespace: &Name, environment: &Name, host: Option
 }
 
 fn failures(errors: impl IntoIterator<Item = impl Error>) -> Option<Arc<DeploymentError>> {
-    DeploymentError::all(errors.into_iter().map(|error| DeploymentError::Reported(Report::new(error).to_string()))).err().map(Arc::new)
+    DeploymentError::all(errors.into_iter().map(|error| DeploymentError::reported(FailureClass::Unavailable, Report::new(error).to_string()))).err().map(Arc::new)
 }
 
 fn attributes<S: Serializer>(attributes: &[KeyValue], serializer: S) -> Result<S::Ok, S::Error> { Attributes::from(attributes.iter().cloned()).0.serialize(serializer) }
@@ -358,7 +361,7 @@ pub async fn collect(run: &Run, document: &Document, target: &Target, host: &Hos
 
 async fn local_machine(run: &Run, document: &Document, host: &Host, identity: ServiceIdentity, sampling: Sampling) -> MachineSample {
     let operator = Operator::connecting(run, document, None, host);
-    let sampler = Sampler { machine: Machine::Local, project: &operator.project, identity, sampling };
+    let sampler = Sampler { machine: Machine::LOCAL, project: &operator.project, identity, sampling };
     let (attempt, state) = (sampler.subject([]), sampling.within("read local service placements", operator.state()).await);
     let (state, unplaced) = state.map_or_else(|error| (Snapshot::default(), Some(attempt.failed("placements", error))), |placements| (placements, None));
     let (sources, unread) = Box::pin(Sources::recorded(&sampler, &operator, &state, None, Some(&host.home))).await;
@@ -375,7 +378,7 @@ async fn remote_machines(run: &Run, document: &Document, environment: &Environme
     };
     let access = Box::pin(sampling.within("read machine access inputs", access)).await.map_err(Arc::new);
     let access = access.as_ref().map(|(operator, state)| (operator, operator.connections(environment), state));
-    let sampled = each(environment.machines.iter().filter(|machine| machine.reach() != Reach::Priced), sampling.parallel, async |machine| {
+    let sampled = each(environment.hosts(), sampling.parallel, async |machine| {
         let attempt = Subject::new(machine_service(&document.backend, environment.id.name(), Some(machine.id.name())), []);
         let reached = async {
             let (operator, connections, state) = access.as_ref().map_err(|error| Arc::clone(error))?;

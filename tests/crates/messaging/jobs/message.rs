@@ -47,7 +47,7 @@ async fn a_payload_outside_the_schema_never_reaches_a_handler_and_ends_as_invali
     let schema = MessageSchema::try_from(json!({ "type": "object", "properties": { "order": { "type": "integer" } }, "required": ["order"] }))?;
     let [text, number] = [queue.send(NewJob::new(&json!({ "order": "4242" }))?), queue.send(NewJob::new(&json!({ "order": 7 }))?)];
     let exhausted = async {
-        while queue.dead_letters(NonZero::<u16>::MAX).is_empty() {
+        while queue.dead_letters(NonZero::<u16>::MAX.into()).is_empty() {
             sleep(Duration::from_millis(1)).await;
         }
     };
@@ -57,11 +57,11 @@ async fn a_payload_outside_the_schema_never_reaches_a_handler_and_ends_as_invali
         Outcome::Completed
     });
     run.await?;
-    let letters = queue.dead_letters(NonZero::<u16>::MAX);
+    let letters = queue.dead_letters(NonZero::<u16>::MAX.into());
     assert!(letters.iter().filter_map(|letter| letter.failure.as_deref()).all(|reason| !reason.contains("4242")), "the refused value is in a reason of {letters:?}");
     let place = |reason: &str| reason.split_once(": ").map(|(place, _)| place.to_owned());
     let found = letters.iter().map(|letter| (letter.id, letter.attempt, letter.cause, letter.failure.as_deref().and_then(place))).collect::<Vec<_>>();
-    assert_eq!((handled.into_inner(), found), (vec![number], vec![(text, worker_config().retry.attempts, DeadLetterCause::Invalid, Some("payload/order".to_owned()))]));
+    assert_eq!((handled.into_inner(), found), (vec![number], vec![(text, worker_config().retry.attempts.get(), DeadLetterCause::Invalid, Some("payload/order".to_owned()))]));
     Ok(())
 }
 

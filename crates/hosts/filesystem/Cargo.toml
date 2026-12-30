@@ -20,10 +20,10 @@ path = "../../../tests/crates/hosts/filesystem/main.rs"
 required-features = ["cache", "downloads"]
 
 [features]
-async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
-cache = ["async-locks", "digests", "dep:hex", "dep:itertools"]
+cache = ["tokio", "digests", "dep:hex", "dep:itertools"]
 digests = ["dep:digest-io", "dep:sha2"]
-downloads = ["async-locks", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "dep:walkdir", "tokio/fs", "tokio/io-util"]
+downloads = ["tokio", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "tokio/fs", "tokio/io-util"]
+tokio = ["dep:backon", "dep:tokio", "tokio/time"]
 
 [dependencies]
 backon = { workspace = true, optional = true }
@@ -41,13 +41,13 @@ tar = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
-walkdir = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "time"] }
+walkdir.workspace = true
 zirbana-faults.workspace = true
 
 [lints]

@@ -11,7 +11,14 @@ use crate::shell;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const RESTING: Duration = Duration::from_secs(1);
+const LIMIT: Duration = Duration::from_secs(10);
+
+const QUIET: Duration = Duration::from_millis(200);
+
+const PROJECT: &str = r"mkdir -p apps/web apps/empty dist/schema cache; : > backend.ts; printf 'dist/\ncache/\n*.log\n' > .gitignore
+for file in apps/web/index.ts apps/web/debug.log dist/kept.js dist/schema/orders.sql cache/bundle.js; do echo first > $file; done
+git init --quiet ..; git add --all; git add --force dist/kept.js
+git init --quiet apps/nested; echo first > apps/nested/main.ts; echo '*.log' > apps/nested/.gitignore";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -22,68 +29,64 @@ struct Followed {
 }
 
 impl Followed {
-    async fn start(home: &TempDir) -> Result<Self, Box<dyn Error>> {
-        let root = fs_err::canonicalize(home.path())?;
-        let first = [
-            ("backend.ts", ""),
-            (".gitignore", "dist/\ncache/\n*.log\n"),
-            ("apps/web/index.ts", "first"),
-            ("dist/kept.js", "first"),
-            ("dist/schema/orders.sql", "first"),
-            ("cache/bundle.js", "first"),
-        ];
-        ["apps/web", "apps/empty", "dist/schema", "cache"].into_iter().try_for_each(|folder| fs_err::create_dir_all(root.join(folder)))?;
-        first.into_iter().try_for_each(|(path, text)| fs_err::write(root.join(path), text))?;
-        shell(&root, "git init --quiet && git add --all && git add --force dist/kept.js", &[]).await?;
+    async fn start(repository: &TempDir) -> Result<Self, Box<dyn Error>> {
+        let root = fs_err::canonicalize(repository.path())?.join("shop");
+        fs_err::create_dir(&root)?;
+        shell(&root, PROJECT, &[]).await?;
         let mut followed = Self { watcher: Watcher::open(&root)?, tree: WorkingTree::read(&root, None).await?, root };
-        let (_, is_changed) = followed.rest().await?;
-        assert!(!is_changed, "nothing was written yet");
+        followed.settle().await?;
         Ok(followed)
     }
 
-    async fn rest(&mut self) -> Result<(bool, bool), Box<dyn Error>> {
-        let (mut is_edited, before) = (false, self.tree.tree());
-        while timeout(RESTING, self.watcher.edited()).await.is_ok() {
-            self.tree = WorkingTree::read(&self.root, Some(&self.tree)).await?;
-            self.watcher.watch(&self.tree, [PathBuf::from("dist/schema")]);
-            is_edited = true;
+    async fn settle(&mut self) -> Result<(), Box<dyn Error>> {
+        while self.edited(QUIET).await?.is_some() {}
+        Ok(())
+    }
+
+    async fn edited(&mut self, within: Duration) -> Result<Option<bool>, Box<dyn Error>> {
+        if timeout(within, self.watcher.edited()).await.is_err() {
+            return Ok(None);
         }
-        Ok((is_edited, self.tree.tree() != before))
+        let before = self.tree.tree();
+        self.tree = WorkingTree::read(&self.root, Some(&self.tree)).await?;
+        self.watcher.watch(&self.tree, [PathBuf::from("dist/schema")]);
+        Ok(Some(self.tree.tree() != before))
     }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::source("apps/web/index.ts", (true, true))]
-#[case::first_file_of_an_empty_folder("apps/empty/main.ts", (true, true))]
-#[case::file_of_a_new_folder("apps/new/deep/main.ts", (true, true))]
-#[case::tracked_file_below_an_ignored_folder("dist/kept.js", (true, true))]
-#[case::ignored_file_under_a_name("dist/schema/orders.sql", (true, false))]
-#[case::ignored_file_beside_sources("apps/web/debug.log", (true, false))]
-#[case::ignored_folder("cache/bundle.js", (false, false))]
+#[case::source("apps/web/index.ts", Some(true))]
+#[case::first_file_of_an_empty_folder("apps/empty/main.ts", Some(true))]
+#[case::tracked_file_below_an_ignored_folder("dist/kept.js", Some(true))]
+#[case::file_of_a_nested_repository("apps/nested/main.ts", Some(true))]
+#[case::ignored_file_under_a_name("dist/schema/orders.sql", Some(false))]
+#[case::ignored_file_beside_sources("apps/web/debug.log", None)]
+#[case::new_ignored_file_beside_sources("apps/web/start.log", None)]
+#[case::new_file_a_nested_repository_ignores("apps/nested/start.log", None)]
+#[case::file_of_an_ignored_folder("cache/bundle.js", None)]
 #[tokio::test]
-async fn an_edit_is_seen_where_a_capture_or_a_name_reads_and_then_comes_to_rest(#[case] file: &str, #[case] want: (bool, bool)) -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    let mut followed = Followed::start(&home).await?;
-    let written = followed.root.join(file);
-    written.parent().map(fs_err::create_dir_all).transpose()?;
-    ["sec", "second"].into_iter().try_for_each(|text| fs_err::write(&written, text))?;
-    assert_eq!(followed.rest().await?, want, "`{file}`");
+async fn an_edit_is_seen_where_a_capture_or_a_name_reads(#[case] file: &str, #[case] changes_the_capture: Option<bool>) -> Result<(), Box<dyn Error>> {
+    let repository = TempDir::new()?;
+    let mut followed = Followed::start(&repository).await?;
+    fs_err::write(followed.root.join(file), "second")?;
+    assert_eq!(followed.edited(changes_the_capture.map_or(QUIET, |_| LIMIT)).await?, changes_the_capture, "`{file}`");
     Ok(())
 }
 
+#[rstest]
+#[case::new_folder("mkdir -p apps/new/deep", "apps/new/deep/main.ts")]
+#[case::folder_replaced_by_an_identical_one("mv apps/web cache/web; cp -r cache/web apps/web", "apps/web/index.ts")]
+#[case::rules_that_ignore_themselves("echo '*' > apps/empty/.gitignore", "apps/web/index.ts")]
 #[tokio::test]
-async fn an_edit_is_seen_in_a_folder_that_an_identical_one_replaced() -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    let mut followed = Followed::start(&home).await?;
-    let (web, before) = (followed.root.join("apps/web"), followed.tree.tree());
-    fs_err::rename(&web, followed.root.join("cache/web"))?;
-    fs_err::create_dir(&web)?;
-    fs_err::write(web.join("index.ts"), "first")?;
-    let (is_seen, _) = followed.rest().await?;
-    assert_eq!((is_seen, followed.tree.tree()), (true, before), "the same files in a new folder");
-    fs_err::write(web.join("index.ts"), "second")?;
-    assert_eq!(followed.rest().await?, (true, true));
+async fn a_change_that_moves_no_file_is_seen_and_so_is_an_edit_after_it(#[case] change: &str, #[case] file: &str) -> Result<(), Box<dyn Error>> {
+    let repository = TempDir::new()?;
+    let mut followed = Followed::start(&repository).await?;
+    shell(&followed.root, change, &[]).await?;
+    assert_eq!(followed.edited(LIMIT).await?, Some(false), "`{change}` adds no file to a capture and changes none");
+    followed.settle().await?;
+    fs_err::write(followed.root.join(file), "second")?;
+    assert_eq!(followed.edited(LIMIT).await?, Some(true), "`{file}`");
     Ok(())
 }

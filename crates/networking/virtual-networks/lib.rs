@@ -2,13 +2,9 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod comparison;
 pub mod group;
 pub mod networks;
+mod reconciliation;
 pub mod resources;
 pub mod topology;
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use group::Group;
-pub use networks::Networks;
-pub use topology::Topology;

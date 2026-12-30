@@ -1,5 +1,5 @@
 use core::{cmp::Ordering, iter};
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use bytes::Bytes;
 use itertools::{Either, Itertools};
@@ -19,30 +19,78 @@ const OCI_FIELDS: [&str; 2] = ["os.version", "os.features"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Manifest {
     Image(Box<ImageManifest>),
     Index(Box<ImageIndex>),
 }
 
-#[derive(Debug)]
-pub(crate) struct ManifestDocument {
+impl Manifest {
+    pub(crate) fn children(&self) -> &[Descriptor] {
+        match self {
+            Self::Image(_) => &[],
+            Self::Index(index) => index.manifests(),
+        }
+    }
+
+    pub(crate) fn subject(&self) -> Option<&Digest> {
+        match self {
+            Self::Image(image) => image.subject().as_ref(),
+            Self::Index(index) => index.subject().as_ref(),
+        }
+        .map(Descriptor::digest)
+    }
+
+    pub(crate) fn blobs(&self) -> impl Iterator<Item = &Descriptor> {
+        match self {
+            Self::Image(image) => Either::Left(iter::once(image.config()).chain(image.layers())),
+            Self::Index(_) => Either::Right(iter::empty()),
+        }
+    }
+
+    pub(crate) fn named(&self) -> impl Iterator<Item = &Digest> { self.children().iter().map(Descriptor::digest).chain(self.subject()) }
+
+    pub(crate) fn annotations(&self) -> BTreeMap<String, String> {
+        match self {
+            Self::Image(image) => image.annotations(),
+            Self::Index(index) => index.annotations(),
+        }
+        .iter()
+        .flatten()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Document {
     pub(crate) digest: Digest,
     pub(crate) bytes: Bytes,
     pub(crate) manifest: Manifest,
 }
 
-impl ManifestDocument {
+impl Document {
     pub(crate) fn encode(manifest: Manifest) -> Result<Self, RegistryError> {
         let bytes = serde_json::to_value(&manifest).and_then(|document| serde_jcs::to_vec(&rename_platform_fields(document, RUST_FIELDS, OCI_FIELDS))).map_err(io::Error::from)?;
         Ok(Self { digest: sha256(&bytes), bytes: bytes.into(), manifest })
     }
 
-    pub(crate) fn index(entries: Vec<Descriptor>) -> Result<Self, RegistryError> {
+    pub(crate) fn index(entries: Vec<Descriptor>, annotations: BTreeMap<String, String>) -> Result<Self, RegistryError> {
         let mut index = ImageIndex::default();
-        index.set_media_type(Some(MediaType::ImageIndex)).set_manifests(entries);
+        index.set_media_type(Some(MediaType::ImageIndex)).set_manifests(entries).set_annotations((!annotations.is_empty()).then(|| annotations.into_iter().collect()));
         Self::encode(Manifest::Index(Box::new(index)))
+    }
+
+    #[cfg(feature = "layout")]
+    pub(crate) fn annotated(self, annotations: BTreeMap<String, String>) -> Result<Self, RegistryError> {
+        let annotations = Some(self.manifest.annotations().into_iter().chain(annotations).collect());
+        let mut manifest = self.manifest;
+        match &mut manifest {
+            Manifest::Image(image) => _ = image.set_annotations(annotations),
+            Manifest::Index(index) => _ = index.set_annotations(annotations),
+        }
+        Self::encode(manifest)
     }
 
     pub(crate) fn decode(digest: Digest, bytes: Bytes) -> Result<Self, RegistryError> {
@@ -55,6 +103,13 @@ impl ManifestDocument {
         Ok(Self { digest, bytes, manifest })
     }
 
+    pub(crate) fn image(self) -> Result<Box<ImageManifest>, RegistryError> {
+        match self.manifest {
+            Manifest::Image(image) => Ok(image),
+            Manifest::Index(_) => Err(RegistryError::Artifact { image: self.digest.to_string() }),
+        }
+    }
+
     pub(crate) fn media_type(&self) -> MediaType {
         match &self.manifest {
             Manifest::Image(image) => image.media_type().clone().unwrap_or(MediaType::ImageManifest),
@@ -64,7 +119,7 @@ impl ManifestDocument {
 
     pub(crate) fn descriptor(&self) -> Descriptor { Descriptor::new(self.media_type(), self.bytes.len().try_into().unwrap_or(u64::MAX), self.digest.clone()) }
 
-    pub(crate) fn join<'part>(parts: impl IntoIterator<Item = (&'part Self, &'part [Variant])>) -> Result<(Self, Vec<&'part Variant>), RegistryError> {
+    pub(crate) fn join<'part>(parts: impl IntoIterator<Item = (&'part Self, &'part [Variant])>, annotations: BTreeMap<String, String>) -> Result<(Self, Vec<&'part Variant>), RegistryError> {
         let ordered = parts
             .into_iter()
             .sorted_by_cached_key(|&(document, variants)| (variants.first().map(|variant| platforms::display(&variant.platform).to_string()), document.digest.as_ref()))
@@ -82,7 +137,7 @@ impl ManifestDocument {
                         Either::Right(iter::once(entry))
                     }
                 });
-                Ok((Self::index(entries.unique_by(|entry| entry.digest().clone()).collect())?, available))
+                Ok((Self::index(entries.unique_by(|entry| entry.digest().clone()).collect(), annotations)?, available))
             }
         }
     }
@@ -92,6 +147,14 @@ impl ManifestDocument {
 pub struct Variant {
     pub platform: Platform,
     pub manifest: Digest,
+}
+
+impl Variant {
+    pub(crate) fn best<'offered>(variants: &'offered [Self], machine: &Platform) -> Result<&'offered Self, RegistryError> {
+        let running = variants.iter().filter(|variant| platforms::runs(machine, &variant.platform));
+        let best = running.max_by(|one, other| platforms::compare(&one.platform, &other.platform).unwrap_or(Ordering::Equal));
+        best.ok_or_else(|| RegistryError::Platform { required: Box::new(machine.clone()), available: variants.iter().map(|variant| variant.platform.clone()).collect() })
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

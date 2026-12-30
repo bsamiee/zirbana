@@ -63,7 +63,7 @@ impl Severity {
         }
     }
 
-    fn stated(line: &str) -> Option<Self> {
+    fn of_line(line: &str) -> Option<Self> {
         let mut words = line.split(|character: char| character.is_whitespace() || "[|<(".contains(character)).filter(|word| !word.is_empty()).take(10);
         words.find_map(|word| {
             let keyed = ["level=", "lvl=", "severity="].iter().find_map(|key| word.strip_prefix(key));
@@ -112,17 +112,17 @@ pub fn output_record(at: Timestamp, stream: OutputStream, line: &str) -> LogReco
     let plain = uncolored(line);
     let document = Some(plain.trim()).filter(|line| line.starts_with('{')).and_then(|line| read_json::<Value>(line.as_bytes()).ok()).unwrap_or_default();
     let find = |names: &[&str]| names.iter().find_map(|name| document.pointer(name));
-    let stated = if document.is_null() { Severity::stated(&plain) } else { find(LEVELS).and_then(Severity::read) };
-    let severity = stated.and_then(|severity| SeverityNumber::try_from(severity as i32).ok()).unwrap_or_default();
+    let severity = if document.is_null() { Severity::of_line(&plain) } else { find(LEVELS).and_then(Severity::read) };
+    let severity = severity.and_then(|severity| SeverityNumber::try_from(severity as i32).ok()).unwrap_or_default();
     let body = find(MESSAGES).and_then(Value::as_str).unwrap_or(line).to_owned();
     let trace_id = find(TRACES).and_then(|id| <[u8; 16]>::from_hex(id.as_str()?).ok()).map_or_default(Vec::from);
     let span_id = find(SPANS).and_then(|id| <[u8; 8]>::from_hex(id.as_str()?).ok()).map_or_default(Vec::from);
     let exception = EXCEPTIONS.into_iter().filter_map(|(key, names)| Some((key, names.iter().find_map(|name| document.pointer(name)?.as_str())?)));
     let exception = exception.map(|(key, value)| opentelemetry::KeyValue::new(key, value.to_owned()));
-    let named = Attributes::from(iter::once(opentelemetry::KeyValue::new(LOG_IOSTREAM, <&str>::from(stream))).chain(exception));
+    let conventional = Attributes::from(iter::once(opentelemetry::KeyValue::new(LOG_IOSTREAM, <&str>::from(stream))).chain(exception));
     let members = if let Value::Object(members) = document { members } else { Map::new() };
     let is_read = |key: &str| [LEVELS, MESSAGES, TRACES, SPANS].into_iter().flatten().any(|name| name.strip_prefix('/') == Some(key));
-    let attributes = named.0.into_iter().chain(members.into_iter().filter(|(key, _)| !is_read(key)).map(key_value)).collect();
+    let attributes = conventional.0.into_iter().chain(members.into_iter().filter(|(key, _)| !is_read(key)).map(key_value)).collect();
     LogRecord { attributes, trace_id, span_id, ..log_record(at, severity, "", body, []) }
 }
 
@@ -137,8 +137,8 @@ pub(crate) fn with_severity(record: LogRecord) -> LogRecord {
 
 #[cfg(feature = "storage")]
 pub(crate) fn append(record: &mut LogRecord, next: &LogRecord) -> bool {
-    let said = record.body.as_mut().and_then(|body| body.value.as_mut());
-    let (Some(any_value::Value::StringValue(text)), Some(any_value::Value::StringValue(line))) = (said, next.body.as_ref().and_then(|body| body.value.as_ref())) else { return false };
+    let body = record.body.as_mut().and_then(|body| body.value.as_mut());
+    let (Some(any_value::Value::StringValue(text)), Some(any_value::Value::StringValue(line))) = (body, next.body.as_ref().and_then(|body| body.value.as_ref())) else { return false };
     let is_joined = goes_on(record.severity_number, text, line);
     if is_joined && !line.trim().is_empty() {
         text.push('\n');

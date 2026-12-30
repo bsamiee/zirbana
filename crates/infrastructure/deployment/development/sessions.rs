@@ -1,4 +1,3 @@
-use core::error::Error;
 use core::future::ready;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
@@ -28,34 +27,36 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use zirbana::app::process::Ready;
 use zirbana::reference::Address;
-use zirbana_docker::containers::ports;
-use zirbana_docker::containers::relay::Relay;
-use zirbana_docker::projects::Owner;
 use zirbana_docker::projects::removal::{Reaper, Scope};
-use zirbana_docker::{Daemon, Docker, DockerError, Label, Project};
-use zirbana_filesystem::existing;
-use zirbana_filesystem::locks::{Access, Condition, Lock};
+use zirbana_docker::relay::Relay;
+use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
+use zirbana_filesystem::locks::{Access, Lock, LockFile};
+use zirbana_filesystem::{entries, existing};
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::pool::{Occupancy, Shared};
-use zirbana_leases::server::report_ready;
-use zirbana_leases::{Broker, Client, Lease, LeaseError, Member, Pool};
+use zirbana_leases::pool::{Drain, Member, Occupancy, Pool, Shared};
+use zirbana_leases::server::{Broker, Unreleased, report_failure};
+use zirbana_leases::{Client, Held, LeaseError, Refusal};
 use zirbana_reverse_proxy::tcp::Upstream;
+use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::{OtlpReceiver, TelemetryStore};
+use zirbana_telemetry::serve::{Forwarding, TelemetryServer};
 
 use crate::application::task::settle_interrupted;
+use crate::definition::values::Connections;
 use crate::development::addresses::{Listener, Routes, Started};
-use crate::development::checkouts::{Records, reclaimed};
-use crate::development::cleanup::{self, discard_unneeded};
-use crate::development::fixtures::{Connections, Fixture, Fixtures, ResourceRequest, ServerAction};
+use crate::development::checkouts::reclaimed;
+use crate::development::cleanup::{collect_sessions, discard_builds};
+use crate::development::fixtures::{Fixture, Fixtures, ResourceRequest, ServerAction};
 use crate::development::settings::Settings;
 use crate::development::telemetry::{Receiver, Recording, SessionValues};
-use crate::development::writers::{Halted, Writers};
+use crate::development::writers::Halted;
+use crate::errors::class::Classified;
 use crate::host::engine::Engine;
-use crate::host::ownership::{Component, NAMESPACE, home_identity, labelled};
+use crate::host::ownership::{Component, NAMESPACE, TELEMETRY_ALIAS, home_identity, labelled};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{claimant, processors};
-use crate::{DeploymentError, Exchange};
+use crate::state::checkouts::{Records, Writers};
+use crate::{DeploymentError, FailureClass};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -144,7 +145,7 @@ pub enum LeaseValues {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ResourceValues {
     pub(super) connections: Connections,
-    pub(super) session: Option<SessionValues>,
+    pub(super) session: SessionValues,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -181,7 +182,8 @@ impl<'engine> SessionProcess<'engine> {
     }
 
     fn require(&self, observed: &str) -> Result<(), DeploymentError> {
-        (self.daemon == observed).ok_or_else(|| DeploymentError::Reported(format!("Docker socket `{}` now reaches daemon `{observed}`, expected `{}`", self.socket.display(), self.daemon)))
+        (self.daemon == observed)
+            .ok_or_else(|| DeploymentError::reported(FailureClass::Retry, format!("Docker socket `{}` now reaches daemon `{observed}`, expected `{}`", self.socket.display(), self.daemon)))
     }
 
     #[must_use]
@@ -192,41 +194,31 @@ impl<'engine> SessionProcess<'engine> {
 
     async fn connect_or_start(&self) -> Result<Client<UnixStream>, LeaseError> {
         let home = EngineHome::User(self.home);
-        let start = async |report: std::os::fd::OwnedFd| {
+        let server = async || {
             fs_err::tokio::create_dir_all(home.path(Location::Logs)).await?;
             let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(home.path(Location::Log { name: SESSION_NAME })).await?.into_std().await.into_file();
-            Command::new(&self.engine.path)
-                .args(["internal", "leases", "--home"])
-                .arg(self.home)
-                .arg("--docker-socket")
-                .arg(&self.socket)
-                .arg("--daemon")
-                .arg(&self.daemon)
-                .stdin(Stdio::null())
-                .stdout(report)
-                .stderr(log)
-                .spawn()
+            let mut command = Command::new(&self.engine.path);
+            command.args(["internal", "leases", "--home"]).arg(self.home).arg("--docker-socket").arg(&self.socket).arg("--daemon").arg(&self.daemon).stdin(Stdio::null()).stderr(log);
+            Ok::<_, io::Error>(command)
         };
-        self.endpoint().connect_or_start(Ready::within().into(), start).await
+        self.endpoint().connect_or_start(Ready::within().into(), server).await
     }
 
-    pub async fn client(&self) -> Result<Client<UnixStream>, DeploymentError> { self.connect_or_start().await.map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source }) }
+    pub async fn client(&self) -> Result<Client<UnixStream>, DeploymentError> { self.connect_or_start().await.map_err(|source| DeploymentError::from(source).during("start the session process")) }
 
-    pub async fn hold(&self, checkout: &str) -> Result<Client<UnixStream>, DeploymentError> { Ok(self.join::<IgnoredAny>(checkout).await?.0) }
+    pub async fn hold(&self, checkout: &str) -> Result<Held<UnixStream>, DeploymentError> { Ok(self.join::<IgnoredAny>(checkout).await?.0) }
 
-    pub(super) async fn session(&self, checkout: &str) -> Result<(Client<UnixStream>, SessionValues), DeploymentError> { self.join(checkout).await }
+    pub(super) async fn session(&self, checkout: &str) -> Result<(Held<UnixStream>, SessionValues), DeploymentError> { self.join(checkout).await }
 
-    async fn join<V: DeserializeOwned>(&self, checkout: &str) -> Result<(Client<UnixStream>, V), DeploymentError> {
-        let mut client = self.client().await?;
-        let lease = client.acquire::<V>(&LeaseRequest::Session(SessionKey::checkout(checkout))).await;
-        lease.map(|Lease { values, .. }| (client, values)).map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })
+    async fn join<V: DeserializeOwned>(&self, checkout: &str) -> Result<(Held<UnixStream>, V), DeploymentError> {
+        let request = LeaseRequest::Session(SessionKey::checkout(checkout));
+        self.client().await?.lease(&request).await.map_err(|source| DeploymentError::from(source).during("hold the session"))
     }
 
     pub(super) async fn with_resources<T>(&self, request: ResourceRequest, work: impl AsyncFnOnce(Connections) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let failed = |source| DeploymentError::Session { exchange: Exchange::Fixture, source };
-        let mut client = self.client().await?;
-        let Lease { handle, values: ResourceValues { connections, .. } } = client.acquire(&LeaseRequest::Fixture(request)).await.map_err(failed)?;
-        DeploymentError::cleaned(work(connections).await, client.release(handle).await.map_err(failed))
+        let failed = |source: LeaseError| DeploymentError::from(source).during("exchange a fixture with the session process");
+        let (held, ResourceValues { connections, .. }) = self.client().await?.lease(&LeaseRequest::Fixture(request)).await.map_err(failed)?;
+        DeploymentError::cleaned(work(connections).await, held.release().await.map_err(failed))
     }
 
     async fn remember(&self) -> io::Result<()> {
@@ -263,8 +255,8 @@ impl Sessions<'_> {
         let mut relays = self.relays.lock().await;
         let Entry::Vacant(vacant) = relays.entry(checkout.to_owned()) else { return };
         let relaying = async {
-            let relay = Box::pin(self.docker.relay(project, OtlpReceiver::PORT, self.receiver.address)).await?;
-            relay.answer_to(Receiver::ALIAS).await.map(|()| relay)
+            let relay = Box::pin(self.docker.relay(project, TelemetryServer::PORT, self.receiver.address)).await?;
+            relay.answer_to(TELEMETRY_ALIAS).await.map(|()| relay)
         };
         match relaying.await {
             Ok(relay) => _ = vacant.insert(relay),
@@ -274,12 +266,16 @@ impl Sessions<'_> {
 
     async fn stop_app(&self, session: &str) {
         const WITHIN: Duration = Duration::from_secs(1);
-        let running = self.docker.project_containers(&Project::new(NAMESPACE, session)).await.unwrap_or_default();
-        join_all(running.iter().filter_map(|held| held.id.as_deref()).map(|id| timeout(WITHIN, self.docker.stop(id)))).await;
+        let stopping = async {
+            let running = self.docker.project_containers(&Project::new(NAMESPACE, session)).await?;
+            let stopped = join_all(running.iter().filter_map(|held| held.id.as_deref()).map(|id| timeout(WITHIN, self.docker.stop(id)))).await;
+            DeploymentError::all(stopped.into_iter().flatten().filter_map(Result::err).map(DeploymentError::from))
+        };
+        stopping.await.unwrap_or_else(|failure| tracing::warn!(session, error = %Report::new(failure), "could not let the processes of a leased app end, so their containers go at once"));
     }
 
     async fn discard_images(&self, session: &str) {
-        let discarded = discard_unneeded(EngineHome::User(self.process.home), self.docker, &Project::new(NAMESPACE, session), &[], processors()).await;
+        let discarded = discard_builds(self.docker, EngineHome::User(self.process.home), &Project::new(NAMESPACE, session), processors()).await;
         discarded.unwrap_or_else(|failure| tracing::warn!(session, error = %Report::new(failure), "could not remove the session's images, which stay until `prune`"));
     }
 
@@ -292,7 +288,8 @@ impl Sessions<'_> {
         self.docker.remove_scope(self.process.removable(Some(checkout)), bound).await?;
         Settings::remove(EngineHome::User(self.process.home), checkout).await?;
         let recording = self.recordings.lock().remove(checkout);
-        _ = OptionFuture::from(recording.map(Recording::finish)).await;
+        let recorded = OptionFuture::from(recording.map(Recording::finish)).await.transpose();
+        recorded.map_or_else(|failure| tracing::warn!(checkout, error = %Report::new(failure), "the last output of its containers can be missing in telemetry"), drop);
         let discarding = settled.as_ref().filter(|(_, is_bound)| *is_bound).map(|_| self.discard_images(checkout));
         _ = OptionFuture::from(discarding).await;
         tracing::info!(checkout, "removed its objects");
@@ -328,7 +325,7 @@ impl Components<'_> {
         DeploymentError: From<E>,
     {
         let lock = EngineHome::User(self.process.home).path(Location::CheckoutLock { project: checkout });
-        let _holding = Lock::acquire_if_async(lock, Access::Exclusive, Condition::Exists).await?;
+        let _holding = existing(LockFile::existing(lock).lock_async(Access::Exclusive).await)?;
         let project = Project::new(NAMESPACE, checkout);
         let owner = [(Label::Session, checkout.as_str()), (Label::Engine, self.process.scope.as_str())];
         let is_part = |held: &&ContainerSummary| {
@@ -376,17 +373,21 @@ impl Components<'_> {
     }
 
     async fn resume(&self, process: &ComponentKey, serves: Option<Serves>, relay: Option<Relay>, container: &str) -> Result<(), DeploymentError> {
+        let project = Project { owner: Some(self.process.owner(&process.checkout)), ..Project::new(NAMESPACE, &*process.checkout) };
         let resumed = match relay {
             Some(relay) => relay.step_back(container).await,
-            None => self.docker.launch(container).await.map(drop),
+            None => self.docker.relaunch(&project, container).await,
         };
         let leading = async {
-            let started = self.docker.container(container).await?.ok_or_else(|| DockerError::missing(container))?;
-            let endpoint = serves.and_then(|Serves { port, .. }| ports::endpoint(&started, port, IpAddr::is_loopback));
+            let started = match self.docker.container(container).await? {
+                None => self.docker.renewed(&project, container).await?.ok_or_else(|| DockerError::missing(container))?,
+                Some(started) => started,
+            };
+            let endpoint = serves.and_then(|Serves { port, .. }| started.endpoint(port, IpAddr::is_loopback));
             endpoint.into_iter().for_each(|endpoint| self.routes.direct(process, Upstream::At(endpoint)));
             Ok::<_, DeploymentError>(())
         };
-        DeploymentError::cleaned(resumed.map_err(DeploymentError::from), leading.await)
+        DeploymentError::cleaned(resumed.map(drop).map_err(DeploymentError::from), leading.await)
     }
 }
 
@@ -449,10 +450,10 @@ enum Resource<'offers, 'process> {
     Session { _member: Member<'offers, Sessions<'process>> },
     Component { _member: Member<'offers, Components<'process>> },
     Substitute(Box<Substitution>),
-    Listener { member: Option<Member<'offers, Listeners>>, lingers: bool },
+    Listener { member: Member<'offers, Listeners>, lingers: bool },
     Paused(Option<Halted>),
-    Relay(Option<Relay>),
-    Fixture { fixture: Box<Fixture<'offers, 'process>>, app: Option<Member<'offers, Sessions<'process>>>, _servers: Member<'offers, Sessions<'process>> },
+    Relay(Relay),
+    Fixture { fixture: Box<Fixture<'offers, 'process>>, app: Option<Member<'offers, Sessions<'process>>>, servers: Member<'offers, Sessions<'process>> },
 }
 
 impl<'offers, 'process> Broker for Offers<'offers, 'process> {
@@ -463,7 +464,7 @@ impl<'offers, 'process> Broker for Offers<'offers, 'process> {
     type Status = Status;
     type Error = DeploymentError;
 
-    async fn acquire(&self, request: LeaseRequest, departed: impl Future<Output = ()>) -> Result<(Self::Resource, LeaseValues), DeploymentError> {
+    async fn acquire(&self, request: LeaseRequest, departed: CancellationToken) -> Result<(Self::Resource, LeaseValues), DeploymentError> {
         let Self { process, docker, routes, components, listeners, fixtures, .. } = *self;
         match request {
             LeaseRequest::Session(key) => {
@@ -492,14 +493,14 @@ impl<'offers, 'process> Broker for Offers<'offers, 'process> {
                 let upstream = routes.follow(&workload);
                 let listener = listeners.join(workload, async || Listener::open(EngineHome::User(process.home), port, upstream).await.map(Arc::new)).await?;
                 let published = listener.port;
-                Ok((Resource::Listener { member: Some(listener), lingers }, LeaseValues::Listener(published)))
+                Ok((Resource::Listener { member: listener, lingers }, LeaseValues::Listener(published)))
             }
             LeaseRequest::Pause => Ok((Resource::Paused(None), LeaseValues::Pause(()))),
             LeaseRequest::Relay { checkout, alias, port, target } => {
                 let project = Project { owner: Some(process.owner(&checkout)), ..Project::new(NAMESPACE, checkout) };
                 let relay = Box::pin(docker.relay(&project, port, target)).await?;
                 relay.answer_to(&alias).await?;
-                Ok((Resource::Relay(Some(relay)), LeaseValues::Relay(())))
+                Ok((Resource::Relay(relay), LeaseValues::Relay(())))
             }
             LeaseRequest::Fixture(request) => {
                 let servers = self.join(SessionKey::checkout(FIXTURES)).await?;
@@ -508,16 +509,16 @@ impl<'offers, 'process> Broker for Offers<'offers, 'process> {
                 let app = OptionFuture::from(request.session.as_deref().map(|session| self.join(SessionKey::checkout(session)))).await.transpose()?;
                 let (fixture, connections) = Box::pin(fixtures.lease(&request, departed)).await?;
                 _ = OptionFuture::from(app.as_ref().map(|_| self.sessions.shared().expose_receiver(FIXTURES, &fixtures.servers.shared().project))).await;
-                let session = app.as_deref().cloned();
-                Ok((Resource::Fixture { fixture: Box::new(fixture), app, _servers: servers }, LeaseValues::Fixture(ResourceValues { connections, session })))
+                let session = SessionValues::clone(app.as_ref().unwrap_or(&servers));
+                Ok((Resource::Fixture { fixture: Box::new(fixture), app, servers }, LeaseValues::Fixture(ResourceValues { connections, session })))
             }
         }
     }
 
     async fn perform(&self, leased: &mut Self::Resource, action: LeaseAction) -> Result<(), DeploymentError> {
         match (leased, action) {
-            (Resource::Listener { member: Some(listener), .. }, LeaseAction::Direct(upstream)) => {
-                self.routes.direct(listener.key(), upstream);
+            (Resource::Listener { member, .. }, LeaseAction::Direct(upstream)) => {
+                self.routes.direct(member.key(), upstream);
                 Ok(())
             }
             (Resource::Paused(halted), LeaseAction::Halt(writers)) => {
@@ -525,44 +526,52 @@ impl<'offers, 'process> Broker for Offers<'offers, 'process> {
                 Ok(())
             }
             (Resource::Fixture { fixture, .. }, LeaseAction::Server(action)) => self.fixtures.operate(fixture, action).await,
-            (_, LeaseAction::Direct(_)) => Err(DeploymentError::Reported("only the address of a process can lead elsewhere".to_owned())),
-            (_, LeaseAction::Halt(_)) => Err(DeploymentError::Reported("only a pause can halt what writes in a checkout".to_owned())),
-            (_, LeaseAction::Server(_)) => Err(DeploymentError::Reported("only a fixture has servers to stop, crash or start".to_owned())),
+            (_, LeaseAction::Direct(_)) => Err(DeploymentError::reported(FailureClass::Refused, "only the address of a process can lead elsewhere")),
+            (_, LeaseAction::Halt(_)) => Err(DeploymentError::reported(FailureClass::Refused, "only a pause can halt what writes in a checkout")),
+            (_, LeaseAction::Server(_)) => Err(DeploymentError::reported(FailureClass::Refused, "only a fixture has servers to stop, crash or start")),
         }
     }
 
-    async fn release(&self, resource: &mut Self::Resource) -> Result<(), DeploymentError> {
+    async fn release(&self, resource: Self::Resource) -> Result<(), Unreleased<Self::Resource, DeploymentError>> {
+        let ended = |error| Unreleased { left: None, error };
         match resource {
-            Resource::Session { .. } | Resource::Component { .. } => Ok(()),
-            Resource::Listener { member, lingers } => OptionFuture::from(member.take_if(|_| !*lingers).map(Member::leave)).await.unwrap_or(Ok(())),
-            Resource::Substitute(substitution) => self.components.shared().step_back(substitution).await,
-            Resource::Paused(halted) => OptionFuture::from(halted.take().map(|halted| halted.resume(self.process.home))).await.unwrap_or(Ok(())),
-            Resource::Relay(relay) => Ok(OptionFuture::from(relay.take().map(Relay::close)).await.transpose().map(drop)?),
-            Resource::Fixture { fixture, app, .. } => {
-                let ended = OptionFuture::from(app.take().map(|app| self.end_app(app))).await.unwrap_or(Ok(()));
-                DeploymentError::cleaned(ended, self.fixtures.release(fixture).await)
+            Resource::Session { .. } | Resource::Component { .. } | Resource::Listener { lingers: true, .. } | Resource::Paused(None) => Ok(()),
+            Resource::Listener { member, lingers: false } => member.leave().await.map_err(ended),
+            Resource::Substitute(mut substitution) => {
+                let resumed = self.components.shared().step_back(&mut substitution).await;
+                resumed.map_err(|error| Unreleased { left: Some(Resource::Substitute(substitution)), error })
+            }
+            Resource::Paused(Some(halted)) => halted.resume(self.process.home).await.map_err(ended),
+            Resource::Relay(relay) => relay.close().await.map_err(|failure| ended(failure.into())),
+            Resource::Fixture { fixture, app, servers } => {
+                let stopped = OptionFuture::from(app.map(|app| self.end_app(app))).await.unwrap_or(Ok(()));
+                let (left, released) = self.fixtures.release(*fixture).await;
+                let left = left.map(|fixture| Resource::Fixture { fixture: Box::new(fixture), app: None, servers });
+                DeploymentError::cleaned(stopped, released).map_err(|error| Unreleased { left, error })
             }
         }
     }
 
     fn status(&self) -> Status { Status { sessions: self.sessions.status().into_iter().collect(), substituted: self.routes.substituted() } }
 
-    fn is_settled(&self) -> bool { self.sessions.is_settled() && self.components.is_settled() && self.listeners.is_settled() && self.fixtures.servers.is_settled() }
+    fn pools(&self) -> Vec<&dyn Drain<DeploymentError>> { vec![self.listeners, self.components, &self.fixtures.servers, self.sessions] }
+
+    fn refusal(error: &DeploymentError) -> Refusal { refusal(error) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl SessionProcess<'_> {
-    pub async fn serve(&self, grace: Duration, idle: Duration, reaper: bool, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
+    pub async fn serve(&self, grace: Duration, idle: Duration, reaper: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
         let bound = processors();
-        let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
+        let failed = |source: LeaseError| DeploymentError::from(source).during("serve sessions");
         let listening = async {
             let docker = Docker::connect(zirbana_docker::Host::socket(&self.socket))?;
             self.require(&native(&docker).await?)?;
             let claim = self.endpoint().claim().map_err(failed)?;
             self.remember().await?;
             let scope = self.removable(None);
-            let other = cleanup::collect_sessions([(&self.daemon, &docker)], EngineHome::User(self.home), bound);
+            let other = collect_sessions([(&self.daemon, &docker)], EngineHome::User(self.home), bound);
             let (emptied, collected) = tokio::join!(docker.remove_scope(scope, bound), other);
             emptied?;
             let discarded = discard_apps(EngineHome::User(self.home), &self.scope, &docker, bound).await;
@@ -575,15 +584,17 @@ impl SessionProcess<'_> {
                     )
                     .ok()
             });
-            Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, Receiver::listen(EngineHome::User(self.home))?, docker, running))
+            let receiver = Receiver::listen(EngineHome::User(self.home))?;
+            Ok::<_, DeploymentError>((claim.bind(&mut report).map_err(failed)?, receiver, docker, running))
         };
-        let listening = listening.await;
-        let reported = report_ready(report, listening.as_ref().map(|_| ()).map_err(|error| error as &dyn Error));
+        let listening = listening.await.inspect_err(|failure| {
+            let reported = report_failure(&mut report, refusal(failure));
+            reported.unwrap_or_else(|unreported| tracing::warn!(error = %Report::new(unreported), "could not report why the session process did not start"));
+        });
         let (listener, (receiver, incoming), docker, mut running) = listening?;
-        reported.map_err(failed)?;
         let routes = Routes::default();
         let (store, ended) = (TelemetryStore::new(&receiver.history), CancellationToken::new());
-        let receiving = OtlpReceiver::new(store.clone(), Limits::default(), []).serve(incoming, ended.clone().cancelled_owned());
+        let receiving = TelemetryServer::new(store.clone(), Limits::default(), Forwarding::default()).serve(incoming, ended.clone().cancelled_owned());
         let receiving = AbortOnDropHandle::new(tokio::spawn(receiving));
         let sessions = Pool::new(Sessions { process: self, docker: &docker, receiver, store, recordings: Mutex::default(), relays: AsyncMutex::default() }, grace);
         let stopped = async {
@@ -596,17 +607,10 @@ impl SessionProcess<'_> {
         let listeners = Pool::new(Listeners, grace);
         let fixtures = Fixtures::new(&docker, self.home, self.owner(FIXTURES), grace);
         let offers = Offers { process: self, docker: &docker, routes: &routes, sessions: &sessions, components: &components, listeners: &listeners, fixtures: &fixtures };
-        let _claim = tokio::select! {
-            claim = listener.serve(&offers, idle, stopped) => claim,
-            never = sessions.expire() => never,
-            never = components.expire() => never,
-            never = listeners.expire() => never,
-            never = fixtures.servers.expire() => never,
-        };
+        let served = listener.serve(&offers, idle, stopped).await;
         let unclosed = timeout(Ready::within().into(), async {
             docker.finished().await;
-            let unclosed = [listeners.drain().await, components.drain().await, fixtures.servers.drain().await, sessions.drain().await];
-            unclosed.into_iter().flatten().collect::<Vec<_>>()
+            served.drain().await
         });
         let unclosed = unclosed.await.unwrap_or_default();
         let emptied = async {
@@ -623,11 +627,13 @@ impl SessionProcess<'_> {
     }
 }
 
+pub(super) fn refusal(error: &DeploymentError) -> Refusal { Refusal::new(error, &Classified { class: error.class() }) }
+
 pub(super) fn endpoint(home: EngineHome<'_>, scope: &str) -> Endpoint { Endpoint { socket: home.path(Location::Sessions).join(scope).with_added_extension("sock") } }
 
 pub(super) async fn members(home: EngineHome<'_>, checkout: &str) -> Result<Option<usize>, DeploymentError> {
-    let failed = |source| DeploymentError::Session { exchange: Exchange::Hold, source };
-    let listed = cleanup::entries(home.path(Location::Directory(Directory::Session))).await?;
+    let failed = |source: LeaseError| DeploymentError::from(source).during("ask the session process for its sessions");
+    let listed = entries(home.path(Location::Directory(Directory::Session))).await?;
     let scopes = listed.iter().filter(|(_, metadata)| metadata.file_type().is_socket()).filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock"));
     let asking = scopes.filter(|name| is_scope(name)).map(async |scope| {
         let Some(mut client) = endpoint(home, scope).connect().await.map_err(failed)? else { return Ok(Vec::new()) };
@@ -640,13 +646,13 @@ pub(super) async fn members(home: EngineHome<'_>, checkout: &str) -> Result<Opti
 fn leased_apps(home: EngineHome<'_>, scope: &str) -> PathBuf { endpoint(home, scope).socket.with_extension("apps") }
 
 async fn discard_app(home: EngineHome<'_>, scope: &str, docker: &Docker, session: &str, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    discard_unneeded(home, docker, &Project::new(NAMESPACE, session), &[], bound).await?;
+    discard_builds(docker, home, &Project::new(NAMESPACE, session), bound).await?;
     existing(fs_err::tokio::remove_dir_all(home.path(Location::Checkout { project: session })).await)?;
     Ok(existing(fs_err::tokio::remove_dir(leased_apps(home, scope).join(session)).await).map(drop)?)
 }
 
 pub(super) async fn discard_apps(home: EngineHome<'_>, scope: &str, docker: &Docker, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let recorded = cleanup::entries(leased_apps(home, scope)).await?;
+    let recorded = entries(leased_apps(home, scope)).await?;
     let discarding = recorded.iter().filter_map(|(path, _)| path.file_name()?.to_str()).map(|session| discard_app(home, scope, docker, session, bound));
     DeploymentError::all(join_all(discarding).await.into_iter().filter_map(Result::err))
 }

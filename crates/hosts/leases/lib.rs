@@ -1,4 +1,4 @@
-#![feature(error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(error_reporter, impl_restriction, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -11,8 +11,6 @@ pub mod server;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use client::Client;
+pub use client::{Client, Held};
 pub use errors::{LeaseError, Refusal};
-pub use pool::{Member, Pool};
 pub use protocol::{Handle, Lease};
-pub use server::Broker;

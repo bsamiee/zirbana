@@ -3,18 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::names::Name;
-use zirbana::project::{Rename, Renames};
-use zirbana::reference::Address;
-use zirbana_state::StateFailure;
+use zirbana::reference::{Address, RecordedName};
 
 use super::Snapshot;
-use super::renames::rekey;
-use crate::continuity::copies::Cleared;
+use super::checkouts::BranchedDatabase;
+use super::work::continuity::Cleared;
+use super::work::{Rewrite, Work};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum DataCopy {
     Awaited {
@@ -25,7 +23,7 @@ pub enum DataCopy {
     Published(PublishedCopy),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PublishedCopy {
     pub resources: BTreeMap<Address, CopiedResource>,
@@ -35,7 +33,7 @@ pub struct PublishedCopy {
     pub expires: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CopiedResource {
     pub source: CopySource,
@@ -45,14 +43,20 @@ pub struct CopiedResource {
     pub cleared: Option<Cleared>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum CopySource {
     Checkout(String),
     #[display("archive {archive} of {name}")]
     Environment {
-        name: Name,
+        name: RecordedName,
         archive: Uuid,
+    },
+    #[display("archive {archive} of {name}, on a branch of {server}")]
+    Branch {
+        name: RecordedName,
+        archive: Uuid,
+        server: String,
     },
 }
 
@@ -66,14 +70,6 @@ impl DataCopy {
             Self::Published(published) => Some(published),
         }
     }
-
-    pub(super) fn renamed(self, renames: &Renames) -> Result<Self, StateFailure> {
-        let published = |held: PublishedCopy| Ok::<_, StateFailure>(PublishedCopy { resources: rekey(held.resources, |owner| owner.renamed(renames))?, ..held });
-        Ok(match self {
-            Self::Awaited { resources, former } => Self::Awaited { resources: resources.into_iter().map(|owner| owner.renamed(renames)).collect(), former: former.map(published).transpose()? },
-            Self::Published(held) => Self::Published(published(held)?),
-        })
-    }
 }
 
 impl Snapshot {
@@ -82,6 +78,12 @@ impl Snapshot {
             Some(DataCopy::Awaited { resources, .. }) => resources,
             Some(DataCopy::Published(_)) | None => const { &BTreeSet::new() },
         }
+    }
+
+    pub(crate) fn branched_databases(&self) -> impl Iterator<Item = (&Address, &BranchedDatabase)> {
+        let copied = self.copy.as_ref().and_then(DataCopy::published).map(|copy| &copy.resources);
+        let is_current = move |owner: &Address| copied.and_then(|copied| copied.get(owner)).is_some_and(|copied| matches!(copied.source, CopySource::Branch { .. }));
+        self.checkout.iter().flat_map(|checkout| &checkout.databases).filter(move |&(owner, _)| is_current(owner))
     }
 
     pub(crate) const fn schedules_from(&self) -> Option<Timestamp> {
@@ -111,6 +113,12 @@ impl Snapshot {
             Some(DataCopy::Published(published) | DataCopy::Awaited { former: Some(published), .. }) => _ = published.schedules.get_or_insert(from),
             Some(DataCopy::Awaited { former: None, .. }) | None => (),
         }
+        let open = self.records.values_mut().filter_map(|record| record.latest.as_mut()).filter(|request| request.outcome.is_none());
+        open.for_each(|request| {
+            if let Work::Load(load) = &mut request.work {
+                _ = load.published.schedules.get_or_insert(from);
+            }
+        });
     }
 
     pub(crate) fn abandon_copy(&mut self, emptied: &BTreeSet<Address>) {

@@ -1,5 +1,5 @@
 use core::error::Error;
-#[cfg(any(feature = "export", feature = "storage"))]
+#[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
 use std::io;
 
 use prost::Message;
@@ -23,9 +23,10 @@ impl Protocol {
         match self {
             Self::Grpc | Self::HttpProtobuf => Ok(Decoded::decode(bytes)?),
             Self::HttpJson => {
-                let has_spelled = str::from_utf8(bytes).is_ok_and(|text| text.contains("\"NaN\"") || text.contains("Infinity\""));
-                let numbered = has_spelled.then(|| read_json(bytes).ok().and_then(|message| from_proto_json(message, "").deserialized().ok())).flatten();
-                Ok(numbered.map_or_else(|| read_json(bytes), Ok)?)
+                let normalized = || from_proto_json(read_json(bytes).ok()?, "").deserialized().ok();
+                let has_spelled_numbers = str::from_utf8(bytes).is_ok_and(|text| text.contains("\"NaN\"") || text.contains("Infinity\""));
+                let decoded = has_spelled_numbers.then(normalized).flatten();
+                Ok(decoded.map_or_else(|| read_json(bytes).or_else(|refusal| normalized().ok_or(refusal)), Ok)?)
             }
         }
     }
@@ -52,7 +53,11 @@ fn proto_json(message: ciborium::Value) -> serde_json::Value {
 
 fn from_proto_json(message: ciborium::Value, name: &str) -> ciborium::Value {
     match message {
-        ciborium::Value::Map(members) => members.into_iter().map(|(key, member)| (key.clone(), from_proto_json(member, key.as_text().unwrap_or_default()))).collect::<Vec<_>>().into(),
+        ciborium::Value::Map(members) => {
+            let omitted = (members.is_empty() && matches!(name, "arrayValue" | "kvlistValue")).then(|| ("values".into(), ciborium::Value::Array(Vec::new())));
+            let members = members.into_iter().map(|(key, member)| (key.clone(), from_proto_json(member, key.as_text().unwrap_or_default())));
+            members.chain(omitted).collect::<Vec<_>>().into()
+        }
         ciborium::Value::Array(items) => items.into_iter().map(|item| from_proto_json(item, name)).collect::<Vec<_>>().into(),
         scalar if matches!(name, "asDouble" | "doubleValue" | "explicitBounds" | "max" | "min" | "quantile" | "sum" | "value" | "zeroThreshold") => {
             let number = match &scalar {
@@ -76,16 +81,16 @@ const fn spelled(number: f64) -> &'static str {
 
 // --- [CONTENT]
 
-#[cfg(any(feature = "export", feature = "storage"))]
+#[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
 pub(crate) fn read(mut source: impl io::Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     source.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-#[cfg(any(feature = "export", feature = "prometheus"))]
+#[cfg(any(feature = "export", feature = "prometheus", feature = "receive"))]
 pub(crate) fn excerpt(text: &str) -> Option<String> {
     let text = text.trim();
-    let (kept, _) = text.split_at(text.floor_char_boundary(4096));
-    (!kept.is_empty()).then(|| kept.to_owned())
+    let (start, _) = text.split_at(text.floor_char_boundary(4096));
+    (!start.is_empty()).then(|| start.to_owned())
 }

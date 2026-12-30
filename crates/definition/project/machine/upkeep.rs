@@ -1,10 +1,14 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use zirbana_jobs::Cron;
 
+use crate::decoding::object;
 use crate::file::{FileMode, FilePath};
-use crate::names::text;
+use crate::names::{PrivateText, text};
 use crate::quantities::Duration;
 use crate::schema::record;
 
@@ -31,7 +35,7 @@ impl Upkeep {
 #[record]
 #[schemars(description = "Contents and mode of a host file. Keep secrets in secret sources.")]
 pub struct HostFile {
-    pub content: String,
+    pub content: PrivateText,
     #[schemars(description = "Permissions. Defaults to `0644`.")]
     pub mode: FileMode = FileMode::PUBLIC,
 }
@@ -54,9 +58,35 @@ impl Maintenance {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, crate::Rewrite)]
+#[serde(rename_all = "kebab-case", expecting = "expected `manual`, or the settings of automatic recovery")]
+#[schemars(description = "What controllers do when a machine is lost. By default they recover it as far as its supplier, its data and its price allow.")]
+pub enum Recovery {
+    #[schemars(description = "Report the loss and open an alert. A person decides on each act.")]
+    Manual,
+    #[serde(untagged, deserialize_with = "object")]
+    Automatic(AutomaticRecovery),
+}
+
+impl Recovery {
+    #[must_use]
+    pub const fn automatic(&self) -> Option<&AutomaticRecovery> { if let Self::Automatic(recovery) = self { Some(recovery) } else { None } }
+}
+
+#[record(Default)]
+#[schemars(description = "How controllers recover a lost machine.")]
+pub struct AutomaticRecovery {
+    #[schemars(description = "Time without contact to most controllers after which the machine counts as lost. Its supplier can confirm it earlier. Defaults to 2 minutes.")]
+    pub after: Duration = Duration::from_secs(const { NonZero::new(120).unwrap() }),
+    #[schemars(description = "Order a new server when the lost one is gone or does not start again. Servers with a paid term are never ordered this way. Defaults to true.")]
+    pub replace: bool = true,
+}
+
 text! {
     Package(named "a native package name, beginning with an ASCII letter or digit", "[a-zA-Z0-9][a-zA-Z0-9._+-]*");
     KernelSetting(named "a kernel setting such as `vm.swappiness` or `net/ipv4/ip_forward`", "[a-zA-Z0-9_][a-zA-Z0-9_./-]*")
         where |key: &str| key.split('/').all(|part| !matches!(part, "" | "." | ".."));
     KernelValue(named "a kernel setting's single-line value", r"[^\x00-\x1f]+");
 }
+
+crate::Rewrite! { Package, KernelSetting, KernelValue }

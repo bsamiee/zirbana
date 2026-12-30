@@ -15,7 +15,11 @@ Assemblies differ by what their users must have. Put code into the one whose use
 
 - `Zirbana.Engine` references `Zirbana`, never the other way. Code that both need goes into `Zirbana`
 - `Zirbana.Definition` references neither, as no app loads it
-- None depends on a package of somebody else. Accept what an app brings through types of the framework (`DbConnection`, `JsonSerializerOptions`)
+- `Zirbana` depends on Npgsql, whose connections follow a stream and read from a standby, and on the validator of payloads
+- `Zirbana.Engine` and `Zirbana.Definition` depend on no package of somebody else
+- When no public member shows a type of a package, add `compile` to the default `PrivateAssets` (`compile;contentfiles;analyzers;build`)
+- Without `compile` there, namespaces of the package hide names an app imports, as `Resources` of `Corvus.Text.Json` hides the reader of the app
+- Accept what an app brings through types of the framework (`DbConnection`, `JsonSerializerOptions`), as a send does
 - `Zirbana.Engine` accepts any later `Zirbana`, so an app can pair different releases. Internal members it calls there are part of that contract
 
 ## [02]-[NAMESPACES]
@@ -27,6 +31,7 @@ Namespaces follow what a caller does in one file, not folders.
 - Write the framework's type in full where a file imports such a catalog (`System.Diagnostics.Process`)
 - Put extension blocks into the namespace a caller imports anyway. The static class around them is named for the subject (`Jobs`)
 - Keep generated code of an app in `Zirbana.<App>App`. The last word keeps an app called `Operations` away from our own namespaces
+- Give each API the app calls a namespace below it, such as `Zirbana.ShopApp.OrdersApi`, so that a second description renames no type of the first
 
 ## [03]-[FILES]
 
@@ -44,6 +49,7 @@ Give a member the narrowest reach that covers its readers.
 |  [02]   | Our other assembly           | `internal`, granted by `InternalsVisibleTo`              |
 |  [03]   | Code we generate into an app | `public`                                                 |
 |  [04]   | Apps                         | `public` and `sealed`, or a base only we can derive from |
+|  [05]   | Tests of an app              | `virtual` operations of a generated client               |
 
 - Generated code compiles in the app's assembly, so what it calls in our library is public to the app as well. Keep those members few and safe to call
 - Converters and classifiers named by an attribute of a public type are public too. A JSON context of an app cannot use an `internal` one (SYSLIB1220)
@@ -57,22 +63,21 @@ Give a member the narrowest reach that covers its readers.
 
 `cargo xtask generate` writes files into our packages, and [`zirbana generate`](../design/definition.md#06-app_access) writes one into an app. Every language gets its files from the same contracts.
 
-| [INDEX] | [CONTRACT]                                   | [DECLARED_IN]            | [RENDERED_BY]                              |
-| :-----: | :------------------------------------------- | :----------------------- | :----------------------------------------- |
-|  [01]   | Connections and their fields                 | [Definition][project]    | [Configuration][configuration]             |
-|  [02]   | Document that a definition produces          | [Definition][project]    | [Bindings][bindings]                       |
-|  [03]   | Requests, reports and progress of the engine | [Deployment][deployment] | [Bindings][bindings]                       |
-|  [04]   | Messages between a worker and the engine     | [Jobs][jobs]             | [Generation task][xtask], identifier alone |
-|  [05]   | What one app declares, such as its resources | Definition of the app    | [Configuration][configuration]             |
+| [INDEX] | [CONTRACT]                                   | [DECLARED_IN]            | [RENDERED_BY]                  |
+| :-----: | :------------------------------------------- | :----------------------- | :----------------------------- |
+|  [01]   | Connections and their fields                 | [Definition][project]    | [Configuration][configuration] |
+|  [02]   | Document that a definition produces          | [Definition][project]    | [Bindings][bindings]           |
+|  [03]   | Requests, reports and progress of the engine | [Deployment][deployment] | [Bindings][bindings]           |
+|  [04]   | Messages between a worker and the engine     | [Jobs][jobs]             | [Bindings][bindings]           |
+|  [05]   | What one app declares, such as its resources | Definition of the app    | [Configuration][configuration] |
 
 [project]: ../../crates/definition/project/
 [configuration]: ../../crates/definition/configuration/
 [bindings]: ../../crates/definition/bindings/
 [deployment]: ../../crates/infrastructure/deployment/
 [jobs]: ../../crates/messaging/jobs/
-[xtask]: ../../xtask/
 
-Hand-written C# reads and writes the worker's messages. The generated identifier refuses a mismatch and changes none of that code.
+Messages of the worker are `internal` and nested in `Protocol`, beside an identifier by which the engine refuses a package of another version. What an app states or reads itself, such as `RetryPolicy`, is public in `Zirbana`. Hand-written C# decides what each message leads to.
 
 ### [05.2]-[TEMPLATES]
 
@@ -85,7 +90,7 @@ Split generated code by what varies. The part that is equal for all outputs is a
 - Emit behavior once per output at most. Where each type needs some, derive it from a generic base in the template
 - Order the output by the contract and leave dates and versions out, so that an unchanged contract rewrites nothing
 
-Apps that reference `Zirbana` share its types, and others get a copy. Shared types let a library accept the connection of any app. Give both forms the same names and members, so that adding the reference changes no line of the app. Embed a type that differs from the shared one, such as a connection without its secrets for a static site.
+Apps that reference `Zirbana` share its types, and others get a copy. Code that has to fit the generator, such as the runtime of the clients, is copied into every app. Shared types let a library accept the connection of any app. Give both forms the same names and members, so that adding the reference changes no line of the app. Embed a type that differs from the shared one, such as a connection without its secrets for a static site.
 
 ### [05.3]-[NAMES]
 
@@ -96,6 +101,9 @@ Names in an app's file come from the definition, and the file compiles among nam
 - Turn keys into Pascal case, put `_` before a leading digit and number what then repeats
 - Reserve the name of the enclosing type, the members of `object` and those a record generates (`Clone`, `Deconstruct`, `PrintMembers`)
 - Keep that list in one place for all renderers, and refuse a key early when no spelling can save it
+- Keep the names of a description. Write a framework type in full where a schema can have its name (`System.Threading.Tasks.Task`)
+- Types of another arity share no name, so a schema `Task` leaves `Task<T>` alone
+- JSON contexts have a member per type. State `TypeInfoPropertyName` for a type called like another member (`Options`, `String`)
 - Write `@` before a parameter or local named by the app. Keywords are lower case, and `field` is one inside an accessor
 - Escape text from the app as a C# literal. In a doc comment, escape `&` and `<` and join the lines
 

@@ -1,8 +1,10 @@
-use core::fmt;
+use core::{fmt, num::NonZero};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const AUTOMATIC: &str = "auto";
+pub const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
+
+pub const REGION: &str = "us-east-1";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,25 +36,20 @@ pub struct Endpoint {
     pub region: String,
     pub addressing: AddressingStyle,
     pub checksums: ChecksumMode,
+    pub authority: Option<String>,
 }
 
 impl Endpoint {
-    #[must_use]
-    pub fn aws(region: &str) -> Self {
-        let domain = match region.split_once('-') {
-            Some(("cn", _)) => "amazonaws.com.cn",
-            Some(("eusc", _)) => "amazonaws.eu",
-            _ => "amazonaws.com",
-        };
-        Self { addressing: AddressingStyle::VirtualHosted, checksums: ChecksumMode::WhenSupported, ..Self::compatible(&format!("https://s3.{region}.{domain}"), region) }
-    }
+    pub const AUTOMATIC_REGION: &str = "auto";
 
     #[must_use]
-    pub fn cloudflare(url: &str) -> Self { Self::compatible(url, AUTOMATIC) }
+    pub fn cloudflare(url: &str) -> Self { Self::compatible(url, Self::AUTOMATIC_REGION) }
 
     #[must_use]
     pub fn digitalocean(region: &str) -> Self { Self { addressing: AddressingStyle::VirtualHosted, ..Self::compatible(&format!("https://{region}.digitaloceanspaces.com"), region) } }
 
     #[must_use]
-    pub fn compatible(url: &str, region: &str) -> Self { Self { url: url.to_owned(), region: region.to_owned(), addressing: AddressingStyle::Path, checksums: ChecksumMode::WhenRequired } }
+    pub fn compatible(url: &str, region: &str) -> Self {
+        Self { url: url.to_owned(), region: region.to_owned(), addressing: AddressingStyle::Path, checksums: ChecksumMode::WhenRequired, authority: None }
+    }
 }

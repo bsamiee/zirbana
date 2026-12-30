@@ -5,10 +5,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod sdks;
+use xtask::Changes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,7 +20,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let Command::Generate = Command::parse();
-    sdks::generate().map_or_else(
+    Changes::new().and_then(|changes| Ok(changes.apply()?)).map_or_else(
         |error| {
             drop(writeln!(io::stderr(), "error: {}", Report::new(error.as_ref())));
             ExitCode::FAILURE

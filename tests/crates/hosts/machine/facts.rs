@@ -1,7 +1,11 @@
-use core::{error::Error, net::IpAddr};
+use core::error::Error;
+use core::net::{IpAddr, Ipv4Addr};
+use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use zirbana_machine::facts::network::Interface;
+use tokio::net::{TcpListener, TcpStream};
+use zirbana_machine::Machine;
+use zirbana_machine::facts::network::{Interface, Socket};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -23,5 +27,18 @@ fn an_interface_is_reached_at_the_addresses_others_can_keep_using() -> Result<()
         let interface = serde_path_to_error::deserialize::<_, Interface>(json!({"ifindex": 4, "ifname": "eth7", "operstate": state, "addr_info": addresses}))?;
         assert_eq!(interface.routable_addresses().collect::<Vec<_>>(), want, "{state}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sockets_name_the_program_that_listens_and_the_one_that_is_connected() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let server = listener.local_addr()?;
+    let connected = TcpStream::connect(server).await?;
+    let (_accepted, client) = listener.accept().await?;
+    let sockets = Socket::observe(&Machine::LOCAL).await?;
+    let own = sockets.into_iter().filter(|socket| socket.program.as_ref().is_some_and(|program| program.pid == std::process::id()));
+    let want = [(server, None), (client, Some(server)), (server, Some(client))];
+    assert_eq!(own.map(|socket| (socket.address, socket.peer)).collect::<BTreeSet<_>>(), want.into(), "{connected:?}");
     Ok(())
 }

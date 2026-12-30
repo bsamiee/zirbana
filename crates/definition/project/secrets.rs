@@ -5,9 +5,7 @@ use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::environment::Environment;
 use crate::names::{Endpoint, Folder, HttpsEndpoint, VariableName};
-use crate::project::Document;
 use crate::provider::ProviderName;
 use crate::schema::{builder, record};
 
@@ -35,22 +33,6 @@ pub struct Resolved<'source> {
     pub suppliers: &'source Source,
     pub state: &'source Source,
     pub exchange: &'source Source,
-}
-
-impl Document {
-    #[must_use]
-    pub fn secret_sources<'source>(&'source self, environment: Option<&'source Environment>) -> Resolved<'source> {
-        let selected = environment.map(|named| &named.secrets);
-        let application = selected.map_or(self.local.secrets.as_ref(), |named| named.application.as_ref());
-        let ambient = &Source::Environment(ProcessEnvironment);
-        let state = selected.and_then(|named| named.state.as_ref()).or(self.secrets.state.as_ref()).unwrap_or(ambient);
-        Resolved {
-            application: application.or(self.secrets.application.as_ref()).unwrap_or(ambient),
-            suppliers: selected.and_then(|named| named.suppliers.as_ref()).or(self.secrets.suppliers.as_ref()).unwrap_or(ambient),
-            state,
-            exchange: selected.and_then(|named| named.exchange.as_ref()).or(self.secrets.exchange.as_ref()).unwrap_or(state),
-        }
-    }
 }
 
 #[record(PartialOrd, Ord)]
@@ -122,6 +104,8 @@ pub enum Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, JsonSchema)]
 #[schemars(inline, extend("type" = "object", "additionalProperties" = false))]
 pub struct ProcessEnvironment;
+
+crate::Rewrite! { ProcessEnvironment }
 
 impl Serialize for ProcessEnvironment {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_struct(stringify!(ProcessEnvironment), 0)?.end() }

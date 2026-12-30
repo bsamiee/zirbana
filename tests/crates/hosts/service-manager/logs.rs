@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -10,7 +11,7 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_service_manager::supervision::{Logs, Scope};
-use zirbana_service_manager::{LogItem, LogQuery, LogStart, Manager, Service, ServiceManager};
+use zirbana_service_manager::{Field, LogItem, LogQuery, LogStart, Manager, Service, ServiceError, ServiceManager};
 use zirbana_ssh_tests::with_host;
 
 use super::fixtures::{PREFIX, first, services, sync, unit};
@@ -45,6 +46,21 @@ async fn reading_goes_on_after_a_saved_position_and_past_an_entry_nobody_can_rea
     Ok(())
 }
 
+#[tokio::test]
+async fn a_log_file_is_read_from_its_end_and_from_no_other_point() -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    let (services, id) = (services(Manager::Launchd, home.path()), sync().id);
+    let log = services.log_path(&id);
+    fs_err::create_dir_all(log.with_file_name(""))?;
+    fs_err::write(log, "first\nsecond\nthird\n")?;
+    let from = |start| LogQuery { source: id.clone().into(), start, .. };
+    let read = services.logs(&from(LogStart::Last(2))).await?.map_ok(|item| if let LogItem::Entry(entry) = item { Some(entry.message) } else { None });
+    assert_eq!(read.try_collect::<Vec<_>>().await?, ["second", "third"].map(|line| Some(line.to_owned())));
+    let refused = services.logs(&from(LogStart::After("first".to_owned()))).await.err();
+    assert_matches!(refused, Some(ServiceError::Unsupported { field: Field::Logs, .. }));
+    Ok(())
+}
+
 #[rstest]
 #[case::at_its_limit(keeping(0), &[("example.sync.log", FULL)], &[("example.sync.log", FULL)])]
 #[case::below_the_default_limit(_, &[("example.sync.log", FULL + 1)], &[("example.sync.log", FULL + 1)])]
@@ -62,8 +78,8 @@ async fn reading_goes_on_after_a_saved_position_and_past_an_entry_nobody_can_rea
 #[tokio::test]
 async fn rotation_keeps_the_newest_logs_of_each_installed_service_and_of_a_named_file(
     #[case(opt)] logs: Option<Logs>,
-    #[case] found: &[(&str, u64)],
-    #[case] kept: &[(&str, u64)],
+    #[case] files_before: &[(&str, u64)],
+    #[case] files_after: &[(&str, u64)],
 ) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let services = services(Manager::Launchd, home.path());
@@ -74,11 +90,11 @@ async fn rotation_keeps_the_newest_logs_of_each_installed_service_and_of_a_named
     }
     let folder = &services.folders(Scope::User).logs;
     fs_err::create_dir_all(folder)?;
-    found.iter().try_for_each(|(name, length)| fs_err::File::create(folder.join(name))?.set_len(*length))?;
+    files_before.iter().try_for_each(|(name, length)| fs_err::File::create(folder.join(name))?.set_len(*length))?;
     services.rotate_logs(PREFIX, Scope::User).await.map_err(first)?;
     logs.unwrap_or_default().rotate(&folder.join("session"))?;
     let sizes = fs_err::read_dir(folder)?.map(|entry| entry.and_then(|file| Ok((file.file_name(), file.metadata()?.len()))));
-    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect());
+    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, files_after.iter().map(|&(name, length)| (name.into(), length)).collect());
     Ok(())
 }
 
@@ -94,7 +110,9 @@ fn a_rotation_under_a_running_writer_keeps_its_lines_in_order() -> Result<(), Bo
         limits.rotate(&log)?;
     }
     writer.join().map_err(|_| "the writer panicked")??;
-    let archives = (1..fs_err::read_dir(folder.path())?.count()).rev().map(|generation| log.with_added_extension(generation.to_string()));
+    let files = fs_err::read_dir(folder.path())?.count();
+    assert!(files > 1, "nothing was rotated");
+    let archives = (1..files).rev().map(|generation| log.with_added_extension(generation.to_string()));
     let stored = archives.chain([log.clone()]).map(fs_err::read_to_string).collect::<io::Result<String>>()?;
     let lines = stored.lines().map(str::parse::<usize>).collect::<Result<Vec<_>, _>>()?;
     assert!(lines.is_sorted_by(|line, next| line < next) && lines.len() > LINES / 2, "{} of {LINES} lines are left", lines.len());

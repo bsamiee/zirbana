@@ -47,20 +47,25 @@ internal sealed class Owned
 
 public abstract class Choice
 {
-    private protected Choice(object value) => Value = value;
+    private protected Choice(object value) => Held = value;
 
-    internal object Value { get; }
+    internal object Held { get; }
 
-    internal static object? Unwrap(object? value) => value is Choice choice ? Unwrap(choice.Value) : value;
+    internal static object? Unwrap(object? value) => value switch
+    {
+        Choice choice => Unwrap(choice.Held),
+        PrivateSetting hidden => hidden.Setting,
+        _ => value,
+    };
 }
 
 public abstract class ExpressionChoice : Choice
 {
     private protected ExpressionChoice(object value) : base(value) { }
 
-    public void AppendLiteral(string text) => ((Expression)Value).AppendLiteral(text);
+    public void AppendLiteral(string text) => ((Expression)Held).AppendLiteral(text);
 
-    public void AppendFormatted<T>(T value, int alignment = 0, string? format = null) => ((Expression)Value).AppendFormatted(value, alignment, format);
+    public void AppendFormatted<T>(T value, int alignment = 0, string? format = null) => ((Expression)Held).AppendFormatted(value, alignment, format);
 }
 
 public sealed class Key<T> : Choice where T : Declaration
@@ -73,13 +78,13 @@ public sealed class Key<T> : Choice where T : Declaration
 }
 
 [CollectionBuilder(typeof(OneOrMany), nameof(OneOrMany.Create))]
-public sealed class OneOrMany<T> : Choice, IEnumerable<T> where T : notnull
+public class OneOrMany<T> : Choice, IEnumerable<T> where T : notnull
 {
     internal OneOrMany(object value) : base(value) { }
 
     public static implicit operator OneOrMany<T>(T item) => new(item);
 
-    public IEnumerator<T> GetEnumerator() => (Value as IEnumerable<T> ?? [(T)Value]).GetEnumerator();
+    public IEnumerator<T> GetEnumerator() => (Held as IEnumerable<T> ?? [(T)Held]).GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 }
@@ -87,6 +92,25 @@ public sealed class OneOrMany<T> : Choice, IEnumerable<T> where T : notnull
 public static class OneOrMany
 {
     public static OneOrMany<T> Create<T>(ReadOnlySpan<T> items) where T : notnull => new(items.ToArray());
+}
+
+// --- [PARTS]
+
+public abstract class Part
+{
+    private readonly string _field;
+    private readonly bool _isSingle;
+    private readonly Declaration _value;
+
+    private protected Part(string field, Declaration value, bool isSingle) => (_field, _value, _isSingle) = (field, value, isSingle);
+
+    internal static IEnumerable<(string Key, object? Value)> Fields(string builder, IEnumerable<Part>? parts) =>
+        (parts ?? []).GroupBy(static part => part._field, StringComparer.Ordinal).Select(group => (group.Key, group.ToArray() switch
+        {
+            [{ _isSingle: true } only] => (object?)only._value,
+            [{ _isSingle: true } first, ..] => throw new ArgumentException($"{builder}() takes one {first._value.Call.Builder}"),
+            var listed => Owned.Of(listed.Select(static part => part._value)),
+        }));
 }
 
 // --- [DECLARATIONS]
@@ -101,6 +125,8 @@ internal interface IProducer
 
     IProducer At(string address);
 }
+
+internal interface IRecorded;
 
 [StackTraceHidden]
 public abstract class Declaration : IProducer
@@ -148,6 +174,8 @@ public abstract class Declaration : IProducer
 
     private protected Output Field(string name) => new(this, name);
 
+    private protected PrivateExpression PrivateField(string name) => new(Field(name));
+
     private protected T Select<T>(T producer) where T : class, IProducer => Keys(producer) switch
     {
         [var key] => (T)producer.At($"{Reference}/{producer.Segment}:{key}"),
@@ -165,7 +193,7 @@ public abstract class Declaration : IProducer
     internal static object? SoleOf(object? value) => Choice.Unwrap(value) is Declaration declaration ? declaration.Sole : Choice.Unwrap(value);
 
     internal static Owned? Linked<T>(Dictionary<string, T>? rows, string tag) =>
-        Owned.Of(rows?.ToDictionary(static row => row.Key, row => SoleOf(row.Value) is Declaration { Call.Site: null } child ? new Fields((tag, child)) : SoleOf(row.Value), StringComparer.Ordinal));
+        Owned.Of(rows?.ToDictionary(static row => row.Key, row => SoleOf(row.Value) is var part && part is IRecorded or Declaration { Call.Site: null } ? new Fields((tag, part)) : part, StringComparer.Ordinal));
 
     internal static Fields Copied(Declaration source, params string[] dropped) => new([.. source.Call.Fields.Where(field => !dropped.Contains(field.Key))]);
 }

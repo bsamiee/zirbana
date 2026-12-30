@@ -19,7 +19,6 @@ name = "bindings"
 path = "../../../tests/crates/definition/bindings/main.rs"
 
 [dependencies]
-genco.workspace = true
 heck.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections.workspace = true

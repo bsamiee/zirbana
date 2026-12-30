@@ -1,5 +1,6 @@
 #:package Zirbana.Definition@0.0.0
 
+using System.Text.Json.Nodes;
 using Zirbana.Definition;
 using static Zirbana.Definition.Builders;
 
@@ -7,12 +8,13 @@ using static Zirbana.Definition.Builders;
 
 var db = Postgres(structure: "./sql");
 
-var receipts = Queue(message: new()
-{
-    Type = JsonType.Object,
-    Properties = new() { ["order"] = new() { Type = JsonType.String }, ["cents"] = new() { Type = JsonType.Integer } },
-    Required = ["order", "cents"],
-});
+var receipts = Queue(message: JsonNode.Parse("""
+    {
+        "type": "object",
+        "properties": { "order": { "type": "string" }, "cents": { "type": "integer" } },
+        "required": ["order", "cents"]
+    }
+    """));
 
 var shop = App("shop", Dotnet("./Shop/Shop.csproj"),
     resources: new() { ["db"] = db, ["receipts"] = receipts },
@@ -26,4 +28,4 @@ var server = Machine("server", Ssh(host: "203.0.113.7"));
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-return Backend("orders", apps: [shop], environments: [Environment("production", machines: [server])]).Write(args);
+return Backend("orders", [shop, Environment("production", [server])]).Write(args);

@@ -1,0 +1,285 @@
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker, ready};
+use core::{future::pending, iter, time::Duration};
+use std::io::{self, ErrorKind};
+use std::os::fd::AsFd;
+use std::{process::Stdio, task::waker_fn};
+
+use rustix::io::{Errno, ioctl_fionread};
+use rustix::process::{Pid, Signal, kill_process_group};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take, copy};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio_util::sync::{CancellationToken, DropGuard, ReusableBoxFuture};
+
+use super::{CommandError, CommandOutput, ExitStatus, line, pid, spawn, supervise};
+use crate::capture::Capture;
+use crate::console::copy_input;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [OUTPUT]
+
+#[derive(Debug)]
+struct Pipes {
+    stdout: OutputPipe<ChildStdout>,
+    stderr: OutputPipe<ChildStderr>,
+    exited: DropGuard,
+}
+
+impl Pipes {
+    fn take(program: &mut Child) -> io::Result<Self> {
+        let (stdout, stderr) = program.stdout.take().zip(program.stderr.take()).ok_or(ErrorKind::NotConnected)?;
+        let exited = CancellationToken::new();
+        Ok(Self {
+            stdout: OutputPipe { reader: stdout.take(u64::MAX), exited: Some(exited.clone()) },
+            stderr: OutputPipe { reader: stderr.take(u64::MAX), exited: Some(exited.clone()) },
+            exited: exited.drop_guard(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct OutputPipe<Reader> {
+    reader: Take<Reader>,
+    exited: Option<CancellationToken>,
+}
+
+impl<Reader: AsyncRead + AsFd + Unpin> AsyncRead for OutputPipe<Reader> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let Self { reader, exited } = &mut *self;
+        exited.take_if(|exited| exited.is_cancelled()).map_or(Ok(()), |_| ioctl_fionread(reader.get_ref()).map(|queued| reader.set_limit(queued)))?;
+        Pin::new(reader).poll_read(cx, target)
+    }
+}
+
+// --- [STREAMS]
+
+#[must_use]
+#[derive(derive_more::Debug)]
+#[debug("Process({command})")]
+pub struct Process<Error> {
+    command: String,
+    completion: Option<ReusableBoxFuture<'static, Result<(ExitStatus, Capture), Error>>>,
+    input: Option<Pin<Box<dyn AsyncWrite + Send + Sync>>>,
+    output: Pin<Box<dyn AsyncRead + Send + Sync>>,
+    refused: Box<dyn Fn(CommandError) -> Error + Send + Sync>,
+    read_waker: Waker,
+    write_waker: Waker,
+    check_exit_status: bool,
+}
+
+impl Process<io::Error> {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        let mut group = Group(spawn(command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()))?);
+        let input = group.0.stdin.take().ok_or(ErrorKind::NotConnected)?;
+        let Pipes { stdout: output, stderr: mut errors, exited } = Pipes::take(&mut group.0)?;
+        let completion = async move {
+            let mut stderr = Capture::default();
+            let status = drain_output(wait(&mut group.0, exited), copy(&mut errors, &mut stderr)).await?;
+            Ok((status, stderr))
+        };
+        let words = iter::once(command.as_std().get_program()).chain(command.as_std().get_args());
+        Ok(Self::new(line(words), input, output, completion, io::Error::other))
+    }
+}
+
+impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
+    pub fn new(
+        command: String,
+        input: impl AsyncWrite + Send + Sync + 'static,
+        output: impl AsyncRead + Send + Sync + 'static,
+        completion: impl Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static,
+        refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            command,
+            completion: Some(ReusableBoxFuture::new(completion)),
+            input: Some(Box::pin(input)),
+            output: Box::pin(output),
+            refused: Box::new(refused),
+            read_waker: Waker::noop().clone(),
+            write_waker: Waker::noop().clone(),
+            check_exit_status: false,
+        }
+    }
+
+    pub fn map_err<Mapped: core::error::Error + Send + Sync + 'static>(self, map: impl Fn(Error) -> Mapped + Clone + Send + Sync + 'static) -> Process<Mapped> {
+        let failed = map.clone();
+        let completion = self.completion.map(|completion| ReusableBoxFuture::new(async move { completion.await.map_err(failed) }));
+        Process { completion, refused: Box::new(move |failure| map((self.refused)(failure))), ..self }
+    }
+
+    pub fn fail_on_exit_status(self) -> Self { Self { check_exit_status: true, ..self } }
+
+    pub async fn success(mut self, input: impl AsyncRead) -> Result<Vec<u8>, Error>
+    where Error: From<io::Error> {
+        let output = self.collect(input).await?;
+        output.success(|| self.command).map_err(self.refused)
+    }
+
+    pub async fn output(mut self, input: impl AsyncRead) -> Result<CommandOutput, Error>
+    where Error: From<io::Error> {
+        self.collect(input).await
+    }
+
+    async fn collect(&mut self, input: impl AsyncRead) -> Result<CommandOutput, Error>
+    where Error: From<io::Error> {
+        let Self { completion, input: writer, output, .. } = self;
+        let completion = completion.take().ok_or_else(|| io::Error::from(ErrorKind::NotConnected))?;
+        let receiving = async {
+            let mut stdout = Vec::new();
+            let read = async { output.read_to_end(&mut stdout).await.map_err(Error::from) };
+            let (status, stderr) = drain_output(completion, read).await?;
+            Ok(CommandOutput { status, stdout, stderr: stderr.finish().into() })
+        };
+        relay_input_until(input, writer.take(), receiving).await
+    }
+
+    fn poll_completion(&mut self) -> Poll<()> {
+        let Some(completion) = &mut self.completion else { return Poll::Ready(()) };
+        let halves = [&self.read_waker, &self.write_waker].map(Waker::clone);
+        let waker = waker_fn(move || halves.iter().for_each(Waker::wake_by_ref));
+        let ended = ready!(completion.poll(&mut Context::from_waker(&waker)));
+        completion.set(async { ended });
+        drop(self.input.take().inspect(|_| self.write_waker.wake_by_ref()));
+        Poll::Ready(())
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(input) = &mut self.input else { return Poll::Ready(Ok(())) };
+        let closed = ready!(input.as_mut().poll_shutdown(cx));
+        self.input = None;
+        self.write_waker.wake_by_ref();
+        Poll::Ready(closed)
+    }
+
+    fn poll_input(&mut self, cx: &Context<'_>) -> Option<Pin<&mut (dyn AsyncWrite + Send + Sync + 'static)>> {
+        self.write_waker.clone_from(cx.waker());
+        _ = self.poll_completion();
+        self.input.as_mut().map(Pin::as_mut)
+    }
+}
+
+impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Error> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.read_waker.clone_from(cx.waker());
+        let ended = self.poll_completion();
+        let previous_length = target.filled().len();
+        ready!(self.output.as_mut().poll_read(cx, target))?;
+        if !self.check_exit_status || target.filled().len() > previous_length || target.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        drop(ready!(self.poll_close(cx)));
+        ready!(ended);
+        let Some(mut completion) = self.completion.take() else { return Poll::Ready(Ok(())) };
+        let checked = ready!(completion.poll(cx)).and_then(|(status, stderr)| {
+            let output = CommandOutput { status, stdout: Vec::new(), stderr: stderr.finish().into() };
+            output.success(|| self.command.clone()).map_err(&self.refused)
+        });
+        Poll::Ready(checked.map(drop).map_err(io::Error::other))
+    }
+}
+
+impl<Error: core::error::Error + Send + Sync + 'static> AsyncWrite for Process<Error> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { self.poll_input(cx).ok_or(ErrorKind::BrokenPipe)?.poll_write(cx, bytes) }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_input(cx).map_or(Poll::Ready(Ok(())), |input| input.poll_flush(cx)) }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write_waker.clone_from(cx.waker());
+        _ = self.poll_completion();
+        self.poll_close(cx)
+    }
+}
+
+#[derive(Debug)]
+struct Group(Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let Some(group) = pid(&self.0) else { return };
+        let killed = match kill_process_group(group, Signal::KILL) {
+            Err(Errno::SRCH) => Ok(()),
+            Err(Errno::PERM) => kill_elevated(group),
+            #[cfg(target_os = "macos")]
+            Ok(()) => {
+                const INTERVAL: Duration = Duration::from_millis(1);
+                const ATTEMPTS: u128 = Duration::from_secs(1).as_millis() / INTERVAL.as_millis();
+                _ = (0..ATTEMPTS).any(|_| {
+                    std::thread::sleep(INTERVAL);
+                    kill_process_group(group, Signal::KILL).is_err()
+                });
+                Ok(())
+            }
+            sent => sent.map_err(io::Error::from),
+        };
+        killed.unwrap_or_else(|error| tracing::warn!(%error, "could not stop a command"));
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [COPYING]
+
+pub(super) async fn run<Stop>(
+    mut command: Command,
+    input: Option<&[u8]>,
+    (stdout, stderr): (&mut (dyn AsyncWrite + Unpin), &mut (dyn AsyncWrite + Unpin)),
+    grace: Duration,
+    stopped: Pin<&mut impl Future<Output = Stop>>,
+) -> io::Result<Result<ExitStatus, Stop>> {
+    command.process_group(0).stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped());
+    supervise(command, grace, stopped, async |program, _| {
+        let stdin = program.stdin.take();
+        let Pipes { stdout: mut output, stderr: mut errors, exited } = Pipes::take(program)?;
+        let copies = drain_output(copy(&mut output, stdout), copy(&mut errors, stderr));
+        relay_input_until(input.unwrap_or_default(), stdin, drain_output(wait(program, exited), copies)).await
+    })
+    .await
+}
+
+async fn wait(program: &mut Child, exited: DropGuard) -> io::Result<ExitStatus> {
+    let status = program.wait().await;
+    drop(exited);
+    status.map(ExitStatus::from)
+}
+
+async fn drain_output<Received, Copied, Error>(receiving: impl Future<Output = Result<Received, Error>>, copying: impl Future<Output = Result<Copied, Error>>) -> Result<Received, Error> {
+    let (mut receiving, mut copying) = (pin!(receiving), pin!(copying));
+    tokio::select! {
+        biased;
+        received = &mut receiving => {
+            let received = received?;
+            copying.await.map(|_| received)
+        }
+        copied = &mut copying => {
+            copied?;
+            receiving.await
+        }
+    }
+}
+
+async fn relay_input_until<Received, Error: From<io::Error>>(
+    input: impl AsyncRead,
+    writer: Option<impl AsyncWrite>,
+    receiving: impl Future<Output = Result<Received, Error>>,
+) -> Result<Received, Error> {
+    let Some(writer) = writer else { return receiving.await };
+    let sending = async {
+        copy_input(input, writer).await.map_err(|failure| failure.source)?;
+        pending().await
+    };
+    tokio::select! {
+        biased;
+        received = receiving => received,
+        failed = sending => failed,
+    }
+}
+
+// --- [GROUPS]
+
+fn kill_elevated(group: Pid) -> io::Result<()> {
+    let mut kill = std::process::Command::new("sudo");
+    kill.args(["-n", "kill", "-s", "KILL", "--", &format!("-{group}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    kill.status()?.success().ok_or_else(|| ErrorKind::PermissionDenied.into())
+}

@@ -8,9 +8,9 @@ use tokio::sync::Notify;
 use zirbana::reference::Address;
 use zirbana_state::{Claim, Holder, Scope};
 
-use super::{EVENT_PAGE, Entry, Journal, RunEvent, Slot};
+use super::{EVENT_PAGE, Entry, Journal, Slot};
 use crate::DeploymentError;
-use crate::host::progress::Phase;
+use crate::host::progress::{Phase, RunEvent};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

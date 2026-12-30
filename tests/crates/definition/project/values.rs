@@ -4,14 +4,17 @@ use std::collections::BTreeMap;
 use proptest::{prop_assert_eq, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::Document;
 use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::program::{Destination, ProgramKind};
-use zirbana::project::DocumentError;
 use zirbana::reference::Address;
 use zirbana::resource::connection::Property;
 use zirbana::values::{Content, Field, Form, Output, Source, Supplier, View};
+use zirbana::{Document, DocumentError};
 use zirbana_project_tests::decode;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,6 +34,7 @@ fn supplied(private: &str) -> impl Fn(&Site, &Source<'_>) -> Result<Option<Strin
     move |at, source| match source {
         Source::Literal(literal) => Ok(Some(literal.to_string())),
         Source::Secret(_) => Ok(Some(private.to_owned())),
+        Source::Authority(..) => Ok(None),
         Source::Field(field) => match field.output.field {
             Property::Authority => Ok(None),
             Property::Password => Ok(Some(private.to_owned())),
@@ -47,11 +51,14 @@ fn bound(request: &Value, fields: &Value) -> Result<Document, DocumentError> {
     decode(&json!({ "schema": "<version>", "backend": "studio", "apps": [app], "local": { "overrides": [binding] } }).to_string())
 }
 
+fn site(field: &str) -> Site { Site::from(Subject::Local).key("overrides").index(0).keys(&["resources", "it", "endpoint", "fields", field]) }
+
 fn own_variables(document: &Document, address: &str) -> BTreeMap<String, Result<String, Site>> {
     let programs = View { document, environment: None }.programs();
     let read = |at: &Site, source: &Source<'_>| match source {
         Source::Literal(literal) => Ok(Some(literal.to_string())),
         Source::Secret(_) => Ok(Some(address.to_owned())),
+        Source::Authority(app, key) => Ok(Some(format!("/etc/ssl/{}.{key}.pem", app.id.name()))),
         Source::Field(Field { output: Output { field: Property::Host, .. }, supplier: Supplier::Machine(_), .. }) => Ok(Some("host.docker.internal".to_owned())),
         Source::Field(_) => Err(at.clone().refuse("nothing supplies it")),
     };
@@ -79,13 +86,40 @@ fn own_variables(document: &Document, address: &str) -> BTreeMap<String, Result<
     json!({ "postgres": {} }), json!({ "url": { "secret": { "name": "STAGING" } } }), "postgresql://shop@db.example/orders?sslrootcert=system",
     &[("HOST", "db.example"), ("PORT", "5432"), ("USER", "shop"), ("PASSWORD", ""), ("DATABASE", "orders"), ("TLS", "true")], &["URL", "POOL_URL", "READ_URL"]
 )]
+#[case::database_under_an_authority_of_the_team(
+    json!({ "postgres": {} }), json!({ "url": { "secret": { "name": "STAGING" } }, "authority": CERTIFICATE }),
+        "postgresql://shop:key@db.example/orders?sslmode=require&sslrootcert=/home/me/ca.pem&connect_timeout=5",
+    &[
+        ("HOST", "db.example"), ("PORT", "5432"), ("USER", "shop"), ("PASSWORD", "key"), ("DATABASE", "orders"), ("TLS", "true"), ("AUTHORITY", "/etc/ssl/shop.it.pem"),
+        ("URL", "postgresql://shop:key@db.example/orders?connect_timeout=5&sslmode=verify-full&sslrootcert=/etc/ssl/shop.it.pem"),
+        ("POOL_URL", "postgresql://shop:key@db.example/orders?connect_timeout=5&sslmode=verify-full&sslrootcert=/etc/ssl/shop.it.pem"),
+        ("READ_URL", "postgresql://shop:key@db.example/orders?connect_timeout=5&sslmode=verify-full&sslrootcert=/etc/ssl/shop.it.pem")
+    ],
+    &[]
+)]
+#[case::database_whose_certificate_names_no_host(
+    json!({ "postgres": {} }), json!({ "url": { "secret": { "name": "STAGING" } }, "poolUrl": "postgresql://shop@pool.example/orders",
+        "readUrl": "postgresql://shop@reader.example/orders?sslmode=verify-ca", "authority": CERTIFICATE }),
+    "postgresql://shop:key@db.example/orders?sslmode=verify-ca",
+    &[
+        ("HOST", "db.example"), ("PORT", "5432"), ("USER", "shop"), ("PASSWORD", "key"), ("DATABASE", "orders"), ("TLS", "true"), ("AUTHORITY", "/etc/ssl/shop.it.pem"),
+        ("URL", "postgresql://shop:key@db.example/orders?sslmode=verify-ca&sslrootcert=/etc/ssl/shop.it.pem"),
+        ("POOL_URL", "postgresql://shop@pool.example/orders?sslmode=verify-full&sslrootcert=/etc/ssl/shop.it.pem"),
+        ("READ_URL", "postgresql://shop@reader.example/orders?sslmode=verify-ca&sslrootcert=/etc/ssl/shop.it.pem")
+    ],
+    &[]
+)]
+#[case::cache_under_an_authority_of_the_team(
+    json!({ "cache": {} }), json!({ "url": { "secret": { "name": "STAGING" } }, "prefix": "shop:", "authority": CERTIFICATE }), "rediss://shop:key@cache.example:6380/",
+    &[("HOST", "cache.example"), ("PORT", "6380"), ("USER", "shop"), ("PASSWORD", "key"), ("TLS", "true"), ("AUTHORITY", "/etc/ssl/shop.it.pem"), ("PREFIX", "shop:")], &["URL"]
+)]
 #[case::cache_with_a_password_alone(
     json!({ "cache": {} }), json!({ "url": { "secret": { "name": "STAGING" } } }), "rediss://:key@[2001:db8::7]/",
     &[("HOST", "2001:db8::7"), ("PORT", "6379"), ("USER", "default"), ("PASSWORD", "key"), ("TLS", "true"), ("PREFIX", "")], &["URL"]
 )]
 #[case::process(
     json!({ "process": "app:shop/process:web" }), json!({ "url": { "join": { "parts": ["https://", "api.example/v1"] } } }), "",
-    &[("HOST", "api.example"), ("PORT", "443"), ("URL", "https://api.example/v1")], &[]
+    &[("HOST", "api.example"), ("PORT", "443"), ("TLS", "true"), ("URL", "https://api.example/v1")], &[]
 )]
 #[case::bucket(
     json!({ "bucket": {} }),
@@ -112,6 +146,14 @@ fn the_address_of_an_endpoint_supplies_what_stands_in_it(
 }
 
 #[test]
+fn an_authority_that_a_secret_holds_is_a_certificate_and_no_path() -> Result<(), Box<dyn Error>> {
+    let document = bound(&json!({ "cache": {} }), &json!({ "url": "rediss://cache.example/", "authority": { "secret": { "name": "AUTHORITY" } } }))?;
+    let read = |text: &str| own_variables(&document, text).get("AUTHORITY").cloned();
+    assert_eq!([CERTIFICATE, "/etc/ssl/ca.pem"].map(read), [Some(Ok("/etc/ssl/shop.it.pem".to_owned())), Some(Err(site("authority")))]);
+    Ok(())
+}
+
+#[test]
 fn a_container_reaches_a_server_on_this_computer_by_its_alias() -> Result<(), Box<dyn Error>> {
     let document = bound(&json!({ "cache": {} }), &json!({ "url": { "secret": { "name": "TUNNEL" } } }))?;
     let variables = own_variables(&document, "redis://me:key@localhost:6380/0");
@@ -126,9 +168,18 @@ fn an_address_of_several_servers_reaches_the_app_whole_and_names_all_but_the_ser
     let address = "postgresql://me:key@one.example:5432,two.example:5432/orders?target_session_attrs=read-write";
     let variables = own_variables(&document, address);
     let read = ["URL", "HOST", "USER", "PASSWORD", "DATABASE", "TLS", "PORT"].map(|name| variables.get(name).cloned());
-    let place = Site::from(Subject::Local).key("overrides").index(0).keys(&["resources", "it", "endpoint", "fields", "url"]);
     let [url, host, user, password, database, tls] = [address, "one.example", "me", "key", "orders", "false"].map(|text| Some(Ok(text.to_owned())));
-    assert_eq!(read, [url, host, user, password, database, tls, Some(Err(place))]);
+    assert_eq!(read, [url, host, user, password, database, tls, Some(Err(site("url")))]);
+    Ok(())
+}
+
+#[rstest]
+#[case::port_in_words("PORT", "postgresql://db.example/orders?port=main")]
+#[case::port_past_the_last("PORT", "postgresql://db.example/orders?port=65536")]
+#[case::hosts_in_a_parameter("HOST", "postgresql:///orders?host=one.example,two.example")]
+fn an_address_without_one_host_or_port_is_refused_where_it_stands(#[case] variable: &str, #[case] address: &str) -> Result<(), Box<dyn Error>> {
+    let document = bound(&json!({ "postgres": {} }), &json!({ "url": { "secret": { "name": "STAGING" } } }))?;
+    assert_eq!(own_variables(&document, address).get(variable), Some(&Err(site("url"))), "`{variable}` of `{address}`");
     Ok(())
 }
 

@@ -17,13 +17,14 @@ bench = false
 [[test]]
 name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
-required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "doppler", "google", "object-store"]
+required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "doppler", "google", "neon", "object-store"]
 
 [features]
 aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-route53", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 aws-compute = ["aws", "derive_more/deref", "dep:aws-sdk-ec2"]
 aws-dns = ["aws", "dep:aws-sdk-route53"]
+aws-quotas = ["aws", "dep:aws-sdk-servicequotas"]
 aws-secrets = ["aws", "dep:aws-sdk-secretsmanager", "dep:secrecy"]
 aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "object_store?/aws"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "object_store?/azure"]
@@ -34,10 +35,13 @@ doppler = ["dep:secrecy"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http", "object_store?/gcp"]
 google-compute = ["dep:google-cloud-compute-v1", "google", "uuid/std"]
 google-dns = ["dep:google-cloud-dns-v1", "google"]
+google-filestore = ["dep:google-cloud-filestore-v1", "google"]
+google-quotas = ["dep:google-cloud-api-cloudquotas-v1", "google"]
 google-secrets = ["dep:google-cloud-secretmanager-v1", "dep:secrecy", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
-hostinger = ["derive_more/deref", "dep:rust_decimal", "schemars/rust_decimal1"]
+hostinger = ["derive_more/deref", "dep:iso_currency", "dep:rust_decimal", "schemars/rust_decimal1"]
 incus = []
+neon = ["derive_more/deref"]
 object-store = ["dep:object_store", "object_store/reqwest"]
 openbao = ["dep:secrecy"]
 
@@ -50,6 +54,7 @@ aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-pricing = { workspace = true, optional = true }
 aws-sdk-route53 = { workspace = true, optional = true }
 aws-sdk-secretsmanager = { workspace = true, optional = true }
+aws-sdk-servicequotas = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
@@ -60,9 +65,11 @@ aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 azure_security_keyvault_secrets = { workspace = true, optional = true }
+google-cloud-api-cloudquotas-v1 = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "firewalls", "global-addresses", "global-operations", "images", "instances", "networks", "region-disks", "region-operations", "routers", "routes", "snapshots", "subnetworks", "zone-operations"], optional = true }
 google-cloud-dns-v1 = { workspace = true, optional = true }
+google-cloud-filestore-v1 = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-secretmanager-v1 = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
@@ -74,6 +81,7 @@ derive_more = { workspace = true, features = ["debug", "display", "from"] }
 futures = { workspace = true, features = ["alloc"] }
 http = { workspace = true, optional = true }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+iso_currency = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 object_store = { workspace = true, optional = true }
@@ -85,7 +93,7 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 
 [dev-dependencies]
 fs-err.workspace = true

@@ -25,18 +25,29 @@
                             "admitted": ["vector", { "name": "postgis", "version": "3.6" }],
                             "excluded": [[""], [{ "name": "postgis", "version": "" }]]
                         },
-                        "limits": { "tempFilePercent": { "admitted": 100, "excluded": [101] } }
+                        "limits": { "tempFiles": { "admitted": 1, "excluded": [0, 1.01] }, "unusedSpace": 0.4 },
+                        "structure": {
+                            "folder": "./sql",
+                            "renames": {
+                                "admitted": { "public.customer": "account", "public.client": "account", "public.orders.amount": { "to": "cents", "up": "amount * 100", "down": "cents / 100" }, "public.total(integer)": "billing.total" },
+                                "excluded": [{ "customer": "account" }, { "public.a": "b", "public.b": "c" }, { "public.orders.amount": { "to": "cents", "up": "amount * 100" } }]
+                            },
+                            "allow": { "admitted": { "drop-column": ["public.orders.fax"] }, "excluded": [["drop-column"], { "drop-everything": ["public.orders"] }, { "drop-column": true }] },
+                            "partitions": {
+                                "admitted": { "public.events": { "every": "1 month", "keep": "12 months" }, "public.readings": { "every": 1000000 } },
+                                "excluded": [{ "events": { "every": "1 day" } }, { "public.events": { "keep": "1 year" } }, { "public.events": { "every": "1 month", "keep": 12 } }, { "public.events": { "every": "1 month 3 days" } }, { "public.readings": { "every": 0 } }]
+                            }
+                        }
                     }
-                },
-                "login": { "identity": { "callback": { "admitted": "/login", "excluded": ["/login?next=/"] } } }
+                }
             },
             "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["true"] }, "started", "notify"] } } } }
         }
     ],
     "local": {
-        "containers": [{ "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] } } }],
+        "containers": [{ "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] }, "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "notify": "30s" }, { "every": "30s" }, { "exec": ["true"], "failures": 0 }] } } }],
         "daemons": [
-            { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[]] } },
+            { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[]] }, "keep": { "live": { "admitted": { "notify": "30s" }, "excluded": ["notify", { "notify": "30s", "tcp": 7000 }] } } },
             { "id": "daemon:sync", "command": ["sync"], "after": { "admitted": ["daemon:net"], "excluded": [["daemon:net", "daemon:net"]] } }
         ]
     },
@@ -44,10 +55,34 @@
         {
             "id": "environment:production",
             "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
-            "ingress": { "machine": "machine:socket", "certificates": { "email": { "admitted": "ops@example.com", "excluded": ["Ops <ops@example.com>"] } } },
-            "machines": [
-                { "id": "machine:socket", "capacity": { "incus.machine": { "project": "p", "endpoint": { "unix": { "admitted": "/run/incus.socket", "excluded": ["run/incus.socket"] } } } } },
-                { "id": "machine:remote", "capacity": { "incus.machine": { "project": "p", "endpoint": { "https": { "admitted": "https://incus.example", "excluded": ["http://incus.example"] } } } } }
+            "ingress": {
+                "entrances": { "admitted": { "machine": "machine:entry", "addresses": ["203.0.113.7"] }, "excluded": [[], "web", { "machine": "machine:entry", "addresses": [] }, { "addresses": ["203.0.113.7"] }] },
+                "certificates": {
+                    "email": "ops@example.com",
+                    "authority": { "directory": "https://ca.example.com/directory", "externalAccount": { "admitted": { "id": "kid-1", "key": "CA_MAC_KEY" }, "excluded": [{ "id": "kid-1" }] } },
+                    "challenge": { "admitted": "dns", "excluded": ["dns-01", { "cloudflare.zone": { "id": "example.com" } }] }
+                }
+            },
+            "machines": [{ "id": "machine:entry", "capacity": { "ssh": { "host": "entry.internal" } } }],
+            "sharedFilesystems": [
+                {
+                    "id": "shared-filesystem:archive",
+                    "source": {
+                        "nfsExport": {
+                            "location": {
+                                "admitted": "[2001:db8::7]:/",
+                                "excluded": ["nas.example.com", "nas.example.com:archive", "2001:db8::7:/archive", "[nas.example.com]:/archive", "nas.example.com:/archive/../keys"]
+                            }
+                        }
+                    }
+                }
+            ],
+            "volumes": [
+                {
+                    "admitted": { "id": "volume:rows", "storage": "shared-filesystem:archive" },
+                    "excluded": [{ "id": "volume:rows", "storage": "machine:web" }, { "id": "volume:rows", "adopt": "rows" }]
+                },
+                { "id": "volume:uploads", "storage": "shared-filesystem:archive", "access": { "admitted": "shared", "excluded": ["versions", { "versions": {} }, "readOnly"] } }
             ],
             "containers": [
                 {
@@ -58,6 +93,10 @@
             "overrides": [
                 {
                     "app": "app:shop",
+                    "rollout": {
+                        "steps": { "admitted": [0.1, 0.5], "excluded": [[0.5, 0.1]] },
+                        "bake": { "time": "10m", "within": { "admitted": "2h", "excluded": ["5m"] }, "limits": { "errors": { "admitted": 0.01, "excluded": [2] } } }
+                    },
                     "resources": {
                         "db": {
                             "admitted": { "granted": "studio/live/app:web/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8" },
@@ -66,8 +105,8 @@
                     }
                 }
             ],
-            "place": [{ "workload": "app:shop/process:web", "on": { "admitted": ["machine:socket"], "excluded": [[]] } }],
-            "routes": [{ "target": "app:shop/process:web", "path": { "admitted": "/shop", "excluded": ["/shop?page=1"] } }]
+            "place": [{ "workload": "app:shop/process:web", "on": { "admitted": ["machine:entry"], "excluded": [[]] } }],
+            "grants": [{ "from": "machine:entry", "to": { "admitted": ["other/production"], "excluded": [[]] } }]
         }
     ]
 }

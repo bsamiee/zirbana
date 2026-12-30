@@ -1,24 +1,22 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use itertools::Itertools;
 use jsonc_parser::ParseOptions;
+use nonempty_collections::NEVec;
 use semver::Version;
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana_registry::PinnedImage;
 
-use crate::development::Reaction;
-use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, Inputs, Project, decode, from_repository, in_repository, releases, text};
-use crate::image::dockerfile::{Command, FileCopy, Instruction, Selection};
-use crate::image::recipe::{Program, Purpose, Recipe, Toolchain, dependencies};
+use crate::dockerfile::{Command, FileCopy, Instruction, Selection};
+use crate::ecosystems::recipe::{Inputs, Program, Purpose, Reaction, Recipe, Step, Toolchain, from_build};
+use crate::ecosystems::{Application, Ecosystem, EcosystemError, Evaluation, IMAGES, Project, Reading, Role, Runnable, decode, folder, in_repository, releases, text};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const BUILD_CONFIGURATION_FILES: [&str; 6] = ["global.json", "Directory.Build.rsp", "packages.lock.json", "VERSION", ".version", "version.txt"];
+const CONFIGURATION: [&str; 5] = ["global.json", "Directory.Build.rsp", "VERSION", ".version", "version.txt"];
 
 const RELEASE: [&str; 2] = ["SelfContained=true", "Configuration=Release"];
 const DEVELOPMENT: [&str; 8] = [
@@ -33,6 +31,8 @@ const DEVELOPMENT: [&str; 8] = [
 ];
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SDK]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "camelCase")]
@@ -64,23 +64,30 @@ struct SdkSelection {
     roll_forward: Option<RollForward>,
 }
 
-#[derive(Deserialize)]
-struct ProjectEvaluation {
-    projects: Vec<PathBuf>,
-    imports: Vec<PathBuf>,
-    references: Vec<PathBuf>,
-    extensions: Vec<PathBuf>,
-    intermediates: Vec<PathBuf>,
-    aot: bool,
-    runtime: Runtime,
+impl SdkSelection {
+    fn images(&self, root: &str, sdks: &'static [PinnedImage], framework: Option<u64>) -> Result<[&'static PinnedImage; 2], EcosystemError> {
+        let stated = self.version.clone().map(|version| (version, self.roll_forward.unwrap_or(RollForward::Patch)));
+        let (minimum, roll) = stated.unwrap_or((Version::new(0, 0, 0), RollForward::LatestMajor));
+        let shared = match roll {
+            RollForward::Disable => 4,
+            RollForward::Patch | RollForward::LatestPatch => 3,
+            RollForward::Feature | RollForward::LatestFeature => 2,
+            RollForward::Minor | RollForward::LatestMinor => 1,
+            RollForward::Major | RollForward::LatestMajor => 0,
+        };
+        let parts = |release: &Version| [release.major, release.minor, release.patch / 100, release.patch];
+        let admitted = releases::<Version>(sdks).filter(|(sdk, _)| *sdk >= minimum && iter::zip(parts(sdk), parts(&minimum)).take(shared).all(|(part, required)| part == required));
+        let selected = match roll {
+            RollForward::Feature | RollForward::Minor | RollForward::Major => admitted.min_by_key(|(sdk, _)| (Some(sdk.major) != framework, sdk.clone())),
+            RollForward::Disable | RollForward::Patch | RollForward::LatestPatch | RollForward::LatestFeature | RollForward::LatestMinor | RollForward::LatestMajor =>
+                admitted.max_by_key(|(sdk, _)| (Some(sdk.major) == framework, sdk.clone())),
+        };
+        let images = selected.and_then(|(sdk, image)| Some([image, releases::<Version>(&IMAGES.dotnet_runtime).find(|(runtime, _)| runtime.major == sdk.major)?.1]));
+        images.ok_or_else(|| EcosystemError::Unrolled { path: Path::new(root).join("global.json"), version: minimum, roll, offered: releases(sdks).map(|(sdk, _)| sdk).collect() })
+    }
 }
 
-#[derive(Deserialize)]
-struct Runtime {
-    folder: String,
-    framework: Option<u64>,
-    supported: bool,
-}
+// --- [PROJECT_FILES]
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -117,16 +124,129 @@ struct Property {
     value: String,
 }
 
+// --- [PROJECT_GRAPH]
+
+#[derive(Deserialize)]
+struct ProjectGraph {
+    projects: BTreeSet<String>,
+    imports: BTreeSet<String>,
+    references: BTreeSet<String>,
+    extensions: BTreeSet<String>,
+    intermediates: BTreeSet<String>,
+    aot: bool,
+    runtime: Runtime,
+}
+
+#[derive(Deserialize)]
+struct Runtime {
+    folder: String,
+    framework: Option<u64>,
+    supported: bool,
+}
+
+struct EntryProject<'files> {
+    application: &'files Application,
+    purpose: Purpose,
+    project: Project<'files>,
+    sdk: SdkSelection,
+    evaluator: &'files PinnedImage,
+}
+
+impl EntryProject<'_> {
+    fn global_properties(&self) -> &'static [&'static str] {
+        match (self.application.custom(self.purpose), self.purpose) {
+            (Some(_), _) => &[],
+            (None, Purpose::Release) => &RELEASE,
+            (None, Purpose::Development(_)) => &DEVELOPMENT,
+        }
+    }
+
+    fn inputs(&self, graph: &ProjectGraph) -> [Inputs; 2] {
+        let ProjectGraph { projects, imports, references, extensions, .. } = graph;
+        let files = self.project.files;
+        let folders = projects.iter().map(|path| folder(path)).collect::<BTreeSet<_>>();
+        let configuration = folders.iter().flat_map(|source| self.project.above(source, &CONFIGURATION)).map(str::to_owned);
+        let settings = configuration.chain(imports.iter().filter(|path| files.contains_key(*path)).cloned()).collect::<BTreeSet<_>>();
+        let is_outside = |path: &&String| !folders.iter().any(|source| Path::new(path).starts_with(source));
+        let linked = references.iter().filter(|path| files.contains_key(*path) && !settings.contains(*path)).filter(is_outside).cloned();
+        let sources = folders.iter().map(|source| (*source).to_owned()).chain(linked).collect();
+        let omitted = files.keys().map(String::as_str).filter(|path| {
+            let path = Path::new(path);
+            path.extension() == Some(OsStr::new("nupkg")) || path.ends_with("Properties/launchSettings.json") || extensions.iter().any(|at| path.starts_with(at))
+        });
+        [Inputs { paths: settings.into_iter().chain(projects.iter().cloned()).collect(), .. }, Inputs { paths: sources, .. }.without(omitted)]
+    }
+
+    fn recipe(&self, printed: &[u8]) -> Result<Recipe, EcosystemError> {
+        const DOWNLOADS: &str = "/root/.local/share/NuGet";
+        const OUTPUT: &str = "/out";
+        let Self { application, purpose, project, sdk, evaluator } = self;
+        let graph = decode::<ProjectGraph>(&format!("MSBuild's evaluation of `{}`", project.path), printed)?;
+        let [dependencies, sources] = self.inputs(&graph);
+        let ProjectGraph { intermediates, aot, runtime, .. } = graph;
+        let images @ [builder, _] = application.images(|| sdk.images(&project.root, if aot { &IMAGES.dotnet_sdk_aot } else { &IMAGES.dotnet_sdk }, runtime.framework))?;
+        let toolchain = Toolchain::new(application, project, images, None, &[DOWNLOADS])?;
+
+        let (member, folder) = (project.quoted()?, in_repository(folder(&project.path)));
+        let host = (runtime.supported || builder != *evaluator).then_some(runtime.folder);
+        let options = self.global_properties().iter().flat_map(|&property| [" -p:", property]).collect::<String>();
+        let self_contained = if host.is_some() { "" } else { " -p:SelfContained=true" };
+        let command = application.custom(*purpose);
+        let (native, properties, restore) = match (&command, purpose) {
+            (None, Purpose::Development(_)) => (false, vec![Some("IsImplicitlyTriggeredBuild"), host.is_none().then_some("SelfContained")], self_contained.to_owned()),
+            (_, Purpose::Release) | (Some(_), Purpose::Development(_)) => (command.is_none() && !aot, Vec::new(), format!(" -a $TARGETARCH{options}")),
+        };
+        let publish = |options: &str| Command::Shell(format!("dotnet publish {member} --no-restore -o {OUTPUT}{options}"));
+        let program = |built: &str, environment| Program::Runtime { environment, files: vec![from_build(Selection::Whole(built.to_owned()), &folder)], .. };
+        let (instructions, output, program) = match (command, purpose) {
+            (Some(command), _) => (toolchain.build(command), folder.as_str(), program(&folder, Vec::new())),
+            (None, Purpose::Release) => (toolchain.build(publish(&restore)), OUTPUT, program(OUTPUT, Vec::new())),
+            (None, Purpose::Development(Reaction::Restart)) => {
+                let compiled = intermediates.iter().map(|at| (in_repository(at), None));
+                let shared = host.map(|host| {
+                    let files = Selection::Parts { root: host.clone(), paths: ["host", "shared"].map(str::to_owned).into() };
+                    let installed = FileCopy { from: toolchain.images.builder.reference.whole(), files, to: host.clone() };
+                    [Instruction::Copy(installed), Instruction::Environment(vec![("DOTNET_ROOT", host)])]
+                });
+                (toolchain.compile(publish(&format!("{options}{self_contained}")), compiled, ""), OUTPUT, program(OUTPUT, shared.into_iter().flatten().collect()))
+            }
+            (None, Purpose::Development(Reaction::Reload)) => {
+                let watcher = [
+                    ("ASPNETCORE_ENVIRONMENT", "Development"),
+                    ("DOTNET_USE_POLLING_FILE_WATCHER", "false"),
+                    ("DOTNET_WATCH_RESTART_ON_RUDE_EDIT", "true"),
+                    ("DOTNET_WATCH_SUPPRESS_BROWSER_REFRESH", "true"),
+                ];
+                (Vec::new(), folder.as_str(), Program::Workspace { environment: vec![Instruction::Environment(watcher.map(|(name, value)| (name, value.to_owned())).into())] })
+            }
+        };
+        let properties = properties.into_iter().flatten().map(|name| (name, "true".to_owned()));
+        let output = output.to_owned();
+        let variables = iter::once(("NUGET_SCRATCH", format!("{DOWNLOADS}/scratch"))).chain(properties).collect();
+        Ok(Recipe {
+            setup: vec![Instruction::Environment(variables)],
+            dependencies: Step { inputs: dependencies, instructions: vec![toolchain.run(format!("dotnet restore {member} --locked-mode{restore}"))] },
+            build: Step { inputs: sources, instructions },
+            toolchain,
+            native,
+            folder: Some(folder),
+            output,
+            program,
+            ..
+        })
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DISCOVERY]
 
 pub(super) fn is_project(path: &Path) -> bool { matches!(path.extension().and_then(OsStr::to_str), Some("csproj" | "fsproj" | "vbproj")) }
 
-pub(super) fn runnable(path: &str, bytes: &[u8], manifests: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Option<String>)>, EcosystemError> {
+pub(super) fn runnable(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Option<Runnable>, EcosystemError> {
     let read = |file: &str, source: &[u8]| quick_xml::de::from_reader::<_, ProjectFile>(text(source)).map_err(EcosystemError::malformed(file));
-    let imported = |name: &str| Path::new(folder(path)).ancestors().find_map(|at| manifests.get_key_value(at.join(name).to_str()?)).map(|(file, source)| read(file, source)).transpose();
-    let project = read(path, bytes)?;
+    let imported = |name: &str| Path::new(folder(path)).ancestors().find_map(|at| files.get_key_value(at.join(name).to_str()?)).map(|(file, source)| read(file, source)).transpose();
+    let project = read(path, files.get(path).map_or_default(Vec::as_slice))?;
     let layers = [imported("Directory.Build.props")?, Some(project), imported("Directory.Build.targets")?];
     let active = layers.iter().flatten().flat_map(|file| &file.properties).filter(|group| group.condition.is_none());
     let property = |pick: fn(&Properties) -> &[Property]| active.clone().flat_map(pick).rfind(|item| item.condition.is_none()).map(|item| item.value.trim());
@@ -139,57 +259,35 @@ pub(super) fn runnable(path: &str, bytes: &[u8], manifests: &BTreeMap<String, Ve
     let name = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or_default();
     let program = property(|group| &group.assembly_name).map(|assembly| assembly.replace("$(MSBuildProjectName)", name)).filter(|assembly| assembly != name);
     let inferred = launch && !tests && program.as_ref().is_none_or(|assembly| !assembly.is_empty() && !assembly.contains("$("));
-    Ok(inferred.then(|| (name.to_owned(), program.map(|program| format!("./{program}")))))
+    let runnable = || Runnable {
+        application: Application { project: name.to_owned(), ecosystem: Ecosystem::Dotnet { project: PathBuf::from(path) }, .. },
+        entry: program.map(|program| NEVec::new(format!("./{program}"))),
+    };
+    Ok(inferred.then(runnable))
 }
 
-pub(super) fn is_input(path: &Path) -> bool {
-    let [file, extension] = [path.file_name(), path.extension()].map(|part| part.and_then(OsStr::to_str).unwrap_or_default());
-    BUILD_CONFIGURATION_FILES.contains(&file)
-        || ["config", "xml"].iter().any(|kind| extension.eq_ignore_ascii_case(kind))
-        || matches!(extension, "props" | "targets" | "projitems" | "nupkg")
-        || extension.ends_with("proj")
+pub(super) fn role(path: &Path) -> Option<Role> {
+    let [file, extension] = [path.file_name(), path.extension()].map(|part| part.and_then(OsStr::to_str).unwrap_or_default().to_ascii_lowercase());
+    match (file.as_str(), extension.as_str()) {
+        ("global.json" | "nuget.config" | "packages.config", _) | (_, "nupkg" | "props" | "sln" | "slnx" | "targets") => Some(Role::Dependency),
+        (file, "json") if file.starts_with("packages.") && file.ends_with(".lock.json") => Some(Role::Dependency),
+        (_, extension) if extension.ends_with("proj") => Some(Role::Dependency),
+        ("directory.build.rsp" | "version" | ".version" | "version.txt", _) | (_, "config" | "projitems" | "xml") => Some(Role::Configuration),
+        _ => None,
+    }
 }
-
-pub(super) fn is_dependency_input(path: &Path) -> bool {
-    let [file, extension] = [path.file_name(), path.extension()].map(|part| part.and_then(OsStr::to_str).unwrap_or_default());
-    let is_setting = ["global.json", "nuget.config", "packages.config", "packages.lock.json"].iter().any(|setting| file.eq_ignore_ascii_case(setting));
-    is_setting || extension.ends_with("proj") || matches!(extension, "props" | "targets" | "sln" | "slnx" | "nupkg")
-}
-
-fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).unwrap_or_default() }
 
 // --- [EVALUATION]
 
-fn select(root: &str, SdkSelection { version, roll_forward }: &SdkSelection, sdks: &'static [PinnedImage], framework: Option<u64>) -> Result<[&'static PinnedImage; 2], EcosystemError> {
-    let requirement = version.clone().map(|version| (version, roll_forward.unwrap_or(RollForward::Patch)));
-    let (minimum, roll) = requirement.unwrap_or((Version::new(0, 0, 0), RollForward::LatestMajor));
-    let shared = match roll {
-        RollForward::Disable => 4,
-        RollForward::Patch | RollForward::LatestPatch => 3,
-        RollForward::Feature | RollForward::LatestFeature => 2,
-        RollForward::Minor | RollForward::LatestMinor => 1,
-        RollForward::Major | RollForward::LatestMajor => 0,
-    };
-    let parts = |release: &Version| [release.major, release.minor, release.patch / 100, release.patch];
-    let admitted = releases::<Version>(sdks).filter(|(sdk, _)| *sdk >= minimum && parts(sdk).iter().take(shared).eq(parts(&minimum).iter().take(shared)));
-    let (sdk, image) = match roll {
-        RollForward::Feature | RollForward::Minor | RollForward::Major => admitted.min_by_key(|(sdk, _)| (Some(sdk.major) != framework, sdk.clone())),
-        RollForward::Disable | RollForward::Patch | RollForward::LatestPatch | RollForward::LatestFeature | RollForward::LatestMinor | RollForward::LatestMajor =>
-            admitted.max_by_key(|(sdk, _)| (Some(sdk.major) == framework, sdk.clone())),
-    }
-    .unzip();
-    let runtime = releases::<Version>(&IMAGES.dotnet_runtime).find(|(runtime, _)| sdk.as_ref().is_some_and(|sdk| runtime.major == sdk.major));
-    let images = Option::zip(image, runtime).map(|(image, (_, runtime))| [image, runtime]);
-    images.ok_or_else(|| EcosystemError::Unrolled { path: Path::new(root).join("global.json"), version: minimum, roll, offered: releases(sdks).map(|(sdk, _)| sdk).collect() })
+fn is_expanded(files: &BTreeMap<String, Vec<u8>>) -> impl Fn(&Path) -> bool {
+    let texts = files.iter().filter(|(path, _)| role(Path::new(path)).is_some()).filter_map(|(_, bytes)| str::from_utf8(bytes).ok());
+    let words = texts.flat_map(|text| text.split(|mark: char| mark.is_whitespace() || "\"'<>;,".contains(mark))).filter(|word| !word.is_empty()).collect::<HashSet<_>>();
+    let is_outward = words.iter().any(|word| word.contains('*') && (word.contains("..") || word.contains("$(") || word.starts_with('/')));
+    let names = words.iter().filter_map(|word| word.rsplit(['/', '\\']).next()).collect::<HashSet<_>>();
+    move |path| is_outward || path.file_name().and_then(OsStr::to_str).is_some_and(|name| names.contains(name))
 }
 
-pub(super) async fn read<E: From<EcosystemError>>(
-    application: &Application,
-    purpose: Purpose,
-    project: &Path,
-    files: &BTreeMap<String, Vec<u8>>,
-    run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
-) -> Result<BuildInputs, E> {
+pub(super) fn read<'files>(application: &'files Application, purpose: Purpose, project: &Path, files: &'files BTreeMap<String, Vec<u8>>) -> Result<Reading<'files>, EcosystemError> {
     const SCRIPT: &str = r#"export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 POWERSHELL_TELEMETRY_OPTOUT=1
 export DOTNET_HOST_PATH=$(command -v dotnet)
 sdk=$(dirname "$(readlink -f "$DOTNET_HOST_PATH")")/sdk/$(dotnet --version)
@@ -198,126 +296,16 @@ script=$1
 shift
 pwsh -NoProfile -CommandWithArgs "$script" "$sdk" "$@""#;
     let (project, global) = Project::locate(project, &[&[("global.json", ())]], files)?;
-    let Project { root, path: entry, .. } = &project;
-    files.contains_key(entry).ok_or_else(|| project.unlisted())?;
+    files.contains_key(&project.path).ok_or_else(|| project.unlisted())?;
     let global = global.map(|file| file.read(|text| jsonc_parser::parse_to_serde_value::<GlobalJson>(text, &ParseOptions::default()))).transpose()?;
     let GlobalJson { sdk } = global.unwrap_or_default();
-    let images = |sdks: &'static [PinnedImage], framework| application.images(|| select(root, &sdk, sdks, framework));
-    let command = application.custom().filter(|_| purpose != Purpose::Development(Reaction::Reload));
-    let properties: &[&str] = match (&command, purpose) {
-        (Some(_), _) => &[],
-        (None, Purpose::Release) => &RELEASE,
-        (None, Purpose::Development(_)) => &DEVELOPMENT,
-    };
-    let response = project.above(folder(entry), &["Directory.Build.rsp"]).next().map_or_default(in_repository);
-    let arguments = [include_str!("project-graph.ps1").to_owned(), in_repository(""), in_repository(entry), response].into_iter().chain(properties.iter().copied().map(str::to_owned));
-    let builder = images(&IMAGES.dotnet_sdk, None)?.builder;
-    let mut evaluation = project.evaluation(&builder, |path| is_input(Path::new(path)), SCRIPT, arguments);
-    evaluation.files.extend(files.keys().filter(|path| !is_input(Path::new(path))).map(|path| (path.as_str(), [].as_slice())));
-    let printed = run(Evaluation { network: true, secrets: &application.secrets, packages: &application.packages.builder, ..evaluation }).await?;
-    let ProjectEvaluation { projects, imports, references, extensions, intermediates, aot, runtime } = decode(&format!("MSBuild's evaluation of `{entry}`"), &printed)?;
-    let manifests = projects.iter().map(|path| from_repository(path)).collect::<Result<BTreeSet<_>, _>>()?;
-    let folders = manifests.iter().map(|path| folder(path)).collect::<BTreeSet<_>>();
-    let configuration = folders.iter().flat_map(|source| project.above(source, &BUILD_CONFIGURATION_FILES)).map(str::to_owned);
-    let imported = imports.iter().filter_map(|path| from_repository(path).ok()).filter(|path| files.contains_key(path));
-    let settings = configuration.chain(imported).collect::<BTreeSet<_>>();
-    let linked = references
-        .iter()
-        .filter_map(|path| from_repository(path).ok())
-        .filter(|path| files.contains_key(path) && !settings.contains(path) && !folders.iter().any(|source| Path::new(path).starts_with(source)));
-    let extensions = extensions.iter().filter_map(|path| from_repository(path).ok()).collect::<BTreeSet<_>>();
-    let local = files.keys().map(String::as_str).filter(|path| {
-        let path = Path::new(path);
-        path.extension() == Some(OsStr::new("nupkg")) || path.ends_with("Properties/launchSettings.json") || extensions.iter().any(|at| path.starts_with(at))
-    });
-    let sources = folders.iter().copied().map(str::to_owned).chain(linked).collect();
-    let omitted = BuildInputs::omitted(local, &sources);
-    let images = images(if aot { &IMAGES.dotnet_sdk_aot } else { &IMAGES.dotnet_sdk }, runtime.framework)?;
-    let options = properties.iter().format_with("", |property, render| render(&format_args!(" -p:{property}"))).to_string();
-    let (toolchain, recipe) = match (command, purpose) {
-        (None, Purpose::Development(reaction)) => {
-            let host = (runtime.supported || images.builder != builder).then_some(runtime.folder);
-            develop(application, reaction, &project, images, host, &intermediates, &options)?
-        }
-        (command, Purpose::Release | Purpose::Development(_)) => release(application, &project, images, command, aot, &options)?,
-    };
-    Ok(BuildInputs { root: root.clone(), toolchain, dependencies: Inputs { paths: settings.into_iter().chain(manifests).collect(), .. }, sources, omitted, recipe, .. })
-}
-
-// --- [BUILD]
-
-fn release(application: &Application, project: &Project<'_>, images: BaseImages, command: Option<Command>, aot: bool, options: &str) -> Result<(Toolchain, Recipe), EcosystemError> {
-    const PACKAGES: &str = "/root/.nuget";
-    let toolchain = Toolchain::new(application, images, None, &[PACKAGES])?;
-    let member = project.quoted()?;
-    let folder = in_repository(folder(&project.path));
-    let publish = || (Command::Shell(format!("dotnet publish {member} -a $TARGETARCH -c Release --self-contained -o /out")), "/out".to_owned());
-    let (build, output) = command.map_or_else(publish, |command| (command, folder.clone()));
-    let recipe = Recipe {
-        program: Program::Output,
-        native: !aot,
-        workspace: restore(&toolchain, project, PACKAGES, Vec::new(), format!("dotnet restore {member} -a $TARGETARCH{options}")),
-        build: toolchain.build(application, &project.root, build, &[])?,
-        output: output.clone(),
-        copies: vec![FileCopy { from: "build".to_owned(), files: Selection::Whole(output), to: folder }],
-        ..
-    };
-    Ok((toolchain, recipe))
-}
-
-fn develop(
-    application: &Application,
-    reaction: Reaction,
-    project: &Project<'_>,
-    images: BaseImages,
-    host: Option<String>,
-    intermediates: &[PathBuf],
-    options: &str,
-) -> Result<(Toolchain, Recipe), EcosystemError> {
-    const DOWNLOADS: &str = "/root/.local/share/NuGet";
-    const OUTPUT: &str = "/out";
-    let toolchain = Toolchain::new(application, images, None, &[DOWNLOADS])?;
-    let member = project.quoted()?;
-    let folder = in_repository(folder(&project.path));
-    let (contained, property, runtime) = match host {
-        Some(host) => {
-            let frameworks = Selection::Parts { root: host.clone(), paths: ["host", "shared"].map(str::to_owned).into() };
-            let installed = FileCopy { from: toolchain.images.builder.reference.whole(), files: frameworks, to: host.clone() };
-            (None, "", vec![Instruction::Copy(installed), Instruction::Environment(vec![("DOTNET_ROOT", host)])])
-        }
-        None => (Some(("SelfContained", "true".to_owned())), " -p:SelfContained=true", Vec::new()),
-    };
-    let variables = iter::once(("IsImplicitlyTriggeredBuild", "true".to_owned())).chain(contained).collect();
-    let workspace = restore(&toolchain, project, DOWNLOADS, variables, format!("dotnet restore {member}{property}"));
-    let recipe = match reaction {
-        Reaction::Restart => {
-            let publish = Command::Shell(format!("dotnet publish {member} --no-restore -o {OUTPUT}{options}{property}"));
-            let outputs = intermediates.iter().filter_map(|path| Some(in_repository(&from_repository(path).ok()?))).collect::<Vec<_>>();
-            Recipe {
-                program: Program::Output,
-                workspace,
-                build: toolchain.compile(application, &project.root, publish, &outputs.iter().map(String::as_str).collect::<Vec<_>>(), "")?,
-                output: OUTPUT.to_owned(),
-                runtime,
-                copies: vec![FileCopy { from: "build".to_owned(), files: Selection::Whole(OUTPUT.to_owned()), to: folder }],
-                ..
-            }
-        }
-        Reaction::Reload => {
-            let watcher = [
-                ("ASPNETCORE_ENVIRONMENT", "Development"),
-                ("DOTNET_USE_POLLING_FILE_WATCHER", "false"),
-                ("DOTNET_WATCH_RESTART_ON_RUDE_EDIT", "true"),
-                ("DOTNET_WATCH_SUPPRESS_BROWSER_REFRESH", "true"),
-            ];
-            let watcher = Instruction::Environment(watcher.map(|(name, value)| (name, value.to_owned())).into());
-            Recipe { program: Program::Workspace, workspace, build: Vec::new(), output: folder, runtime: vec![watcher], copies: Vec::new(), .. }
-        }
-    };
-    Ok((toolchain, recipe))
-}
-
-fn restore(toolchain: &Toolchain, project: &Project<'_>, store: &str, variables: Vec<(&'static str, String)>, command: String) -> Vec<Instruction> {
-    let environment = iter::once(("NUGET_SCRATCH", format!("{store}/scratch"))).chain(variables).collect();
-    vec![Instruction::Environment(environment), Instruction::Folder(in_repository(&project.root)), dependencies(), toolchain.run(command)]
+    let [evaluator, _] = application.images(|| sdk.images(&project.root, &IMAGES.dotnet_sdk, None))?;
+    let entry = EntryProject { application, purpose, project, sdk, evaluator };
+    let response = entry.project.above(folder(&entry.project.path), &["Directory.Build.rsp"]).next().map_or_default(in_repository);
+    let arguments = [include_str!("project-graph.ps1").to_owned(), in_repository(""), in_repository(&entry.project.path), response];
+    let arguments = arguments.into_iter().chain(entry.global_properties().iter().map(|&property| property.to_owned()));
+    let is_expanded = is_expanded(files);
+    let evaluation = entry.project.evaluation(evaluator, |path| role(Path::new(path)).is_some() || is_expanded(Path::new(path)), SCRIPT, arguments);
+    let evaluation = Evaluation { network: true, secrets: &application.secrets, packages: &application.packages.builder, ..evaluation };
+    Ok(Reading::Evaluation(evaluation, Box::new(move |printed: &[u8]| entry.recipe(printed))))
 }

@@ -8,10 +8,10 @@ use serde_json::Value;
 use crate::app::App;
 use crate::errors::{Refusal, Site};
 use crate::names::{Key, VariableName};
-use crate::overrides::EndpointField;
+use crate::overrides::{EndpointAuthority, EndpointField};
 use crate::reference::{Address, RecordedAddress};
 use crate::resource::Request;
-use crate::resource::connection::Encoding;
+use crate::resource::connection::{Encoding, Property};
 use crate::values::{Output, SettingValue, Tree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,6 +23,7 @@ pub enum Source<'document> {
     Literal(&'document SettingValue),
     Secret(Cow<'document, VariableName>),
     Field(Field<'document>),
+    Authority(&'document App, &'document Key),
 }
 
 impl Source<'_> {
@@ -31,6 +32,7 @@ impl Source<'_> {
             Self::Literal(literal) => Encoding::from(*literal),
             Self::Secret(_) => Encoding::Secret,
             Self::Field(field) => field.encoding,
+            Self::Authority(..) => Encoding::Text,
         }
     }
 }
@@ -92,18 +94,29 @@ impl<'document> Content<'document> {
             Form::Join(parts) => Box::new(parts.iter().flat_map(Self::sources)),
             Form::Json(tree) | Form::Toml(tree) => Box::new(tree.leaves().flat_map(Self::sources)),
             Form::Base64(encoded) => encoded.sources(),
-            Form::Endpoint(field) => field.content().sources(),
+            Form::Endpoint(field) =>
+                Box::new(iter::chain(field.content().sources(), field.authority().filter(|_| field.property != Property::Authority).into_iter().flat_map(|held| held.certificate.sources()))),
         }
     }
 
     pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.sources().filter_map(|(_, source)| if let Source::Field(field) = source { Some(*field) } else { None }) }
+
+    pub fn authorities(&self) -> Box<dyn Iterator<Item = &EndpointAuthority<'document>> + '_> {
+        match &self.form {
+            Form::Source(_) => Box::new(iter::empty()),
+            Form::Join(parts) => Box::new(parts.iter().flat_map(Self::authorities)),
+            Form::Json(tree) | Form::Toml(tree) => Box::new(tree.leaves().flat_map(Self::authorities)),
+            Form::Base64(encoded) => encoded.authorities(),
+            Form::Endpoint(field) => Box::new(field.authority().into_iter()),
+        }
+    }
 
     pub fn secrets(&self) -> impl Iterator<Item = &VariableName> { self.sources().filter_map(|(_, source)| if let Source::Secret(name) = source { Some(&**name) } else { None }) }
 
     // --- [ENCODING]
 
     #[must_use]
-    pub fn is_public(&self) -> bool { self.encoding.is_public() && if let Form::Endpoint(field) = &self.form { field.content().is_public() } else { true } }
+    pub fn is_public(&self) -> bool { self.encoding.is_public() && if let Form::Endpoint(field) = &self.form { field.is_public() } else { true } }
 
     pub(crate) const fn integer(&self) -> Option<i64> { if let Form::Source(Source::Literal(SettingValue::Integer(number))) = self.form { Some(*number) } else { None } }
 
@@ -171,6 +184,7 @@ impl fmt::Display for Content<'_> {
             Form::Source(Source::Literal(literal)) => write!(out, "literal {}", <&str>::from(*literal).trim_start_matches("a ")),
             Form::Source(Source::Secret(name)) => write!(out, "secret `{name}`"),
             Form::Source(Source::Field(field)) => write!(out, "{}", field.output),
+            Form::Source(Source::Authority(app, key)) => write!(out, "file of the certificate authority of `{key}` of `{}`", app.id),
             Form::Join(parts) => write!(out, "join of [{}]", parts.iter().format(", ")),
             Form::Json(tree) => write!(out, "JSON of {tree}"),
             Form::Toml(tree) => write!(out, "TOML of {tree}"),

@@ -1,5 +1,5 @@
 use core::error::Error;
-use core::time::Duration;
+use core::{mem, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
@@ -9,13 +9,17 @@ use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
-use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, DeclaredSchema, Effect, Refusal, ServerPlan};
-use zirbana_postgres::hazards::HazardKind;
+use zirbana_postgres::databases::{Acquisition, Applied, DatabaseRefusal, Effect, Refusal};
+use zirbana_postgres::docker::Evaluation;
+use zirbana_postgres::extensions::ExtensionChange;
+use zirbana_postgres::hazards::{Hazard, HazardKind};
 use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::schema::changes::{Lock, Work};
-use zirbana_postgres::{DatabaseChange, DatabaseSpec, Demand, PostgresError, Server, ServerSpec};
-use zirbana_postgres_tests::{PASSWORD, SharedServer, cut_at_each_statement, unique, until};
+use zirbana_postgres::schema::catalog::Work;
+use zirbana_postgres::schema::changes::{self, Blocks, Conflict};
+use zirbana_postgres::schema::execution::{Approved, Limits, Progress};
+use zirbana_postgres::schema::{Declaration, Desired};
+use zirbana_postgres::{DatabaseSpec, Demand, PostgresError, Server, ServerPlan, ServerSpec};
+use zirbana_postgres_tests::{PASSWORD, SharedServer, cut_at_each_statement, unique};
 use zirbana_terminal::process::CommandError;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -23,6 +27,7 @@ use zirbana_terminal::process::CommandError;
 #[derive(Clone)]
 pub(super) struct Declared<'held> {
     pub(super) server: Server<'held>,
+    pub(super) evaluation: Evaluation<'held>,
     pub(super) name: String,
     pub(super) roles: RoleNames,
     pub(super) extensions: BTreeMap<String, Option<String>>,
@@ -35,49 +40,70 @@ impl<'held> Declared<'held> {
         let name = unique("declared").replace('-', "_");
         let roles = RoleNames::derived(&name);
         let credentials = roles.iter().map(|role| (role.to_owned(), password)).collect();
-        Self { server: shared.server(owner, password), name, roles, extensions: BTreeMap::new(), settings: BTreeMap::new(), credentials }
+        Self { server: *shared.server(owner, password), evaluation: shared.evaluation(), name, roles, extensions: BTreeMap::new(), settings: BTreeMap::new(), credentials }
     }
 
     pub(super) fn spec(&self) -> DatabaseSpec<'_> {
         DatabaseSpec { name: &self.name, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema: None, demand: Demand::default(), .. }
     }
 
-    pub(super) async fn reconcile(&self, spec: DatabaseSpec<'_>) -> Result<(), PostgresError> { self.server.reconcile(&ServerSpec { databases: &[spec], credentials: &self.credentials, .. }).await }
+    pub(super) fn declaring<'spec>(&'spec self, declaration: Declaration<'spec>) -> DatabaseSpec<'spec> {
+        DatabaseSpec { schema: Some(Desired::Declared { declaration, evaluation: self.evaluation }), ..self.spec() }
+    }
 
-    pub(super) async fn plan(&self, spec: DatabaseSpec<'_>) -> Result<ServerPlan, PostgresError> { changes(&self.server, &ServerSpec { databases: &[spec], credentials: &self.credentials, .. }).await }
+    pub(super) const fn server_spec<'spec>(&'spec self, databases: &'spec [DatabaseSpec<'spec>]) -> ServerSpec<'spec> { ServerSpec { databases, credentials: &self.credentials, .. } }
 
-    pub(super) async fn apply(&self, plan: &ServerPlan) -> Result<(), PostgresError> {
+    pub(super) async fn reconcile(&self, database: DatabaseSpec<'_>) -> Result<(), PostgresError> { settle(&self.server, &self.server_spec(&[database])).await }
+
+    pub(super) async fn left(&self, database: DatabaseSpec<'_>) -> Result<Option<String>, PostgresError> { left(&self.server, &self.server_spec(&[database])).await }
+
+    pub(super) async fn proposed(&self, database: DatabaseSpec<'_>) -> Result<Option<Approved>, PostgresError> {
+        let databases = [database];
+        let spec = self.server_spec(&databases);
+        Ok(changes(&self.server, &spec).await?.databases.into_values().find_map(|database| database.schema))
+    }
+
+    pub(super) async fn apply(&self, plan: &ServerPlan<'_>) -> Result<(), PostgresError> { self.apply_reporting(plan, |_| ()).await }
+
+    pub(super) async fn apply_reporting(&self, plan: &ServerPlan<'_>, report: impl Fn(Progress<'_>) + Sync) -> Result<(), PostgresError> {
         let failed = Mutex::new(Vec::new());
         let settled = async |_: &str, result: Result<(), PostgresError>| failed.lock().extend(result.err());
-        let left = self.server.apply(&ServerSpec { credentials: &self.credentials, .. }, plan, async |_, _| Ok(()), settled).await;
-        failed.into_inner().into_iter().chain(left).next().map_or(Ok(()), Err)
+        let Applied { poolers, failures } = self.server.apply(plan, async |_| Ok(()), |_, progress| report(progress), settled).await;
+        failed.into_inner().into_iter().chain(failures.into_values()).next().map_or(Ok(()), Err)?;
+        self.server.follow(poolers).await
     }
 
     pub(super) async fn dropped(&self) -> Result<(), PostgresError> { self.server.drop_databases(&ServerSpec { recorded: &[(self.name.clone(), self.roles.clone())], .. }).await }
 }
 
-pub(super) async fn changes(server: &Server<'_>, spec: &ServerSpec<'_>) -> Result<ServerPlan, PostgresError> {
-    let (observed, unread) = server.observe(spec).await?;
-    let (mut plan, failures) = server.plan(spec, &observed, unread).await;
-    plan.databases.retain(|_, changes| !changes.is_empty());
-    failures.into_values().next().map_or(Ok(plan), Err)
+pub(super) async fn settle(server: &Server<'_>, spec: &ServerSpec<'_>) -> Result<(), PostgresError> { server.follow(server.reconcile(spec).await?).await }
+
+pub(super) async fn changes<'spec>(server: &Server<'_>, spec: &'spec ServerSpec<'spec>) -> Result<ServerPlan<'spec>, PostgresError> {
+    let mut plan = server.plan(spec, server.observe(spec).await?).await;
+    plan.databases.retain(|_, database| !database.is_empty());
+    mem::take(&mut plan.refused).into_values().next().map_or(Ok(plan), Err)
 }
 
-struct Folder {
-    files: BTreeMap<PathBuf, Vec<u8>>,
-    allowed: BTreeSet<HazardKind>,
-    lock_timeout: Duration,
+pub(super) async fn left(server: &Server<'_>, spec: &ServerSpec<'_>) -> Result<Option<String>, PostgresError> {
+    let plan = changes(server, spec).await?;
+    Ok((!plan.is_empty()).then(|| format!("{:?}, {:?}, {:?}, {:?}", plan.roles, plan.databases, plan.logins, plan.retired_logins)))
+}
+
+pub(super) struct Folder {
+    pub(super) files: BTreeMap<PathBuf, Vec<u8>>,
+    pub(super) allowed: BTreeSet<Hazard>,
+    pub(super) limits: Limits,
 }
 
 impl Folder {
-    fn new(sql: &str, allowed: BTreeSet<HazardKind>) -> Self {
+    pub(super) fn new(sql: &str, allowed: BTreeSet<Hazard>) -> Self {
         let files = sql.split_inclusive(";\n").enumerate().map(|(index, text)| (PathBuf::from(format!("{index:02}.sql")), format!("{} -- without a line end", text.trim_end()).into_bytes()));
-        Self { files: files.collect(), allowed, lock_timeout: Duration::from_secs(30) }
+        Self { files: files.collect(), allowed, limits: Limits { lock_timeout: Duration::from_secs(30), .. } }
     }
 
-    fn spec<'held>(&'held self, declared: &'held Declared<'_>) -> DatabaseSpec<'held> {
-        DatabaseSpec { schema: Some(Declaration { files: &self.files, allowed_hazards: &self.allowed, lock_timeout: self.lock_timeout, .. }.into()), ..declared.spec() }
-    }
+    pub(super) const fn declaration(&self) -> Declaration<'_> { Declaration { files: &self.files, allowed_hazards: &self.allowed, limits: self.limits, .. } }
+
+    pub(super) fn spec<'held>(&'held self, declared: &'held Declared<'_>) -> DatabaseSpec<'held> { declared.declaring(self.declaration()) }
 }
 
 #[derive(Clone, Copy)]
@@ -128,14 +154,14 @@ SELECT string_agg(concat_ws(' ', c.oid, c.oid::regclass, pg_get_expr(c.relpartbo
 FROM pg_class c LEFT JOIN pg_inherits ON inhrelid = c.oid
 WHERE inhparent IN ('"Trips"'::regclass, 'pgmq."q_upload receipts"'::regclass, 'pgmq."a_upload receipts"'::regclass) OR c.oid = to_regclass('"template_public_Trips"')"#;
 
-const WAITING: &str = "EXISTS (SELECT FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE datname = current_database() AND NOT granted AND clock_timestamp() - waitstart > interval '3 seconds')";
-
 async fn numbers(pool: &PgPool, statement: &'static str) -> Result<Vec<i64>, sqlx::Error> { sqlx::query_scalar(statement).fetch_all(pool).await }
 
-fn named<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<(HazardKind, String)>, PostgresError> {
+fn hazards(named: &[(HazardKind, &str)]) -> BTreeSet<Hazard> { named.iter().map(|&(kind, path)| Hazard { kind, path: path.to_owned() }).collect() }
+
+pub(super) fn unapproved<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<Hazard>, PostgresError> {
     match answer {
         Ok(_) => Ok(BTreeSet::new()),
-        Err(PostgresError::Hazards { hazards, .. }) => Ok(hazards.into_iter().map(|hazard| (hazard.kind, hazard.path)).collect()),
+        Err(PostgresError::Hazards { hazards, .. }) => Ok(hazards.into_iter().collect()),
         Err(other) => Err(other),
     }
 }
@@ -143,7 +169,7 @@ fn named<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<(HazardKind, St
 async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(), Box<dyn Error>> {
     let (shared, password) = (SharedServer::of_this_run()?, SecretString::from(PASSWORD));
     let [declared, alone] = [(); 2].map(|()| Declared { settings: settings.clone(), ..Declared::new(&shared, "tests", &password) });
-    let kinds = change.losses.iter().map(|(kind, _)| *kind).collect::<BTreeSet<_>>();
+    let losses = hazards(change.losses);
     let folder = |held: &Declared<'_>, edits: &[(&str, &str)], allowed| {
         let first = change.first.replace("WRITER", &held.roles.writer);
         Folder::new(&edits.iter().fold(first, |sql, (former, next)| sql.replace(former, next)), allowed)
@@ -152,17 +178,16 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
     let pool = shared.connect(&declared.name);
     sqlx::raw_sql(change.rows).execute(&pool).await?;
     let before = shared.definition(&declared.name, SCHEMAS).await?;
-    let withheld = BTreeSet::from([kinds.clone(), kinds.first().copied().into_iter().collect()]);
+    let withheld = BTreeSet::from([losses.clone(), losses.first().cloned().into_iter().collect()]);
     for denied in withheld.into_iter().filter(|denied| !denied.is_empty()) {
-        let expected = change.losses.iter().filter(|(kind, _)| denied.contains(kind)).map(|(kind, path)| (*kind, (*path).to_owned())).collect::<BTreeSet<_>>();
-        let refused = declared.reconcile(folder(&declared, change.edits, &kinds - &denied).spec(&declared)).await;
-        assert_eq!(named(refused)?, expected, "losses named while {denied:?} is not allowed");
+        let refused = declared.reconcile(folder(&declared, change.edits, &losses - &denied).spec(&declared)).await;
+        assert_eq!(unapproved(refused)?, denied, "losses named without their approval");
         assert_eq!(shared.definition(&declared.name, SCHEMAS).await?, before, "the schema after the refusal");
     }
     for (edit, reason) in change.impossible {
-        let refused = declared.reconcile(folder(&declared, &[*edit], kinds.clone()).spec(&declared)).await;
+        let refused = declared.reconcile(folder(&declared, &[*edit], losses.clone()).spec(&declared)).await;
         let stated = match &refused {
-            Err(PostgresError::Refused { reason: stated, .. } | PostgresError::Docker(deref!(DockerError::Exited { source: CommandError { diagnostic: stated, .. }, .. }))) => stated.as_str(),
+            Err(PostgresError::Docker(deref!(DockerError::Exited { source: CommandError { diagnostic, .. }, .. }))) => diagnostic.as_str(),
             _ => "",
         };
         assert!(stated.contains(reason), "{refused:?} for {edit:?}, where {reason} is at fault");
@@ -173,40 +198,18 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
         assert_eq!(sqlx::query_scalar::<_, String>(query).fetch_one(&pool).await?, kept, "rows after {state}");
         Ok::<_, Box<dyn Error>>(())
     };
-    let second = folder(&declared, change.edits, kinds.clone());
-    let plan = declared.plan(second.spec(&declared)).await?;
+    let second = folder(&declared, change.edits, losses.clone());
+    let databases = [second.spec(&declared)];
+    let spec = declared.server_spec(&databases);
+    let plan = changes(&declared.server, &spec).await?;
     cut_at_each_statement(&pool, async || declared.apply(&plan).await, &stands).await?;
     stands("the whole change").await?;
-    assert_eq!(declared.plan(second.spec(&declared)).await?, ServerPlan::default(), "a second plan");
+    assert_eq!(declared.left(second.spec(&declared)).await?, None, "a second plan");
     alone.reconcile(folder(&alone, change.edits, BTreeSet::new()).spec(&alone)).await?;
     let (held, wanted) = (shared.definition(&declared.name, SCHEMAS).await?, shared.definition(&alone.name, SCHEMAS).await?);
     assert_eq!(held, wanted, "what pg_dump reads after the change or of the second folder alone");
     declared.dropped().await?;
     Ok(alone.dropped().await?)
-}
-
-async fn outlasts([first, second]: [&str; 2], holder: &'static str, refused: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (SharedServer::of_this_run()?, SecretString::from(PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    declared.reconcile(Folder::new(first, BTreeSet::new()).spec(&declared)).await?;
-    let (pool, patient) = (shared.connect(&declared.name), Folder::new(second, BTreeSet::new()));
-    let impatient = Folder { lock_timeout: Duration::from_micros(1), ..Folder::new(second, BTreeSet::new()) };
-    let mut transaction = pool.begin().await?;
-    sqlx::raw_sql(holder).execute(&mut *transaction).await?;
-    if let Some(stated) = refused {
-        let answer = declared.reconcile(impatient.spec(&declared)).await;
-        assert!(matches!(&answer, Err(failed @ PostgresError::SchemaApply { statement, .. }) if failed.code() == Some("55P03") && statement.contains(stated)), "{answer:?} behind {holder}");
-    }
-    let finishing = async { Ok::<_, Box<dyn Error>>(declared.reconcile(refused.map_or(&impatient, |_| &patient).spec(&declared)).await?) };
-    let released = async {
-        until(&pool, WAITING).await?;
-        Ok::<_, Box<dyn Error>>(transaction.commit().await?)
-    };
-    let (finished, freed) = tokio::join!(finishing, released);
-    finished?;
-    freed?;
-    assert_eq!(declared.plan(patient.spec(&declared)).await?, ServerPlan::default(), "a plan once {holder} has ended");
-    Ok(declared.dropped().await?)
 }
 
 const ORDERS: &str = "
@@ -218,35 +221,32 @@ CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; E
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> Result<(), Box<dyn Error>> {
+async fn a_comparison_states_what_each_change_blocks_and_how_long() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (SharedServer::of_this_run()?, SecretString::from(PASSWORD));
     let held = Declared::new(&shared, "tests", &password);
-    let compared = async |sql: &str| {
-        let plan = held.plan(Folder::new(sql, [HazardKind::AlterColumnType].into()).spec(&held)).await?;
-        let compared = plan.databases.into_values().flatten().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared, .. }) = change { compared } else { None });
-        Ok::<_, Box<dyn Error>>(compared.transpose()?)
-    };
+    let compared = async |sql: &str| held.proposed(Folder::new(sql, hazards(&[(HazardKind::AlterColumnType, "public.orders.total")])).spec(&held)).await;
+    let effects = |proposal: &Approved| proposal.extents().map(|extent| extent.effect.clone()).collect::<Vec<_>>();
     held.reconcile(Folder::new(ORDERS, BTreeSet::new()).spec(&held)).await?;
     assert_eq!(compared(ORDERS).await?, None, "an applied folder changes nothing");
-    let orders = |reads, work| vec![Lock { relation: "public.orders".to_owned(), reads, work }];
+    let orders = |blocks, work| changes::Effect { relation: "public.orders".to_owned(), blocks, work };
     let edits = [
-        ("ALTER TABLE orders ADD COLUMN note text;", orders(true, Work::Definition)),
-        ("ALTER TABLE orders ADD COLUMN drawn float DEFAULT random();", orders(true, Work::Rewrite)),
-        ("ALTER TABLE orders ADD CONSTRAINT single EXCLUDE USING btree (code WITH =);", orders(true, Work::Scan)),
-        ("ALTER TABLE orders ADD CONSTRAINT positive CHECK (total > 0);", orders(true, Work::Definition)),
-        ("CREATE INDEX by_code ON orders (code);", Vec::new()),
-        ("CREATE TRIGGER touched BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();", orders(false, Work::Definition)),
-        ("CREATE TABLE line (id bigint REFERENCES orders);", orders(false, Work::Definition)),
+        ("ALTER TABLE orders ADD COLUMN note text;", vec![orders(Blocks::ReadsAndWrites, Work::Definition)]),
+        ("ALTER TABLE orders ADD COLUMN drawn float DEFAULT random();", vec![orders(Blocks::ReadsAndWrites, Work::Rewrite)]),
+        ("ALTER TABLE orders ADD CONSTRAINT single EXCLUDE USING btree (code WITH =);", vec![orders(Blocks::ReadsAndWrites, Work::Build)]),
+        ("ALTER TABLE orders ADD CONSTRAINT positive CHECK (total > 0);", vec![orders(Blocks::ReadsAndWrites, Work::Definition), orders(Blocks::Nothing, Work::Scan)]),
+        ("CREATE INDEX by_code ON orders (code);", vec![orders(Blocks::Nothing, Work::Build)]),
+        ("CREATE TRIGGER touched BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();", vec![orders(Blocks::Writes, Work::Definition)]),
+        ("CREATE TABLE line (id bigint REFERENCES orders);", vec![orders(Blocks::Writes, Work::Definition)]),
         ("CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql RETURN $1 * 2;", Vec::new()),
+        ("CREATE MATERIALIZED VIEW daily AS SELECT id FROM orders;", vec![changes::Effect { relation: "public.daily".to_owned(), blocks: Blocks::Nothing, work: Work::Build }]),
     ];
     let answers = stream::iter(&edits).map(async |(edit, _)| compared(&format!("{ORDERS}{edit}")).await).buffered(4).try_collect::<Vec<_>>().await?;
     for ((edit, expected), found) in edits.into_iter().zip(answers) {
         let found = found.ok_or("the edit changes the schema")?;
-        assert_eq!(found.locks, Ok(expected), "{edit} as {}", found.changes);
+        assert_eq!(effects(&found), expected, "{edit} as {}", found.steps.changes);
     }
     let widened = compared(&ORDERS.replace("total int", "total bigint")).await?.ok_or("the edit changes the schema")?;
-    let hazards = widened.changes.hazards.iter().map(|hazard| (hazard.kind, hazard.path.as_str())).collect::<Vec<_>>();
-    assert_eq!((hazards, widened.locks), (vec![(HazardKind::AlterColumnType, "public.orders.total")], Ok(orders(true, Work::Rewrite))));
+    assert_eq!(effects(&widened), [orders(Blocks::ReadsAndWrites, Work::Rewrite)], "a wider column as {}", widened.steps.changes);
     Ok(held.dropped().await?)
 }
 
@@ -278,49 +278,9 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
         (HazardKind::AlterColumnType, "public.note.size"),
         (HazardKind::RestartSequence, "public.batch"),
     ],
-    impossible: &[],
+    impossible: &[(("extra text", "extra missing_type"), "missing_type")],
     rows: "INSERT INTO note VALUES ('kept', 'lost', 7); INSERT INTO draft VALUES ('lost'); SELECT setval('batch', 5)",
     kept: ("SELECT string_agg(concat_ws(' ', body, size), ',') FROM note", "kept 7"),
-})]
-#[case::objects_that_others_depend_on(Change {
-    first: "CREATE TYPE mood AS ENUM ('good', 'bad'); CREATE TABLE note (feeling mood); CREATE FUNCTION rated() RETURNS int RETURN 1; CREATE VIEW page AS SELECT feeling, rated() AS stars FROM note;",
-    edits: &[("'good', ", "'good', 'fine', "), ("int RETURN 1", "bigint RETURN 2")],
-    losses: &[],
-    impossible: &[(("'bad'", "'fine'"), "public.note.feeling"), (("int RETURN 1", "missing_type RETURN 1"), "missing_type")],
-    rows: "INSERT INTO note VALUES ('bad')",
-    kept: ("SELECT string_agg(feeling::text, ' ') FROM page", "bad"),
-})]
-#[case::a_table_that_leaves_its_parent(Change {
-    first: "CREATE TABLE asset (id int, note text NOT NULL, CHECK (id > 0)); CREATE TABLE photo (width int) INHERITS (asset); CREATE TABLE scan (dpi int) INHERITS (photo);",
-    edits: &[("(width int) INHERITS (asset)", "(id int, width int)")],
-    losses: &[(HazardKind::DropColumn, "public.photo.note")],
-    impossible: &[],
-    rows: "INSERT INTO photo VALUES (7, 'lost', 3)",
-    kept: ("SELECT string_agg(concat_ws(' ', id, width), ',') FROM photo", "7 3"),
-})]
-#[case::a_table_that_leaves_one_of_two_parents(Change {
-    first: "CREATE TABLE asset (id int, note text); CREATE TABLE dated (id int, taken date); CREATE TABLE photo () INHERITS (asset, dated);",
-    edits: &[("INHERITS (asset, dated)", "INHERITS (dated)")],
-    losses: &[(HazardKind::DropColumn, "public.photo.note")],
-    impossible: &[],
-    rows: "INSERT INTO photo VALUES (7, 'lost', '2026-05-01')",
-    kept: ("SELECT string_agg(concat_ws(' ', id, taken), ',') FROM photo", "7 2026-05-01"),
-})]
-#[case::a_partition_that_stands_alone(Change {
-    first: "CREATE TABLE sale (id int, sold date) PARTITION BY RANGE (sold); CREATE INDEX by_id ON sale (id); CREATE TABLE former PARTITION OF sale FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');",
-    edits: &[("PARTITION OF sale FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')", "(id int, sold date)")],
-    losses: &[],
-    impossible: &[],
-    rows: "INSERT INTO sale VALUES (7, '2025-05-01')",
-    kept: ("SELECT string_agg(id::text, ' ') FROM former", "7"),
-})]
-#[case::a_policy_for_a_role_of_the_database(Change {
-    first: "CREATE TABLE note (body text); ALTER TABLE note ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON note TO WRITER USING (body > 'a');",
-    edits: &[("'a'", "'b'")],
-    losses: &[(HazardKind::ExposeRows, "public.note.own")],
-    impossible: &[],
-    rows: "INSERT INTO note VALUES ('kept')",
-    kept: ("SELECT string_agg(body, ' ') FROM note", "kept"),
 })]
 #[tokio::test]
 async fn a_change_cut_at_each_statement_names_its_losses_keeps_its_rows_and_ends_as_the_second_folder_alone(#[case] change: Change) -> Result<(), Box<dyn Error>> {
@@ -328,20 +288,18 @@ async fn a_change_cut_at_each_statement_names_its_losses_keeps_its_rows_and_ends
 }
 
 #[tokio::test]
-async fn a_statement_that_blocks_others_gives_up_at_the_lock_timeout_and_a_longer_one_outlasts_the_reader() -> Result<(), Box<dyn Error>> {
-    outlasts(["CREATE TABLE line (n bigint);", "CREATE TABLE line (n bigint, paid boolean NOT NULL DEFAULT false);"], "SELECT FROM line", Some("ADD COLUMN")).await
-}
-
-#[tokio::test]
 async fn tables_an_extension_manages_outlive_every_change_and_their_namesakes_leave_by_name() -> Result<(), Box<dyn Error>> {
+    const DROPPED: &[(HazardKind, &str)] =
+        &[(HazardKind::DropTable, r#"public."q_upload receipts""#), (HazardKind::DropTable, "public.template_public_trips"), (HazardKind::DropTable, "public.trips_p10")];
     let (shared, password) = (SharedServer::of_this_run()?, SecretString::from(PASSWORD));
     let declared = Declared { extensions: ["pg_partman", "pgmq"].map(|name| (name.to_owned(), None)).into(), ..Declared::new(&shared, "tests", &password) };
     let parent = r#"CREATE TABLE "Trips" (n bigint NOT NULL) PARTITION BY RANGE (n);"#;
     let zoned = format!(r#"{parent} ALTER TABLE "Trips" ADD COLUMN zone int NOT NULL DEFAULT 3;"#);
     let own = "CREATE TABLE trips (n bigint NOT NULL) PARTITION BY RANGE (n); CREATE TABLE trips_rest PARTITION OF trips DEFAULT;";
     let leaving = r#"CREATE TABLE trips_p10 PARTITION OF trips FOR VALUES FROM (10) TO (20); CREATE TABLE "q_upload receipts" (id bigint); CREATE TABLE template_public_trips (n bigint);"#;
-    let [all, unapproved] = [format!("{parent}{own}{leaving}"), format!("{zoned}{own}")].map(|sql| Folder::new(&sql, BTreeSet::new()));
-    let [approved, orphaned, last] = [format!("{zoned}{own}"), String::new(), zoned].map(|sql| Folder::new(&sql, BTreeSet::from([HazardKind::DropTable])));
+    let [all, unapproved_folder] = [format!("{parent}{own}{leaving}"), format!("{zoned}{own}")].map(|sql| Folder::new(&sql, BTreeSet::new()));
+    let [approved, orphaned] = [format!("{zoned}{own}"), String::new()].map(|sql| Folder::new(&sql, hazards(DROPPED)));
+    let last = Folder::new(&zoned, hazards(&["public.trips", "public.trips_rest"].map(|table| (HazardKind::DropTable, table))));
     declared.reconcile(all.spec(&declared)).await?;
     let pool = shared.connect(&declared.name);
     sqlx::raw_sql(AssertSqlSafe(format!(
@@ -358,13 +316,15 @@ async fn tables_an_extension_manages_outlive_every_change_and_their_namesakes_le
     let before = managed().await?;
     assert!(before.contains("template_public_Trips"), "no template beside its namesake: {before}");
 
-    let dropped = ["public.q_upload receipts", "public.template_public_trips", "public.trips_p10"].map(|path| (HazardKind::DropTable, path.to_owned()));
-    assert_eq!(named(declared.reconcile(unapproved.spec(&declared)).await)?, dropped.into(), "tables that need approval");
+    assert_eq!(unapproved(declared.reconcile(unapproved_folder.spec(&declared)).await)?, hazards(DROPPED), "tables that need approval");
     assert_eq!(numbers(&pool, "SELECT n FROM trips ORDER BY n").await?, [13, 700], "rows of the app before the approval");
     declared.reconcile(approved.spec(&declared)).await?;
     assert_eq!((managed().await?, numbers(&pool, "SELECT n FROM trips ORDER BY n").await?), (before.clone(), vec![700]), "managed tables and rows of the app after the approval");
     let refused = declared.reconcile(orphaned.spec(&declared)).await;
-    assert!(matches!(&refused, Err(PostgresError::Refused { reason, .. }) if reason.contains("public.Trips")), "{refused:?} for the parent of managed partitions");
+    assert!(
+        matches!(&refused, Err(PostgresError::Conflict { conflict: deref!(Conflict::Dependent { object, .. }), .. }) if object.path == r#"public."Trips""#),
+        "{refused:?} for the parent of managed partitions"
+    );
     declared.reconcile(last.spec(&declared)).await?;
     assert_eq!(managed().await?, before, "the managed tables, their identity and their bounds");
     let kept = r#"SELECT n * 10 + zone FROM "Trips" UNION ALL SELECT count(*) FROM pgmq."q_upload receipts" UNION ALL SELECT count(*) FROM pgmq."a_upload receipts"
@@ -380,18 +340,19 @@ async fn an_index_from_before_an_update_of_its_extension_is_listed_until_it_is_r
     let declared = Declared { extensions: [("pg_trgm".to_owned(), None)].into(), ..pinned.clone() };
     let folder = Folder::new("CREATE TABLE note (id int PRIMARY KEY, body text); CREATE INDEX by_words ON note USING gin (body gin_trgm_ops);", BTreeSet::new());
     pinned.reconcile(folder.spec(&pinned)).await?;
-    let outdated = async || {
-        let indexes = declared.server.extension_indexes(&declared.name).await?;
-        Ok::<_, PostgresError>(indexes.into_iter().map(|index| (index.name, index.extensions, index.is_outdated)).collect::<Vec<_>>())
+    let outdated = async |updates: &[ExtensionChange]| {
+        let indexes = declared.server.outdated_indexes(&declared.name, updates).await?;
+        Ok::<_, PostgresError>(indexes.into_iter().map(|index| (index.name, index.extensions)).collect::<Vec<_>>())
     };
-    let listed = |is_outdated| vec![("by_words".to_owned(), vec!["pg_trgm".to_owned()], is_outdated)];
-    assert_eq!(outdated().await?, listed(false), "an index made after its extension");
+    let by_words = [("by_words".to_owned(), vec!["pg_trgm".to_owned()])];
+    let update = ExtensionChange { name: "pg_trgm".to_owned(), installed: Some("1.5".to_owned()), version: "1.6".to_owned(), is_dependency: false };
+    assert_eq!((outdated(&[]).await?, outdated(&[update]).await?), (vec![], by_words.to_vec()), "indexes made after their extension, now and after its update");
     declared.reconcile(folder.spec(&declared)).await?;
-    assert_eq!(outdated().await?, listed(true), "the index once its extension was updated");
+    assert_eq!(outdated(&[]).await?, by_words, "the index once its extension was updated");
     sqlx::raw_sql("ALTER INDEX by_words SET (fastupdate = off)").execute(&shared.connect(&declared.name)).await?;
-    assert_eq!(outdated().await?, listed(true), "the index after a change that rebuilds nothing");
+    assert_eq!(outdated(&[]).await?, by_words, "the index after a change that rebuilds nothing");
     declared.server.rebuild_indexes(&declared.name, &["by_words".to_owned()]).await?;
-    assert_eq!(outdated().await?, listed(false), "the index after its rebuild");
+    assert_eq!(outdated(&[]).await?, [], "the index after its rebuild");
     Ok(declared.dropped().await?)
 }
 
@@ -405,33 +366,11 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
     declared.reconcile(first.spec(&declared)).await?;
     let pool = shared.connect(&declared.name);
     sqlx::raw_sql("CREATE SEQUENCE counted; DROP SEQUENCE counted; INSERT INTO event DEFAULT VALUES").execute(&pool).await?;
-    assert_eq!(declared.plan(first.spec(&declared)).await?, ServerPlan::default(), "a plan after new rows");
-    let plan = declared.plan(reworded.spec(&declared)).await?;
-    let compared = plan.databases.into_values().flatten().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared, .. }) = change { compared } else { None });
-    let differences = compared.ok_or("the reworded folder was not compared")??.changes;
-    assert!(differences.is_empty(), "{differences}");
+    assert_eq!(declared.left(first.spec(&declared)).await?, None, "a plan after new rows");
+    let proposal = declared.proposed(reworded.spec(&declared)).await?.ok_or("the reworded folder was not compared")?;
+    assert!(proposal.steps.is_empty(), "{}", proposal.steps.changes);
     sqlx::raw_sql("ALTER TABLE event ADD COLUMN note text").execute(&pool).await?;
-    assert_eq!(named(declared.plan(first.spec(&declared)).await)?, [(HazardKind::DropColumn, "public.event.note".to_owned())].into(), "a column added by hand");
-    Ok(declared.dropped().await?)
-}
-
-#[tokio::test]
-async fn a_folder_of_two_thousand_tables_is_applied_and_compared() -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (SharedServer::of_this_run()?, SecretString::from(PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    let tables = (0..2_000).map(|index| format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL, note text DEFAULT 'none');")).collect::<Vec<_>>().concat();
-    let [first, second] = [tables.clone(), format!("{tables} ALTER TABLE stock_7 ADD COLUMN size int;")].map(|sql| Folder::new(&sql, BTreeSet::new()));
-    declared.reconcile(declared.spec()).await?;
-    let compared = |plan: &ServerPlan| {
-        let compared = plan.databases.values().flatten().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared, .. }) = change { compared.clone() } else { None });
-        Ok::<_, Box<dyn Error>>(compared.ok_or("the folder was not compared")??.changes)
-    };
-    let first_plan = declared.plan(first.spec(&declared)).await?;
-    let largest = compared(&first_plan)?.steps.iter().map(|step| step.statements().len()).max();
-    assert_eq!(largest, Some(64), "statements of the largest transaction");
-    declared.apply(&first_plan).await?;
-    let statements = compared(&declared.plan(second.spec(&declared)).await?)?.statements().cloned().collect::<Vec<_>>();
-    assert!(matches!(statements.as_slice(), [statement] if statement.contains("stock_7") && statement.contains("size")), "{statements:?}");
+    assert_eq!(unapproved(declared.left(first.spec(&declared)).await)?, hazards(&[(HazardKind::DropColumn, "public.event.note")]), "a column added by hand");
     Ok(declared.dropped().await?)
 }
 
@@ -474,22 +413,17 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
     let reading = apps.each_ref().map(|roles| DatabaseSpec { acquisition: Acquisition::Read, roles, ..declared.spec() });
     let (both, (first, _)) = (reading.as_slice(), reading.split_at(1));
     let spec = |databases| ServerSpec { databases, credentials: &credentials, .. };
-    declared.server.reconcile(&spec(first)).await?;
-    let granting = changes(&declared.server, &spec(both))
-        .await?
-        .databases
-        .into_values()
-        .flatten()
-        .filter_map(|change| if let DatabaseChange::GrantAccess { roles } = change { Some(roles) } else { None })
-        .collect::<Vec<_>>();
-    assert_eq!(granting.iter().collect::<Vec<_>>(), [blog], "the second app alone lacks access");
+    settle(&declared.server, &spec(first)).await?;
+    let wanted = spec(both);
+    let plan = changes(&declared.server, &wanted).await?;
+    assert_eq!(plan.databases.values().flat_map(|database| database.readers.iter().copied()).collect::<Vec<_>>(), [blog], "the second app alone lacks access");
 
-    declared.server.reconcile(&spec(both)).await?;
+    settle(&declared.server, &wanted).await?;
     for login in logins() {
         let mut reader = shared.login(&declared.name).username(login).connect().await?;
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT n FROM entry").fetch_one(&mut reader).await?, 1201, "read as {login}");
     }
-    assert_eq!(changes(&declared.server, &spec(both)).await?, ServerPlan::default(), "a second plan");
+    assert_eq!(left(&declared.server, &wanted).await?, None, "a second plan");
     declared.dropped().await?;
     Ok(shared.administer(format!("DROP ROLE {}", logins().collect::<Vec<_>>().join(", "))).await?)
 }
@@ -505,14 +439,6 @@ async fn the_copies_of_a_release_connect_beside_the_ones_they_replace() -> Resul
         assert_eq!(sessions.len(), 6, "sessions of {login}");
     }
     Ok(declared.dropped().await?)
-}
-
-#[tokio::test]
-async fn a_statement_that_blocks_nobody_outlasts_a_writer_whatever_the_lock_timeout() -> Result<(), Box<dyn Error>> {
-    const FIRST: &str =
-        "CREATE TABLE line (n bigint); CREATE TABLE trip (n bigint DEFAULT 7 CHECK (n >= 0)) PARTITION BY RANGE (n); CREATE TABLE trip_low PARTITION OF trip FOR VALUES FROM (0) TO (10);";
-    let second = format!("{FIRST} CREATE INDEX line_n ON line (n); CREATE TABLE trip_high PARTITION OF trip FOR VALUES FROM (10) TO (20);");
-    outlasts([FIRST, &second], "INSERT INTO line VALUES (17); INSERT INTO trip VALUES (7)", None).await
 }
 
 #[tokio::test]
@@ -537,12 +463,12 @@ async fn a_change_reads_every_value_in_the_formats_its_own_plan_gives_the_databa
     let first = "CREATE TABLE visit (at timestamp, day text, due timestamptz DEFAULT '2026-01-02');";
     let second =
         format!("{} CREATE MATERIALIZED VIEW dated AS SELECT at::date AS day FROM visit WHERE at IS NOT NULL;", first.replace("at timestamp", "at timestamptz").replace("day text", "day date"));
-    let [first, second] = [first, &second].map(|sql| Folder::new(sql, BTreeSet::from([HazardKind::AlterColumnType])));
+    let [first, second] = [first, &second].map(|sql| Folder::new(sql, hazards(&[(HazardKind::AlterColumnType, "public.visit.at"), (HazardKind::AlterColumnType, "public.visit.day")])));
     declared.reconcile(first.spec(&declared)).await?;
     let pool = shared.connect(&declared.name);
     declared.settings = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
     declared.reconcile(first.spec(&declared)).await?;
-    assert_eq!(declared.plan(first.spec(&declared)).await?, ServerPlan::default(), "a plan of the same folder in its new time zone");
+    assert_eq!(declared.left(first.spec(&declared)).await?, None, "a plan of the same folder in its new time zone");
     sqlx::raw_sql("INSERT INTO visit VALUES ('2026-01-02', '03/02/2026')").execute(&pool).await?;
     declared.reconcile(second.spec(&declared)).await?;
     assert_eq!(sqlx::query_scalar::<_, String>(HELD).fetch_one(&pool).await?, "01-01 20:30 01-01 20:30 02-03 01-02", "the default, the converted columns and the materialized view");
@@ -555,7 +481,7 @@ async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hid
         "CREATE FUNCTION opening() RETURNS int RETURN 8; CREATE TABLE note (body text, hour int); ALTER TABLE note ENABLE ROW LEVEL SECURITY; ALTER TABLE note FORCE ROW LEVEL SECURITY;
         CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening()); CREATE POLICY own ON note USING (body = current_user);
         CREATE VIEW page WITH (security_invoker) AS SELECT body FROM note; CREATE TABLE board (body text);";
-    const EDITS: [(&str, &str, &[(HazardKind, &str)]); 15] = [
+    const EDITS: [(&str, &str, &[(HazardKind, &str)]); 16] = [
         ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", "", &[(HazardKind::ExposeRows, "public.note")]),
         ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", "", &[(HazardKind::ExposeRows, "public.note")]),
         ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening());", "", &[(HazardKind::ExposeRows, "public.note.hours")]),
@@ -563,6 +489,7 @@ async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hid
         ("RETURN 8", "RETURN 6", &[(HazardKind::ExposeRows, "public.note.hours")]),
         ("AS RESTRICTIVE ", "", &[(HazardKind::ExposeRows, "public.note.hours")]),
         ("body = current_user", "true", &[(HazardKind::ExposeRows, "public.note.own")]),
+        ("own ON note USING", "own ON note TO WRITER USING", &[(HazardKind::ExposeRows, "public.note.own")]),
         ("CREATE VIEW", "CREATE POLICY shared ON note USING (body = 'shared'); CREATE VIEW", &[(HazardKind::ExposeRows, "public.note.shared")]),
         ("CREATE VIEW", "CREATE POLICY adding ON note FOR INSERT WITH CHECK (true); CREATE VIEW", &[]),
         ("WITH (security_invoker) ", "", &[(HazardKind::ExposeRows, "public.page")]),
@@ -575,11 +502,10 @@ async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hid
     let (shared, password) = (SharedServer::of_this_run()?, SecretString::from(PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
     declared.reconcile(Folder::new(WHOLE, BTreeSet::new()).spec(&declared)).await?;
-    let changes = EDITS.map(|(former, next, _)| Folder::new(&WHOLE.replace(former, next), BTreeSet::new()));
-    let answers = stream::iter(&changes).map(async |folder| named(declared.plan(folder.spec(&declared)).await)).buffered(4).try_collect::<Vec<_>>().await?;
-    for ((former, next, hazards), found) in EDITS.into_iter().zip(answers) {
-        let expected = hazards.iter().map(|(kind, path)| (*kind, (*path).to_owned())).collect::<BTreeSet<_>>();
-        assert_eq!(found, expected, "hazards of {next:?} in place of {former:?}");
+    let changes = EDITS.map(|(former, next, _)| Folder::new(&WHOLE.replace(former, next).replace("WRITER", &declared.roles.writer), BTreeSet::new()));
+    let answers = stream::iter(&changes).map(async |folder| unapproved(declared.left(folder.spec(&declared)).await)).buffered(4).try_collect::<Vec<_>>().await?;
+    for ((former, next, exposed), found) in EDITS.into_iter().zip(answers) {
+        assert_eq!(found, hazards(exposed), "hazards of {next:?} in place of {former:?}");
     }
     Ok(declared.dropped().await?)
 }
@@ -623,7 +549,7 @@ async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_befo
     };
     assert_eq!(refused().await?, expected, "statements of the first schema");
     declared.reconcile(plain.spec(&declared)).await?;
-    assert_eq!(declared.plan(plain.spec(&declared)).await?, ServerPlan::default(), "a plan of the statements a catalog holds");
+    assert_eq!(declared.left(plain.spec(&declared)).await?, None, "a plan of the statements a catalog holds");
     let before = shared.definition(&declared.name, SCHEMAS).await?;
     assert_eq!(refused().await?, expected, "statements of a later schema");
     assert_eq!(shared.definition(&declared.name, SCHEMAS).await?, before, "the schema after the refusal");

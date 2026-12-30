@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::nonpoison::Mutex};
 
 use async_trait::async_trait;
+use derive_more::Debug;
 use http::{HeaderMap, Method, Request, StatusCode};
 use hyper::body::Bytes;
 use serde_json::{Map, Value};
@@ -18,6 +19,7 @@ mod google;
 mod harbor;
 mod hostinger;
 mod incus;
+mod neon;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -91,21 +93,22 @@ impl Objects {
 pub struct Shelf {
     templates: &'static [u8],
     respond: fn(&mut Objects, &Call) -> Reply,
-    prepare: fn(&mut Objects),
+    #[debug(skip)]
+    prepare: Box<dyn Fn(&mut Objects) + Send + Sync>,
     objects: Mutex<Objects>,
 }
 
 macro_rules! providers {
     ($($provider:ident)*) => {$(
         #[must_use]
-        pub fn $provider(prepare: fn(&mut Objects)) -> Self {
-            Self { templates: include_bytes!(concat!("providers/", stringify!($provider), ".json")), respond: $provider::answer, prepare, objects: Mutex::default() }
+        pub fn $provider(prepare: impl Fn(&mut Objects) + Send + Sync + 'static) -> Self {
+            Self { templates: include_bytes!(concat!("providers/", stringify!($provider), ".json")), respond: $provider::answer, prepare: Box::new(prepare), objects: Mutex::default() }
         }
     )*};
 }
 
 impl Shelf {
-    providers! { azure cloudflare digitalocean google harbor hostinger incus }
+    providers! { azure cloudflare digitalocean google harbor hostinger incus neon }
 }
 
 #[async_trait]

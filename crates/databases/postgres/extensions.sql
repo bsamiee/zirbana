@@ -5,34 +5,32 @@ with recursive available(name, version) as materialized (
 ), requested(database, name, version) as materialized (
     select d.key, e.key collate "C", coalesce(e.value, a.version, '')
     from jsonb_each($1) d cross join jsonb_each_text(d.value) e left join available a on a.name = e.key
-), held(database, name, version) as materialized (
+), installed(database, name, version) as materialized (
     select d.key, e.key collate "C", e.value
     from jsonb_object_keys($1) d(key)
-    cross join jsonb_each_text(coalesce($2::jsonb -> d.key, (
-        select jsonb_object_agg(extname, extversion) from pg_extension where $2 is null or current_database() = 'template1'
-    ))) e
+    cross join jsonb_each_text(coalesce($2::jsonb -> d.key, (select jsonb_object_agg(extname, extversion) from pg_extension))) e
 ), outdated(database, name, version) as materialized (
-    select database, name, h.version from held h full join requested r using (database, name) left join available a using (name)
-    where h.version is distinct from coalesce(r.version, a.version, h.version)
+    select database, name, i.version from installed i full join requested r using (database, name) left join available a using (name)
+    where i.version is distinct from coalesce(r.version, a.version, i.version)
 ), updates(name, source, target, versions) as materialized (
     select name, u.source, u.target, (string_to_array(u.path, '--'))[2:]
-    from (select distinct name from outdated join available using (name) where outdated.version is not null) n
+    from (select distinct name from outdated join available using (name) where outdated.version is not null) o
     cross join pg_extension_update_paths(name) u where u.path is not null
 ), steps(database, name, installed, version, depth) as (
-    select r.database, r.name, h.version, r.version, 0
-    from requested r left join held h using (database, name) where r.database in (select database from outdated)
+    select r.database, r.name, i.version, r.version, 0
+    from requested r left join installed i using (database, name) where r.database in (select database from outdated)
     union all
-    select s.database, q.name, h.version,
-           coalesce(r.version, case when h.version is null or (q.name, h.version, a.version) in (select name, source, target from updates) then a.version end, h.version, ''),
+    select s.database, q.name, i.version,
+           coalesce(r.version, case when i.version is null or (q.name, i.version, a.version) in (select name, source, target from updates) then a.version end, i.version, ''),
            s.depth + 1
     from steps s
     left join updates u on (u.name, u.source, u.target) = (s.name, s.installed, s.version)
-    cross join lateral (select distinct unnest(i.requires) from installable i where i.name = s.name and i.version = any(coalesce(u.versions, array[s.version]))) q(name)
+    cross join lateral (select distinct unnest(l.requires) from installable l where l.name = s.name and l.version = any(coalesce(u.versions, array[s.version]))) q(name)
     left join available a on a.name = q.name
     left join requested r on (r.database, r.name) = (s.database, q.name)
-    left join held h on (h.database, h.name) = (s.database, q.name)
-) cycle database, name set is_cycle using visited
-select database, name, installed, version, min(depth) > 0 as dependency,
+    left join installed i on (i.database, i.name) = (s.database, q.name)
+) cycle database, name set is_cycle using path
+select database, name, installed, version, min(depth) > 0 as is_dependency,
        'extension ' || name || ' ' || case when version = '' then 'is unavailable or has no default version on this server'
             when installed is null and (name, version) not in (select name, version from installable)
                 then format('has no installation path for version %s on this server', version)

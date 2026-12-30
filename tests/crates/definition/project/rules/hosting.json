@@ -1,0 +1,124 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        {
+            "id": "app:shop",
+            "source": { "node": { "path": "./shop" } },
+            "resources": { "db": { "postgres": {} }, "inbox": { "receive": { "queue": { "name": "uploads" } } } },
+            "processes": { "web": { "port": 3000 }, "work": {} }
+        },
+        { "id": "app:docs", "source": { "files": { "folder": "./docs" } } },
+        {
+            "id": "app:mail",
+            "source": { "node": { "path": "./mail" } },
+            "resources": { "inbox": { "receive": { "queue": { "name": "mail" } } }, "media": { "bucket": { "name": "media" } } },
+            "processes": { "fill": { "run": "release" } }
+        },
+        { "id": "app:press", "source": { "node": { "path": "./press" } }, "resources": { "db": { "postgres": {} }, "log": { "stream": {} } } },
+        { "id": "app:books", "source": { "node": { "path": "./books" } }, "resources": { "ledger": { "postgres": {} }, "db": { "postgres": {} } } },
+        { "id": "app:idle", "source": { "node": { "path": "./idle" } }, "resources": { "db": { "postgres": {} }, "inbox": { "receive": { "queue": { "name": "idle" } } } } }
+    ],
+    "local": {
+        "postgres": {
+            "auto_explain.log_analyze": true,
+            "work_mem": { "refused": "1MB" },
+            "WORK_MEM": { "refused": "2MB" },
+            "auto_explain.9lives": { "refused": 1 },
+            "pg stat": { "refused": 1 },
+            "Port": { "refused": 5433 }
+        },
+        "selfHosted": [{ "related": "redis" }, "rustfs", { "refused": "redis" }],
+        "instances": [
+            {
+                "id": "instance:main",
+                "service": "postgres",
+                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "related": "app:shop" }]
+            },
+            { "id": "instance:other", "service": "postgres", "serves": [{ "refused": "app:shop" }, "app:mail"] },
+            { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
+            { "related": { "id": "instance:rest", "service": "cache" } },
+            { "refused": { "id": "instance:more", "service": "cache" } },
+            { "id": "instance:kept", "service": "kv" },
+            { "id": "instance:cloud", "service": "postgres", "hosted": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } }, "standbys": { "count": 1 } }
+        ]
+    },
+    "environments": [
+        {
+            "id": "environment:production",
+            "apps": ["app:shop", "app:docs", "app:mail", "app:press", "app:books"],
+            "postgres": { "max_connections": 200, "data_directory": { "refused": "/srv" } },
+            "hosted": [
+                { "related": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
+                { "cloudflare.objectStorage": {} },
+                { "refused": { "digitalocean.postgres": { "region": "fra1", "size": "s" } } }
+            ],
+            "selfHosted": [{ "related": "redis" }, { "refused": "redis" }],
+            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "web.internal" } } }, { "id": "machine:box", "capacity": { "ssh": { "host": "box.internal" } } }],
+            "instances": [
+                {
+                    "id": "instance:main",
+                    "service": "postgres",
+                    "serves": ["app:shop", "queue:mail", { "refused": "app:idle" }, { "refused": "queue:idle" }, { "refused": "bucket:media" }]
+                },
+                { "id": "instance:files", "service": "postgres", "hosted": { "refused": { "aws.objectStorage": { "region": "us-east-2" } } } },
+                { "id": "instance:events", "service": "stream", "hosted": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
+                {
+                    "id": "instance:ledger",
+                    "service": "postgres",
+                    "serves": ["app:mail"],
+                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "admits": ["runner", "203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
+                },
+                { "id": "instance:reports", "service": "postgres", "serves": ["app:books"], "hosted": { "neon.postgres": { "region": "aws-eu-central-1", "size": { "min": 2, "max": { "refused": 0.5 } }, "suspendTimeout": "never", "admits": [{ "refused": "203.0.113.7/24" }] } } },
+                { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } } },
+                { "id": "instance:sessions", "service": "kv" },
+                { "id": "instance:fast", "service": "cache" },
+                { "id": "instance:media", "service": "bucket", "serves": ["app:mail"], "hosted": { "cloudflare.objectStorage": {} } }
+            ],
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
+            "daemons": [{ "id": "daemon:sync", "command": ["sync"] }],
+            "place": [
+                { "workload": "app:shop/process:work", "on": [{ "related": "machine:web" }, "machine:box", { "refused": "machine:web" }], "replicas": 3 },
+                { "workload": "app:shop/process:web", "on": { "refused": ["machine:web", "machine:ghost"] } },
+                {
+                    "workload": "app:docs/process:web",
+                    "replicas": { "autoscale": { "min": 1, "max": 3, "targets": [{ "refused": { "cpu": 0.7 } }, { "refused": { "memory": 0.7 } }, { "refused": { "queueAge": "1m" } }] } }
+                },
+                { "workload": { "refused": "app:docs/process:work" } },
+                { "workload": { "refused": "app:shop/database:db" } },
+                { "workload": "app:shop", "on": "machine:box", "replicas": { "refused": 2 }, "memory": { "refused": "1GB" } },
+                { "workload": "app:docs", "cpus": { "refused": 2 }, "service": { "refused": "docs" } },
+                { "workload": "app:press", "replicas": 2, "memory": "1GB" },
+                { "workload": "app:mail", "gpus": { "refused": 1 } },
+                { "workload": { "refused": "app:idle" } },
+                { "workload": { "refused": "container:ghost" } },
+                { "workload": "app:mail/process:fill", "replicas": { "refused": 2 }, "memory": "4GB", "cpus": 0.5, "gpus": 1 },
+                { "workload": "container:search", "replicas": { "refused": "each" }, "memory": { "refused": "4GB" } },
+                { "workload": "daemon:sync", "replicas": 1 },
+                { "workload": "instance:main", "replicas": { "refused": 3 } },
+                { "related": { "workload": "postgres", "on": "machine:web" } },
+                { "workload": "instance:events", "on": { "refused": "machine:web" } },
+                { "workload": "instance:media" },
+                { "workload": "bucket", "on": "machine:web", "replicas": { "refused": 2 }, "cpus": { "refused": 2 } },
+                { "refused": { "workload": "postgres", "on": "machine:box" } }
+            ]
+        },
+        {
+            "id": "environment:replicated",
+            "apps": ["app:shop", "app:mail", "app:press", "app:books"],
+            "hosted": [{ "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } }],
+            "machines": [{ "id": "machine:one", "capacity": { "ssh": { "host": "one.internal" } } }, { "id": "machine:two", "capacity": { "ssh": { "host": "two.internal" } } }],
+            "volumes": [{ "id": "volume:data" }],
+            "instances": [
+                { "id": "instance:orders", "service": "postgres", "serves": ["app:shop"], "standbys": { "related": { "count": 2, "synchronous": 2, "failover": "lossless" } } },
+                { "id": "instance:ledger", "service": "postgres", "serves": ["app:books"], "standbys": { "count": 1, "synchronous": { "refused": 2 } } },
+                { "id": "instance:press", "service": "postgres", "serves": ["app:press"], "volume": "volume:data", "standbys": { "refused": { "count": 1 } } },
+                { "id": "instance:letters", "service": "postgres", "serves": ["app:mail"], "standbys": { "refused": { "count": 1, "failover": { "refused": "lossless" } } } },
+                { "id": "instance:remote", "service": "postgres", "hosted": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } }, "standbys": { "refused": { "count": 1 } } },
+                { "id": "instance:events", "service": "stream", "standbys": { "count": 1, "failover": { "maxLag": "16 MB" } } },
+                { "id": "instance:sessions", "service": "kv", "standbys": { "refused": { "count": 1 } } }
+            ],
+            "place": [{ "workload": "postgres", "on": { "refused": ["machine:one", "machine:two"] } }, { "workload": "instance:letters" }]
+        }
+    ]
+}

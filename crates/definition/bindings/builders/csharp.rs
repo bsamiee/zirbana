@@ -1,15 +1,16 @@
 use core::iter;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use heck::{ToLowerCamelCase, ToUpperCamelCase};
+use heck::ToUpperCamelCase;
 use itertools::Itertools;
-use serde_json::Value;
 use zirbana::schema::Outputs;
 
-use super::declarations::{Declarations, Declared, Form, alternatives, literals};
-use super::resolution::{Builder, Conversion, Parameter, Property, Record, Type};
-use super::{Builders, Module, Syntax, split_qualified};
-use crate::schema::suffixed;
+use super::resolution::{Builder, Conversion, Parameter, Part};
+use super::{Module, Syntax};
+use crate::csharp::{Spelling, address, key_values, member_name, parameter_name, parameter_summary, several, summary, type_name, variable};
+use crate::declarations::{Body, Case, Catalog, Declaration, Field, Form, Type, Usage, quoted, split_qualified};
+use crate::schema::Word;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,176 +28,198 @@ using System.Runtime.CompilerServices;
     }
 
     fn parameters(&self, builder: &Builder<'_>) -> Vec<String> {
-        let parts = builder.parts.iter().map(|part| part.field);
+        let parts = if is_composed(builder) { vec!["parts"] } else { builder.parts.iter().map(|part| part.field).collect() };
         builder.parameters().map(|parameter| parameter.argument).chain(parts).chain(["sourceFilePath", "sourceLineNumber"]).map(parameter_name).collect()
     }
 
     fn files(&self, module: Module<'_, '_>) -> Vec<(PathBuf, String)> {
-        let declared = Declarations::new(module.schema);
-        let types = declared.0.iter().filter(|(name, _)| split_qualified(name).0 == module.name).filter_map(|(name, own)| type_declaration(module.schema, name, own));
-        let children = module.children().map(|(child, outputs)| {
-            let summary = format!("One of the {} of `{}()`, for builders that take one.", child.field, member_name(&child.builder));
-            let local = type_name(&child.handle());
-            class(&local, &summary, &iter::once(constructor(&local)).chain(output_members(&local, outputs)).collect::<Vec<_>>())
+        let spelling = Spelling { catalog: module.catalog(), usage: Usage::Definition };
+        let cases = written_cases(module.catalog());
+        let types = module.types().filter(|(name, _)| !cases.contains(name)).filter_map(|(name, own)| type_declaration(module, &spelling, name, own));
+        let repeated = module.values().filter_map(|value| if let Form::OneOrMany { item, .. } = &value.0 { module.catalog().resolved(item).declared() } else { None }).unique();
+        let repeated = repeated.filter_map(|name| if let Some(Body::Union(cases)) = module.catalog().body(name) { Some((name, cases)) } else { None });
+        let repeated = repeated.filter(|(name, _)| split_qualified(name).0 == module.name).map(|(name, cases)| one_or_several(&spelling, &type_name(name), cases));
+        let selected = module.schema.functions.iter().flat_map(Builder::rows).filter_map(|(_, rows)| rows.definition).unique().collect::<Vec<_>>();
+        let contracts = selected.iter().filter(|name| split_qualified(name).0 == module.name).map(|name| {
+            let description = module.catalog().declarations.get(*name).and_then(|own| own.description);
+            format!("{}public interface I{};", summary("", description), type_name(name))
         });
-        let handles = module.builders().filter(|built| !built.is_expression).map(|built| handle(built));
-        let words = module.name.is_none().then(|| words(&declared));
+        let children = module.children().map(|(child, outputs)| {
+            let description = format!("One of the {} of `{}()`, for builders that take one.", child.field, member_name(&child.builder));
+            let local = type_name(&child.handle());
+            class(&local, &description, &[], &iter::once(constructor(&local)).chain(output_members(&local, outputs)).collect::<Vec<_>>())
+        });
+        let handles = module.builders().filter(|built| !built.is_expression).map(|built| {
+            let is_case = |name: &&&str| matches!(module.catalog().body(name), Some(Body::Union(cases)) if cases.iter().any(|case| case.value.handle() == Some(&built.handle)));
+            let recorded = built.is_recorded().then(|| "IRecorded".to_owned());
+            handle(built, &selected.iter().filter(is_case).map(|name| format!("I{}", type_name(name))).chain(recorded).collect::<Vec<_>>())
+        });
+        let parts = module.builders().filter(|built| is_composed(built)).map(composition);
+        let words = module.name.is_none().then(|| words(module));
         let container = module.name.map_or_else(|| "partial class Builders".to_owned(), |provider| format!("class {}", member_name(provider)));
-        let functions = module.builders().map(|built| builder_function(module, built)).join("\n\n");
+        let functions = module.builders().flat_map(|built| {
+            let spelling = &spelling;
+            let accepted = built.contents().chain(module.selection(built).map(|(field, _)| field)).map(|argument| contents(spelling, argument));
+            accepted.multi_cartesian_product().map(move |contents| builder_function(spelling, module.version, built, &contents))
+        });
+        let functions = functions.collect::<Vec<_>>().join("\n\n");
         let builders = format!("[System.Diagnostics.StackTraceHidden]\npublic static {container}\n{{\n{functions}\n}}");
-        let declarations = types.chain(children).chain(handles).chain(words).chain([builders]).join("\n\n");
+        let declarations = types.chain(repeated).chain(contracts).chain(children).chain(handles).chain(parts).chain(words).chain([builders]).join("\n\n");
         let file = module.name.map_or_else(|| "Builders".to_owned(), member_name);
         vec![(PathBuf::from(format!("{file}.g.cs")), format!("namespace {};\n\n{declarations}\n", module.package))]
     }
+}
+
+#[derive(Clone)]
+struct Content<'schema> {
+    key: &'schema str,
+    accepted: String,
+    is_private: bool,
+    is_preferred: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [NAMES]
 
-fn type_name(name: &str) -> String {
-    let (module, local) = split_qualified(name);
-    module.map(ToUpperCamelCase::to_upper_camel_case).into_iter().chain([local.to_owned()]).collect()
-}
-
-fn member_name(word: &str) -> String { identifier(word.to_upper_camel_case()) }
-
-fn parameter_name(word: &str) -> String { identifier(word.to_lower_camel_case()) }
-
-fn identifier(name: String) -> String { if name.starts_with(char::is_alphabetic) { name } else { format!("_{name}") } }
-
 fn property_name(owner: &str, key: &str) -> String { Some(member_name(key)).filter(|member| *member != type_name(owner)).unwrap_or_else(|| format!("{}Value", member_name(key))) }
 
-fn quoted(text: &str) -> String { Value::from(text).to_string() }
+fn public_name(local: &str) -> String { format!("Public{local}") }
 
-fn address(kind: &str, name: &str) -> String { format!("$\"{kind}:{{@{name}}}\"") }
+fn part_name(built: &Builder<'_>) -> String { format!("{}Part", type_name(&built.handle)) }
 
-// --- [DOCUMENTATION]
+const fn is_composed(built: &Builder<'_>) -> bool { built.parts.len() > 1 }
 
-fn prose(text: &str) -> String {
-    let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let line = escaped.lines().map(str::trim).filter(|line| !line.is_empty()).join(" ");
-    line.split('`').zip([false, true].into_iter().cycle()).map(|(part, is_code)| if is_code { format!("<c>{part}</c>") } else { part.to_owned() }).collect()
-}
-
-fn summary(indent: &str, text: Option<&str>) -> String { text.map_or_else(String::new, |text| format!("{indent}/// <summary>{}</summary>\n", prose(text))) }
-
-fn parameter_summary(name: &str, text: &str) -> String { format!("    /// <param name=\"{name}\">{}</param>\n", prose(text)) }
-
-// --- [ANNOTATIONS]
-
-fn annotated(schema: &Builders<'_>, value: &Type<'_>, name: &str) -> String {
-    match value {
-        Type::Boolean => "bool".to_owned(),
-        Type::Integer => "long".to_owned(),
-        Type::Number => "double".to_owned(),
-        Type::String | Type::Identifier(_) => "string".to_owned(),
-        Type::Expression { .. } => "Expression".to_owned(),
-        Type::Tree { .. } | Type::Null => "Tree".to_owned(),
-        Type::Literal(_) => type_name(name),
-        Type::Definition(own) => schema.definitions.get(own).map_or_else(|| type_name(own), |definition| annotated(schema, &definition.value, own)),
-        Type::Handle(own) => type_name(own),
-        Type::Record(record) => type_name(&record.name),
-        Type::List { item, .. } => format!("IEnumerable<{}>", annotated(schema, item, name)),
-        Type::Map(item) => format!("Dictionary<string, {}>", annotated(schema, item, name)),
-        Type::Union(members) => match Form::of(members) {
-            Form::OneOrMany(item) => format!("OneOrMany<{}>", annotated(schema, item, name)),
-            Form::Key(request) => format!("Key<{}>", type_name(request)),
-            Form::Words | Form::Choice => type_name(name),
-        },
-    }
-}
-
-fn convertible(schema: &Builders<'_>, members: &[Type<'_>], name: &str) -> Vec<String> {
-    let accepted = alternatives(members).into_iter().flat_map(|member| match member {
-        Type::Literal(_) | Type::Record(_) => Vec::new(),
-        Type::Expression { .. } => ["string", "long", "bool", "Expression"].map(str::to_owned).to_vec(),
-        Type::List { item, .. } => vec![format!("List<{}>", annotated(schema, item, name))],
-        Type::Definition(own) if let Some(Type::Union(nested)) = schema.definitions.get(own).map(|definition| &definition.value) =>
-            iter::once(annotated(schema, member, name)).chain(convertible(schema, nested, own)).collect(),
-        _ => vec![annotated(schema, member, name)],
-    });
-    accepted.unique().collect()
+fn written_cases<'catalog>(catalog: &'catalog Catalog<'_>) -> BTreeSet<&'catalog str> {
+    let unions = catalog.declarations.values().flat_map(|own| if let Body::Union(cases) = &own.body { cases.as_slice() } else { &[] });
+    unions.filter_map(|case| case.value.declared()).filter(|name| catalog.declarations.get(*name).is_some_and(|own| own.is_anonymous && own.body.fields().is_some())).collect()
 }
 
 // --- [TYPE_DECLARATIONS]
 
-fn type_declaration(schema: &Builders<'_>, name: &str, Declared { description, value }: &Declared<'_, '_>) -> Option<String> {
-    let declared = match value {
-        Type::Record(record) => record_type(schema, record),
-        Type::Union(members) if matches!(Form::of(members), Form::Choice) => choice(schema, name, members),
-        _ => {
-            let words = literals(value)?;
-            format!("public enum {}\n{{\n{}\n}}", type_name(name), words.iter().map(|word| format!("    {},", member_name(word))).join("\n"))
+fn type_declaration(module: Module<'_, '_>, spelling: &Spelling<'_, '_>, name: &str, Declaration { description, body, .. }: &Declaration<'_>) -> Option<String> {
+    let declared = match body {
+        _ if spelling.catalog.alias(name).is_some() => return None,
+        Body::Record(fields) => record_type(spelling, name, fields),
+        Body::Union(cases) => choice(spelling, name, cases),
+        Body::Words(words) if selected_type(module) == Some(name) => selectable(module, &type_name(name), words),
+        Body::Words(words) => {
+            let words = words.iter().map(|word| format!("{}    {},", summary("    ", word.description), member_name(&word.text))).join("\n");
+            format!("public enum {}\n{{\n{words}\n}}", type_name(name))
         }
+        Body::Alias(_) | Body::Expression(_) | Body::Tree(_) => return None,
     };
     Some(format!("{}{declared}", summary("", *description)))
 }
 
-fn words(declared: &Declarations<'_, '_>) -> String {
-    let rows = declared.0.iter().flat_map(|(name, own)| {
-        let words = literals(own.value).unwrap_or_default().into_iter();
-        words.map(move |word| format!("        {}.{} => {},", type_name(name), member_name(word), quoted(word)))
+fn selected_type<'builders>(module: Module<'builders, '_>) -> Option<&'builders str> {
+    module.schema.functions.iter().find_map(|built| module.selection(built)).and_then(|(field, _)| field.accepted.declared())
+}
+
+fn selectable(module: Module<'_, '_>, local: &str, words: &[Word<'_>]) -> String {
+    let public = public_name(local);
+    let members = words.iter().map(|word| {
+        let own = if module.is_public(&word.text) { public.as_str() } else { local };
+        format!("{}    public static {own} {} {{ get; }} = new({});", summary("    ", word.description), member_name(&word.text), quoted(&word.text))
+    });
+    let members = iter::once(format!("    private protected {local}(object word) : base(word) {{ }}")).chain(members).join("\n\n");
+    let description = summary("", Some(&format!("`{local}` that everybody may read, whichever object supplies it.")));
+    format!("public class {local} : Choice\n{{\n{members}\n}}\n\n{description}public sealed class {public} : {local}\n{{\n    internal {public}(object word) : base(word) {{ }}\n}}")
+}
+
+fn words(module: Module<'_, '_>) -> String {
+    let rows = module.catalog().declarations.iter().filter(|(name, _)| selected_type(module) != Some(name.as_str())).flat_map(|(name, own)| {
+        let words = if let Body::Words(words) = &own.body { words.as_slice() } else { &[] };
+        words.iter().map(move |word| format!("        {}.{} => {},", type_name(name), member_name(&word.text), quoted(&word.text)))
     });
     let rows = rows.chain(["        _ => throw new System.Diagnostics.UnreachableException(),".to_owned()]).join("\n");
     format!("internal static class Words\n{{\n    internal static string Of(object word) => word switch\n    {{\n{rows}\n    }};\n}}")
 }
 
-fn record_type(schema: &Builders<'_>, record: &Record<'_>) -> String {
-    let properties = record.fields.iter().map(|(&key, Property { description, required, value })| {
-        let annotation = annotated(schema, value, &suffixed(&record.name, [key]));
-        let (modifier, nullable) = if *required { ("required ", "") } else { ("", "?") };
-        format!("{}    public {modifier}{annotation}{nullable} {} {{ get; init; }}", summary("    ", *description), property_name(&record.name, key))
+fn record_type(spelling: &Spelling<'_, '_>, name: &str, fields: &[Field<'_>]) -> String {
+    let properties = fields.iter().map(|field| {
+        let (modifier, nullable) = if field.is_required() { ("required ", "") } else { ("", "?") };
+        let member = property_name(name, field.name);
+        format!("{}    public {modifier}{}{nullable} {member} {{ get; init; }}", summary("    ", field.description), spelling.annotation(&field.value))
     });
-    let fields = record.fields.keys().map(|key| format!("({}, {})", quoted(key), property_name(&record.name, key))).join(", ");
-    let members = properties.chain([format!("    IEnumerable<(string Key, object? Value)> IFields.Fields => [{fields}];")]).join("\n\n");
-    format!("public sealed record {} : IFields\n{{\n{members}\n}}", type_name(&record.name))
+    let rows = key_values(fields.iter().map(|field| (field.name, property_name(name, field.name))));
+    let members = properties.chain([format!("    IEnumerable<(string Key, object? Value)> IFields.Fields => [{rows}];")]).join("\n\n");
+    format!("public sealed record {} : IFields\n{{\n{members}\n}}", type_name(name))
 }
 
-fn choice(schema: &Builders<'_>, name: &str, members: &[Type<'_>]) -> String {
+fn choice(spelling: &Spelling<'_, '_>, name: &str, cases: &[Case<'_>]) -> String {
     let local = &type_name(name);
-    let alternatives = alternatives(members);
-    let is_text = alternatives.iter().any(|member| matches!(member, Type::Expression { .. }));
+    let is_text = cases.iter().any(|case| matches!(case.value.0, Form::Expression { .. }));
     let (attribute, base) = if is_text { ("[InterpolatedStringHandler]\n", "ExpressionChoice") } else { ("", "Choice") };
     let interpolated = is_text.then(|| format!("    public {local}(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) {{ }}"));
     let constructor = format!("    private {local}(object value) : base(value) {{ }}");
-    let cases = alternatives.into_iter().filter_map(|member| match member {
-        Type::Literal(word) => Some(format!("    public static {local} {} {{ get; }} = new({});", member_name(word), quoted(word))),
-        Type::Record(record) => Some(factory(schema, local, record)),
-        _ => None,
+    let written = cases.iter().filter_map(|case| match (case.value.literal(), case_fields(spelling, &case.value)) {
+        (Some(word), _) => Some(format!("{}    public static {local} {} {{ get; }} = new({});", summary("    ", case.description), member_name(word), quoted(word))),
+        (None, Some(fields)) => Some(factory(spelling, local, case, fields)),
+        (None, None) => None,
     });
-    let conversions = convertible(schema, members, name).into_iter().map(|accepted| format!("    public static implicit operator {local}({accepted} value) => new((object)value);"));
-    let body = interpolated.into_iter().chain([constructor]).chain(cases).chain(conversions).join("\n\n");
+    let conversions = cases.iter().flat_map(|case| convertible(spelling, &case.value)).unique();
+    let conversions = conversions.map(|accepted| format!("    public static implicit operator {local}({accepted} value) => new((object)value);"));
+    let body = interpolated.into_iter().chain([constructor]).chain(written).chain(conversions).join("\n\n");
     format!("{attribute}public sealed class {local} : {base}\n{{\n{body}\n}}")
 }
 
-fn factory(schema: &Builders<'_>, choice: &str, record: &Record<'_>) -> String {
-    let (required, optional): (Vec<_>, Vec<_>) = record.fields.iter().partition(|(_, property)| property.required);
-    let name = required.iter().exactly_one().map_or_else(|_| "Create".to_owned(), |(key, _)| member_name(key));
-    let annotation = |key: &str, property: &Property<'_>| annotated(schema, &property.value, &suffixed(&record.name, [key]));
-    let stated = required.iter().map(|(key, property)| format!("{} @{}", annotation(key, property), parameter_name(key)));
-    let omitted = optional.iter().map(|(key, property)| format!("{}? @{} = null", annotation(key, property), parameter_name(key)));
-    let parameters = stated.chain(omitted).join(", ");
-    let described = iter::chain(&required, &optional).filter_map(|(key, property)| Some(parameter_summary(&parameter_name(key), property.description?))).collect::<String>();
-    let fields = record.fields.keys().map(|key| format!("({}, @{})", quoted(key), parameter_name(key))).join(", ");
-    format!("{}{described}    public static {choice} {name}({parameters}) => new(new Fields({fields}));", summary("    ", record.description))
+fn one_or_several(spelling: &Spelling<'_, '_>, choice: &str, cases: &[Case<'_>]) -> String {
+    let local = &several(choice);
+    let constructor = format!("    private {local}(object value) : base(value) {{ }}");
+    let created = format!("    public static {local} Create(ReadOnlySpan<{choice}> items) => new(items.ToArray());");
+    let accepted = iter::once(choice.to_owned()).chain(cases.iter().flat_map(|case| convertible(spelling, &case.value))).unique();
+    let conversions = accepted.map(|accepted| format!("    public static implicit operator {local}({accepted} value) => new(({choice})value);"));
+    let (description, body) = (format!("One `{choice}`, or several."), [constructor, created].into_iter().chain(conversions).join("\n\n"));
+    format!("{}[CollectionBuilder(typeof({local}), nameof({local}.Create))]\npublic sealed class {local} : OneOrMany<{choice}>\n{{\n{body}\n}}", summary("", Some(&description)))
+}
+
+fn case_fields<'catalog>(spelling: &Spelling<'catalog, '_>, value: &Type) -> Option<&'catalog [Field<'catalog>]> {
+    spelling.catalog.declarations.get(value.declared()?).filter(|own| own.is_anonymous)?.body.fields()
+}
+
+fn convertible(spelling: &Spelling<'_, '_>, value: &Type) -> Vec<String> {
+    match &value.0 {
+        Form::Literal(_) => Vec::new(),
+        Form::Expression { .. } => ["string", "long", "bool", "Expression"].map(str::to_owned).to_vec(),
+        Form::Declared(name) => match spelling.catalog.body(name) {
+            _ if case_fields(spelling, value).is_some() => Vec::new(),
+            Some(Body::Union(cases)) if spelling.catalog.alias(name).is_none() =>
+                iter::once(spelling.annotation(value)).chain(cases.iter().flat_map(|case| convertible(spelling, &case.value))).collect(),
+            _ => vec![spelling.annotation(value)],
+        },
+        _ => vec![spelling.annotation(value)],
+    }
+}
+
+fn factory(spelling: &Spelling<'_, '_>, choice: &str, case: &Case<'_>, fields: &[Field<'_>]) -> String {
+    let (required, optional): (Vec<_>, Vec<_>) = fields.iter().partition(|field| field.is_required());
+    let stated = required.iter().map(|field| format!("{} {}", spelling.annotation(&field.value), variable(field.name)));
+    let omitted = optional.iter().map(|field| format!("{}? {} = null", spelling.annotation(&field.value), variable(field.name)));
+    let described = iter::chain(&required, &optional).filter_map(|field| Some(parameter_summary(&parameter_name(field.name), field.description?))).collect::<String>();
+    let rows = key_values(fields.iter().map(|field| (field.name, variable(field.name))));
+    format!("{}{described}    public static {choice} {}({}) => new(new Fields({rows}));", summary("    ", case.description), member_name(&case.name), stated.chain(omitted).join(", "))
 }
 
 // --- [HANDLES]
 
-fn class(name: &str, description: &str, members: &[String]) -> String {
-    format!("{}public sealed partial class {name} : Declaration\n{{\n{}\n}}", summary("", Some(description)), members.join("\n\n"))
+fn class(name: &str, description: &str, contracts: &[String], members: &[String]) -> String {
+    let bases = iter::once("Declaration").chain(contracts.iter().map(String::as_str)).join(", ");
+    format!("{}public sealed partial class {name} : {bases}\n{{\n{}\n}}", summary("", Some(description)), members.join("\n\n"))
 }
 
 fn constructor(name: &str) -> String { format!("    internal {name}(Call call) : base(call) {{ }}") }
 
 fn output_members(handle: &str, outputs: Option<&Outputs>) -> Vec<String> {
     let segment = outputs.map(|outputs| format!("    internal override string? Segment => {};", quoted(&outputs.segment)));
-    let fields = outputs.into_iter().flat_map(|outputs| outputs.fields.keys());
-    segment.into_iter().chain(fields.map(|field| format!("    public Output {} => Field({});", property_name(handle, field), quoted(field)))).collect()
+    let fields = outputs.into_iter().flat_map(|outputs| &outputs.fields).map(|(field, encoding)| {
+        let (output, read) = if encoding.is_public() { ("Output", "Field") } else { ("PrivateExpression", "PrivateField") };
+        format!("    public {output} {} => {read}({});", property_name(handle, field), quoted(field))
+    });
+    segment.into_iter().chain(fields).collect()
 }
 
-fn handle(built: &Builder<'_>) -> String {
+fn handle(built: &Builder<'_>, contracts: &[String]) -> String {
     let local = &type_name(&built.handle);
     let construction = match built.child() {
         None => vec![constructor(local)],
@@ -211,47 +234,73 @@ fn handle(built: &Builder<'_>) -> String {
         }
     };
     let selections = built.rows().map(|(_, rows)| {
-        let (member, parameter) = (member_name(rows.word), parameter_name(rows.word));
+        let (member, parameter) = (member_name(rows.word), variable(rows.word));
         let description = summary("    ", Some(&format!("Select a {} by its declaration, to read its outputs elsewhere.", rows.word)));
         match rows.definition {
-            Some(_) => format!("{description}    public T {member}<T>(T @{parameter}) where T : Declaration => Select(@{parameter});"),
-            None => format!("{description}    public Setting {member}(Setting @{parameter}) => Select(@{parameter});"),
+            Some(definition) => format!("{description}    public T {member}<T>(T {parameter}) where T : Declaration, I{} => Select({parameter});", type_name(definition)),
+            None => {
+                let selected = [("Setting", format!("Select({parameter})")), ("PrivateSetting", format!("new(Select({parameter}.Setting))"))];
+                selected.map(|(setting, selected)| format!("{description}    public {setting} {member}({setting} {parameter}) => {selected};")).join("\n\n")
+            }
         }
     });
     let members = construction.into_iter().chain(output_members(local, built.outputs.as_ref())).chain(selections).collect::<Vec<_>>();
-    class(local, built.description.unwrap_or(&built.name), &members)
+    class(local, built.description.unwrap_or(&built.name), contracts, &members)
+}
+
+fn composition(built: &Builder<'_>) -> String {
+    let (local, owner) = (&part_name(built), member_name(&built.name));
+    let conversions = built
+        .parts
+        .iter()
+        .map(|Part { field, handle, is_single, .. }| format!("    public static implicit operator {local}({} value) => new({}, value, {is_single});", type_name(handle), quoted(field)));
+    let constructor = format!("    private {local}(string field, Declaration value, bool isSingle) : base(field, value, isSingle) {{ }}");
+    let description = format!("What `{owner}` holds, as the builders return it: {}.", built.parts.iter().map(|part| format!("`{}`", part.kind.to_upper_camel_case())).join(", "));
+    format!("{}public sealed class {local} : Part\n{{\n{}\n}}", summary("", Some(&description)), iter::once(constructor).chain(conversions).join("\n\n"))
 }
 
 // --- [BUILDERS]
 
+fn contents<'schema>(spelling: &Spelling<'_, '_>, argument: &Parameter<'schema>) -> [Content<'schema>; 2] {
+    let own = spelling.annotation(&argument.accepted);
+    let public = Content { key: argument.key, accepted: public_name(&own), is_private: false, is_preferred: false };
+    let private = match &argument.accepted.0 {
+        Form::Expression { .. } => format!("Private{own}"),
+        _ => own,
+    };
+    [public, Content { key: argument.key, accepted: private, is_private: true, is_preferred: matches!(argument.accepted.0, Form::Tree(_)) }]
+}
+
 fn field_value(parameter: &Parameter<'_>) -> String {
-    let name = parameter_name(parameter.argument);
+    let name = variable(parameter.argument);
     match &parameter.conversion {
-        Some(Conversion::Address(kind)) => address(kind, &name),
-        Some(Conversion::Sole(_)) => format!("Declaration.SoleOf(@{name})"),
-        Some(Conversion::Linked { tag, .. }) => format!("Declaration.Linked(@{name}, {})", quoted(tag)),
-        Some(Conversion::Copied { dropped, .. }) => format!("Declaration.Copied({})", iter::once(format!("@{name}")).chain(dropped.iter().map(|key| quoted(key))).join(", ")),
-        None if parameter.rows.is_some() => format!("Owned.Of(@{name})"),
-        Some(Conversion::Children { .. } | Conversion::Tree(_)) | None => format!("@{name}"),
+        Some(Conversion::Address(kind)) => address(*kind, &name),
+        Some(Conversion::Sole(_)) => format!("Declaration.SoleOf({name})"),
+        Some(Conversion::Linked { tag, .. } | Conversion::Recorded { tag, .. }) => format!("Declaration.Linked({name}, {})", quoted(tag)),
+        Some(Conversion::Copied { dropped, .. }) => format!("Declaration.Copied({})", iter::once(name).chain(dropped.iter().map(|key| quoted(key))).join(", ")),
+        None if parameter.rows.is_some() => format!("Owned.Of({name})"),
+        Some(Conversion::Children { .. } | Conversion::Tree(_)) | None => name,
     }
 }
 
-fn builder_function(module: Module<'_, '_>, built: &Builder<'_>) -> String {
-    let schema = module.schema;
-    let declared = |parameter: &Parameter<'_>| (parameter_name(parameter.argument), annotated(schema, &parameter.accepted, &suffixed(&built.handle, [parameter.key])));
-    let required = built.parameters().filter(|parameter| parameter.required).map(|parameter| {
-        let (name, annotation) = declared(parameter);
-        format!("{annotation} @{name}")
-    });
-    let optional = |parameter: &Parameter<'_>| {
-        let (name, annotation) = declared(parameter);
-        format!("{annotation}? @{name} = null")
+fn builder_function(spelling: &Spelling<'_, '_>, version: &str, built: &Builder<'_>, contents: &[Content<'_>]) -> String {
+    let name = member_name(&built.name);
+    let label = quoted(&built.module.map(member_name).into_iter().chain([name.clone()]).join("."));
+    let annotation = |parameter: &Parameter<'_>| {
+        let content = contents.iter().find(|content| content.key == parameter.key);
+        content.map_or_else(|| spelling.annotation(&parameter.accepted), |content| content.accepted.clone())
     };
-    let parts = built.parts.iter().map(|part| {
-        let annotation = annotated(schema, &part.handle, "");
-        let annotation = if part.is_single { annotation } else { format!("IEnumerable<{annotation}>") };
-        format!("{annotation}? @{} = null", parameter_name(part.field))
-    });
+    let optional = |parameter: &Parameter<'_>| format!("{}? {} = null", annotation(parameter), variable(parameter.argument));
+    let required = built.parameters().filter(|parameter| parameter.required).map(|parameter| format!("{} {}", annotation(parameter), variable(parameter.argument)));
+    let (parts, held) = if is_composed(built) {
+        (vec![format!("IEnumerable<{}>? parts = null", part_name(built))], format!(", .. Part.Fields({label}, parts)"))
+    } else {
+        let parts = built.parts.iter().map(|part| {
+            let handle = type_name(&part.handle);
+            format!("{}? {} = null", if part.is_single { handle } else { format!("IEnumerable<{handle}>") }, variable(part.field))
+        });
+        (parts.collect(), String::new())
+    };
     let signature = required
         .chain(built.arguments.iter().filter(|argument| !argument.required).map(optional))
         .chain(parts)
@@ -259,24 +308,32 @@ fn builder_function(module: Module<'_, '_>, built: &Builder<'_>) -> String {
         .chain(["[CallerFilePath] string sourceFilePath = \"\"", "[CallerLineNumber] int sourceLineNumber = 0"].map(str::to_owned))
         .join(", ");
 
-    let identity = built.identity().and_then(|(field, kind)| Some(address(kind, &parameter_name(built.parameters().find(|parameter| parameter.key == field)?.argument))));
-    let shared = built.shared.map(|(field, kind)| format!("@{0} is null ? null : {1}", parameter_name(field), address(kind, &parameter_name(field))));
+    let identity = built.identity().and_then(|(field, kind)| Some(address(kind, &variable(built.parameters().find(|parameter| parameter.key == field)?.argument))));
+    let shared = built.shared.map(|(field, kind)| format!("{0} is null ? null : {1}", variable(field), address(Some(kind), &variable(field))));
     let reference = shared.or_else(|| identity.clone().filter(|_| built.tag.is_none()));
-    let named = built.parts.iter().map(|part| (part.field, if part.is_single { format!("@{}", parameter_name(part.field)) } else { format!("Owned.Of(@{})", parameter_name(part.field)) }));
-    let constants = built.constants.iter().map(|&key| (key, quoted(module.version)));
-    let fields = built.parameters().map(|parameter| (parameter.key, field_value(parameter))).chain(named).chain(constants).map(|(key, value)| format!("({}, {value})", quoted(key))).join(", ");
-    let facts = [built.tag.map(|tag| format!("Tag = {}", quoted(tag))), reference.map(|reference| format!("Reference = {reference}")), Some(format!("Fields = [{fields}]"))];
+    let named = built.parts.iter().filter(|_| !is_composed(built)).map(|part| (part.field, if part.is_single { variable(part.field) } else { format!("Owned.Of({})", variable(part.field)) }));
+    let constants = built.constants.iter().map(|&key| (key, quoted(version)));
+    let fields = key_values(built.parameters().map(|parameter| (parameter.key, field_value(parameter))).chain(named).chain(constants));
+    let facts = [
+        built.tag.map(|tag| format!("Tag = {}", quoted(tag))),
+        reference.map(|reference| format!("Reference = {reference}")),
+        Some(format!("Fields = [{}]", format!("{fields}{held}").trim_start_matches(", "))),
+    ];
     let children = built.child().zip(identity).map_or_else(String::new, |((child, _), parent)| {
         let kind = type_name(&child.handle());
-        format!(", Declaration.Children({parent}, {}, {}, @{}?.Keys, static call => new {kind}(call))", quoted(child.kind), quoted(child.implied), parameter_name(child.field))
+        format!(", Declaration.Children({parent}, {}, {}, {}?.Keys, static call => new {kind}(call))", quoted(child.kind), quoted(child.implied), variable(child.field))
     });
 
-    let name = member_name(&built.name);
-    let label = quoted(&built.module.map(member_name).into_iter().chain([name.clone()]).join("."));
-    let result = if built.is_expression { "Expression".to_owned() } else { type_name(&built.handle) };
+    let result = match (built.is_expression, contents.iter().any(|content| content.is_private) || built.is_private()) {
+        (true, true) => "PrivateExpression".to_owned(),
+        (true, false) => "Expression".to_owned(),
+        (false, _) => type_name(&built.handle),
+    };
     let described = built.parameters().filter_map(|parameter| Some(parameter_summary(&parameter_name(parameter.argument), parameter.description?))).collect::<String>();
+    let composed = if is_composed(built) { parameter_summary("parts", "What it holds, as the builders return it, in any order.") } else { String::new() };
+    let priority = if contents.iter().any(|content| content.is_preferred) { "    [OverloadResolutionPriority(1)]\n" } else { "" };
     format!(
-        "{}{described}    public static {result} {name}({signature}) =>\n        new(new Call({label}, new(sourceFilePath, sourceLineNumber)) {{ {} }}{children});",
+        "{}{described}{composed}{priority}    public static {result} {name}({signature}) =>\n        new(new Call({label}, new(sourceFilePath, sourceLineNumber)) {{ {} }}{children});",
         summary("    ", built.description),
         facts.into_iter().flatten().join(", ")
     )

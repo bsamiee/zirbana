@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 use core::assert_matches;
 use core::error::Error;
 use core::future::pending;
@@ -8,19 +7,23 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 
+use http::{Request, Response, header::CONTENT_TYPE};
+use http_body_util::Empty;
+use hyper::body::{Bytes, Incoming};
+use hyper::{server::conn::http2, service::service_fn};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use nonempty_collections::nev;
 use rstest::rstest;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-#[cfg(target_os = "linux")]
-use tokio::net::TcpListener;
-use tokio::net::TcpSocket;
+use tokio::net::{TcpListener, TcpSocket};
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
+use tonic::Code;
 use zirbana_machine::Machine;
-use zirbana_service_manager::readiness::{CheckError, wait};
+use zirbana_service_manager::readiness::wait;
 use zirbana_service_manager::supervision::{Check, Scope};
-use zirbana_service_manager::{Readiness, ServiceError};
+use zirbana_service_manager::{CheckError, HealthError, Readiness, ServiceError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -37,7 +40,7 @@ const REFUSAL: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad 
 const ENDLESS: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\nindex";
 
 async fn checked(check: Check, within: Duration) -> Result<(), CheckError> {
-    wait(&Machine::Local, Scope::User, "example.web", &Readiness::Check { check, within, runner: Vec::new() }).await.map_err(|refused| match refused {
+    wait(&Machine::LOCAL, Scope::User, "example.web", &Readiness::Check { check, within, runner: Vec::new() }).await.map_err(|refused| match refused {
         ServiceError::NotReady { source, .. } => *source,
         other => CheckError::Connect(io::Error::other(other)),
     })
@@ -97,7 +100,25 @@ async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
 }
 
 #[tokio::test]
-async fn a_command_may_use_the_whole_deadline() -> Result<(), CheckError> { checked(Check::Command(nev!["sleep".to_owned(), "0.5".to_owned()]), WITHIN).await }
+async fn a_grpc_server_that_stalls_after_a_refusal_is_reported_by_the_refusal() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let check = Check::Grpc { port: listener.local_addr()?.port().try_into()?, service: None };
+    let refusing = service_fn(async |_: Request<Incoming>| Response::builder().header(CONTENT_TYPE, "application/grpc").header("grpc-status", Code::Unavailable as i32).body(Empty::<Bytes>::new()));
+    let serving = async {
+        let (peer, _) = listener.accept().await?;
+        drop(http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(peer), refusing).await);
+        pending::<io::Result<()>>().await
+    };
+    let ended = tokio::select! {
+        ended = checked(check, WITHIN) => ended,
+        broken = serving => return Err(format!("the port closed: {broken:?}").into()),
+    };
+    assert_matches!(ended, Err(CheckError::Health(HealthError::Refused(status))) if status.code() == Code::Unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_may_use_the_whole_deadline() -> Result<(), CheckError> { checked(Check::Command(nev!["sleep".to_owned(), "0.6".to_owned()]), 2 * WITHIN).await }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]

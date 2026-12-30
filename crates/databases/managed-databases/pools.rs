@@ -1,29 +1,24 @@
-use core::{future::ready, num::NonZero};
+use core::{iter, num::NonZero, ops::Deref};
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::Method;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use futures::future::{OptionFuture, join_all};
+use itertools::Itertools;
+use serde::{Serialize, Serializer};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Answer, Team};
-use zirbana_accounts::http::omit_nulls;
-use zirbana_accounts::{
-    CONCURRENT_READS, Comparison, Difference, Discovery, Identity, Lookup, ObjectReference, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier,
-    SyncStatus,
-};
+use zirbana_accounts::{Comparison, Difference, Identity, ObjectReference, Observation, Owner, Provider, ProviderError, Refusal, Resource, Supplier, SyncStatus};
 
-use crate::servers::digitalocean::{Cluster, Credentials, slug};
-use crate::servers::{Access, Endpoint, Engine, Role, Server};
+use crate::servers::{Access, Endpoint, Route, Server};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const MODE: &str = "transaction";
+pub(crate) const MODE: &str = "transaction";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// --- [POOLS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pool {
     pub server: String,
@@ -36,51 +31,47 @@ pub struct Pool {
 
 impl Pool {
     #[must_use]
-    pub fn of_user(server: &ObjectReference, user: &str) -> ObjectReference { Self::record(server, Self::owner(&server.identity.id, user), user) }
-
-    #[must_use]
-    pub fn record(server: &ObjectReference, owner: Uuid, user: &str) -> ObjectReference {
+    pub fn of_user(server: &ObjectReference, user: &str) -> ObjectReference {
+        let owner = Self::owner(&server.identity.id, user);
         let identity = Self::identity(&server.identity.id, &Owner::name("pool", owner), MODE, Some(user));
-        ObjectReference { identity, owner: Some(owner), account: server.account.clone(), scope: server.scope.clone() }
+        ObjectReference { account: server.account.clone(), scope: server.scope.clone(), ..ObjectReference::new::<Self>(identity, Some(owner)) }
     }
 
     fn owner(server: &str, user: &str) -> Uuid { Uuid::new_v5(&Uuid::new_v5(&Uuid::NAMESPACE_OID, server.as_bytes()), user.as_bytes()) }
 
-    fn identity(server: &str, name: &str, mode: &str, user: Option<&str>) -> Identity {
+    pub(crate) fn identity(server: &str, name: &str, mode: &str, user: Option<&str>) -> Identity {
         let id = format!("{server}/{name}");
         Identity { immutable: user.map_or_else(|| format!("{id}/{mode}"), |user| format!("{id}/{mode}/{user}")), id }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Request<'input> {
+    #[serde(serialize_with = "server_id")]
     pub server: &'input Observation<Server>,
     pub database: &'input str,
     pub user: &'input str,
     pub size: NonZero<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Change<'input> {
     pub target: Request<'input>,
     pub previous_database: Option<&'input str>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Allotment<'input> {
-    pub users: Vec<&'input str>,
-    pub size: NonZero<u32>,
 }
 
 impl Resource for Pool {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, _: Provider, (): ()) -> Comparison {
+    const KIND: &'static str = "connection pool";
+
+    fn compare(Observation { ready, observed: pool, .. }: &Observation<Self>, change: &Change<'_>, _: Provider, (): ()) -> Comparison {
         let Change { target, previous_database } = *change;
-        let pool = &found.observed;
         let refusal = match pool.database.as_str() {
-            _ if !found.ready => Some(Refusal::State("the pool is not in transaction mode")),
+            _ if !ready => Some(Refusal::State("the pool is not in transaction mode")),
             db if pool.server != target.server.identity.id || pool.user.as_deref() != Some(target.user) || db != target.database && Some(db) != previous_database =>
                 Some(Refusal::State("the pool serves another database or login")),
             _ => None,
@@ -93,130 +84,178 @@ impl Resource for Pool {
     }
 }
 
-#[derive(Deserialize)]
-struct ConnectionPool {
-    name: String,
-    mode: String,
-    db: String,
-    user: Option<String>,
-    size: NonZero<u32>,
-    connection: Option<Credentials>,
-    private_connection: Option<Credentials>,
+// --- [POOLERS]
+
+#[async_trait]
+pub trait PoolSupplier: Supplier<Pool> {
+    async fn pools_of(&self, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError>;
 }
 
-impl ConnectionPool {
-    fn observe(self, server: &str) -> Observation<Pool> {
-        let connections = [(&self.connection, false), (&self.private_connection, true)];
-        let endpoints = connections.into_iter().filter_map(|(access, private)| access.as_ref()?.endpoint(Role::Primary, private)).collect();
-        let connection_name = self.connection.and_then(|access| access.database).filter(|name| !name.is_empty()).unwrap_or_else(|| self.name.clone());
-        let Identity { id, immutable } = Pool::identity(server, &self.name, &self.mode, self.user.as_deref());
-        let owner = Owner::named("pool", &self.name);
-        let pool = Pool { server: server.to_owned(), database: self.db, user: self.user, size: self.size, endpoints, connection_name };
-        Observation { name: Some(self.name), ..Observation::new(id, immutable, owner, self.mode == MODE, pool) }
+pub trait Pooling: Access {
+    fn pools(&self) -> Option<&dyn PoolSupplier> { None }
+}
+
+impl dyn Pooling + '_ {
+    #[must_use]
+    pub fn pooler<'server>(&'server self, reference: &'server ObjectReference, server: &'server Observation<Server>, route: Route<'server>) -> Pooler<'server> {
+        let logins = self.pools().map(|pools| Pooler::Logins(LoginPooler { pools, reference, server, route }));
+        logins.or_else(|| server.observed.pooler(route).map(Pooler::Endpoint)).unwrap_or(Pooler::Absent)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Pooler<'server> {
+    Absent,
+    Endpoint(&'server Endpoint),
+    Logins(LoginPooler<'server>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LoginPooler<'server> {
+    pools: &'server dyn PoolSupplier,
+    reference: &'server ObjectReference,
+    server: &'server Observation<Server>,
+    route: Route<'server>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Tenant<'input> {
+    pub database: &'input str,
+    pub previous_database: Option<&'input str>,
+    pub user: &'input str,
+    pub former_user: Option<&'input str>,
+    pub size: NonZero<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PooledDatabase {
+    pub endpoint: Endpoint,
+    pub database: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Allotment<'input> {
+    pub users: Vec<&'input str>,
+    pub size: NonZero<u32>,
+}
+
+impl Pooler<'_> {
+    pub async fn divide(&self, allotments: &[Allotment<'_>], total: u64) -> Result<Option<Vec<NonZero<u32>>>, ProviderError> {
+        match self {
+            Self::Absent | Self::Endpoint(_) => Ok(Some(allotments.iter().map(|allotment| allotment.size).collect())),
+            Self::Logins(logins) => logins.divide(allotments, total).await,
+        }
+    }
+
+    pub async fn serve(&self, tenant: &Tenant<'_>) -> Result<Option<PooledDatabase>, ProviderError> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Endpoint(endpoint) => Ok(Some(PooledDatabase { endpoint: (*endpoint).clone(), database: tenant.database.to_owned() })),
+            Self::Logins(logins) => logins.serve(tenant).await.map(Some),
+        }
+    }
+
+    pub async fn resize(&self, allotments: &[Allotment<'_>], total: u64) -> Result<(), ProviderError> {
+        match self {
+            Self::Absent | Self::Endpoint(_) => Ok(()),
+            Self::Logins(logins) => logins.resize(allotments, total).await,
+        }
+    }
+
+    pub async fn close(&self, users: impl IntoIterator<Item: AsRef<str>>) -> Vec<(String, ProviderError)> {
+        let Self::Logins(LoginPooler { pools, reference, .. }) = *self else { return Vec::new() };
+        let closing = users.into_iter().map(|user| Pool::of_user(reference, user.as_ref()));
+        let closing = closing.map(async |pool| (pools as &dyn Supplier<Pool>).remove(&pool, Uuid::new_v4()).await.err().map(|error| (pool.identity.id, error)));
+        join_all(closing).await.into_iter().flatten().collect()
+    }
+}
+
+impl<'server> LoginPooler<'server> {
+    const fn supplier(&self) -> &'server dyn Supplier<Pool> { self.pools }
+
+    const fn request<'input>(&self, database: &'input str, user: &'input str, size: NonZero<u32>) -> Request<'input>
+    where 'server: 'input {
+        Request { server: self.server, database, user, size }
+    }
+
+    async fn reconcile(&self, target: Request<'_>, previous_database: Option<&str>) -> Result<Observation<Pool>, ProviderError> {
+        let (pools, owner, reference) = (self.supplier(), Pool::owner(&self.reference.identity.id, target.user), Pool::of_user(self.reference, target.user));
+        match pools.recorded(&reference).await? {
+            Some(_) => pools.change(&reference, &Change { target, previous_database }, owner).await,
+            None => pools.create(target, owner).await,
+        }?;
+        let pool = pools.require(&reference).await?;
+        let status = pools.compare(&pool, &Change { target, previous_database: None }).status();
+        (status == SyncStatus::Synced)
+            .then_some(pool)
+            .ok_or_else(|| pools.provider().refuse(&reference.identity.id, Refusal::State("it does not serve the database, login and size of its request yet")))
+    }
+
+    async fn serve(&self, tenant: &Tenant<'_>) -> Result<PooledDatabase, ProviderError> {
+        let Tenant { database, previous_database, user, former_user, size } = *tenant;
+        let former = former_user.map(async |former| Ok::<_, ProviderError>(self.supplier().recorded(&Pool::of_user(self.reference, former)).await?.map(|_| former)));
+        let own = match OptionFuture::from(former).await.transpose()?.flatten() {
+            None => size,
+            Some(former) => {
+                let mut parts = shares(size, 2);
+                self.reconcile(self.request(database, former, parts.next().unwrap_or(size)), previous_database).await?;
+                parts.next().unwrap_or(size)
+            }
+        };
+        let Pool { endpoints, connection_name, .. } = self.reconcile(self.request(database, user, own), previous_database).await?.observed;
+        let is_private = matches!(self.route, Route::Private);
+        let endpoint = endpoints.into_iter().find(|endpoint| endpoint.private.is_none_or(|private| private == is_private));
+        let missing = || self.pools.provider().refuse(format_args!("the pool of {user}"), Refusal::State("it has no endpoint on the selected network"));
+        Ok(PooledDatabase { endpoint: endpoint.ok_or_else(missing)?, database: connection_name })
+    }
+
+    async fn divide(&self, allotments: &[Allotment<'_>], total: u64) -> Result<Option<Vec<NonZero<u32>>>, ProviderError> {
+        let existing = self.pools.pools_of(&self.reference.identity.id).await?;
+        let claims = allotments.iter().enumerate().flat_map(|(index, allotment)| allotment.users.iter().map(move |user| (Pool::of_user(self.reference, user).identity.id, (index, *user))));
+        let claims = claims.collect::<BTreeMap<_, _>>();
+        let (own, others): (Vec<_>, Vec<_>) = existing.iter().partition(|pool| claims.contains_key(&pool.identity.id));
+        let connections = |size: NonZero<u32>| NonZero::<u64>::from(size).get();
+        let free = total.saturating_sub(others.iter().map(|pool| connections(pool.observed.size)).sum());
+        let desired = allotments.iter().map(|allotment| connections(allotment.size)).sum::<u64>();
+        let portion = |allotment: &Allotment<'_>| NonZero::new(u32::try_from(connections(allotment.size) * free.min(desired) / desired).ok()?);
+        let Some(sizes) = allotments.iter().map(portion).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let shrinking = own.into_iter().filter_map(|pool| {
+            let (index, user) = *claims.get(&pool.identity.id)?;
+            let size = *sizes.get(index)?;
+            (pool.observed.size > size).then(|| self.request(&pool.observed.database, user, size))
+        });
+        for request in shrinking {
+            self.reconcile(request, None).await?;
+        }
+        Ok(Some(sizes))
+    }
+
+    async fn resize(&self, allotments: &[Allotment<'_>], total: u64) -> Result<(), ProviderError> {
+        let existing = self.pools.pools_of(&self.reference.identity.id).await?;
+        let serving = |user: &str| {
+            let id = Pool::of_user(self.reference, user).identity.id;
+            existing.iter().find(|pool| pool.identity.id == id).map(|pool| &pool.observed)
+        };
+        let held = allotments.iter().map(|Allotment { users, size }| Allotment { users: users.iter().copied().filter(|user| serving(user).is_some()).collect(), size: *size });
+        let held = held.filter(|allotment| !allotment.users.is_empty()).collect::<Vec<_>>();
+        let sizes = self.divide(&held, total).await?.unwrap_or_default();
+        let resizing = iter::zip(&held, sizes).flat_map(|(Allotment { users, .. }, size)| iter::zip(users, shares(size, users.len())));
+        let resizing = resizing.filter_map(|(user, size)| Some((serving(user)?, *user, size))).sorted_by_key(|(pool, _, size)| pool.size < *size);
+        for (pool, user, size) in resizing {
+            self.reconcile(self.request(&pool.database, user, size), None).await?;
+        }
+        Ok(())
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
-impl Supplier<Pool> for Team {
-    fn list(&self) -> Discovery<'_, Pool> {
-        let clusters = self
-            .client
-            .rows::<Cluster>(["databases"], [])
-            .try_filter(move |cluster| ready(cluster.engine == slug(Engine::Postgres) && self.location().region.as_ref().is_none_or(|region| region == &cluster.region)));
-        let pools = clusters
-            .map_ok(async |cluster| {
-                let pools = list_for_server(self, &cluster.id).await?;
-                Ok(pools.into_iter().map(move |mut pool| {
-                    pool.location.region = Some(cluster.region.clone());
-                    pool
-                }))
-            })
-            .try_buffered(CONCURRENT_READS);
-        pools.map_ok(|observed| stream::iter(observed).map(Ok)).try_flatten().boxed()
-    }
-
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Pool>>, ProviderError> {
-        match lookup {
-            Lookup::Owner(_) => lookup.select(Provider::Digitalocean, self.list()).await,
-            Lookup::Id(id) => {
-                let path @ [_, server, ..] = pool_path(id)?;
-                Ok(self.client.find::<Answer<ConnectionPool>>(path).await?.map(|answer| answer.item.observe(server)))
-            }
-        }
-    }
-
-    fn marks(&self) -> bool { false }
-
-    async fn find_order(&self, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Pool>>, ProviderError> {
-        let id = format!("{}/{}", request.server.identity.id, Owner::name("pool", owner));
-        let found = Supplier::<Pool>::find(self, Lookup::Id(&id)).await?;
-        let Some(pool) = found else { return Ok(None) };
-        match Pool::compare(&pool, &Change { target: *request, previous_database: None }, Provider::Digitalocean, ()).refusal {
-            Some(refusal) => Err(Provider::Digitalocean.refuse(id, refusal)),
-            None => Ok(Some(Observation { location: request.server.location.clone(), ..pool })),
-        }
-    }
-
-    async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (server, name) = (&request.server.identity.id, Owner::name("pool", owner));
-        self.location.contains(Provider::Digitalocean, &request.server.location).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::State("the cluster is outside the selected region")))?;
-        request.server.ready.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::State("the cluster is not ready")))?;
-        request.server.observed.runs(Engine::Postgres, None).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
-        let body = json!({ "name": name, "mode": MODE, "db": request.database, "user": request.user, "size": request.size });
-        self.client.submit(Method::POST, ["databases", server, "pools"], Some(&body)).await.map(|()| Submission::new(format!("{server}/{name}"), None))
-    }
-
-    async fn apply(&self, found: &Observation<Pool>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let Request { database, user, size, .. } = change.target;
-        let body = json!({ "mode": MODE, "db": database, "user": user, "size": size });
-        self.client.submit(Method::PUT, pool_path(&found.identity.id)?, Some(&omit_nulls(body))).await.map(|()| None)
-    }
-
-    async fn delete(&self, found: &Observation<Pool>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(pool_path(&found.identity.id)?).await.map(|()| None) }
+fn shares(size: NonZero<u32>, logins: usize) -> impl Iterator<Item = NonZero<u32>> {
+    let logins = u32::try_from(logins).unwrap_or(u32::MAX);
+    (0..logins).rev().map(move |left| NonZero::new((size.get() + left) / logins).unwrap_or(NonZero::<u32>::MIN))
 }
 
-pub async fn reconcile(pools: &dyn Supplier<Pool>, server: &ObjectReference, target: Request<'_>, previous_database: Option<&str>) -> Result<Observation<Pool>, ProviderError> {
-    let (owner, reference) = (Pool::owner(&server.identity.id, target.user), Pool::of_user(server, target.user));
-    match pools.recorded(&reference).await? {
-        Some(_) => pools.change(&reference, &Change { target, previous_database }, owner).await,
-        None => pools.create(target, owner).await,
-    }?;
-    let pool = pools.require(&reference).await?;
-    let status = pools.compare(&pool, &Change { target, previous_database: None }).status();
-    (status == SyncStatus::Synced)
-        .then_some(pool)
-        .ok_or_else(|| Provider::Digitalocean.refuse(&reference.identity.id, Refusal::State("it does not serve the database, login and size of its request yet")))
-}
-
-pub async fn allot(account: &dyn Access, (held, server): (&ObjectReference, &Observation<Server>), allotments: &[Allotment<'_>], total: u64) -> Result<Option<Vec<NonZero<u32>>>, ProviderError> {
-    let Some(pools) = account.pools() else { return Ok(Some(allotments.iter().map(|allotment| allotment.size).collect())) };
-    let existing = account.list_pools(&held.identity.id).await?;
-    let claims = allotments.iter().enumerate().flat_map(|(index, allotment)| allotment.users.iter().map(move |user| (Pool::of_user(held, user).identity.id, (index, *user))));
-    let claims = claims.collect::<BTreeMap<_, _>>();
-    let (own, others): (Vec<_>, Vec<_>) = existing.iter().partition(|pool| claims.contains_key(&pool.identity.id));
-    let connections = |size: NonZero<u32>| NonZero::<u64>::from(size).get();
-    let free = total.saturating_sub(others.iter().map(|pool| connections(pool.observed.size)).sum());
-    let asked = allotments.iter().map(|allotment| connections(allotment.size)).sum::<u64>();
-    let portion = |allotment: &Allotment<'_>| NonZero::new(u32::try_from(connections(allotment.size) * free.min(asked) / asked).ok()?);
-    let Some(sizes) = allotments.iter().map(portion).collect::<Option<Vec<_>>>() else { return Ok(None) };
-    let shrinking = own.into_iter().filter_map(|pool| {
-        let (index, user) = *claims.get(&pool.identity.id)?;
-        let size = *sizes.get(index)?;
-        (pool.observed.size > size).then(|| Request { server, database: &pool.observed.database, user, size })
-    });
-    for request in shrinking {
-        reconcile(pools, held, request, None).await?;
-    }
-    Ok(Some(sizes))
-}
-
-pub(crate) async fn list_for_server(team: &Team, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError> {
-    team.client.rows::<ConnectionPool>(["databases", server, "pools"], []).map_ok(|pool| pool.observe(server)).try_collect().await
-}
-
-fn pool_path(id: &str) -> Result<[&str; 4], ProviderError> {
-    let (server, name) = id.split_once('/').ok_or_else(|| Provider::Digitalocean.refuse(id, "its ID names its cluster, then the pool"))?;
-    Ok(["databases", server, "pools", name])
+fn server_id<S>(server: &impl Deref<Target = Observation<Server>>, serializer: S) -> Result<S::Ok, S::Error>
+where S: Serializer {
+    server.identity.id.serialize(serializer)
 }

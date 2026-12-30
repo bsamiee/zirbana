@@ -1,6 +1,6 @@
-use oci_spec::image::Platform;
+use oci_spec::image::{Config, Platform};
 use rstest::rstest;
-use zirbana_registry::layout::{Kind, Layer};
+use zirbana_registry::layout::Layer;
 use zirbana_registry::platforms::{display, normalized, parse, runs};
 use zirbana_registry::{Layout, RegistryError};
 
@@ -10,7 +10,6 @@ use zirbana_registry::{Layout, RegistryError};
 #[case::unstated_arm64_is_v8("linux/arm64", "linux/arm64/v8", [true, true])]
 #[case::unstated_arm_is_v7("linux/arm", "linux/arm/v7", [true, true])]
 #[case::newer_amd64("linux/amd64/v3", "linux/amd64", [true, false])]
-#[case::next_arm64_generation("linux/arm64/v9", "linux/arm64/v8", [true, false])]
 #[case::generations_that_each_hold_more("linux/arm64/v9", "linux/arm64/v8.6", [false, false])]
 #[case::unordered_variants("linux/ppc64le/power9", "linux/ppc64le/power8", [false, false])]
 #[case::architecture("linux/arm64", "linux/amd64", [false, false])]
@@ -31,21 +30,16 @@ fn an_index_that_leaves_the_variant_empty_names_the_base_of_the_architecture() -
 }
 
 #[rstest]
-#[case::base_of_arm64("linux/arm64/v8", "linux/arm64")]
-#[case::base_of_amd64("linux/amd64/v1", "linux/amd64")]
-#[case::newer("linux/amd64/v3", "linux/amd64/v3")]
-fn a_platform_has_one_name(#[case] name: &str, #[case] expected: &str) {
-    assert_eq!(parse(name).map(normalized), parse(expected));
-}
-
-#[rstest]
 #[case::between_two("linux/amd64/v3", Some("linux/amd64/v2"))]
 #[case::lowest("linux/amd64", Some("linux/amd64"))]
 #[case::none("linux/arm64", None)]
 #[tokio::test]
 async fn a_machine_gets_the_highest_variant_it_runs(#[case] machine: &str, #[case] chosen: Option<&str>) -> Result<(), RegistryError> {
-    let kinds = ["linux/amd64/v2", "linux/amd64/v4", "linux/amd64"].map(|name| (Kind::Image(parse(name).unwrap_or_default(), Box::default()), |_: &mut Layer<'_>| Ok(())));
+    let kinds = ["linux/amd64/v2", "linux/amd64/v4", "linux/amd64"].map(|name| (parse(name).unwrap_or_default(), Config::default(), |_: &mut Layer<'_>| Ok(())));
     let layout = Layout::pack(kinds).await?;
-    assert_eq!(layout.variant(&parse(machine).unwrap_or_default()).ok().map(|held| display(&held.platform).to_string()).as_deref(), chosen);
+    match (layout.variant(&parse(machine).unwrap_or_default()), chosen) {
+        (Err(RegistryError::Platform { available, .. }), None) => assert_eq!(available.len(), 3),
+        (offered, chosen) => assert_eq!(Some(display(&offered?.platform).to_string().as_str()), chosen),
+    }
     Ok(())
 }

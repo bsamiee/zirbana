@@ -34,6 +34,9 @@
       },
     },
   },
+  "overrides": {
+    "pad": "file:./vendor/pad-1.0.0.tgz",
+  },
   "patchedDependencies": {
     "left-pad@1.3.0": "patches/left-pad.patch",
   },
@@ -46,7 +49,9 @@
 
     "bar": ["bar@../../vendor/bar-1.0.0.tgz", {}, "sha512-rYZpKQ0ENCY4t6zBiViPArQhargpXgWQvRkol3oj3/XRYcVroaSrB1OfDYCOwthKrWO7HckE9O6Go8Kl5pnz/Q=="],
 
-    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA=="],
+    "left-pad": ["left-pad@1.3.0", "", { "dependencies": { "pad": "^1.0.0" } }, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA=="],
+
+    "pad": ["pad@./vendor/pad-1.0.0.tgz", {}, "sha512-rYZpKQ0ENCY4t6zBiViPArQhargpXgWQvRkol3oj3/XRYcVroaSrB1OfDYCOwthKrWO7HckE9O6Go8Kl5pnz/Q=="],
 
     "portfolio": ["portfolio@workspace:apps/portfolio"],
 

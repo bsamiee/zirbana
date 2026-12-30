@@ -7,7 +7,7 @@ use futures::{Stream, TryFutureExt, TryStreamExt};
 use serde::de::DeserializeOwned;
 
 use super::{home_region, items};
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, Refusal};
 use crate::http::parse;
 use crate::provider::Provider;
 
@@ -20,7 +20,7 @@ where T: DeserializeOwned + 'scope {
         let filters = filters.map_err(ProviderError::sdk(Provider::Aws, "build a price list query"))?;
         let region = config.region().map_or("", AsRef::as_ref);
         let home = home_region(region);
-        (home != "us-gov-west-1").ok_or_else(|| Provider::Aws.refuse(region, "AWS GovCloud has no price list endpoint"))?;
+        (home != "us-gov-west-1").ok_or_else(|| Provider::Aws.refuse(region, Refusal::Unsupported("AWS GovCloud has no price list endpoint")))?;
         let client = aws_sdk_pricing::Client::from_conf(Builder::from(config).region(Region::new(home)).build());
         let rows = items(client.get_products().service_code(service_code).set_filters(Some(filters)).into_paginator().items().send(), "read the price list");
         Ok(rows.and_then(|json| ready(parse(json.as_bytes()).map_err(ProviderError::sdk(Provider::Aws, "decode a price list product")))))

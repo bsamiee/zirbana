@@ -2,7 +2,10 @@
   "name": "@studio/ui",
   "type": "module",
   "version": "1.0.0",
+  "scripts": {
+    "build": "cp index.js word.js"
+  },
   "exports": {
-    "./word": "./index.js"
+    "./word": "./word.js"
   }
 }

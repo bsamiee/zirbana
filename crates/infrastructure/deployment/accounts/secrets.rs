@@ -1,20 +1,21 @@
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::env;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use futures::future::{BoxFuture, OptionFuture};
+use futures::future::{BoxFuture, OptionFuture, Shared};
 use heck::AsShoutySnakeCase;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{sync::OnceCell, task, task_local};
-use zirbana::app::source::RegistryConnection;
 use zirbana::environment::Environment;
 use zirbana::literal;
 use zirbana::names::VariableName;
 use zirbana::project::Document;
-use zirbana::secrets::{Identity, Source};
+use zirbana::registry;
+use zirbana::secrets::{Identity, ProcessEnvironment, Source};
 use zirbana_accounts::{ProviderError, SecretVersion, aws, doppler, openbao};
 use zirbana_registry::credentials::{CredentialError, InvalidHost};
 use zirbana_registry::{AuthConfig, Client, Connection, Credential, Credentials};
@@ -22,6 +23,7 @@ use zirbana_state::StateKey;
 
 use super::credentials::{Azure, DOPPLER_TOKEN, Google, Secret};
 use super::{AccountError, Accounts};
+use crate::FailureClass;
 use crate::host::Host;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -32,6 +34,8 @@ task_local! {
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+type Reading = Shared<BoxFuture<'static, Result<Secrets, Arc<AccountError>>>>;
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Lookup {
     source: Source,
@@ -39,24 +43,39 @@ struct Lookup {
     home: Option<PathBuf>,
 }
 
+impl Lookup {
+    fn new(source: &Source, host: &Host) -> Self {
+        let (workspace, home) = match source {
+            Source::Sealed { identity: Identity::File { .. }, .. } => (Some(host.workspace().to_owned()), Some(host.home.clone())),
+            Source::Sealed { identity: Identity::Variable(_), .. } => (Some(host.workspace().to_owned()), None),
+            Source::Environment(_) | Source::Doppler { .. } | Source::AwsSecretsManager { .. } | Source::GoogleSecretManager { .. } | Source::AzureKeyVault { .. } | Source::OpenBao { .. } =>
+                (None, None),
+        };
+        Self { source: source.clone(), workspace, home }
+    }
+}
+
 #[derive(Default)]
 struct Reads {
     inherited: core::cell::OnceCell<Accounts>,
-    sources: RefCell<BTreeMap<Lookup, Arc<OnceCell<Result<Secrets, Arc<AccountError>>>>>>,
+    sources: RefCell<BTreeMap<Lookup, Reading>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Secrets {
     pub names: Arc<BTreeMap<String, SecretString>>,
+    blank: Arc<BTreeMap<String, SecretString>>,
     ambient: bool,
 }
 
 impl Secrets {
     #[must_use]
-    pub fn new(mut names: BTreeMap<String, SecretString>, ambient: bool) -> Self {
-        names.retain(|_, value| !value.expose_secret().trim().is_empty());
-        Self { names: Arc::new(names), ambient }
+    pub fn new(names: BTreeMap<String, SecretString>, ambient: bool) -> Self {
+        let (blank, names) = names.into_iter().partition::<BTreeMap<_, _>, _>(|(_, value)| value.expose_secret().trim().is_empty());
+        Self { names: Arc::new(names), blank: Arc::new(blank), ambient }
     }
+
+    pub(crate) fn stated(&self, name: &VariableName) -> Option<&SecretString> { [&self.names, &self.blank].into_iter().find_map(|values| values.get(name.as_ref())) }
 
     // --- [SCOPES]
 
@@ -75,7 +94,7 @@ impl Secrets {
             Some(preview) => {
                 let prefix = format!("{}__", AsShoutySnakeCase(preview.id.name().as_ref()));
                 let names = held.names.iter().filter_map(|(name, value)| Some((name.strip_prefix(&prefix)?.to_owned(), value.clone()))).collect();
-                Self { names: Arc::new(names), ambient: false }
+                Self::new(names, false)
             }
             None => held,
         })
@@ -92,6 +111,8 @@ impl Secrets {
     pub(crate) async fn exchange(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> {
         Self::read(document.secret_sources(environment).exchange, host).await
     }
+
+    pub(crate) async fn caller(host: &Host) -> Result<Self, AccountError> { Self::read(&Source::Environment(ProcessEnvironment), host).await }
 
     // --- [CLIENTS]
 
@@ -114,15 +135,17 @@ impl Secrets {
     // --- [SOURCES]
 
     pub(crate) async fn read(source: &Source, host: &Host) -> Result<Self, AccountError> {
-        let slot = READS.try_with(|reads| {
-            let workspace = matches!(source, Source::Sealed { .. }).then(|| host.workspace().to_owned());
-            let home = matches!(source, Source::Sealed { identity: Identity::File { .. }, .. }).then(|| host.home.clone());
-            Arc::clone(reads.sources.borrow_mut().entry(Lookup { source: source.clone(), workspace, home }).or_default())
-        });
-        match slot {
-            Ok(slot) => slot.get_or_init(async || Box::pin(Self::fetch(source, host)).await.map_err(Arc::new)).await.clone().map_err(AccountError::Source),
-            Err(_) => Box::pin(Self::fetch(source, host)).await,
-        }
+        let reading = || {
+            let (source, host) = (source.clone(), host.clone());
+            async move { Self::fetch(&source, &host).await.map_err(Arc::new) }.boxed().shared()
+        };
+        let Ok(reading) = READS.try_with(|reads| reads.sources.borrow_mut().entry(Lookup::new(source, host)).or_insert_with(reading).clone()) else {
+            return Box::pin(Self::fetch(source, host)).await;
+        };
+        reading.clone().await.map_err(|failure| {
+            READS.with(|reads| reads.sources.borrow_mut().retain(|_, shared| !shared.ptr_eq(&reading)));
+            AccountError::Source(failure)
+        })
     }
 
     async fn fetch(source: &Source, host: &Host) -> Result<Self, AccountError> {
@@ -201,7 +224,8 @@ impl Credentials for SupplierLogins {
     fn find<'lookup>(&'lookup self, registry: &'lookup zirbana_registry::Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
         async move {
             let read = self.config.get_or_try_init(async || Ok::<_, AccountError>(Secrets::read(&self.source, &self.host).await?.docker_config(&self.host))).await;
-            read.map_err(|source| CredentialError::Provider { host: registry.clone(), source: Arc::new(source) })?.find(registry).await
+            let failed = |source: AccountError| CredentialError::Provider { host: registry.clone(), source: Arc::new(io::Error::new(FailureClass::from(&source).into(), source)) };
+            read.map_err(failed)?.find(registry).await
         }
         .boxed()
     }
@@ -212,8 +236,8 @@ impl Credentials for SupplierLogins {
 fn registry(declared: &Document, credentials: impl Credentials + 'static) -> Result<Client, InvalidHost> {
     let connections = declared.registries.iter().map(|(server, connection)| {
         let connection = match connection {
-            RegistryConnection::Http => Connection::Http,
-            RegistryConnection::Authority(certificate) => Connection::Authority(certificate.to_string()),
+            registry::Connection::Http => Connection::Http,
+            registry::Connection::Authority(certificate) => Connection::Authority(certificate.to_string()),
         };
         Ok((server.as_ref().parse()?, connection))
     });

@@ -1,0 +1,35 @@
+[package]
+name = "zirbana-reachability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Private and encrypted paths from programs to the servers they call, across machines and networks"
+keywords = ["network", "routing", "reachability", "firewall", "mesh"]
+categories = ["algorithms", "network-programming"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "paths"
+path = "../../../tests/crates/networking/reachability/paths.rs"
+
+[dependencies]
+derive_more = { workspace = true, features = ["display", "from"] }
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+schemars = { workspace = true, features = ["derive", "std"] }
+serde.workspace = true
+url = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["attr-macro"] }
+rstest.workspace = true
+
+[lints]
+workspace = true

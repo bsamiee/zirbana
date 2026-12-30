@@ -6,7 +6,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "cp -R zirbana/. dist"
+    "build": "node zirbana/server.js && cp -R zirbana/. dist"
   },
   "dependencies": {
     "@studio/ui": "workspace:*"

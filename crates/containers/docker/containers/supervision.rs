@@ -3,18 +3,17 @@ use core::pin::{Pin, pin};
 use core::{num::NonZero, time::Duration};
 use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum};
 use bollard::query_parameters::{AttachContainerOptions, LogsOptions, WaitContainerOptions};
 use futures::future::{FusedFuture, MaybeDone, maybe_done};
 use futures::{FutureExt, StreamExt};
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::exec::{Exit, Limits, capture_logs};
-use super::{id_of, instant};
-use crate::client::{pauses, within};
-use crate::{Docker, DockerError};
+use super::{Container, Exit, State};
+use crate::client::{Docker, pauses, within};
+use crate::{errors::DockerError, output::capture};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,12 +23,24 @@ pub enum Dispatch {
     Retire,
 }
 
-#[derive(Debug)]
-pub enum Outcome {
-    Exited { exit: Exit, at: Timestamp, timed_out: bool, output: Result<String, DockerError> },
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Outcome<E = DockerError> {
+    Exited { exit: Exit, at: Timestamp, timed_out: bool, output: Result<String, E> },
     Refused { reason: String },
     Retired,
     Missing,
+}
+
+impl<E> Outcome<E> {
+    pub fn map_output<F>(self, unread: impl FnOnce(E) -> F) -> Outcome<F> {
+        match self {
+            Self::Exited { exit, at, timed_out, output } => Outcome::Exited { exit, at, timed_out, output: output.map_err(unread) },
+            Self::Refused { reason } => Outcome::Refused { reason },
+            Self::Retired => Outcome::Retired,
+            Self::Missing => Outcome::Missing,
+        }
+    }
 }
 
 struct Ended {
@@ -38,26 +49,22 @@ struct Ended {
     ran: Option<Duration>,
 }
 
-enum State {
+enum Phase {
     Created,
     Refused(String),
     Running(Option<Duration>),
     Ended(Ended),
 }
 
-impl State {
-    fn read(id: &str, held: ContainerInspectResponse) -> Result<Self, DockerError> {
-        let state = held.state.ok_or_else(|| DockerError::missing(format!("state of container {id}")))?;
-        let moment = |subject, stated: Option<&str>| instant(subject, stated).ok().flatten();
-        let (began, finished) = (moment("command start", state.started_at.as_deref()), moment("command finish", state.finished_at.as_deref()));
-        let ran = |until: Timestamp| Duration::try_from(until.duration_since(began?)).ok();
-        let ended = || Self::Ended(Ended { exit: Exit::from(&state), at: finished.unwrap_or_else(Timestamp::now), ran: finished.and_then(ran) });
-        match (state.status, state.exit_code) {
-            (Some(ContainerStateStatusEnum::CREATED), _) => Ok(state.error.filter(|reason| !reason.is_empty()).map_or(Self::Created, Self::Refused)),
-            (Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::STOPPED), Some(_)) => Ok(ended()),
-            (Some(ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::REMOVING), Some(_)) if began.is_some() => Ok(ended()),
-            _ if state.running == Some(true) => Ok(Self::Running(ran(Timestamp::now()))),
-            _ => Err(DockerError::missing(format!("command state of container {id}"))),
+impl From<Container> for Phase {
+    fn from(Container { state, started, finished, .. }: Container) -> Self {
+        let ran = |until: Timestamp| Duration::try_from(until.duration_since(started?)).ok();
+        match state {
+            State::Refused(reason) => Self::Refused(reason),
+            State::Running | State::Paused | State::Restarting(_) => Self::Running(ran(Timestamp::now())),
+            State::Exited(exit) => Self::Ended(Ended { exit, at: finished.unwrap_or_else(Timestamp::now), ran: finished.and_then(ran) }),
+            State::Removing(exit) | State::Dead(exit) if started.is_some() => Self::Ended(Ended { exit, at: finished.unwrap_or_else(Timestamp::now), ran: finished.and_then(ran) }),
+            State::Created | State::Removing(_) | State::Dead(_) => Self::Created,
         }
     }
 }
@@ -106,15 +113,15 @@ impl Command<'_> {
             () = exiting.as_mut() => Dispatch::Retire,
             () = accepted.notified() => before_start().await?,
         };
-        let reading = capture_logs(output, self.each_end);
+        let reading = capture(output, self.each_end);
         let retired = match dispatch {
             Dispatch::Start => return Ok(Box::pin(self.follow(self.start(), exiting, reading)).await?),
             Dispatch::Retire => self.retire().await?,
         };
         Ok(match retired {
-            Some(State::Refused(reason)) => Outcome::Refused { reason },
-            Some(State::Running(_) | State::Ended(_)) => Box::pin(self.follow(ready(Ok(())), exiting, reading)).await?,
-            Some(State::Created) | None => Box::pin(self.follow(pending(), exiting, reading)).await?,
+            Some(Phase::Refused(reason)) => Outcome::Refused { reason },
+            Some(Phase::Running(_) | Phase::Ended(_)) => Box::pin(self.follow(ready(Ok(())), exiting, reading)).await?,
+            Some(Phase::Created) | None => Box::pin(self.follow(pending(), exiting, reading)).await?,
         })
     }
 
@@ -122,20 +129,20 @@ impl Command<'_> {
         let Err(refused) = self.docker.api().start_container(self.id, None).await else { return Ok(()) };
         let failure = DockerError::operation("start container", self.id)(refused);
         match (failure.status(), self.observe().await) {
-            (_, Ok(Some(State::Running(_) | State::Ended(_)))) => Ok(()),
+            (_, Ok(Some(Phase::Running(_) | Phase::Ended(_)))) => Ok(()),
             (None, Ok(None) | Err(_)) => match self.limit {
                 Some(_) => pending().await,
                 None => matches!(self.bounded(self.docker.has_started(self.id)).await, Ok(true)).ok_or(failure),
             },
-            (_, Ok(Some(State::Created | State::Refused(_)) | None) | Err(_)) => Err(failure),
+            (_, Ok(Some(Phase::Created | Phase::Refused(_)) | None) | Err(_)) => Err(failure),
         }
     }
 
-    async fn retire(&self) -> Result<Option<State>, DockerError> {
+    async fn retire(&self) -> Result<Option<Phase>, DockerError> {
         match self.observe().await? {
-            Some(State::Created) => match self.docker.remove_stopped(self.id).await {
+            Some(Phase::Created) => match self.docker.remove_stopped(self.id).await {
                 Err(conflict) if conflict.status() == Some(409) => match self.observe().await? {
-                    Some(State::Created) => Err(conflict),
+                    Some(Phase::Created) => Err(conflict),
                     current => Ok(current),
                 },
                 removed => removed.map(|()| None),
@@ -170,8 +177,8 @@ impl Command<'_> {
             reading.as_mut().take_output().transpose().map(Option::unwrap_or_default)
         };
         match (self.bounded(self.observe()).await, ending) {
-            (Ok(Some(State::Refused(reason))), _) => Ok(Outcome::Refused { reason }),
-            (Ok(Some(State::Ended(ended))), _) => Ok(self.recorded(ended, termination, Some(self.bounded(collecting).await)).await),
+            (Ok(Some(Phase::Refused(reason))), _) => Ok(Outcome::Refused { reason }),
+            (Ok(Some(Phase::Ended(ended))), _) => Ok(self.recorded(ended, termination, Some(self.bounded(collecting).await)).await),
             (_, Ok(Some((exit, at)))) if is_confirmed || exit.status != 0 || self.bounded(self.docker.has_started(self.id)).await? =>
                 Ok(Outcome::Exited { exit, at, timed_out: termination.timed_out(None, self.limit), output: self.bounded(collecting).await }),
             (_, Err(failure)) if is_confirmed || self.bounded(self.docker.has_started(self.id)).await? => Err(failure),
@@ -190,8 +197,8 @@ impl Command<'_> {
         let confirming = async {
             starting.await?;
             Ok::<_, DockerError>(match self.observe().await {
-                Ok(Some(State::Running(elapsed))) => elapsed,
-                Ok(Some(State::Created | State::Refused(_) | State::Ended(_)) | None) | Err(_) => None,
+                Ok(Some(Phase::Running(elapsed))) => elapsed,
+                Ok(Some(Phase::Created | Phase::Refused(_) | Phase::Ended(_)) | None) | Err(_) => None,
             })
         };
         let Ok(elapsed) = timeout(limit, confirming).await else { return Ok(()) };
@@ -202,9 +209,9 @@ impl Command<'_> {
     async fn unanswered<Reading: Future<Output = Result<String, DockerError>>>(&self, reading: Pin<&mut MaybeDone<Reading>>) {
         reading.await;
         match self.bounded(self.observe()).await {
-            Ok(Some(State::Refused(_) | State::Ended(_))) => (),
-            Ok(None) => sleep(self.response_limit()).await,
-            Ok(Some(State::Created | State::Running(_))) | Err(_) => pending().await,
+            Ok(Some(Phase::Refused(_) | Phase::Ended(_))) => (),
+            Ok(None) => sleep(self.docker.response_limit()).await,
+            Ok(Some(Phase::Created | Phase::Running(_))) | Err(_) => pending().await,
         }
     }
 
@@ -238,9 +245,9 @@ impl Command<'_> {
         loop {
             match self.bounded(self.docker.api().kill_container(self.id, None)).await {
                 Err(refused) if refused.status() == Some(409) => match self.bounded(self.retire()).await? {
-                    Some(State::Running(_)) => pauses.next().await.unwrap_or_default(),
-                    Some(State::Ended(_)) => break Ok(Stop::Recorded),
-                    Some(State::Created | State::Refused(_)) => break Err(refused),
+                    Some(Phase::Running(_)) => pauses.next().await.unwrap_or_default(),
+                    Some(Phase::Ended(_)) => break Ok(Stop::Recorded),
+                    Some(Phase::Created | Phase::Refused(_)) => break Err(refused),
                     None => break Ok(Stop::Gone),
                 },
                 Err(missing) if missing.status() == Some(404) => break Ok(Stop::Gone),
@@ -259,16 +266,14 @@ impl Command<'_> {
 
     // --- [OBSERVATION]
 
-    async fn observe(&self) -> Result<Option<State>, DockerError> { self.docker.container(self.id).await?.map(|held| State::read(self.id, held)).transpose() }
+    async fn observe(&self) -> Result<Option<Phase>, DockerError> { Ok(self.docker.container(self.id).await?.map(Phase::from)) }
 
     async fn logs(&self, follow: bool) -> Result<String, DockerError> {
         let options = LogsOptions { follow, stdout: true, stderr: true, ..LogsOptions::default() };
-        capture_logs(self.docker.api().logs(self.id, Some(options)), self.each_end).await
+        capture(self.docker.api().logs(self.id, Some(options)), self.each_end).await
     }
 
-    fn response_limit(&self) -> Duration { self.docker.request_timeout().unwrap_or(Limits { .. }.within) }
-
-    async fn bounded<T, E: Into<DockerError>>(&self, work: impl Future<Output = Result<T, E>>) -> Result<T, DockerError> { within(self.response_limit(), self.id, work).await }
+    async fn bounded<T, E: Into<DockerError>>(&self, work: impl Future<Output = Result<T, E>>) -> Result<T, DockerError> { within(self.docker.response_limit(), self.id, work).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -281,13 +286,13 @@ impl Docker {
         each_end: NonZero<usize>,
         before_start: impl AsyncFnOnce() -> Result<Dispatch, E>,
     ) -> Result<Outcome, E> {
-        let Some(held) = self.container(container).await? else { return Ok(Outcome::Missing) };
-        let id = id_of(&held)?.to_owned();
+        let Some(current) = self.container(container).await? else { return Ok(Outcome::Missing) };
+        let id = current.id.clone();
         let command = Command { docker: self, id: &id, limit, each_end };
-        Ok(match State::read(&id, held)? {
-            State::Created | State::Refused(_) => command.dispatch(before_start).await?,
-            State::Ended(ended) => command.recorded(ended, Termination::Timely, None).await,
-            State::Running(_) => {
+        Ok(match Phase::from(current) {
+            Phase::Created | Phase::Refused(_) => command.dispatch(before_start).await?,
+            Phase::Ended(ended) => command.recorded(ended, Termination::Timely, None).await,
+            Phase::Running(_) => {
                 let exiting = pin!(maybe_done(stamped(self.wait_once(&id, None))));
                 Box::pin(command.follow(ready(Ok(())), exiting, command.logs(true))).await?
             }

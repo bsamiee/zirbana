@@ -10,7 +10,8 @@
 - When `deployment` assembles steps that outside callers need too, give the capability an operation that owns them
 - Take domain values as inputs. Packages that [know the definition](../ARCHITECTURE.md#031-boundaries) translate it into operations
 - Keep the definition model and its schema in `definition/project`
-- Declare arguments in their request module. Register each operation [once](../../crates/infrastructure/deployment/requests.rs) for CLI and MCP
+- Declare each [operation](../../crates/infrastructure/deployment/README.md#043-another_operation) once, in the request module of its subject
+- Read operations from these modules in the CLI, the MCP server and the SDKs
 - Keep exit status and terminal output in `cli/`
 
 [`networking/dns`](../../crates/networking/dns/README.md) compares desired with observed records and knows no routes. `deployment` turns routes into records, then calls the package as any other program would.
@@ -23,7 +24,7 @@
 - Call the maintained SDK of a provider. Without one, generate the calls from its published specification, or implement its published protocol
 - Keep the wire types, request construction, ID rules and recovery guarantees of a provider in its implementation module
 - Take inputs that one provider alone has through its module, such as `machines::aws::Launch`
-- State through the shared contract what an implementation supports, as `Supplier::capabilities` and `Supplier::replay` do
+- State through the shared contract what an implementation supports, as `Supplier::capabilities` and `Supplier::guarantees` do
 - Put a provider client that capabilities share in `cloud/accounts`. What it does to a resource stays with the capability
 
 ## [03]-[OPERATIONS]

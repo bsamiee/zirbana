@@ -95,6 +95,9 @@ impl Readers {
 
     pub fn iter(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
 
+    #[must_use]
+    pub fn is_subset(&self, other: &Self) -> bool { self.0.keys().all(|reader| other.0.contains_key(reader)) }
+
     fn digest(&self) -> [u8; 32] { Sha256::digest(self.to_string().as_bytes()).0 }
 
     #[must_use]
@@ -158,7 +161,7 @@ impl DataKey {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vault {
     pub(crate) readers: Readers,
@@ -180,9 +183,9 @@ impl Vault {
     }
 
     fn open(&self, key: Option<&StateKey>) -> Result<DataKey, StateFailure> {
-        let held = key.ok_or(StateFailure::Key(KeyFault::Missing))?.open(&self.sealed)?;
-        let opened = held.expose_secret().split_first_chunk::<32>().filter(|(_, digest)| **digest == self.readers.digest());
-        opened.map(|(contents, _)| DataKey(*contents)).ok_or_else(|| StateFailure::altered("the list of readers"))
+        let contents = key.ok_or(StateFailure::Key(KeyFault::Missing))?.open(&self.sealed)?;
+        let opened = contents.expose_secret().split_first_chunk::<32>().filter(|(_, digest)| **digest == self.readers.digest());
+        opened.map(|(data, _)| DataKey(*data)).ok_or_else(|| StateFailure::altered("the list of readers"))
     }
 }
 

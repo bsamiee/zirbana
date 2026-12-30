@@ -13,27 +13,25 @@ use futures::{FutureExt, StreamExt};
 use jiff::Timestamp;
 use oci_spec::image::Digest;
 use serde::Serialize;
-use serde_json::Value;
-use tokio::sync::RwLock;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::sleep;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use zirbana::app::process::Ready;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Kind, Producer, Segment};
+use zirbana::reference::{Address, Id, Kind, Producer, Segment};
 use zirbana_build::Watcher;
 use zirbana_docker::Project;
-use zirbana_docker::containers::events::{ContainerEvent, State};
-use zirbana_docker::containers::exec::{Exit, Limits};
+use zirbana_docker::containers::Exit;
+use zirbana_docker::containers::events::{Action, ContainerEvent};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_jobs::postgres::RunningRelay;
 use zirbana_provisioning::graph::Wait;
 use zirbana_provisioning::history::History;
 
-use self::builds::{Prepared, Source};
-use self::environment::{Attempt, Lease, LocalEnvironment, Scope, is_transient};
+use self::builds::{Artifact, Prepared, Source};
+use self::environment::{Attempt, Lease, LocalEnvironment, Scope};
 use self::revision::{Capture, Revision};
 use self::start::Drain;
-use crate::DeploymentError;
 use crate::accounts::Secrets;
 use crate::application::workloads::drive_local;
 use crate::errors::class::FailureClass;
@@ -41,17 +39,19 @@ use crate::host::ownership::{Component, checkout};
 use crate::host::progress::{self, Current, Phase, Progress, Serving, Session};
 use crate::host::{Host, Run};
 use crate::plan::report::Plan;
-use crate::releases::Applied;
-use crate::requests::Failure;
+use crate::releases::{Applied, Outcome};
 use crate::services::postgres::queues::relays::finish;
+use crate::state::work::Infrastructure;
+use crate::{DeploymentError, Failure};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod access;
 pub mod addresses;
 mod builds;
 pub mod checkouts;
 pub mod cleanup;
+pub mod command;
+pub mod configuration;
 pub mod copies;
 pub mod docker;
 pub(crate) mod environment;
@@ -85,7 +85,7 @@ impl fmt::Display for Update<'_> {
 enum Event {
     Captured(String),
     Read(Result<Arc<Revision>, DeploymentError>),
-    Built { artifact: Address, source: Digest, built: Result<Prepared, DeploymentError> },
+    Built { artifact: Artifact, source: Digest, built: Result<Arc<Prepared>, DeploymentError> },
     Attempted(Box<Attempted>),
     Container(ContainerEvent),
     Listed(Vec<ContainerSummary>),
@@ -93,6 +93,7 @@ enum Event {
     Substituted(BTreeSet<Address>),
     Lost(DeploymentError),
     Progress(Progress),
+    Recorded(Progress),
 }
 
 struct Tasks<'up> {
@@ -143,22 +144,29 @@ impl Build {
             Self::Refused { source, .. } => source.as_ref(),
         }
     }
+
+    fn unbuilt_tasks(builds: &BTreeMap<Artifact, Self>, revision: &Revision, released: &BTreeMap<Address, String>) -> BTreeSet<Address> {
+        let building = builds.iter().filter(|(_, build)| matches!(build, Self::Running { .. })).filter_map(|(artifact, _)| revision.source(artifact));
+        building.flat_map(|source| &source.tasks).filter(|(task, inputs)| released.get(*task) != Some(*inputs)).map(|(task, _)| task.clone()).collect()
+    }
 }
 
 // --- [ATTEMPTS]
 
+#[derive(Clone)]
 struct Basis {
     revision: Arc<Revision>,
-    artifacts: BTreeSet<Address>,
+    artifacts: BTreeSet<Artifact>,
+    unbuilt_tasks: BTreeSet<Address>,
 }
 
 #[derive(Default)]
 struct Attempted {
     basis: Option<Basis>,
-    history: History<Address, Value, DeploymentError>,
-    failures: Vec<DeploymentError>,
+    history: History<Infrastructure, DeploymentError>,
+    outcome: Outcome,
     completed: BTreeSet<Address>,
-    ended: Option<DeploymentError>,
+    released: BTreeMap<Address, String>,
     relays: Vec<RunningRelay>,
 }
 
@@ -178,8 +186,7 @@ struct Driver<'up> {
     revision: Option<Arc<Revision>>,
     failure: Option<DeploymentError>,
     is_reading: bool,
-    builds: BTreeMap<Address, Build>,
-    images: Arc<RwLock<()>>,
+    builds: BTreeMap<Artifact, Build>,
     attempting: Attempting,
     reacting: BTreeMap<Address, Reacting>,
     successors: BTreeMap<Address, String>,
@@ -206,17 +213,28 @@ enum Reaction {
 }
 
 impl Reaction {
-    fn of(kind: Kind, component: &progress::Component, (id, successor): (&str, Option<&str>), state: State) -> Self {
+    fn of(kind: Kind, component: &progress::Component, (id, successor): (&str, Option<&str>), action: Action) -> Self {
         let serves = |serving: &Serving| serving.container.as_deref() == Some(id);
-        match (state, &component.current) {
-            (State::Exited { .. } | State::Removed, _) if successor == Some(id) => Self::Withdrawn,
+        match (action, &component.current) {
+            (Action::Exited { .. } | Action::Removed, _) if successor == Some(id) => Self::Withdrawn,
             _ if component.update.as_ref().is_some_and(Phase::is_working) => Self::None,
-            (State::Exited { exit, .. }, Current::Serving(serving)) if serves(serving) => Self::Exited { source: serving.source.clone(), exit },
-            (State::Started, Current::Serving(serving)) if serving.container.is_some() && !serves(serving) && matches!(kind, Kind::Process | Kind::Container) => Self::Succeeded,
-            (State::Started, Current::Exited { source, .. }) if matches!(kind, Kind::Process | Kind::Container) => Self::Started { source: source.clone() },
-            (State::Started | State::Removed, Current::Exited { .. }) => Self::Attempt,
+            (Action::Exited { exit, .. }, Current::Serving(serving)) if serves(serving) => Self::Exited { source: serving.source.clone(), exit },
+            (Action::Started, Current::Serving(serving)) if serving.container.is_some() && !serves(serving) && matches!(kind, Kind::Process | Kind::Container) => Self::Succeeded,
+            (Action::Started, Current::Exited { source, .. }) if matches!(kind, Kind::Process | Kind::Container) => Self::Started { source: source.clone() },
+            (Action::Started | Action::Removed, Current::Exited { .. }) => Self::Attempt,
+            (Action::Removed, Current::Serving(serving)) if serves(serving) => Self::Attempt,
             (
-                State::Created | State::Started | State::Exited { .. } | State::OutOfMemory | State::Healthy | State::Unhealthy | State::Paused | State::Resumed | State::Removed,
+                Action::Created
+                | Action::Started
+                | Action::Exited { .. }
+                | Action::OutOfMemory
+                | Action::Healthy
+                | Action::Unhealthy
+                | Action::Paused
+                | Action::Resumed
+                | Action::Updated
+                | Action::Signalled
+                | Action::Removed,
                 Current::Absent | Current::Serving(_) | Current::External(_) | Current::Exited { .. } | Current::Completed { .. },
             ) => Self::None,
         }
@@ -226,7 +244,7 @@ impl Reaction {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn inspect(run: &Run, document: &Document, host: &Host) -> Result<Plan, DeploymentError> {
-    run.bounded(async || Box::pin(LocalEnvironment::installed(document, host, run.parallel).await?.inspect()).await).await
+    run.bounded(async || Box::pin(LocalEnvironment::installed(document, host, run.parallel).await?.inspect(run)).await).await
 }
 
 pub async fn apply(run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
@@ -250,7 +268,6 @@ pub(crate) async fn up(run: &Run, host: &Host, scope: Scope, reply: &mut dyn FnM
         failure: None,
         is_reading: true,
         builds: BTreeMap::new(),
-        images: Arc::default(),
         attempting: Attempting::Idle(Box::default()),
         reacting: BTreeMap::new(),
         successors: BTreeMap::new(),
@@ -347,14 +364,14 @@ impl Driver<'_> {
             self.refusal()?;
             if let Some(revision) = self.revision.clone() {
                 let (run, host) = (self.tasks.run.unlimited(), self.host);
-                self.tasks.start(async move |_| drive_local(&run, &revision.declared.definition().document().backend, host, true).await);
+                self.tasks.start(async move |_| drive_local(&run, &revision.declared.definition().document().backend, host).await);
             }
             let serving = async || -> Result<(), DeploymentError> {
                 loop {
                     self.advance(reply).await?;
                 }
             };
-            run.held(serving).await
+            run.serve(serving).await
         };
         let ended = following.await;
         finish(self.close().await, ended).await
@@ -383,6 +400,12 @@ impl Driver<'_> {
     fn apply(&mut self, event: Event) -> Result<(), DeploymentError> {
         match event {
             Event::Progress(progress) => self.fold(&progress),
+            Event::Recorded(progress) => {
+                let is_ours = |address: &Address| address.kind() != Kind::Container || self.revision.as_ref().is_some_and(|revision| revision.declared.declares(address));
+                if matches!(&progress, Progress::Output { address, .. } | Progress::Exception { address, .. } if is_ours(address)) {
+                    self.report(progress);
+                }
+            }
             Event::Captured(revision) => {
                 self.is_reading = true;
                 self.report(Progress::Revision { revision: Some(revision) });
@@ -408,7 +431,9 @@ impl Driver<'_> {
     }
 
     fn withhold(&mut self) {
-        while let Some((address, needs)) = self.blocked() {
+        while matches!(self.attempting, Attempting::Idle(_))
+            && let Some((address, needs)) = self.blocked()
+        {
             self.change(&address, Phase::Withheld { needs });
         }
     }
@@ -427,7 +452,7 @@ impl Driver<'_> {
         if serves(if has_apps { |kind| kind == Kind::Process } else { |_| true }) {
             return Ok(());
         }
-        let attempted = if let Attempting::Idle(attempted) = &mut self.attempting { core::mem::take(&mut attempted.failures).into_iter().chain(attempted.ended.take()).collect() } else { Vec::new() };
+        let attempted = if let Attempting::Idle(attempted) = &mut self.attempting { core::mem::take(&mut attempted.outcome).into_errors().collect() } else { Vec::new() };
         let unbuilt = self.builds.values().filter_map(|build| if let Build::Refused { failure, .. } = build { Some(DeploymentError::from(Arc::clone(failure))) } else { None });
         DeploymentError::all(self.failure.take().into_iter().chain(attempted).chain(unbuilt))
     }
@@ -446,7 +471,7 @@ impl Driver<'_> {
         if let Attempting::Idle(attempted) = self.attempting { attempted.relays } else { Vec::new() }
     }
 
-    fn fail(&mut self, failure: &DeploymentError) { self.report(Progress::Failed { failure: Failure::new(failure, None, None) }); }
+    fn fail(&mut self, failure: &DeploymentError) { self.report(Progress::Failed { failure: Failure::new(failure, None) }); }
 
     fn change(&mut self, address: &Address, phase: Phase) { self.report(Progress::Change { address: address.clone(), phase }); }
 
@@ -457,10 +482,26 @@ impl Driver<'_> {
         (self.failure, self.is_reading) = (None, false);
         let opened = revision.lease.clone().filter(|_| earlier.is_none_or(|earlier| earlier.lease.is_none()));
         opened.into_iter().for_each(|lease| self.hold(lease, revision));
+        let read = revision.sources.iter().filter_map(|(artifact, source)| Some((artifact, source.as_ref().ok()?)));
+        let written = read.flat_map(|(artifact, source)| source.files.iter().map(move |path| (artifact.address(), path.clone()))).collect::<BTreeSet<_>>();
+        written.into_iter().for_each(|(address, path)| self.report(Progress::Written { address, path }));
         let mut former = core::mem::take(&mut self.builds);
-        self.builds = revision.sources.iter().map(|(artifact, source)| (artifact.clone(), self.build(revision, artifact, source, former.remove(artifact)))).collect();
+        let builds = revision.sources.iter().map(|(artifact, source)| {
+            let kept = former.remove(artifact).filter(|former| source.as_ref().is_ok_and(|source| former.source() == Some(source.digest())));
+            let begun = kept.is_none().then(|| artifact.app.clone());
+            let build = kept.unwrap_or_else(|| match source {
+                Ok(source) => self.build(revision, artifact, source),
+                Err(failure) => Build::Refused { source: None, failure: Arc::clone(failure) },
+            });
+            (begun, (artifact.clone(), build))
+        });
+        let (begun, builds): (Vec<_>, BTreeMap<_, _>) = builds.unzip();
+        self.builds = builds;
+        let left = former.into_keys().map(|artifact| artifact.app).filter(|app| self.builds.keys().any(|artifact| artifact.app == *app));
+        let changed = begun.into_iter().flatten().chain(left).collect::<BTreeSet<_>>();
+        changed.iter().for_each(|app| self.report_builds(app));
         if let Attempting::Idle(attempted) = &mut self.attempting
-            && attempted.failures.iter().chain(&attempted.ended).any(is_transient)
+            && attempted.outcome.errors().any(|failure| failure.class().is_transient())
         {
             attempted.basis = None;
         }
@@ -469,60 +510,55 @@ impl Driver<'_> {
     fn hold(&mut self, lease: Lease, revision: &Revision) {
         let project = checkout(&revision.declared.definition().document().backend, &self.host.root);
         self.report(Progress::Dashboard { url: lease.session.receiver.dashboard(&project) });
-        let (lost, telemetry, run) = (lease.lost(), lease.session.receiver.events(&project), self.tasks.run.clone());
+        let (lost, telemetry) = (lease.lost(), lease.session.receiver.events(&project));
         self.tasks.start(async move |reports| drop(reports.send(Event::Lost(lost.await))));
-        self.tasks.start(|_| {
-            telemetry.for_each(move |event| {
-                run.progressed(event);
+        self.tasks.start(async move |reports| {
+            let recorded = telemetry.for_each(|event| {
+                drop(reports.send(Event::Recorded(event)));
                 ready(())
-            })
+            });
+            recorded.await;
         });
         self.tasks.start(async move |reports| follow_containers(lease, project, &reports).await);
     }
 
-    fn build(&mut self, revision: &Arc<Revision>, artifact: &Address, source: &Result<Source, Arc<DeploymentError>>, former: Option<Build>) -> Build {
-        let source = match source {
-            Ok(source) => source,
-            Err(failure) => {
-                self.change(artifact, Phase::Failed { failure: Failure::new(failure, None, None) });
-                return Build::Refused { source: None, failure: Arc::clone(failure) };
-            }
-        };
-        source.files.iter().for_each(|path| self.report(Progress::Written { address: artifact.clone(), path: path.clone() }));
-        if let Some(former) = former.filter(|former| former.source() == Some(&source.digest)) {
-            return former;
-        }
-        self.change(artifact, Phase::Preparing);
-        let (stop, digest) = (CancellationToken::new(), source.digest.clone());
-        let (stopped, run, host, revision, artifact, images) = (stop.clone(), self.tasks.run.renewed(), self.host, Arc::clone(revision), artifact.clone(), Arc::clone(&self.images));
+    fn build(&self, revision: &Arc<Revision>, artifact: &Artifact, source: &Source) -> Build {
+        let (stop, digest) = (CancellationToken::new(), source.digest().clone());
+        let (stopped, run, host, revision, artifact) = (stop.clone(), self.tasks.run.renewed(), self.host, Arc::clone(revision), artifact.clone());
         self.tasks.start(async move |reports| {
             let building = Secrets::fresh(async {
-                let _kept = images.read().await;
                 let (lease, source) = revision.lease.as_ref().zip(revision.source(&artifact)).ok_or(DeploymentError::Unresolved("the captured source of an app"))?;
                 revision.declared.environment(&run, host).build(&run, lease, &artifact, source).await
             });
             let built = stopped.run_until_cancelled(Box::pin(building)).await;
-            built.into_iter().for_each(|built| drop(reports.send(Event::Built { artifact: artifact.clone(), source: digest.clone(), built })));
+            built.into_iter().for_each(|built| drop(reports.send(Event::Built { artifact: artifact.clone(), source: digest.clone(), built: built.map(Arc::new) })));
         });
-        Build::Running { source: source.digest.clone(), _cancelled_on_drop: stop.drop_guard() }
+        Build::Running { source: source.digest().clone(), _cancelled_on_drop: stop.drop_guard() }
     }
 
-    fn built(&mut self, artifact: Address, source: Digest, built: Result<Prepared, DeploymentError>) {
+    fn report_builds(&mut self, app: &Id<{ Kind::App }>) {
+        let builds = || self.builds.iter().filter(|(artifact, _)| artifact.app == *app).map(|(_, build)| build);
+        let refused = builds().filter_map(|build| if let Build::Refused { failure, .. } = build { Some(DeploymentError::from(Arc::clone(failure))) } else { None });
+        let phase = match DeploymentError::all(refused) {
+            Err(failure) => Phase::Failed { failure: Failure::new(&failure, None) },
+            Ok(()) if builds().any(|build| matches!(build, Build::Running { .. })) => Phase::Preparing,
+            Ok(()) => Phase::Completed,
+        };
+        self.change(&Address::from(app).child(Segment::Artifacts), phase);
+    }
+
+    fn built(&mut self, artifact: Artifact, source: Digest, built: Result<Arc<Prepared>, DeploymentError>) {
         let is_awaited = |build: &Build| matches!(build, Build::Running { source: awaited, .. } if *awaited == source);
         if !self.builds.get(&artifact).is_some_and(is_awaited) {
             return;
         }
         let build = match built {
-            Ok(prepared) => {
-                self.change(&artifact, Phase::Completed);
-                Build::Ready(Arc::new(prepared))
-            }
-            Err(failure) => {
-                self.change(&artifact, Phase::Failed { failure: Failure::new(&failure, None, None) });
-                Build::Refused { source: (!is_transient(&failure)).then_some(source), failure: Arc::new(failure) }
-            }
+            Ok(prepared) => Build::Ready(prepared),
+            Err(failure) => Build::Refused { source: (!failure.class().is_transient()).then_some(source), failure: Arc::new(failure) },
         };
+        let app = artifact.app.clone();
         self.builds.insert(artifact, build);
+        self.report_builds(&app);
     }
 
     // --- [ATTEMPTS]
@@ -531,17 +567,21 @@ impl Driver<'_> {
         let Some(revision) = self.revision.clone() else { return };
         let prepared = self.builds.iter().filter_map(|(artifact, build)| if let Build::Ready(prepared) = build { Some((artifact.clone(), Arc::clone(prepared))) } else { None });
         let prepared = prepared.collect::<BTreeMap<_, _>>();
-        let is_new = |basis: &Basis, artifact: &Address| !basis.artifacts.contains(artifact) || revision.source(artifact) != basis.revision.source(artifact);
+        let is_new = |basis: &Basis, artifact: &Artifact| !basis.artifacts.contains(artifact) || revision.source(artifact) != basis.revision.source(artifact);
         if let Attempting::Running { basis, drain } = &self.attempting {
             let is_redeclared = revision.redeclares(&basis.revision);
-            let is_superseded = |artifact: &Address| is_redeclared || prepared.contains_key(artifact) && is_new(basis, artifact);
+            let is_superseded = |artifact: &Artifact| is_redeclared || prepared.contains_key(artifact) && is_new(basis, artifact);
             if is_redeclared || basis.artifacts.iter().any(is_superseded) {
                 drain.supersede(is_superseded);
             }
             return;
         }
         let is_due = |attempted: &Attempted| {
-            let is_outdated = |basis: &Basis| revision.redeclares(&basis.revision) || prepared.keys().any(|artifact| is_new(basis, artifact));
+            let is_outdated = |basis: &Basis| {
+                revision.redeclares(&basis.revision)
+                    || prepared.keys().any(|artifact| is_new(basis, artifact))
+                    || basis.unbuilt_tasks != Build::unbuilt_tasks(&self.builds, &revision, &attempted.released)
+            };
             !self.returned.is_empty() || attempted.basis.as_ref().is_none_or(is_outdated)
         };
         let earlier = match &mut self.attempting {
@@ -550,37 +590,40 @@ impl Driver<'_> {
         };
         let exited = self.session.components.iter().filter(|(_, component)| matches!(component.current, Current::Exited { .. })).map(|(address, _)| address.clone());
         let touched = exited.chain(core::mem::take(&mut self.returned)).collect::<BTreeSet<_>>();
-        let artifacts = prepared.keys().cloned().collect::<BTreeSet<_>>();
+        let (artifacts, unbuilt_tasks) = (prepared.keys().cloned().collect::<BTreeSet<_>>(), Build::unbuilt_tasks(&self.builds, &revision, &earlier.released));
         let drain = Drain::new(artifacts.iter().cloned());
-        self.attempting = Attempting::Running { basis: Basis { revision: Arc::clone(&revision), artifacts: artifacts.clone() }, drain: drain.clone() };
+        let basis = Basis { revision: Arc::clone(&revision), artifacts, unbuilt_tasks };
+        self.attempting = Attempting::Running { basis: basis.clone(), drain: drain.clone() };
         let (run, host) = (self.tasks.run.renewed(), self.host);
         self.tasks.start(async move |reports| {
             let attempting = Secrets::fresh(async {
-                let Attempted { mut history, relays, .. } = earlier;
+                let Attempted { mut history, relays, released, .. } = earlier;
                 history.retain(|address| revision.declared.declares(address) && !touched.iter().any(|component| component.contains(address)));
                 let run = run.within(revision.declared.definition().document().timeout);
                 let environment = revision.declared.environment(&run, host);
-                let inputs = revision.inputs(prepared);
+                let inputs = revision.inputs(prepared, basis.unbuilt_tasks.clone());
+                let tasks = inputs.tasks.clone();
                 let attempt = Box::pin(environment.attempt(&run, revision.lease.clone(), inputs, &mut history, drain.clone())).await;
-                let (failures, completed, ended, started) = match attempt {
-                    Ok(Attempt { outcome, completed, ended, relays, .. }) => (outcome.failures, completed, ended, relays),
-                    Err(failure) => (Vec::new(), BTreeSet::new(), Some(failure), None),
+                let (outcome, completed, started) = match attempt {
+                    Ok(Attempt { outcome, completed, relays, .. }) => (outcome, completed, relays),
+                    Err(failure) => (Outcome { failures: vec![failure], ..Outcome::default() }, BTreeSet::new(), None),
                 };
                 let (relays, former) = match started {
                     Some(started) => (started, relays),
                     None => (relays, Vec::new()),
                 };
                 finish(former, Ok(())).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit"));
-                let basis = (!drain.whole.is_cancelled()).then_some(Basis { revision: Arc::clone(&revision), artifacts });
-                drop(reports.send(Event::Attempted(Box::new(Attempted { basis, history, failures, completed, ended, relays }))));
+                let released = released.into_iter().chain(tasks.into_iter().filter(|(task, _)| completed.contains(task))).collect();
+                let basis = (!drain.whole.is_cancelled()).then_some(basis);
+                drop(reports.send(Event::Attempted(Box::new(Attempted { basis, history, outcome, completed, released, relays }))));
             });
             attempting.await;
         });
     }
 
     fn attempted(&mut self, attempted: Box<Attempted>) {
-        attempted.ended.iter().for_each(|failure| self.fail(failure));
-        if let Some(Basis { revision, .. }) = attempted.basis.as_ref().filter(|_| attempted.ended.is_none()) {
+        attempted.outcome.failures.iter().for_each(|failure| self.fail(failure));
+        if let Some(Basis { revision, .. }) = attempted.basis.as_ref().filter(|_| attempted.outcome.failures.is_empty()) {
             let is_gone = |address: &Address, component: &progress::Component| {
                 let is_removed = || graph::remover(address, |app| revision.declared.declares(app)).is_some_and(|step| attempted.completed.contains(&step));
                 !revision.declared.declares(address) && (!matches!(component.current, Current::Serving(_)) || is_removed())
@@ -598,11 +641,10 @@ impl Driver<'_> {
     }
 
     fn blocked(&self) -> Option<(Address, BTreeMap<Producer, Wait>)> {
-        let is_started = |artifact: &Address| matches!(&self.attempting, Attempting::Running { basis, .. } if basis.artifacts.contains(artifact));
         let is_refused = |needed: &Address| {
-            let artifact = Address::from(needed.root().clone()).child(Segment::Artifacts);
+            let artifact = self.revision.as_ref().and_then(|revision| revision.declared.artifact(needed));
             let is_withheld = self.session.components.get(needed).is_some_and(|component| matches!(&component.update, Some(Phase::Withheld { needs }) if !needs.is_empty()));
-            is_withheld || matches!(self.builds.get(&artifact), Some(Build::Refused { .. })) && !is_started(&artifact)
+            is_withheld || artifact.is_some_and(|artifact| matches!(self.builds.get(&artifact), Some(Build::Refused { .. })))
         };
         self.session.components.iter().find_map(|(address, component)| match &component.update {
             Some(Phase::Waiting { needs, .. }) if needs.keys().any(|needed| matches!(needed, Producer::Declared(declared) if is_refused(declared))) => Some((address.clone(), needs.clone())),
@@ -612,13 +654,12 @@ impl Driver<'_> {
 
     fn discard(&self, revision: &Arc<Revision>) {
         let apps = &revision.declared.definition().document().apps;
-        let prepared = self.builds.iter().filter_map(|(artifact, build)| if let Build::Ready(prepared) = build { Some((artifact.clone(), Arc::clone(prepared))) } else { None });
-        let prepared = prepared.collect::<BTreeMap<_, _>>();
-        let Some(cleaning) = Arc::clone(&self.images).try_write_owned().ok().filter(|_| !apps.is_empty() && prepared.len() == apps.len()) else { return };
-        let (run, host, revision) = (self.tasks.run.clone(), self.host, Arc::clone(revision));
+        let mut declared = apps.iter().flat_map(|app| app.processes().map(|(_, process)| Artifact::new(app, process, true)));
+        let is_whole = !apps.is_empty() && declared.all(|artifact| matches!(self.builds.get(&artifact), Some(Build::Ready(_))));
+        let Some(revision) = is_whole.then(|| Arc::clone(revision)) else { return };
+        let (run, host) = (self.tasks.run.clone(), self.host);
         self.tasks.start(async move |_| {
-            let _cleaning = cleaning;
-            let discarding = OptionFuture::from(revision.lease.as_ref().map(async |lease| revision.declared.environment(&run, host).discard(lease, &prepared).await));
+            let discarding = OptionFuture::from(revision.lease.as_ref().map(async |lease| revision.declared.environment(&run, host).discard(lease).await));
             let discarded = discarding.await.transpose();
             discarded.map_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not remove the images of earlier edits, which stay until the next one"), drop);
         });
@@ -644,7 +685,7 @@ impl Driver<'_> {
                 self.leave(&address);
             }
         }
-        running.into_iter().for_each(|(id, labels)| self.observe(ContainerEvent { at, name: String::new(), id, labels, state: State::Started }));
+        running.into_iter().for_each(|(id, labels)| self.observe(ContainerEvent { at, name: String::new(), id, labels, action: Action::Started }));
     }
 
     fn observe(&mut self, event: ContainerEvent) {
@@ -654,10 +695,10 @@ impl Driver<'_> {
         }
         let Some(component) = self.session.components.get(&address).filter(|_| !self.substituted.contains(&address)) else { return };
         let Some((lease, revision)) = self.revision.as_ref().and_then(|revision| Some((revision.lease.clone()?, Arc::clone(revision)))) else { return };
-        let ContainerEvent { at, id, state, .. } = event;
+        let ContainerEvent { at, id, action, .. } = event;
         let successor = self.successors.get(&address).cloned();
         let from = component.current.clone();
-        let reaction = match Reaction::of(address.kind(), component, (&id, successor.as_deref()), state) {
+        let reaction = match Reaction::of(address.kind(), component, (&id, successor.as_deref()), action) {
             Reaction::Exited { .. } | Reaction::Attempt if !revision.declared.declares(&address) => Reaction::Gone,
             reaction => reaction,
         };

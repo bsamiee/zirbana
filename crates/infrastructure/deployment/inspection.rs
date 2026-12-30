@@ -1,21 +1,26 @@
 use core::fmt;
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::environment::Environment;
-use zirbana::machine::{Machine, Reach};
+use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Kind, LOCAL, Segment};
+use zirbana::reference::{Address, LOCAL, Segment};
+use zirbana_provisioning::record::Record;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Holder, Readers, Scope};
 
 use crate::DeploymentError;
 use crate::definition::disclosure::Withheld;
+use crate::errors::refused;
 use crate::host::{Host, Run};
 use crate::releases::delivery::preview;
 use crate::rotation::Rotated;
+use crate::state::work::Disclosed;
+use crate::state::work::clusters::{Cluster, ClusterDetails};
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, Observation, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -61,6 +66,8 @@ pub struct StateRecord {
     pub applied: Option<DeploymentIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation: Option<Rotated>,
+    pub objects: BTreeMap<Address, String>,
+    pub records: BTreeMap<Address, Record<Disclosed>>,
     pub contents: Withheld<Snapshot>,
 }
 
@@ -68,10 +75,12 @@ impl StateRecord {
     fn new(state: Snapshot, environment: &Name) -> Result<Self, DeploymentError> {
         Ok(Self {
             basis: state.fingerprint()?,
-            revisions: state.history().collect(),
-            pending: state.pending().cloned(),
-            applied: state.applied().cloned(),
-            rotation: state.rotation.as_ref().map(|rotation| rotation.receipt(environment)),
+            revisions: state.releases.history().collect(),
+            pending: state.releases.pending().cloned(),
+            applied: state.releases.applied().cloned(),
+            rotation: crate::rotation::recorded(&state, environment),
+            objects: state.records.keys().filter_map(|address| Some((address.clone(), state.object(address)?.identity.id.clone()))).collect(),
+            records: state.all_records().map(|(address, record)| (address, Disclosed::record(record.clone()))).collect(),
             contents: state.into(),
         })
     }
@@ -79,21 +88,27 @@ impl StateRecord {
 
 impl fmt::Display for StateRecord {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { basis, revisions, pending, applied, rotation, contents } = self;
+        let Self { basis, revisions, pending, applied, rotation, objects, records, contents } = self;
         writeln!(out, "State basis {basis}")?;
         contents.rollback_hold.iter().try_for_each(|rollback| writeln!(out, "Delivery held at rollback {rollback}"))?;
         pending.iter().try_for_each(|release| writeln!(out, "Pending release {} ({})", release.revision, release.fingerprint))?;
         applied.iter().try_for_each(|release| writeln!(out, "Applied release {} ({})", release.revision, release.fingerprint))?;
         revisions.iter().try_for_each(|revision| writeln!(out, "Committed revision {revision}"))?;
         rotation.iter().try_for_each(|rotation| write!(out, "{rotation}"))?;
-        contents.records.iter().try_for_each(|(address, record)| {
-            record.current.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|release| writeln!(out, "{address} is {} since {}", release.id, release.at))?;
-            contents.removable(address).ok().flatten().iter().try_for_each(|object| writeln!(out, "{address} is {}", object.identity.id))?;
-            let mut leftovers = record.abandoned.iter().filter_map(|order| Some((address.child(Segment::Order(order.id)), order.object().ok()??)));
+        records.iter().try_for_each(|(address, record)| {
+            record
+                .current
+                .iter()
+                .filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))
+                .try_for_each(|release| writeln!(out, "{address} is {} since {}", release.id, release.at))?;
+            objects.get(address).iter().try_for_each(|id| writeln!(out, "{address} is {id}"))?;
+            let mut leftovers = record.abandoned.iter().filter_map(|order| Some((address.child(Segment::Order(order.id)), order.object()?)));
             leftovers.try_for_each(|(order, object)| writeln!(out, "{order} failed and left {}", object.identity.id))?;
             record.open().iter().try_for_each(|request| writeln!(out, "{address} has open request {} to {} it since {}", request.id, request.action, request.at))
         })?;
-        contents.hosts.keys().try_for_each(|machine| writeln!(out, "Machine {machine} has a recorded SSH identity"))?;
+        let mut clusters = records.keys().filter_map(|address| Some((address, contents.outputs::<Cluster>(address)?)));
+        clusters.try_for_each(|(address, ClusterDetails { server, namespace, .. })| writeln!(out, "{address} is namespace {namespace} at {server}"))?;
+        contents.hosts.keys().try_for_each(|machine| writeln!(out, "Machine {} has a recorded SSH identity", machine.name()))?;
         contents.stored().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))
     }
 }
@@ -111,6 +126,19 @@ impl fmt::Display for History {
         writeln!(out, "Revision history for {}", self.environment)?;
         self.revisions.iter().try_for_each(|revision| writeln!(out, "  {revision}"))
     }
+}
+
+// --- [AUTHORITIES]
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct AuthorityReport {
+    pub environment: Name,
+    #[schemars(description = "Certificates of the environment's own authority in PEM. While another one takes over, both are here")]
+    pub certificates: String,
+}
+
+impl fmt::Display for AuthorityReport {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.certificates) }
 }
 
 // --- [CLAIMS]
@@ -154,7 +182,14 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
 
 pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
     let state = run.bounded(async || Ok::<_, DeploymentError>(storage(document, host, environment, ClaimStore::declared).await?.read(environment).await?)).await?;
-    Ok(History { environment: environment.clone(), revisions: state.history().take(limit.map_or(usize::MAX, NonZero::get)).collect() })
+    Ok(History { environment: environment.clone(), revisions: state.releases.history().take(limit.map_or(usize::MAX, NonZero::get)).collect() })
+}
+
+pub async fn authority(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<AuthorityReport, DeploymentError> {
+    let state = run.bounded(async || Ok::<_, DeploymentError>(storage(document, host, environment, ClaimStore::declared).await?.read(environment).await?)).await?;
+    let reason = "has no certificate authority of its own yet. `apply` makes one for the first private route or server whose certificate no public authority issues";
+    let trust = state.trust.as_ref().ok_or_else(|| refused(&Segment::Environment(environment.clone()).into(), reason))?;
+    Ok(AuthorityReport { environment: environment.clone(), certificates: trust.bundle() })
 }
 
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
@@ -189,7 +224,7 @@ async fn storage(
 }
 
 fn declared_machine<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Machine, DeploymentError> {
-    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.reach() != Reach::Priced);
+    let declared = environment.hosts().find(|machine| machine.id.name() == name);
     declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no declared server or direct SSH host with this name", environment.id) })
 }
 
@@ -198,4 +233,4 @@ fn declared_machine<'definition>(environment: &'definition Environment, name: &N
 pub use adoption::{Adoption, adopt};
 pub use partitions::{Partition, Rewrite, Rewritten, share, transfer};
 pub use repair::{RepairReport, repair};
-pub use settlement::{Decision, decide};
+pub use settlement::{Decision, Settlement, decide};

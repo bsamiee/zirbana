@@ -1,12 +1,19 @@
-use core::future::ready;
+use core::{fmt::Debug, future::ready};
+use std::borrow::Cow;
 
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 use uuid::Uuid;
 
+use crate::comparison::{Comparison, SyncStatus};
 use crate::errors::{ProviderError, Refusal};
-use crate::provider::{Company, Provider};
+use crate::provider::{Provider, is_same};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const UNOWNED: Refusal = Refusal::Invalid("changing it needs its recorded owner");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,6 +42,7 @@ impl Identity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ObjectReference {
+    pub kind: Cow<'static, str>,
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Uuid>,
@@ -46,8 +54,15 @@ pub struct ObjectReference {
 
 impl ObjectReference {
     #[must_use]
+    pub const fn new<T: Resource>(identity: Identity, owner: Option<Uuid>) -> Self { Self { kind: Cow::Borrowed(T::KIND), identity, owner, account: None, scope: None } }
+
+    #[must_use]
+    pub fn is_of<T: Resource>(&self) -> bool { self.kind == T::KIND }
+
+    #[must_use]
     pub fn same_resource(&self, provider: Provider, other: &Self) -> bool {
-        self.identity.matches(provider, &other.identity)
+        self.kind == other.kind
+            && self.identity.matches(provider, &other.identity)
             && self.account.as_ref().zip(other.account.as_ref()).is_none_or(|(left, right)| is_same(provider, left, right))
             && self.scope.as_ref().zip(other.scope.as_ref()).is_none_or(|(left, right)| left.provider == right.provider && left.contains(provider, &right.location))
     }
@@ -119,6 +134,85 @@ impl Owner {
             Self::Other(_) => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    Writable,
+    ReadOnly,
+    Unrecorded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Holder {
+    #[display("this project")]
+    Project,
+    #[display("another project through request {_0}")]
+    Another(Uuid),
+    #[display("{_0:?}")]
+    Other(String),
+    #[display("nobody")]
+    Nobody,
+    #[display("an owner the provider does not record")]
+    Unrecorded,
+}
+
+impl Holder {
+    pub(crate) fn of(owner: Option<&Owner>, ownership: Ownership, recorded: impl FnOnce(Option<Uuid>) -> bool) -> Self {
+        match owner {
+            Some(Owner::Other(mark)) => Self::Other(mark.clone()),
+            None if ownership == Ownership::Writable => Self::Nobody,
+            _ if recorded(owner.and_then(Owner::request)) => Self::Project,
+            Some(Owner::Request(request)) => Self::Another(*request),
+            None => Self::Unrecorded,
+        }
+    }
+
+    #[must_use]
+    pub const fn adoption(&self) -> SyncStatus {
+        match self {
+            Self::Project | Self::Unrecorded => SyncStatus::Synced,
+            Self::Nobody => SyncStatus::OutOfSync,
+            Self::Another(_) | Self::Other(_) => SyncStatus::Refused(Refusal::Foreign),
+        }
+    }
+}
+
+// --- [RESOURCES]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fixed(!);
+
+impl From<Fixed> for &'static str {
+    fn from(change: Fixed) -> Self { match change.0 {} }
+}
+
+impl Serialize for Fixed {
+    fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        match self.0 {}
+    }
+}
+
+pub trait Resource: Debug + Send + Sync + Sized + 'static {
+    type Request<'input>: Clone + Debug + Send + Sync;
+    type Change<'input>: Debug + Send + Sync;
+    type Capabilities: Copy + Debug + Default + Send + Sync + 'static = ();
+
+    const KIND: &'static str;
+    const MANAGED: &'static [&'static str] = &[];
+
+    #[must_use]
+    fn native_account(&self) -> Option<&str> { None }
+
+    fn compare(found: &Observation<Self>, change: &Self::Change<'_>, provider: Provider, capabilities: Self::Capabilities) -> Comparison;
+
+    #[must_use]
+    fn removal(_: &Observation<Self>) -> SyncStatus { SyncStatus::OutOfSync }
+
+    #[must_use]
+    fn remainder(_: &Observation<Self>) -> Value { Value::Bool(true) }
 }
 
 // --- [LOOKUPS]
@@ -221,15 +315,15 @@ impl<T> Observation<T> {
     pub fn owning_request(&self) -> Option<Uuid> { self.owner.as_ref()?.request() }
 }
 
+impl<T: Resource> Observation<T> {
+    #[must_use]
+    pub fn in_scope(&self, provider: Provider, account: Option<&str>, scope: Option<&NativeScope>) -> bool {
+        scope.is_none_or(|scope| scope.contains(provider, &self.location)) && account.zip(self.observed.native_account()).is_none_or(|(expected, supplied)| expected == supplied)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn azure_name(name: &str) -> impl Iterator<Item = char> { name.chars().filter(|character| *character != ' ').map(|character| character.to_ascii_lowercase()) }
-
-#[must_use]
-pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
-    match provider {
-        Provider::Azure => azure_name(left).eq(azure_name(right)),
-        Provider::Other(Company { ignores_case: true, .. }) => left.eq_ignore_ascii_case(right),
-        _ => left == right,
-    }
+impl Provider {
+    pub fn owner<T>(self, found: &Observation<T>) -> Result<Uuid, ProviderError> { found.owning_request().ok_or_else(|| self.refuse(&found.identity.id, UNOWNED)) }
 }

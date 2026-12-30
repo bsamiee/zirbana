@@ -1,0 +1,22 @@
+{
+  "database": { "read_url": "postgres://media_reader@pool/media-standby", "pool_url": "postgres://media@pool/media" },
+  "position": "7431804457120934401-2-0/5012A40",
+  "lsn": "0/5012A40",
+  "positions": [
+    { "name": "a commit gives the position of the writer", "position": "7431804457120934401-2-0/5012A40" },
+    { "name": "a database without a standby gives an empty position and is asked nothing", "is_alone": true, "position": "" }
+  ],
+  "reads": [
+    { "name": "a standby that replayed the write answers", "after": "7431804457120934401-2-0/5012A40", "standby": { "wait": "success", "is_reached": true }, "on": "read_url" },
+    { "name": "a standby that became the writer answers", "after": "7431804457120934401-2-0/5012A40", "standby": { "wait": "not in recovery", "is_reached": true }, "on": "read_url" },
+    { "name": "a late standby is left alone, also when it catches up a moment later", "after": "7431804457120934401-2-0/5012A40", "standby": { "wait": "timeout", "is_reached": true }, "on": "pool_url" },
+    { "name": "a standby on the timeline of a former writer never had the write", "after": "7431804457120934401-2-0/5012A40", "standby": { "wait": "success", "is_reached": false }, "on": "pool_url" },
+    { "name": "a server that knows no wait leaves the read to the writer", "after": "7431804457120934401-2-0/5012A40", "standby": { "fails": "42601" }, "on": "pool_url" },
+    { "name": "a standby that is away leaves the read to the writer", "after": "7431804457120934401-2-0/5012A40", "standby": null, "on": "pool_url" },
+    { "name": "a client that wrote nothing reads from the standby without a wait", "after": null, "standby": {}, "on": "read_url" },
+    { "name": "a client that wrote nothing reads from the writer when the standby is away", "after": null, "standby": null, "on": "pool_url" },
+    { "name": "an empty position says nothing of a standby that was added since", "after": "", "on": "pool_url" },
+    { "name": "a cookie that holds no position never becomes a statement", "after": "7431804457120934401-2-0/5012A40'; DROP TABLE uploads; --", "on": "pool_url" },
+    { "name": "a database without a standby is read at once", "is_alone": true, "after": "7431804457120934401-2-0/5012A40", "on": "pool_url" }
+  ]
+}

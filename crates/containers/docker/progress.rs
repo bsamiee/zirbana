@@ -6,7 +6,7 @@ use std::sync::{Arc, nonpoison::Mutex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::containers::output::{self, LineBuffer, Stream};
+use crate::output::{self, LineBuffer, Stream};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

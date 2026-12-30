@@ -11,6 +11,7 @@ mod arguments;
 mod commands;
 mod errors;
 mod output;
+mod service;
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 

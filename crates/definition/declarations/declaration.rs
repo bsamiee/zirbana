@@ -1,6 +1,8 @@
+use core::marker::PhantomData;
 use core::panic::Location;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{Number, Value};
 
@@ -14,74 +16,108 @@ pub(crate) type Site = &'static Location<'static>;
 pub(crate) struct Kind {
     pub(crate) builder: &'static str,
     pub(crate) tag: Option<&'static str>,
-    pub(crate) identity: Option<&'static str>,
-    pub(crate) shared: Option<(&'static str, &'static str)>,
     pub(crate) segment: Option<&'static str>,
-    pub(crate) child: Option<Child>,
+    pub(crate) shared: Option<(&'static str, &'static str)>,
+}
+
+impl Kind {
+    pub(crate) const fn new(builder: &'static str) -> Self { Self { builder, tag: None, segment: None, shared: None } }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Declaration<Marker = ()> {
+    pub(crate) kind: &'static Kind,
+    pub(crate) site: Site,
+    pub(crate) identity: u64,
+    pub(crate) content: Arc<Content>,
+    pub(crate) owner: Option<Arc<Declaration>>,
+    marker: PhantomData<Marker>,
+}
+
+impl<Marker> Declaration<Marker> {
+    #[track_caller]
+    pub(crate) fn new(kind: &'static Kind, content: Content) -> Self {
+        static DECLARED: AtomicU64 = AtomicU64::new(0);
+        Self { kind, site: Location::caller(), identity: DECLARED.fetch_add(1, Ordering::Relaxed), content: Arc::new(content), owner: None, marker: PhantomData }
+    }
+
+    pub(crate) fn erased(&self) -> Declaration {
+        let Self { kind, site, identity, content, owner, marker: PhantomData } = self;
+        Declaration { kind, site, identity: *identity, content: Arc::clone(content), owner: owner.clone(), marker: PhantomData }
+    }
+}
+
+impl Declaration {
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &Content)> { self.content.rows() }
+
+    pub(crate) fn address(&self) -> Option<&str> {
+        let own = self.fields().find_map(|(_, content)| if let Content::Address(address) | Content::Recorded(address) = content { Some(address.as_str()) } else { None });
+        own.filter(|_| self.kind.tag.is_none())
+    }
+
+    pub(crate) fn is_recorded(&self) -> bool { self.fields().any(|(_, content)| matches!(content, Content::Recorded(_))) }
+
+    pub(crate) fn reference(&self) -> Option<String> {
+        let name = |field: &str| self.fields().filter(|(key, _)| *key == field).find_map(|(_, content)| if let Content::Json(Value::String(text)) = content { Some(text) } else { None });
+        let shared = || self.kind.shared.and_then(|(field, kind)| Some(format!("{kind}:{}", name(field)?)));
+        self.address().map(str::to_owned).or_else(shared)
+    }
+
+    pub(crate) fn name(&self) -> String { self.reference().unwrap_or_else(|| format!("{}(...)", self.kind.builder)) }
+
+    pub(crate) fn has_rows(&self) -> bool { self.fields().any(|(_, field)| field.rows().any(|(_, row)| row.identity().is_some())) }
+
+    pub(crate) fn keys(&self, identity: u64) -> Vec<&str> { self.fields().flat_map(|(_, field)| field.rows()).filter(|(_, row)| row.identity() == Some(identity)).map(|(key, _)| key).collect() }
+
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = &Self> {
+        let lists = self.fields().filter_map(|(_, field)| if let Content::List(items) = field { Some(items) } else { None });
+        lists.flatten().filter_map(|item| if let Content::Declared(declaration) = item { Some(declaration) } else { None })
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct Child {
+pub(crate) struct Children {
     pub(crate) field: &'static str,
     pub(crate) kind: &'static str,
     pub(crate) implied: &'static str,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Declaration {
-    pub(crate) kind: &'static Kind,
-    pub(crate) site: Site,
-    pub(crate) identity: u64,
-    pub(crate) fields: Arc<BTreeMap<String, Content>>,
-    pub(crate) holder: Option<Arc<Self>>,
+pub(crate) struct Child {
+    pub(crate) children: &'static Children,
+    pub(crate) owner: Declaration,
+    pub(crate) name: Option<String>,
 }
 
-impl Declaration {
-    #[track_caller]
-    pub(crate) fn new(kind: &'static Kind) -> Self { Self { kind, site: Location::caller(), identity: identity(), fields: Arc::default(), holder: None } }
-
-    pub(crate) fn held_by(&self, holder: &Self) -> Self { Self { holder: Some(Arc::new(holder.clone())), ..self.clone() } }
-
-    fn text(&self, field: &str) -> Option<&str> { if let Some(Content::Json(Value::String(text))) = self.fields.get(field) { Some(text) } else { None } }
-
-    pub(crate) fn address(&self) -> Option<&str> { self.kind.identity.filter(|_| self.kind.tag.is_none()).and_then(|field| self.text(field)) }
-
-    pub(crate) fn reference(&self) -> Option<String> {
-        let shared = || self.kind.shared.and_then(|(field, kind)| Some(format!("{kind}:{}", self.text(field)?)));
-        self.address().map(str::to_owned).or_else(shared)
-    }
-
-    pub(crate) fn name(&self) -> String { self.reference().unwrap_or_else(|| format!("{}(...)", self.kind.builder)) }
-
-    pub(crate) fn child(&self, name: &str) -> String {
-        let kind = self.kind.child.as_ref().map_or("", |child| child.kind);
-        format!("{}/{kind}:{name}", self.name())
-    }
-
-    pub(crate) fn only_child(&self) -> Result<String, String> {
-        let Some(Child { field, implied, .. }) = &self.kind.child else { return Ok(self.name()) };
-        let names = if let Some(Content::Map(rows)) = self.fields.get(*field) { rows.keys().map(String::as_str).collect() } else { Vec::new() };
-        match names.as_slice() {
-            [] => Ok(self.child(implied)),
-            [name] => Ok(self.child(name)),
-            [..] => Err(format!("{}, which has several {field}. Choose {}", self.name(), names.join(" or "))),
-        }
-    }
-
-    pub(crate) fn has_rows(&self) -> bool { self.fields.values().any(|field| matches!(field, Content::Map(rows) if rows.values().any(|row| row.identity().is_some()))) }
-
-    pub(crate) fn keys(&self, identity: u64) -> Vec<&str> {
-        let rows = self.fields.values().filter_map(|field| if let Content::Map(rows) = field { Some(rows) } else { None });
-        rows.flatten().filter(|(_, row)| row.identity() == Some(identity)).map(|(key, _)| key.as_str()).collect()
-    }
-
-    pub(crate) fn listed(&self) -> impl Iterator<Item = &Self> {
-        let lists = self.fields.values().filter_map(|field| if let Content::List(items) = field { Some(items) } else { None });
-        lists.flatten().filter_map(|item| if let Content::Declared(declaration) = item { Some(declaration) } else { None })
+impl Child {
+    pub(crate) fn address(&self) -> Result<String, String> {
+        let Self { children: Children { field, kind, implied }, owner, name } = self;
+        let declared = || owner.fields().filter(|(key, _)| key == field).flat_map(|(_, content)| content.rows()).map(|(key, _)| key).collect::<Vec<_>>();
+        let names = name.as_deref().map_or_else(declared, |name| vec![name]);
+        let name = match names.as_slice() {
+            [] => Ok(implied),
+            [name] => Ok(name),
+            [..] => Err(format!("{}, which has several {field}. Choose {}", owner.name(), names.join(" or "))),
+        };
+        name.map(|name| format!("{}/{kind}:{name}", owner.name()))
     }
 }
 
-// --- [VALUES]
+#[derive(Debug, Clone)]
+pub(crate) enum Producer {
+    Declared(Declaration),
+    Child(Child),
+}
+
+impl<Marker> From<&Declaration<Marker>> for Producer {
+    fn from(declaration: &Declaration<Marker>) -> Self { Self::Declared(declaration.erased()) }
+}
+
+impl From<&Child> for Producer {
+    fn from(child: &Child) -> Self { Self::Child(child.clone()) }
+}
+
+// --- [CONTENTS]
 
 #[derive(Debug, Clone)]
 pub(crate) enum Content {
@@ -89,401 +125,896 @@ pub(crate) enum Content {
     List(Vec<Self>),
     Map(BTreeMap<String, Self>),
     Tagged(&'static str, Box<Self>),
+    Join(Vec<Self>),
+    Address(String),
+    Recorded(String),
+    Child(Child),
     Declared(Declaration),
-    Given(Declaration),
-    Only(Declaration),
-    Copied(Declaration, &'static [&'static str]),
+    Handle(Declaration),
     Output(Producer, &'static str),
-    Assigned(Setting),
-    Unwritable(String),
+    Setting(Declaration),
+    Invalid(String),
+}
+
+impl Content {
+    pub(crate) fn record<const COUNT: usize>(fields: [(&str, Option<Self>); COUNT]) -> Self { Self::Map(fields.into_iter().filter_map(|(key, value)| Some((key.to_owned(), value?))).collect()) }
+
+    pub(crate) fn declared<Own>(own: Own) -> Self
+    where Self: From<Own> {
+        match own.into() {
+            Self::Handle(declaration) | Self::Setting(declaration) if declaration.owner.is_none() => Self::Declared(declaration),
+            other => other,
+        }
+    }
+
+    pub(crate) fn address(name: impl Into<String>, kind: &str) -> Self { Self::Address(format!("{kind}:{}", name.into())) }
+
+    pub(crate) fn recorded(address: impl Into<String>) -> Self { Self::Recorded(address.into()) }
+
+    pub(crate) fn name<Naming>(name: Name<Naming>) -> Option<Self> { name.0.map(Self::from) }
+
+    pub(crate) fn operand(value: impl Operand) -> Self { value.into_expression().0 }
+
+    pub(crate) fn data(value: impl Data) -> Self { value.into_tree().0 }
+
+    pub(crate) fn without<Source, const COUNT: usize>(source: Source, dropped: [&str; COUNT]) -> Self
+    where Self: From<Source> {
+        match source.into() {
+            Self::Handle(declaration) => Self::Map(declaration.fields().filter(|(key, _)| !dropped.contains(key)).map(|(key, field)| (key.to_owned(), field.clone())).collect()),
+            other => other,
+        }
+    }
+
+    pub(crate) fn tagged(self, tag: &'static str) -> Self { Self::Tagged(tag, Box::new(self)) }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&str, &Self)> {
+        let rows = if let Self::Map(rows) = self { Some(rows) } else { None };
+        rows.into_iter().flatten().map(|(key, row)| (key.as_str(), row))
+    }
+
+    const fn identity(&self) -> Option<u64> { if let Self::Declared(declaration) = self { Some(declaration.identity) } else { None } }
+
+    pub(crate) fn one_or_several<Item, Form: ?Sized, Given: Elements<Item, Form>>(given: Given) -> Self
+    where Self: From<Item> {
+        let mut items = given.into_items().into_iter().map(Self::from).collect::<Vec<_>>();
+        items.pop_if(|_| Given::IS_ONE).unwrap_or(Self::List(items))
+    }
+
+    fn append(self, items: impl IntoIterator<Item = Self>) -> Self {
+        match self {
+            Self::List(list) => Self::List(list.into_iter().chain(items).collect()),
+            _ => Self::Invalid("items beside a value that is no list".to_owned()),
+        }
+    }
+
+    fn join(self, part: Self) -> Self {
+        match self {
+            Self::Join(parts) => Self::Join(parts.into_iter().chain([part]).collect()),
+            first => Self::Join(vec![first, part]),
+        }
+    }
+
+    fn map_tagged(self, map: impl FnOnce(Self) -> Self) -> Self {
+        match self {
+            Self::Tagged(tag, content) => map(*content).tagged(tag),
+            other => map(other),
+        }
+    }
 }
 
 impl From<Value> for Content {
     fn from(data: Value) -> Self {
         match data {
-            Value::Array(items) => Self::List(items.into_iter().map(Self::from).collect()),
+            Value::Array(items) => items.into(),
             Value::Object(fields) => Self::Map(fields.into_iter().map(|(name, field)| (name, field.into())).collect()),
             scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Self::Json(scalar),
         }
     }
 }
 
-impl Content {
-    pub(crate) const fn record() -> Self { Self::Map(BTreeMap::new()) }
+impl From<f64> for Content {
+    fn from(number: f64) -> Self { Number::from_f64(number).map_or_else(|| Self::Invalid(number.to_string()), |number| Self::Json(number.into())) }
+}
 
-    pub(crate) fn text(text: impl Into<String>) -> Self { Self::Json(Value::String(text.into())) }
+impl<Item> From<Vec<Item>> for Content
+where Self: From<Item>
+{
+    fn from(items: Vec<Item>) -> Self { Self::List(items.into_iter().map(Self::from).collect()) }
+}
 
-    pub(crate) fn address(kind: &str, name: impl Into<String>) -> Self { Self::text(format!("{kind}:{}", name.into())) }
+impl<Row> From<BTreeMap<String, Row>> for Content
+where Self: From<Row>
+{
+    fn from(rows: BTreeMap<String, Row>) -> Self { Self::Map(rows.into_iter().map(|(name, row)| (name, row.into())).collect()) }
+}
 
-    pub(crate) fn integer(number: impl Into<i64>) -> Self { Self::Json(number.into().into()) }
+impl<Own: Clone> From<&Own> for Content
+where Self: From<Own>
+{
+    fn from(own: &Own) -> Self { own.clone().into() }
+}
 
-    pub(crate) fn number(number: impl Into<f64>) -> Self {
-        let number = number.into();
-        Number::from_f64(number).map_or_else(|| Self::Unwritable(number.to_string()), |number| Self::Json(Value::Number(number)))
+pub(crate) trait Fields: Sized {
+    fn update(self, key: &str, value: impl FnOnce(Option<Content>) -> Content) -> Self;
+
+    fn with(self, key: &str, value: Content) -> Self { self.update(key, |_| value) }
+
+    fn with_items<Item>(self, key: &str, items: Vec<Item>, convert: impl Fn(Item) -> Content) -> Self {
+        self.update(key, |list| list.unwrap_or(const { Content::List(Vec::new()) }).append(items.into_iter().map(convert)))
     }
 
-    pub(crate) const fn flag(flag: bool) -> Self { Self::Json(Value::Bool(flag)) }
+    fn with_row(self, key: &str, name: impl Into<String>, value: Content) -> Self { self.update(key, |rows| rows.unwrap_or(const { Content::Map(BTreeMap::new()) }).with(&name.into(), value)) }
+}
 
-    pub(crate) fn declared(self) -> Self {
+impl Fields for Content {
+    fn update(self, key: &str, value: impl FnOnce(Option<Self>) -> Self) -> Self {
         match self {
-            Self::Given(declaration) if declaration.holder.is_none() => Self::Declared(declaration),
-            Self::Output(Producer::Setting(setting), _) if setting.holder.is_none() => Self::Assigned(setting),
-            other => other,
-        }
-    }
-
-    pub(crate) fn linked(self, tag: &'static str) -> Self { if matches!(self, Self::Json(_) | Self::Only(_)) { Self::Tagged(tag, Box::new(self)) } else { self.declared() } }
-
-    const fn identity(&self) -> Option<u64> {
-        match self {
-            Self::Declared(declaration) => Some(declaration.identity),
-            Self::Assigned(setting) => Some(setting.identity),
-            _ => None,
+            Self::Map(mut fields) => {
+                let value = value(fields.remove(key));
+                fields.insert(key.to_owned(), value);
+                Self::Map(fields)
+            }
+            _ => Self::Invalid(format!("`{key}` beside a value that has no fields")),
         }
     }
 }
 
+impl<Marker> Fields for Declaration<Marker> {
+    fn update(self, key: &str, value: impl FnOnce(Option<Content>) -> Content) -> Self { Self { content: Arc::new(Arc::unwrap_or_clone(self.content).update(key, value)), ..self } }
+}
+
+// --- [SECRECY]
+
+/// Everybody can read the value, as they can a build argument.
+#[derive(Debug, Clone, Copy)]
+pub struct Public;
+
+/// The value can have a secret in it, such as a login. Programs, settings and files receive it.
+#[derive(Debug, Clone, Copy)]
+pub struct Private;
+
+/// Takes its name from the key that holds it, as in `.settings("token", secret(Unnamed))` or `.resources("jobs", queue(Unnamed))`.
+#[derive(Debug, Clone, Copy)]
+pub struct Unnamed;
+
+/// Has a name of its own, as `queue("letters")` has. Several apps can use it.
+#[derive(Debug, Clone, Copy)]
+pub struct Named;
+
+/// Who can read a value: everybody, the program that receives it, or the entry a secret takes its name from.
+pub trait Secrecy {
+    type With<Other: Secrecy>: Secrecy;
+    type WithPrivate: Secrecy;
+    type Setting: Secrecy;
+}
+
+impl Secrecy for Public {
+    type With<Other: Secrecy> = Other;
+    type WithPrivate = Private;
+    type Setting = Self;
+}
+
+impl Secrecy for Private {
+    type With<Other: Secrecy> = Other::WithPrivate;
+    type WithPrivate = Self;
+    type Setting = Self;
+}
+
+impl Secrecy for Unnamed {
+    type With<Other: Secrecy> = Self;
+    type WithPrivate = Self;
+    type Setting = Private;
+}
+
+/// Values of this secrecy can stand in a place for others.
+#[diagnostic::on_unimplemented(
+    message = "a place for `{Place}` values cannot hold one that is `{Self}`",
+    label = "this value is `{Self}`",
+    note = "`Public` values are text, whole numbers, booleans and outputs without a secret, such as `db.host()`",
+    note = "`Private` values can have secrets in them that have a name, such as `secret(\"TOKEN\")`, `db.password()` or a setting that holds one"
+)]
+pub trait Admitted<Place> {}
+
+impl Admitted<Private> for Public {}
+
+impl Admitted<Unnamed> for Public {}
+
+impl Admitted<Unnamed> for Private {}
+
+/// Whether something has a name of its own.
+pub trait Naming {
+    type Secrecy: Secrecy;
+}
+
+impl Naming for Named {
+    type Secrecy = Private;
+}
+
+impl Naming for Unnamed {
+    type Secrecy = Self;
+}
+
+/// Name of a queue, a bucket or a secret, or [`Unnamed`].
 #[derive(Debug, Clone)]
-pub(crate) enum Producer {
-    Declared(Declaration),
-    Child(String),
-    Setting(Setting),
+pub struct Name<Naming>(Option<String>, PhantomData<Naming>);
+
+impl<Text: Into<String>> From<Text> for Name<Named> {
+    fn from(name: Text) -> Self { Self(Some(name.into()), PhantomData) }
 }
 
-macro_rules! fields {
-    ($($type:ident: |$own:ident| $fields:expr;)+) => {$(
-        impl $type {
-            pub(crate) fn with(mut self, key: &str, value: Content) -> Self {
-                let $own = &mut self;
-                if let Some(fields) = $fields {
-                    fields.insert(key.to_owned(), value);
-                }
-                self
-            }
-
-            pub(crate) fn extended(mut self, key: &str, items: impl Iterator<Item = Content>) -> Self {
-                let $own = &mut self;
-                if let Some(Content::List(list)) = $fields.map(|fields| fields.entry(key.to_owned()).or_insert_with(|| Content::List(Vec::new()))) {
-                    list.extend(items);
-                }
-                self
-            }
-
-            pub(crate) fn entered(mut self, key: &str, name: impl Into<String>, value: Content) -> Self {
-                let $own = &mut self;
-                if let Some(Content::Map(rows)) = $fields.map(|fields| fields.entry(key.to_owned()).or_insert_with(Content::record)) {
-                    rows.insert(name.into(), value);
-                }
-                self
-            }
-        }
-    )+};
-}
-
-fields! {
-    Declaration: |own| Some(Arc::make_mut(&mut own.fields));
-    Content: |own| own.rows();
-}
-
-impl Content {
-    const fn rows(&mut self) -> Option<&mut BTreeMap<String, Self>> { if let Self::Map(rows) = self { Some(rows) } else { None } }
-}
-
-impl Declaration {
-    pub(crate) fn given(self, key: &str, value: Option<Content>) -> Self { if let Some(value) = value { self.with(key, value) } else { self } }
+impl From<Unnamed> for Name<Unnamed> {
+    fn from(_: Unnamed) -> Self { Self(None, PhantomData) }
 }
 
 // --- [EXPRESSIONS]
 
-macro_rules! outputs {
-    ($($(#[$doc:meta])* $name:ident),+) => {$(
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name(pub(crate) Content);
-
-        impl $name {
-            pub(crate) const fn new(producer: Producer, field: &'static str) -> Self { Self(Content::Output(producer, field)) }
-        }
-    )+};
-}
-
-outputs! {
-    /// Field of a declared object, which a program reads once it runs.
-    Output,
-    /// Private field of a declared object, such as a password or a URL that holds one.
-    PrivateOutput
-}
-
-macro_rules! expressions {
-    ($($(#[$doc:meta])* $name:ident: $($source:ty),+;)+) => {$(
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name(pub(crate) Content);
-
-        impl $name {
-            pub(crate) fn into_content(self) -> Content { self.0 }
-        }
-
-        impl From<&str> for $name {
-            fn from(text: &str) -> Self { Self(Content::text(text)) }
-        }
-
-        impl From<String> for $name {
-            fn from(text: String) -> Self { Self(Content::text(text)) }
-        }
-
-        impl From<bool> for $name {
-            fn from(flag: bool) -> Self { Self(Content::flag(flag)) }
-        }
-
-        impl From<Setting> for $name {
-            fn from(setting: Setting) -> Self { Self(Content::Output(Producer::Setting(setting), "value")) }
-        }
-
-        impl From<&Setting> for $name {
-            fn from(setting: &Setting) -> Self { setting.clone().into() }
-        }
-
-        $(impl From<$source> for $name {
-            fn from(value: $source) -> Self { Self(value.0) }
-        })+
-
-        expressions!(@integers $name: i32, i64, u16, u32);
-    )+};
-    (@integers $name:ident: $($number:ty),+) => {$(
-        impl From<$number> for $name {
-            fn from(number: $number) -> Self { Self(Content::integer(number)) }
-        }
-    )+};
-}
-
-expressions! {
-    /// Content a program, setting or build receives: a literal, a field of a declared object, a setting, a secret or a join.
-    Expression: Output, PrivateOutput, PublicExpression;
-    /// Content everybody can read, such as a build argument.
-    PublicExpression: Output;
-    /// Structured data: an object, a list, a number, `null`, or a value that keeps its type. [`tree!`](crate::tree) writes one.
-    Tree: Output, PrivateOutput, Expression;
-}
-
-impl Expression {
-    pub fn join(parts: impl IntoIterator<Item = Self>) -> Self {
-        let parts = Content::List(parts.into_iter().map(Self::into_content).collect());
-        Self(Content::Tagged("join", Box::new(Content::Map([("parts".to_owned(), parts)].into()))))
-    }
-}
-
-impl From<f64> for Tree {
-    fn from(number: f64) -> Self { Self(Content::number(number)) }
-}
-
-impl From<Value> for Tree {
-    fn from(data: Value) -> Self {
-        match data {
-            Value::Array(items) => Self::array(items.into_iter().map(Self::from)),
-            Value::Object(fields) => Self::object(fields.into_iter().map(|(name, field)| (name, field.into()))),
-            scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Self(Content::Json(scalar)),
-        }
-    }
-}
-
-impl Tree {
-    pub const fn null() -> Self { Self(Content::Json(Value::Null)) }
-
-    pub fn array(items: impl IntoIterator<Item = Self>) -> Self { Self(Content::Tagged("array", Box::new(Content::List(items.into_iter().map(Self::into_content).collect())))) }
-
-    pub fn object(fields: impl IntoIterator<Item = (String, Self)>) -> Self {
-        Self(Content::Tagged("object", Box::new(Content::Map(fields.into_iter().map(|(name, field)| (name, field.into_content())).collect()))))
-    }
-}
-
-// --- [SETTINGS]
-
-/// Setting that several places read. An app declares it under a key.
+/// Content a program, setting or build receives: a literal, a field of a declared object, a setting, a secret or a join.
 #[must_use]
 #[derive(Debug, Clone)]
-pub struct Setting {
-    pub(crate) site: Site,
-    pub(crate) identity: u64,
-    pub(crate) content: Arc<Expression>,
-    pub(crate) holder: Option<Arc<Declaration>>,
+pub struct Expression<Level = Private>(Content, PhantomData<Level>);
+
+/// Value that several places read. An app declares it under a key.
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct Setting<Level = Private>(Declaration<Level>);
+
+/// Value that a setting, a join or a function such as `base64` takes.
+#[diagnostic::on_unimplemented(message = "`{Self}` is no value a program can receive", label = "expected text, a whole number, a boolean, an output, a setting or an expression")]
+pub trait Operand {
+    type Level: Secrecy;
+
+    fn into_expression(self) -> Expression<Self::Level>;
 }
 
-impl Setting {
-    pub(crate) fn held_by(&self, holder: &Declaration) -> Self { Self { holder: Some(Arc::new(holder.clone())), ..self.clone() } }
+macro_rules! literals {
+    ($($source:ty),+) => {$(
+        impl From<$source> for Content {
+            fn from(literal: $source) -> Self { Self::Json(literal.into()) }
+        }
+
+        impl<Level> From<$source> for Expression<Level> {
+            fn from(literal: $source) -> Self { Self(literal.into(), PhantomData) }
+        }
+
+        impl Operand for $source {
+            type Level = Public;
+
+            fn into_expression(self) -> Expression<Public> { self.into() }
+        }
+    )+};
 }
+
+literals!(&str, String, bool, i32, i64, u16, u32);
+
+impl<Level> From<&String> for Expression<Level> {
+    fn from(text: &String) -> Self { text.as_str().into() }
+}
+
+macro_rules! places {
+    ($($place:ident),+) => {$(
+        impl<Level: Admitted<$place>> From<Expression<Level>> for Expression<$place> {
+            fn from(expression: Expression<Level>) -> Self { Self(expression.0, PhantomData) }
+        }
+
+        impl<Level: Admitted<$place>> From<&Expression<Level>> for Expression<$place> {
+            fn from(expression: &Expression<Level>) -> Self { Self(expression.0.clone(), PhantomData) }
+        }
+
+        impl<Level: Admitted<$place>> From<Setting<Level>> for Expression<$place> {
+            fn from(setting: Setting<Level>) -> Self { (&setting).into() }
+        }
+
+        impl<Level: Admitted<$place>> From<&Setting<Level>> for Expression<$place> {
+            fn from(setting: &Setting<Level>) -> Self { Self(Content::Setting(setting.0.erased()), PhantomData) }
+        }
+    )+};
+}
+
+places!(Public, Private, Unnamed);
+
+impl<Level: Clone> From<&Self> for Expression<Level> {
+    fn from(expression: &Self) -> Self { expression.clone() }
+}
+
+impl<Level> From<Setting<Level>> for Expression<Level> {
+    fn from(setting: Setting<Level>) -> Self { (&setting).into() }
+}
+
+impl<Level> From<&Setting<Level>> for Expression<Level> {
+    fn from(setting: &Setting<Level>) -> Self { Self(Content::Setting(setting.0.erased()), PhantomData) }
+}
+
+impl<Level> From<Expression<Level>> for Content {
+    fn from(expression: Expression<Level>) -> Self { expression.0 }
+}
+
+impl<Level: Secrecy> Operand for Expression<Level> {
+    type Level = Level;
+
+    fn into_expression(self) -> Self { self }
+}
+
+impl<Level: Secrecy> Operand for Setting<Level> {
+    type Level = Level;
+
+    fn into_expression(self) -> Expression<Level> { self.into() }
+}
+
+impl<Own: Operand + Clone> Operand for &Own {
+    type Level = Own::Level;
+
+    fn into_expression(self) -> Expression<Own::Level> { self.clone().into_expression() }
+}
+
+impl<Level> Expression<Level> {
+    #[track_caller]
+    pub(crate) fn declared(kind: &'static Kind, content: Content) -> Self { Self(Content::Handle(Declaration::new(kind, content)), PhantomData) }
+
+    pub(crate) fn output(producer: impl Into<Producer>, field: &'static str) -> Self { Self(Content::Output(producer.into(), field), PhantomData) }
+
+    /// Join values into one text, in order and with nothing between them.
+    pub fn join(parts: impl IntoIterator<Item = Self>) -> Self { Self(Content::Join(parts.into_iter().map(Content::from).collect()), PhantomData) }
+}
+
+impl<Level: Secrecy> Expression<Level> {
+    /// Join this value and the next one into one text.
+    pub fn append<Part: Operand>(self, part: Part) -> Expression<Level::With<Part::Level>> { Expression(self.0.join(part.into_expression().0), PhantomData) }
+}
+
+// --- [DATA]
+
+/// Structured data: an object, a list, a number, `null`, or a value that keeps its type. [`tree!`](crate::tree) writes one.
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct Tree<Level = Private>(Content, PhantomData<Level>);
+
+/// Value that structured data can hold in any place.
+#[diagnostic::on_unimplemented(message = "`{Self}` is no value of structured data", label = "expected a value a program can receive, a number, `json!` or `tree!`")]
+pub trait Data {
+    type Level: Secrecy;
+
+    fn into_tree(self) -> Tree<Self::Level>;
+}
+
+impl<Own: Operand> Data for Own {
+    type Level = Own::Level;
+
+    fn into_tree(self) -> Tree<Own::Level> { Tree(self.into_expression().0, PhantomData) }
+}
+
+impl Data for f64 {
+    type Level = Public;
+
+    fn into_tree(self) -> Tree<Public> { Tree(self.into(), PhantomData) }
+}
+
+impl Data for Value {
+    type Level = Public;
+
+    fn into_tree(self) -> Tree<Public> {
+        match self {
+            Self::Array(items) => Tree::array(items.into_iter().map(Data::into_tree)),
+            Self::Object(fields) => Tree::object(fields.into_iter().map(|(name, field)| (name, field.into_tree()))),
+            scalar @ (Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_)) => Tree(Content::Json(scalar), PhantomData),
+        }
+    }
+}
+
+impl<Level: Secrecy> Data for Tree<Level> {
+    type Level = Level;
+
+    fn into_tree(self) -> Self { self }
+}
+
+impl<Level> From<Tree<Level>> for Content {
+    fn from(tree: Tree<Level>) -> Self { tree.0 }
+}
+
+impl<Level> Tree<Level> {
+    pub fn array(items: impl IntoIterator<Item = Self>) -> Self { Self(Content::from(items.into_iter().collect::<Vec<_>>()).tagged("array"), PhantomData) }
+
+    pub fn object(fields: impl IntoIterator<Item = (String, Self)>) -> Self { Self(Content::from(fields.into_iter().collect::<BTreeMap<_, _>>()).tagged("object"), PhantomData) }
+}
+
+impl<Level: Secrecy> Tree<Level> {
+    /// Put an item at the end of an array.
+    pub fn item<Item: Data>(self, item: Item) -> Tree<Level::With<Item::Level>> { Tree(self.0.map_tagged(|items| items.append([item.into_tree().0])), PhantomData) }
+
+    /// Put a field into an object.
+    pub fn field<Field: Data>(self, name: &str, field: Field) -> Tree<Level::With<Field::Level>> { Tree(self.0.map_tagged(|fields| fields.with(name, field.into_tree().0)), PhantomData) }
+}
+
+// --- [LISTS]
+
+/// One item, an array or another iterator of them, or a tuple of items that differ in type.
+#[diagnostic::on_unimplemented(message = "`{Self}` is neither a `{Item}` nor several of them", label = "expected one `{Item}`, an iterator of them, or a tuple")]
+pub trait Elements<Item, Form: ?Sized> {
+    /// Whether this is one item. A place for one or several writes it without a list.
+    const IS_ONE: bool = false;
+
+    fn into_items(self) -> Vec<Item>;
+}
+
+impl<Item, Own: Into<Item>> Elements<Item, Item> for Own {
+    const IS_ONE: bool = true;
+
+    fn into_items(self) -> Vec<Item> { vec![self.into()] }
+}
+
+impl<Item, Items: IntoIterator<Item: Into<Item>>> Elements<Item, [Item]> for Items {
+    fn into_items(self) -> Vec<Item> { self.into_iter().map(Into::into).collect() }
+}
+
+macro_rules! tuples {
+    ($first:ident $($rest:ident)*) => {
+        impl<Item, $first: Into<Item>, $($rest: Into<Item>),*> Elements<Item, (Item, Item)> for ($first, $($rest),*) {
+            #[expect(non_snake_case, reason = "Each member is bound under the name of its type")]
+            fn into_items(self) -> Vec<Item> {
+                let ($first, $($rest),*) = self;
+                vec![$first.into(), $($rest.into()),*]
+            }
+        }
+
+        tuples!($($rest)*);
+    };
+    () => {};
+}
+
+tuples!(First Second Third Fourth Fifth Sixth Seventh Eighth);
 
 // --- [SELECTION]
 
-/// Part of an app that another place refers to: a request, a setting, or a process by its name.
+/// Part of an object that another place refers to.
+#[diagnostic::on_unimplemented(message = "`{Self}` is no part of `{Owner}`", label = "expected a request or a setting by reference, or the name of a process such as `\"web\"`")]
 pub trait Selection<Owner> {
     type Selected;
 
     fn select(self, owner: &Owner) -> Self::Selected;
 }
 
+pub(crate) trait Owned {
+    fn owned_by(self, owner: &Declaration) -> Self;
+}
+
+impl<Marker> Owned for Declaration<Marker> {
+    fn owned_by(self, owner: &Declaration) -> Self { Self { owner: Some(Arc::new(owner.clone())), ..self } }
+}
+
+impl<Level> Owned for Setting<Level> {
+    fn owned_by(self, owner: &Declaration) -> Self { Self(self.0.owned_by(owner)) }
+}
+
 // --- [GENERATED_TYPES]
 
-macro_rules! handle {
-    ($(#[$doc:meta])* $name:ident = $kind:expr;) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name($crate::declaration::Declaration);
-
-        impl $name {
-            const KIND: $crate::declaration::Kind = $kind;
-
-            pub(crate) fn into_content(self) -> $crate::declaration::Content { $crate::declaration::Content::Given(self.0) }
-        }
-    };
-}
-
-macro_rules! child {
-    ($(#[$doc:meta])* $name:ident;) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name(String);
-
-        impl $name {
-            pub(crate) fn into_content(self) -> $crate::declaration::Content { $crate::declaration::Content::text(self.0) }
-        }
-
-        impl From<&Self> for $name {
-            fn from(child: &Self) -> Self { child.clone() }
-        }
-    };
-}
-
-macro_rules! record {
-    ($(#[$doc:meta])* $name:ident;) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name($crate::declaration::Content);
-
-        impl $name {
-            pub const fn new() -> Self { Self($crate::declaration::Content::record()) }
-
-            pub(crate) fn into_content(self) -> $crate::declaration::Content { self.0 }
-        }
-
-        impl Default for $name {
-            fn default() -> Self { Self::new() }
-        }
-
-        impl From<$crate::serde_json::Value> for $name {
-            fn from(data: $crate::serde_json::Value) -> Self { Self(data.into()) }
-        }
-
-        impl From<&Self> for $name {
-            fn from(record: &Self) -> Self { record.clone() }
-        }
-    };
-}
-
-macro_rules! choice {
-    ($(#[$doc:meta])* $name:ident { $($source:ty => |$value:ident| $build:expr;)* }) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name($crate::declaration::Content);
-
-        impl $name {
-            pub(crate) fn into_content(self) -> $crate::declaration::Content { self.0 }
-        }
-
-        $(impl From<$source> for $name {
-            fn from($value: $source) -> Self { Self($build) }
-        })*
-    };
-}
-
 macro_rules! words {
-    ($(#[$doc:meta])* $name:ident { $($word:ident = $text:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$word_doc:meta])* $word:ident = $text:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name {
-            $($word),+
+            $($(#[$word_doc])* $word),+
         }
 
-        impl $name {
-            pub(crate) fn into_content(self) -> $crate::declaration::Content {
-                $crate::declaration::Content::text(match self {
-                    $(Self::$word => $text),+
+        impl From<$name> for $crate::declaration::Content {
+            fn from(word: $name) -> Self {
+                Self::from(match word {
+                    $($name::$word => $text),+
                 })
             }
         }
     };
 }
 
-pub(crate) use {child, choice, handle, record, words};
+macro_rules! record {
+    ($(#[$doc:meta])* $name:ident { $($fields:tt)* }) => {
+        $crate::declaration::record! {
+            $(#[$doc])*
+            $name() { $($fields)* }
+        }
+
+        impl Default for $name {
+            fn default() -> Self { Self::new() }
+        }
+    };
+    ($(#[$doc:meta])* $name:ident $parameters:tt { $($fields:tt)* }) => {
+        $crate::declaration::fields! { $(#[$doc])* $name { $($fields)* } }
+
+        impl $name {
+            $crate::declaration::constructor! { $(#[$doc])* new $parameters -> Self = |content| Self(content) }
+        }
+
+        impl From<$crate::serde_json::Value> for $name {
+            fn from(data: $crate::serde_json::Value) -> Self { Self(data.into()) }
+        }
+    };
+}
+
+macro_rules! choice {
+    (
+        $(#[$doc:meta])*
+        $name:ident {
+            $(
+                $($(#[$case_doc:meta])* fn $case:ident $(= $word:literal)? $(($($parameters:tt)*) $(-> $own:ident { $($fields:tt)* })?)?)?
+                $($tag:literal: { $($tagged:path $(as $tagged_role:path)?),+ })?
+                $(from $($source:ident $(::$member:ident)* $(<$naming:ident>)? $(as $role:path)?),+)?;
+            )*
+        }
+    ) => {
+        $(#[$doc])*
+        #[must_use]
+        #[derive(Debug, Clone)]
+        pub struct $name($crate::declaration::Content);
+
+        impl $name {
+            $($($crate::declaration::case! { $(#[$case_doc])* $case $(= $word)? $(($($parameters)*) $(-> $own)?)? })?)*
+        }
+
+        $($($($(
+            $crate::declaration::fields! { $own { $($fields)* } }
+
+            $crate::declaration::source! { $name: $own }
+        )?)?)?)*
+        $($($($crate::declaration::source! { $name: $source $(::$member)* $(<$naming>)? $(as $role)? })+)?)*
+        $($($($crate::declaration::source! { $name in $tag: $tagged $(as $tagged_role)? })+)?)*
+
+        impl From<$name> for $crate::declaration::Content {
+            fn from(choice: $name) -> Self { choice.0 }
+        }
+    };
+}
+
+macro_rules! handle {
+    (
+        $(#[$doc:meta])*
+        pub fn $builder:ident $(<$naming:ident>)? ($($parameters:tt)*) -> $handle:ident $(<$named:ident>)? {
+            $(kind { $($property:ident: $value:expr),* $(,)? })?
+            $(constants { $($constant:ident: $text:literal),* $(,)? })?
+            $(options { $($options:tt)* })?
+            $(declares { $($declared:tt)* })?
+            $(outputs { $($outputs:tt)* })?
+            $(selects { $($parts:tt)* })?
+        }
+    ) => {
+        $(#[$doc])*
+        #[must_use]
+        #[derive(Debug, Clone)]
+        pub struct $handle $(<$naming = $crate::declaration::Named>)? ($crate::declaration::Declaration $(<$naming>)?);
+
+        impl $(<$naming>)? $handle $(<$naming>)? {
+            $($crate::declaration::setters! { from $($options)* })?
+            $($crate::declaration::setters! { declared $($declared)* })?
+            $($crate::declaration::outputs! { $($outputs)* })?
+        }
+
+        impl $(<$naming>)? $crate::declaration::Owned for $handle $(<$naming>)? {
+            fn owned_by(self, owner: &$crate::declaration::Declaration) -> Self { Self(self.0.owned_by(owner)) }
+        }
+
+        impl $(<$naming: Clone>)? From<&Self> for $handle $(<$naming>)? {
+            fn from(handle: &Self) -> Self { handle.clone() }
+        }
+
+        impl $(<$naming>)? From<$handle $(<$naming>)?> for $crate::declaration::Content {
+            fn from(handle: $handle $(<$naming>)?) -> Self { Self::Handle(handle.0.erased()) }
+        }
+
+        $crate::declaration::constructor! {
+            $(#[$doc])*
+            $builder $(<$naming>)? ($($parameters)*) $(+ [$($constant = $text),*])? -> $handle $(<$naming>)? = |content| $handle($crate::declaration::Declaration::new(
+                const { &$crate::declaration::Kind { $($($property: Some($value),)*)? ..$crate::declaration::Kind::new(stringify!($builder)) } },
+                content,
+            ))
+        }
+
+        $($crate::declaration::selects! { $handle: $($parts)* })?
+    };
+}
+
+macro_rules! expression {
+    ($(#[$doc:meta])* pub fn $function:ident $(<$naming:ident: $bound:path>)? ($($parameters:tt)*) -> $result:ty { tag: $tag:literal }) => {
+        $crate::declaration::constructor! {
+            $(#[$doc])*
+            $function $(<$naming: $bound>)? ($($parameters)*) -> $result = |content| <$result>::declared(
+                const { &$crate::declaration::Kind { tag: Some($tag), ..$crate::declaration::Kind::new(stringify!($function)) } },
+                content,
+            )
+        }
+    };
+}
+
+macro_rules! child {
+    ($(#[$doc:meta])* $name:ident of $owner:ident { $($property:ident: $value:expr),* $(,)? } $(outputs { $($outputs:tt)* })?) => {
+        $(#[$doc])*
+        #[must_use]
+        #[derive(Debug, Clone)]
+        pub struct $name($crate::declaration::Child);
+
+        impl $name {
+            const CHILDREN: $crate::declaration::Children = $crate::declaration::Children { $($property: $value),* };
+
+            $($crate::declaration::outputs! { $($outputs)* })?
+        }
+
+        impl From<&Self> for $name {
+            fn from(child: &Self) -> Self { child.clone() }
+        }
+
+        impl From<$owner> for $name {
+            fn from(owner: $owner) -> Self { (&owner).into() }
+        }
+
+        impl From<&$owner> for $name {
+            fn from(owner: &$owner) -> Self { Self($crate::declaration::Child { children: &Self::CHILDREN, owner: owner.0.clone(), name: None }) }
+        }
+
+        impl From<$name> for $crate::declaration::Content {
+            fn from(child: $name) -> Self { Self::Child(child.0) }
+        }
+
+        impl $crate::declaration::Selection<$owner> for &str {
+            type Selected = $name;
+
+            fn select(self, owner: &$owner) -> $name { $name($crate::declaration::Child { name: Some(self.to_owned()), ..$name::from(owner).0 }) }
+        }
+
+        impl $crate::declaration::Selection<$owner> for &String {
+            type Selected = $name;
+
+            fn select(self, owner: &$owner) -> $name { self.as_str().select(owner) }
+        }
+    };
+}
+
+// --- [MEMBERS]
+
+macro_rules! key {
+    ($name:ident) => {
+        stringify!($name)
+    };
+    ($name:ident $key:literal) => {
+        $key
+    };
+}
+
+macro_rules! constructor {
+    (
+        $(#[$doc:meta])*
+        $name:ident $(<$naming:ident $(: $trait:path)?>)? (
+            $(
+                $(#[doc = $text:expr])*
+                $argument:ident $(= $key:literal)?:
+                $($one:path)? $([$item:path; $form:ident])? $({$row:path})? $(|$own:ident: $bound:path|)? $(=> $conversion:ident($($operand:expr),*))?
+            ),* $(,)?
+        ) $(+ [$($constant:ident = $value:literal),*])? -> $result:ty = |$content:ident| $build:expr
+    ) => {
+        $(#[$doc])*
+        $($(#[doc = concat!("- `", stringify!($argument), "`:", $text)])*)*
+        #[track_caller]
+        pub fn $name<$($naming $(: $trait)?,)? $($($form: ?Sized,)? $($own: $bound,)?)*>(
+            $($argument: $(impl Into<$one>)? $(impl $crate::declaration::Elements<$item, $form>)? $(impl IntoIterator<Item = (impl Into<String>, impl Into<$row>)>)? $($own)?),*
+        ) -> $result {
+            let $content = $crate::declaration::Content::record([
+                $((
+                    $crate::declaration::key!($argument $($key)?),
+                    $crate::declaration::value!($argument: $($one)? $([$item; $form])? $({$row})? $(|$own|)? $(=> $conversion($($operand),*))?).into(),
+                ),)*
+                $($((stringify!($constant), Some($value.into())),)*)?
+            ]);
+            $build
+        }
+    };
+}
+
+macro_rules! value {
+    ($argument:ident: [$item:path; $form:ident]) => {
+        $crate::declaration::Content::from($crate::declaration::Elements::<$item, $form>::into_items($argument))
+    };
+    ($argument:ident: {$row:path}) => {
+        $crate::declaration::Content::from($argument.into_iter().map(|(name, row)| (name.into(), Into::<$row>::into(row))).collect::<::std::collections::BTreeMap<String, _>>())
+    };
+    ($argument:ident: |$own:ident| => $conversion:ident()) => {
+        $crate::declaration::Content::$conversion($argument)
+    };
+    ($argument:ident: $one:path) => {
+        $crate::declaration::Content::from(Into::<$one>::into($argument))
+    };
+    ($argument:ident: $one:path => $conversion:ident($($operand:expr),*)) => {
+        $crate::declaration::Content::$conversion(Into::<$one>::into($argument) $(, $operand)*)
+    };
+}
+
+macro_rules! fields {
+    ($(#[$doc:meta])* $name:ident { $($fields:tt)* }) => {
+        $(#[$doc])*
+        #[must_use]
+        #[derive(Debug, Clone)]
+        pub struct $name($crate::declaration::Content);
+
+        impl $name {
+            $crate::declaration::setters! { from $($fields)* }
+        }
+
+        impl From<&Self> for $name {
+            fn from(record: &Self) -> Self { record.clone() }
+        }
+
+        impl From<$name> for $crate::declaration::Content {
+            fn from(record: $name) -> Self { record.0 }
+        }
+    };
+}
+
+macro_rules! case {
+    ($(#[$doc:meta])* $case:ident = $word:literal) => {
+        $(#[$doc])*
+        pub fn $case() -> Self { Self($word.into()) }
+    };
+    ($(#[$doc:meta])* $case:ident $parameters:tt) => {
+        $crate::declaration::constructor! { $(#[$doc])* $case $parameters -> Self = |content| Self(content) }
+    };
+    ($(#[$doc:meta])* $case:ident $parameters:tt -> $own:ident) => {
+        $crate::declaration::constructor! { $(#[$doc])* $case $parameters -> $own = |content| $own(content) }
+    };
+}
+
+macro_rules! source {
+    ($name:ident: text) => {
+        $crate::declaration::source! { $name: String }
+
+        impl From<&str> for $name {
+            fn from(text: &str) -> Self { Self(text.into()) }
+        }
+    };
+    ($name:ident: expression) => {
+        impl<Source> From<Source> for $name
+        where $crate::declaration::Expression: From<Source>
+        {
+            fn from(source: Source) -> Self { Self($crate::declaration::Expression::<$crate::declaration::Private>::from(source).into()) }
+        }
+    };
+    ($name:ident: $source:path) => {
+        impl From<$source> for $name {
+            fn from(source: $source) -> Self { Self(source.into()) }
+        }
+
+        impl From<&$source> for $name {
+            fn from(source: &$source) -> Self { Self(source.into()) }
+        }
+    };
+    ($name:ident: $source:path as $role:path) => {
+        impl From<$source> for $name {
+            fn from(source: $source) -> Self { Self(<$role>::from(source).into()) }
+        }
+
+        impl From<&$source> for $name {
+            fn from(source: &$source) -> Self { Self(<$role>::from(source).into()) }
+        }
+    };
+    ($name:ident in $tag:literal: $source:path $(as $role:path)?) => {
+        impl From<$source> for $name {
+            fn from(source: $source) -> Self { (&source).into() }
+        }
+
+        impl From<&$source> for $name {
+            fn from(source: &$source) -> Self { Self($crate::declaration::Content::from($(<$role>::from)?(source)).tagged($tag)) }
+        }
+    };
+}
+
+macro_rules! setters {
+    ($conversion:ident $($(#[$doc:meta])* $field:ident $(= $key:literal)?: $($one:path)? $([$item:path])? $({$row:path})? $({[$listed:path]})?;)*) => {
+        $($crate::declaration::setter! { $conversion, $crate::declaration::key!($field $($key)?), $(#[$doc])* $field: $($one)? $([$item])? $({$row})? $({[$listed]})? })*
+    };
+}
+
+macro_rules! setter {
+    ($conversion:ident, $key:expr, $(#[$doc:meta])* $field:ident: [$item:path]) => {
+        $(#[$doc])*
+        pub fn $field<Form: ?Sized>(self, $field: impl $crate::declaration::Elements<$item, Form>) -> Self {
+            Self($crate::declaration::Fields::with_items(self.0, $key, $crate::declaration::Elements::<$item, Form>::into_items($field), $crate::declaration::Content::$conversion))
+        }
+    };
+    ($conversion:ident, $key:expr, $(#[$doc:meta])* $field:ident: {[$item:path]}) => {
+        $(#[$doc])*
+        pub fn $field<Form: ?Sized>(self, name: impl Into<String>, value: impl $crate::declaration::Elements<$item, Form>) -> Self {
+            Self($crate::declaration::Fields::with_row(self.0, $key, name, $crate::declaration::Content::one_or_several::<$item, Form, _>(value)))
+        }
+    };
+    ($conversion:ident, $key:expr, $(#[$doc:meta])* $field:ident: {$row:path}) => {
+        $(#[$doc])*
+        pub fn $field(self, name: impl Into<String>, value: impl Into<$row>) -> Self {
+            Self($crate::declaration::Fields::with_row(self.0, $key, name, $crate::declaration::Content::$conversion(Into::<$row>::into(value))))
+        }
+    };
+    ($conversion:ident, $key:expr, $(#[$doc:meta])* $field:ident: $one:path) => {
+        $(#[$doc])*
+        pub fn $field(self, $field: impl Into<$one>) -> Self { Self($crate::declaration::Fields::with(self.0, $key, $crate::declaration::Content::$conversion(Into::<$one>::into($field)))) }
+    };
+}
+
+macro_rules! outputs {
+    ($($level:path { $($output:ident $(= $key:literal)?),* $(,)? })*) => {$($(
+        pub fn $output(&self) -> $crate::declaration::Expression<$level> { $crate::declaration::Expression::output(&self.0, $crate::declaration::key!($output $($key)?)) }
+    )*)*};
+}
+
+macro_rules! selects {
+    ($owner:ident: $($part:path),* $(,)?) => {
+        impl $owner {
+            /// Take a part of it for another place: a request or a setting by its handle, or a process by its name.
+            #[must_use]
+            pub fn select<Part: $crate::declaration::Selection<Self>>(&self, part: Part) -> Part::Selected { part.select(self) }
+        }
+
+        $(impl $crate::declaration::Selection<$owner> for &$part {
+            type Selected = $part;
+
+            fn select(self, owner: &$owner) -> $part { $crate::declaration::Owned::owned_by(self.clone(), &owner.0) }
+        })*
+    };
+}
+
+pub(crate) use {case, child, choice, constructor, expression, fields, handle, key, outputs, record, selects, setter, setters, source, value, words};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn identity() -> u64 {
-    static DECLARED: AtomicU64 = AtomicU64::new(0);
-    DECLARED.fetch_add(1, Ordering::Relaxed)
+/// Declare a value that more than one place reads, or that another object takes from its app.
+#[track_caller]
+pub fn setting<Value: Operand>(value: Value) -> Setting<<Value::Level as Secrecy>::Setting> {
+    const KIND: Kind = Kind { segment: Some("setting"), ..Kind::new("setting") };
+    Setting(Declaration::new(&KIND, value.into_expression().into()))
 }
 
-/// Declare a setting that more than one place reads, or that another object takes from its app.
-#[track_caller]
-pub fn setting(value: impl Into<Expression>) -> Setting { Setting { site: Location::caller(), identity: identity(), content: Arc::new(value.into()), holder: None } }
-
-/// Join text and values into one text, in order and with nothing between them.
+/// Join text and values into one text, in order and with nothing between them. Everybody can read it when they can read each part.
 #[macro_export]
 macro_rules! join {
     ($($part:expr),+ $(,)?) => {
-        $crate::Expression::join([$($crate::Expression::from($part)),+])
+        $crate::Expression::<$crate::Public>::join([])$(.append($part))+
     };
 }
 
 /// Write structured data as JSON reads, with declared values in any place.
 #[macro_export]
 macro_rules! tree {
-    (@array ($($done:tt)*)) => {
-        $crate::Tree::array([$($done)*])
+    (@array ($array:expr)) => {
+        $array
     };
-    (@array ($($done:tt)*) null $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($($done)* $crate::tree!(null),) $($($rest)*)?)
+    (@array ($array:expr) null $(, $($rest:tt)*)?) => {
+        $crate::tree!(@array ($array.item($crate::tree!(null))) $($($rest)*)?)
     };
-    (@array ($($done:tt)*) [$($inner:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($($done)* $crate::tree!([$($inner)*]),) $($($rest)*)?)
+    (@array ($array:expr) [$($inner:tt)*] $(, $($rest:tt)*)?) => {
+        $crate::tree!(@array ($array.item($crate::tree!([$($inner)*]))) $($($rest)*)?)
     };
-    (@array ($($done:tt)*) { $($inner:tt)* } $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($($done)* $crate::tree!({ $($inner)* }),) $($($rest)*)?)
+    (@array ($array:expr) { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+        $crate::tree!(@array ($array.item($crate::tree!({ $($inner)* }))) $($($rest)*)?)
     };
-    (@array ($($done:tt)*) $value:expr $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($($done)* $crate::Tree::from($value),) $($($rest)*)?)
+    (@array ($array:expr) $value:expr $(, $($rest:tt)*)?) => {
+        $crate::tree!(@array ($array.item($value)) $($($rest)*)?)
     };
-    (@object ($($done:tt)*)) => {
-        $crate::Tree::object([$($done)*])
+    (@object ($object:expr)) => {
+        $object
     };
-    (@object ($($done:tt)*) $key:literal : null $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($($done)* (::std::string::String::from($key), $crate::tree!(null)),) $($($rest)*)?)
+    (@object ($object:expr) $key:literal : null $(, $($rest:tt)*)?) => {
+        $crate::tree!(@object ($object.field($key, $crate::tree!(null))) $($($rest)*)?)
     };
-    (@object ($($done:tt)*) $key:literal : [$($inner:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($($done)* (::std::string::String::from($key), $crate::tree!([$($inner)*])),) $($($rest)*)?)
+    (@object ($object:expr) $key:literal : [$($inner:tt)*] $(, $($rest:tt)*)?) => {
+        $crate::tree!(@object ($object.field($key, $crate::tree!([$($inner)*]))) $($($rest)*)?)
     };
-    (@object ($($done:tt)*) $key:literal : { $($inner:tt)* } $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($($done)* (::std::string::String::from($key), $crate::tree!({ $($inner)* })),) $($($rest)*)?)
+    (@object ($object:expr) $key:literal : { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+        $crate::tree!(@object ($object.field($key, $crate::tree!({ $($inner)* }))) $($($rest)*)?)
     };
-    (@object ($($done:tt)*) $key:literal : $value:expr $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($($done)* (::std::string::String::from($key), $crate::Tree::from($value)),) $($($rest)*)?)
+    (@object ($object:expr) $key:literal : $value:expr $(, $($rest:tt)*)?) => {
+        $crate::tree!(@object ($object.field($key, $value)) $($($rest)*)?)
     };
     (null) => {
-        $crate::Tree::null()
+        $crate::serde_json::Value::Null
     };
     ([$($items:tt)*]) => {
-        $crate::tree!(@array () $($items)*)
+        $crate::tree!(@array ($crate::Tree::<$crate::Public>::array([])) $($items)*)
     };
     ({ $($fields:tt)* }) => {
-        $crate::tree!(@object () $($fields)*)
+        $crate::tree!(@object ($crate::Tree::<$crate::Public>::object([])) $($fields)*)
     };
     ($value:expr) => {
-        $crate::Tree::from($value)
+        $crate::Data::into_tree($value)
     };
 }

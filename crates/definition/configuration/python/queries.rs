@@ -1,27 +1,85 @@
+use core::iter;
 use std::collections::HashSet;
 
 use genco::{lang::python, quote, tokens::quoted};
-use heck::AsUpperCamelCase;
 use itertools::Itertools;
-use serde_json::Value;
+use nonempty_collections::NEVec;
+use serde_json::json;
 use zirbana::names::python_identifier;
-use zirbana_postgres::statements::{BuiltIn, Type, TypeName};
+use zirbana_postgres::statements::BuiltIn;
 
-use super::{class, docstring, module};
-use crate::queries::{Query, Shape, base};
-use crate::variables::Variables;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const RUNTIME: &str = "_queries";
+use super::{blocks, class, docstring, module};
+use crate::access::Access;
+use crate::names::pascal;
+use crate::queries::{Column, Database, Driver, Function, Items, Parameter, QueryError, Scalar, Value, resolve};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+struct Psycopg {
+    members: HashSet<String>,
+}
+
+impl Driver for Psycopg {
+    type Text = python::Tokens;
+    type Reading = Option<&'static str>;
+
+    fn name(&self, file: &str) -> String { pascal(file) }
+
+    fn parameter(&self, number: usize, value: Value<'_>) -> Result<Parameter<python::Tokens>, Vec<&'static str>> {
+        let Adapter { accepted, returned, kind, .. } = Adapter::from(&value.scalar);
+        let name = &format!("p{number}");
+        let sent = if value.items.is_some() && returned.iter().all(|path| accepted.contains(path)) { returned } else { accepted };
+        let item = self.scalar(&value.scalar, sent);
+        let widest = value.annotation(item.clone(), optional, |item| self.array(&item));
+        let annotation = if let Some(Items { is_nullable: true, .. }) = value.items { quote!($(self.array(&item)) | $widest) } else { widest };
+        let send = match (value.items, &value.scalar) {
+            (None, _) => "._queries.exact",
+            (Some(_), Scalar::BuiltIn(BuiltIn::Json | BuiltIn::Jsonb)) => "._queries.documents",
+            (Some(_), _) => "._queries.each",
+        };
+        let argument = kind.map_or_else(|| quote!($name), |kind| quote!($(self.class(send))($(self.class(kind)), $name)));
+        Ok(Parameter { annotation: quote!($name: $annotation), argument })
+    }
+
+    fn column(&self, _: usize, value: Value<'_>) -> Result<Column<python::Tokens, Option<&'static str>>, Vec<&'static str>> {
+        let Adapter { returned, loader, .. } = Adapter::from(&value.scalar);
+        let is_unknown = |items: &Items| items.is_domain || !matches!(value.scalar, Scalar::BuiltIn(_) | Scalar::Range { .. });
+        let reading = value.items.filter(is_unknown).map(|_| loader);
+        Ok(Column { annotation: value.annotation(self.scalar(&value.scalar, returned), optional, |item| self.array(&item)), reading })
+    }
+}
+
+impl Psycopg {
+    fn class(&self, path: &str) -> python::Tokens { class(path, &self.members) }
+
+    fn array(&self, item: &python::Tokens) -> python::Tokens { quote!($(self.class("._queries.Array"))[$item]) }
+
+    fn union(&self, classes: &[&str]) -> python::Tokens { quote!($(for path in classes join ($[' ']|$[' ']) => $(self.class(path)))) }
+
+    fn scalar(&self, scalar: &Scalar<'_>, classes: &[&str]) -> python::Tokens {
+        match scalar {
+            Scalar::Enumeration(enumeration) => quote!($(python::import("typing", "Literal"))[$(enumeration.labels.iter().map(|label| json!(label)).join(", "))]),
+            Scalar::Range { subtype, .. } => quote!($(python::import("psycopg.types.range", "Range"))[$(self.union(Adapter::from(*subtype).returned))]),
+            Scalar::Extension(name) if name.schema == "pg_catalog" && name.name == "record" => quote!($(self.class("tuple"))[$(self.class("str")) | None, ...]),
+            Scalar::BuiltIn(_) | Scalar::Extension(_) | Scalar::Unmapped => self.union(classes),
+        }
+    }
+}
 
 struct Adapter {
     accepted: &'static [&'static str],
     returned: &'static [&'static str],
     kind: Option<&'static str>,
     loader: &'static str,
+}
+
+impl From<&Scalar<'_>> for Adapter {
+    fn from(scalar: &Scalar<'_>) -> Self {
+        match scalar {
+            Scalar::BuiltIn(built_in) => (*built_in).into(),
+            Scalar::Enumeration(_) | Scalar::Range { .. } | Scalar::Extension(_) | Scalar::Unmapped => BuiltIn::Text.into(),
+        }
+    }
 }
 
 impl From<BuiltIn> for Adapter {
@@ -73,117 +131,44 @@ impl From<BuiltIn> for Adapter {
     }
 }
 
-impl From<&Type> for Adapter {
-    fn from(scalar: &Type) -> Self {
-        match scalar {
-            Type::BuiltIn(built_in) => (*built_in).into(),
-            Type::Array(_) | Type::Domain { .. } | Type::Enumeration { .. } | Type::Composite { .. } | Type::Range { .. } | Type::Other(_) => BuiltIn::Text.into(),
-        }
-    }
-}
-
-struct Names(HashSet<String>);
-
-impl Names {
-    fn union(&self, classes: &[&str]) -> python::Tokens { quote!($(for path in classes join ($[' ']|$[' ']) => $(class(path, &self.0)))) }
-
-    fn annotation(&self, scalar: &Type, classes: &[&str]) -> python::Tokens {
-        match scalar {
-            Type::Enumeration { labels, .. } if !labels.is_empty() => quote!($(python::import("typing", "Literal"))[$(labels.iter().map(|label| Value::from(label.as_str())).join(", "))]),
-            Type::Range { name, bound } if is_catalog(name) => quote!($(python::import("psycopg.types.range", "Range"))[$(self.union(Adapter::from(base(bound)).returned))]),
-            Type::Other(name) if is_catalog(name) && name.name == "record" => quote!($(class("tuple", &self.0))[$(class("str", &self.0)) | None, ...]),
-            Type::Enumeration { .. } | Type::Range { .. } | Type::BuiltIn(_) | Type::Array(_) | Type::Domain { .. } | Type::Composite { .. } | Type::Other(_) => self.union(classes),
-        }
-    }
-
-    fn accepted(&self, data_type: &Type) -> python::Tokens {
-        let shape = Shape::from(data_type);
-        let Adapter { accepted, returned, .. } = shape.scalar().into();
-        let annotation: python::Tokens = match shape {
-            Shape::Scalar(scalar) => self.annotation(scalar, accepted),
-            Shape::Array(element) => {
-                let item = &self.annotation(base(element), if returned.iter().all(|path| accepted.contains(path)) { returned } else { accepted });
-                let array = &class("._queries.Array", &self.0);
-                quote!($array[$item]$(if !element.is_required() { $[' ']| $array[$item | None] }))
-            }
-        };
-        quote!($annotation$(if !data_type.is_required() { $[' ']| None }))
-    }
-
-    fn returned(&self, data_type: &Type, is_nullable: bool) -> python::Tokens {
-        let shape = Shape::from(data_type);
-        let item = self.annotation(shape.scalar(), Adapter::from(shape.scalar()).returned);
-        let annotation: python::Tokens = match shape {
-            Shape::Scalar(_) => item,
-            Shape::Array(element) => quote!($(class("._queries.Array", &self.0))[$item$(if !element.is_required() { $[' ']| None })]),
-        };
-        quote!($annotation$(if is_nullable { $[' ']| None }))
-    }
-
-    fn argument(&self, data_type: &Type, parameter: &str) -> python::Tokens {
-        let shape = Shape::from(data_type);
-        let Adapter { kind, .. } = shape.scalar().into();
-        let send = match (&shape, shape.scalar()) {
-            (Shape::Scalar(_), _) => "._queries.exact",
-            (Shape::Array(_), Type::BuiltIn(BuiltIn::Json | BuiltIn::Jsonb)) => "._queries.documents",
-            (Shape::Array(_), _) => "._queries.each",
-        };
-        kind.map_or_else(|| quote!($parameter), |kind| quote!($(class(send, &self.0))($(class(kind, &self.0)), $parameter)))
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn runtime(variables: &Variables<'_>) -> String {
-    let template = include_str!("queries.py").lines().filter(|line| !line.starts_with("# ---"));
-    module(variables, "Queries", &quote!($(template.collect_vec().join("\n"))))
-}
-
-pub(crate) fn render(variables: &Variables<'_>, queries: &[Query<'_>]) -> String {
-    let databases = Query::databases(queries);
-    let names = &Names(databases.iter().flat_map(|(resource, queries)| queries.iter().map(|query| query.description.name.as_str()).chain([*resource])).map(python_identifier).collect());
-    let databases = databases.into_iter().map(|(resource, queries)| -> python::Tokens {
+pub(super) fn render(access: &Access<'_>) -> Result<String, NEVec<QueryError>> {
+    let members = access.queries.iter().flat_map(|query| [query.resource, query.description.name.as_str()]).map(python_identifier).collect();
+    let driver = &Psycopg { members };
+    let databases = resolve(driver, access.queries)?.into_iter().map(|Database { resource, functions, .. }| -> python::Tokens {
         quote! {
             class $(python_identifier(resource)):
                 $(docstring(&format!("Named SQL queries of `{resource}`.")))
                 $['\n']
-                $(for query in queries join ($['\n']) => $(function(query, names)))
+                $(for function in &functions join ($['\n']) => $(definition(driver, function)))
         }
     });
-    module(variables, "Queries", &quote!($("\n")$(for database in databases join ($("\n\n")) => $database$['\r'])))
+    Ok(module(access, "Queries", &blocks(databases)))
 }
 
-fn function(query: &Query<'_>, names: &Names) -> python::Tokens {
-    let (parameters, columns) = (&query.description.parameters, &query.description.columns);
-    let row = &format!("{}Row", AsUpperCamelCase(&query.description.name));
-    let numbered = &parameters.iter().zip(1..).map(|(data_type, number)| (format!("p{number}"), data_type)).collect_vec();
-    let arrays = columns.iter().filter_map(|column| Some(format!("{}: {:?}", Value::from(column.name.as_str()), unregistered(&column.data_type)?))).join(", ");
-    let arrays = if arrays.is_empty() { arrays } else { format!(", {{{arrays}}}") };
-    let signature: python::Tokens = quote!($(for (parameter, data_type) in numbered join (, ) => $parameter: $(names.accepted(data_type)))$(if !numbered.is_empty() { , / }));
-    let row_class: python::Tokens = if columns.is_empty() { class("dict", &names.0) } else { quote!($row) };
-    let statement = query.statement.replace('\\', r"\\").replace('\r', r"\r").replace(r#"""""#, r#"""\""#);
+fn optional(annotation: python::Tokens) -> python::Tokens { quote!($annotation | None) }
+
+fn definition(driver: &Psycopg, Function { query, name, parameters, columns }: &Function<'_, Psycopg>) -> python::Tokens {
+    let row = &format!("{name}Row");
+    let columns = &iter::zip(&query.description.columns, columns).map(|(column, value)| (json!(column.name).to_string(), value)).collect_vec();
+    let loaders = columns.iter().filter_map(|(column, value)| Some(format!("{column}: {:?}", value.reading?))).join(", ");
+    let loaders = if loaders.is_empty() { loaders } else { format!(", {{{loaders}}}") };
+    let row_class: python::Tokens = if columns.is_empty() { driver.class("dict") } else { quote!($row) };
+    let signature: python::Tokens = quote!($(for parameter in parameters join (, ) => $(&parameter.annotation))$(if !parameters.is_empty() { , / }));
+    let statement = query.description.sql.replace('\\', r"\\").replace('\r', r"\r").replace(r#"""""#, r#"""\""#);
     quote! {
         $(if !columns.is_empty() =>
             $row = $(python::import("typing", "TypedDict"))(
                 $(quoted(row)),
                 {
-                    $(for column in columns => $(Value::from(column.name.as_str()).to_string()): $(names.returned(&column.data_type, column.is_nullable)),$['\r'])
+                    $(for (column, value) in columns => $column: $(&value.annotation),$['\r'])
                 },
             )
             $['\n']
         )
-        @$(class("._queries.query", &names.0))($row_class$arrays)
-        def $(python_identifier(&query.description.name))($signature) -> $(class("._queries.Statement", &names.0)):
-            return $(format!("\"\"\"\\\n{statement}\\\n\"\"\"")), [$(for (parameter, data_type) in numbered join (, ) => $(names.argument(data_type, parameter)))]
+        @$(driver.class("._queries.query"))($row_class$loaders)
+        def $(python_identifier(&query.description.name))($signature) -> $(driver.class("._queries.Statement")):
+            return $(format!("\"\"\"\\\n{statement}\\\n\"\"\"")), [$(for parameter in parameters join (, ) => $(&parameter.argument))]
     }
 }
-
-fn unregistered(data_type: &Type) -> Option<&'static str> {
-    match Shape::from(data_type) {
-        Shape::Scalar(_) | Shape::Array(Type::BuiltIn(_)) => None,
-        Shape::Array(Type::Range { name, .. }) if is_catalog(name) => None,
-        Shape::Array(element) => Some(Adapter::from(base(element)).loader),
-    }
-}
-
-fn is_catalog(name: &TypeName) -> bool { name.schema == "pg_catalog" }

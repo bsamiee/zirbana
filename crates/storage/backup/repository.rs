@@ -1,48 +1,65 @@
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
+use std::error::Report;
 use std::fs::File;
-use std::io::{self, Seek};
-use std::{error::Report, sync::Arc};
+use std::io::{self, ErrorKind, Seek};
+use std::{collections::BTreeMap, sync::Arc};
 
 use futures::{StreamExt, TryStreamExt, stream};
-use http::StatusCode;
 use itertools::Itertools;
-use jiff::Timestamp;
+use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use serde::Serialize;
 use tempfile::NamedTempFile;
-use tokio::task::spawn_blocking;
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
-use zirbana_object_storage::transfers::Uploaded;
+use zirbana_accounts::{ProviderError, Refusal};
 
-use crate::archives::{Archive, Capture, Defect, Listing, Subject, Unread};
-use crate::journal::{Entry, Journal, Revision};
-use crate::stores::{Backend, Hold, Store, Upload};
+use crate::archives::{Archive, ArchiveId, Capture, Defect, Expiry, Listing, Selection, Subject, Unread};
+use crate::journal::{Entry, Journal};
+use crate::stores::{Creation, Hold, ObjectLock, ObjectVersion, Store, Upload, Versions, is_occupied};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [FAILURES]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Problem {
+    #[error("is missing. List the subject to select another one")]
+    Missing,
+    #[error("holds other contents, or another capture time, description or version. Save a new capture under a new ID")]
+    Conflict,
+    #[error("is damaged. Its contents have SHA-256 {} and not the saved digest. Restore another one", hex::encode(.actual))]
+    Damaged { actual: [u8; 32] },
+    #[error("is reserved by request {request}. Release it once nothing uses the archive")]
+    Reserved { request: Uuid },
+    #[error("has a deletion {request} without an outcome. Release it once its process has ended")]
+    Deleting { request: Uuid },
+    #[error("is kept by a hold {hold}. Delete it once the hold is gone")]
+    Held { hold: Hold },
+}
+
+impl Problem {
+    pub(crate) fn of(self, subject: &Subject, id: Uuid) -> RepositoryError { RepositoryError::Archive { subject: subject.clone(), id, problem: self } }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RepositoryError {
-    #[error("the archive for `{subject}` ({id}) is missing")]
-    Missing { subject: Subject, id: Uuid },
-    #[error("the archive for `{subject}` ({id}) already holds other contents, another capture time or another description")]
-    Conflict { subject: Subject, id: Uuid },
-    #[error("the archive for `{subject}` ({id}) is damaged. Its contents have SHA-256 {found}, and {expected} was saved")]
-    Damaged { subject: Subject, id: Uuid, expected: String, found: String },
+    #[error("the archive for `{subject}` ({id}) {problem}")]
+    Archive { subject: Subject, id: Uuid, problem: Problem },
     #[error("cannot read or write the description of the archive for `{subject}` ({id})")]
     Description { subject: Subject, id: Uuid, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the description of the archive for `{subject}` ({id}) takes {bytes} bytes of metadata, and the store holds {limit}")]
-    Oversized { subject: Subject, id: Uuid, bytes: usize, limit: usize },
-    #[error("request {request} keeps the archive for `{subject}` ({id}). Release it once nothing uses the archive")]
-    Reserved { subject: Subject, id: Uuid, request: Uuid },
-    #[error("deletion {request} of the archive for `{subject}` ({id}) has no outcome yet. Release it once its process has ended")]
-    Deleting { subject: Subject, id: Uuid, request: Uuid },
     #[error("request {request} for `{subject}` was released. Start a new one")]
     Released { subject: Subject, request: Uuid },
-    #[error("a hold {hold} keeps the archive for `{subject}` ({id})")]
-    Held { subject: Subject, id: Uuid, hold: Hold },
-    #[error("cannot end unfinished uploads for `{subject}`: {}", .failures.iter().map(|(id, source)| format!("{id}: {}", Report::new(source))).join("; "))]
+    #[error("cannot end unfinished uploads for `{subject}`, so the next run tries again: {}", .failures.iter().map(|(id, source)| format!("{id}: {}", Report::new(source))).join("; "))]
     Unfinished { subject: Subject, failures: Vec<(Uuid, ProviderError)> },
+    #[error("the archive {archive} for `{subject}` is past its retention and could not be deleted. The next run tries again")]
+    Overdue { subject: Subject, archive: ArchiveId, source: Box<Self> },
+    #[error("the run stopped before it was done with `{subject}`{}. The next run goes on there", left_behind(.archives))]
+    Unreached { subject: Subject, archives: Vec<ArchiveId> },
+    #[error("request {request} works on `{subject}`. Repeat this once it has ended, or after the term of its lease if its process died")]
+    Leased { subject: Subject, request: Uuid },
+    #[error("the lease on `{subject}` could not be renewed in time, so another request can work on it")]
+    Lapsed { subject: Subject, source: Option<Box<Self>> },
     #[error(transparent)]
     Unread(Box<Unread>),
     #[error(transparent)]
@@ -51,79 +68,102 @@ pub enum RepositoryError {
     Storage(#[from] ProviderError),
 }
 
+impl RepositoryError {
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Source(source) => source.kind(),
+            Self::Storage(source) => source.kind(),
+            Self::Overdue { source, .. } => source.kind(),
+            Self::Unfinished { failures, .. } => failures.iter().map(|(_, source)| source.kind()).max_by_key(|kind| *kind == ErrorKind::PermissionDenied).unwrap_or(ErrorKind::Other),
+            Self::Archive { problem: Problem::Deleting { .. } | Problem::Held { .. } | Problem::Reserved { .. }, .. } | Self::Leased { .. } | Self::Released { .. } | Self::Unreached { .. } =>
+                ErrorKind::ResourceBusy,
+            Self::Lapsed { .. } => ErrorKind::Interrupted,
+            Self::Archive { problem: Problem::Missing, .. } => ErrorKind::NotFound,
+            Self::Archive { problem: Problem::Conflict, .. } => ErrorKind::AlreadyExists,
+            Self::Archive { problem: Problem::Damaged { .. }, .. } | Self::Description { .. } | Self::Unread(_) => ErrorKind::InvalidData,
+        }
+    }
+}
+
 impl From<Unread> for RepositoryError {
     fn from(unread: Unread) -> Self { Self::Unread(Box::new(unread)) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Versions {
-    Current,
-    All,
-}
+// --- [REPOSITORY]
 
 #[derive(Debug, Clone)]
 pub struct Repository {
-    pub(crate) store: Arc<dyn Backend>,
+    pub(crate) store: Store,
+    pub(crate) concurrency: NonZero<usize>,
     prefix: String,
+    reads: Arc<Semaphore>,
 }
 
 impl Repository {
     #[must_use]
-    #[expect(clippy::needless_pass_by_value, reason = "callers format the prefix and have no other use for it")]
-    pub fn new(Store(store): Store, prefix: String) -> Self {
+    pub fn new(store: Store, prefix: &str) -> Self {
+        const CONCURRENCY: NonZero<usize> = NonZero::new(8).unwrap();
         let prefix = match prefix.trim_matches('/') {
             "" => String::new(),
             folder => format!("{folder}/"),
         };
-        Self { store, prefix }
+        Self { store, concurrency: CONCURRENCY, prefix, reads: Arc::new(Semaphore::new(CONCURRENCY.get())) }
     }
+
+    #[must_use]
+    pub fn with_concurrency(self, concurrency: NonZero<usize>) -> Self { Self { concurrency, reads: Arc::new(Semaphore::new(concurrency.get())), ..self } }
 
     #[must_use]
     pub fn key(&self, subject: &Subject, id: Uuid) -> String { format!("{}{id}", self.archive_prefix(subject)) }
 
-    fn archive_prefix(&self, subject: &Subject) -> String { format!("{}{}", self.prefix, subject.object_prefix()) }
+    pub(crate) fn archive_prefix(&self, subject: &Subject) -> String { format!("{}{}", self.prefix, subject.object_prefix()) }
 
     fn journal_prefix(&self, subject: &Subject) -> String { format!("{}.journal/", self.archive_prefix(subject)) }
 
-    fn parse_key(&self, key: &str) -> Option<(Subject, Uuid)> { key.strip_prefix(&self.prefix).and_then(Subject::from_key) }
+    pub(crate) fn parse_key(&self, key: &str) -> Option<(Subject, Uuid)> { key.strip_prefix(&self.prefix).and_then(Subject::from_key) }
 
-    pub async fn has_object_lock(&self) -> Result<bool, ProviderError> { self.store.has_object_lock().await }
-
-    #[must_use]
-    pub fn can_discard_unfinished(&self) -> bool { self.store.can_discard_unfinished() }
+    pub async fn finished(&self) { self.store.finished().await }
 
     // --- [DISCOVERY]
 
-    pub async fn list(&self, subject: Option<&Subject>, versions: Versions, concurrency: NonZero<usize>) -> Result<Listing, RepositoryError> {
+    pub async fn list(&self, subject: Option<&Subject>, versions: Versions) -> Result<Listing, RepositoryError> {
         let prefix = subject.map_or_else(|| self.prefix.clone(), |subject| self.archive_prefix(subject));
-        let objects = match versions {
-            Versions::Current => self.store.list(&prefix).await?.into_iter().map(|(key, _)| (key, None)).collect(),
-            Versions::All => self.store.versions(&prefix).await?,
-        };
-        self.describe(objects.into_iter().filter_map(|(key, version)| self.parse_key(&key).map(|(owner, id)| (owner, id, version))), concurrency).await
+        let objects = self.store.backend.list(&prefix, versions).await?.into_iter();
+        self.describe(objects.filter_map(|ObjectVersion { key, version, .. }| self.parse_key(&key).map(|(owner, id)| (owner, ArchiveId { id, version })))).await
     }
 
-    pub(crate) async fn describe(&self, copies: impl IntoIterator<Item = (Subject, Uuid, Option<String>)>, concurrency: NonZero<usize>) -> Result<Listing, RepositoryError> {
-        let reading = stream::iter(copies).map(async |(subject, id, version)| match self.find(&subject, id, version.as_deref()).await {
-            Err(RepositoryError::Unread(unread)) => Ok(Some(Err(*unread))),
-            answer => answer.map(|archive| archive.map(Ok)),
+    pub(crate) async fn describe(&self, archives: impl IntoIterator<Item = (Subject, ArchiveId)>) -> Result<Listing, RepositoryError> {
+        let reading = stream::iter(archives).map(async |(subject, archive)| {
+            let _permit = self.reads.acquire().await;
+            match self.find(&subject, &archive).await {
+                Err(RepositoryError::Unread(unread)) => Ok(Some(Err(*unread))),
+                answer => answer.map(|archive| archive.map(Ok)),
+            }
         });
-        Ok(reading.buffered(concurrency.get()).try_filter_map(async |object| Ok::<_, RepositoryError>(object)).try_collect::<Vec<_>>().await?.into_iter().collect())
+        Ok(reading.buffered(self.concurrency.get()).try_filter_map(async |object| Ok::<_, RepositoryError>(object)).try_collect::<Vec<_>>().await?.into_iter().collect())
     }
 
-    pub async fn find(&self, subject: &Subject, id: Uuid, version: Option<&str>) -> Result<Option<Archive>, RepositoryError> {
-        match self.store.find(&self.key(subject, id), version).await {
-            Err(refusal) if refusal.status().is_some_and(|status| matches!(status.as_u16(), 400..=407 | 409..=428 | 430..=499)) || matches!(refusal, ProviderError::Unusable { .. }) =>
-                Err(Unread { subject: subject.clone(), id, version: version.map(str::to_owned), defect: Defect::Undescribed { refusal: Arc::new(refusal) } }.into()),
-            Ok(Some(object)) if version.is_some() && version != object.version.as_deref() => Err(RepositoryError::Conflict { subject: subject.clone(), id }),
-            answer => answer?.map(|object| Archive::from_object(subject.clone(), id, object)).transpose(),
+    pub async fn find(&self, subject: &Subject, archive: &ArchiveId) -> Result<Option<Archive>, RepositoryError> {
+        let ArchiveId { id, version } = archive;
+        match self.store.backend.find(&self.key(subject, *id), version.as_deref()).await {
+            Err(refusal) => Err(Unread { subject: subject.clone(), id: *id, version: version.clone(), defect: Defect::undescribed(refusal)? }.into()),
+            Ok(Some(object)) if version.is_some() && *version != object.version => Err(Problem::Conflict.of(subject, *id)),
+            Ok(object) => object.map(|object| Archive::from_object(subject.clone(), *id, object)).transpose(),
+        }
+    }
+
+    pub async fn select(&self, subject: &Subject, selection: &Selection) -> Result<Option<Archive>, RepositoryError> {
+        match selection {
+            Selection::Latest => self.list(Some(subject), Versions::Current).await?.latest(|archive| !matches!(archive.expiry, Expiry::At(_))),
+            Selection::Exact(archive) => self.find(subject, archive).await?.ok_or_else(|| Problem::Missing.of(subject, archive.id)).map(Some),
         }
     }
 
     pub async fn refresh(&self, archive: &Archive) -> Result<Archive, RepositoryError> {
         let Archive { subject, id, version, .. } = archive;
-        let current = self.find(subject, *id, version.as_deref()).await?.ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id: *id })?;
-        (current.version == *version && current.same_capture(archive)).then_some(current).ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id: *id })
+        let current = self.find(subject, &archive.into()).await?.ok_or_else(|| Problem::Missing.of(subject, *id))?;
+        (current.version == *version && current.same_capture(archive)).then_some(current).ok_or_else(|| Problem::Conflict.of(subject, *id))
     }
 
     // --- [TRANSFER]
@@ -131,107 +171,133 @@ impl Repository {
     pub async fn save<Description>(&self, capture: Capture<'_, Description>) -> Result<Archive, RepositoryError>
     where Description: Serialize + ?Sized {
         let Capture { subject, id, captured, expiry, description, file, content_type, retain_until } = capture;
+        let key = self.key(subject, id);
+        let retain_until = retain_until.map(|until| self.object_lock(&key).map(|_| whole_second(until))).transpose()?;
         let undescribed = |source| RepositoryError::Description { subject: subject.clone(), id, source };
         let description = serde_path_to_error::serialize(description, serde_json::value::Serializer).map_err(undescribed)?;
         let source = file.to_owned();
         let (bytes, sha256) = spawn_blocking(move || digest(fs_err::File::open(source)?.file())).await.map_err(io::Error::from)??;
         let archive = Archive { subject: subject.clone(), id, captured, expiry, version: None, bytes, sha256, hold: retain_until.map(Hold::Until), description };
 
-        let metadata = archive.metadata()?;
-        let (size, limit) = (metadata.iter().map(|(name, text)| name.len() + text.len()).sum::<usize>(), self.store.metadata_limit());
-        (size <= limit).ok_or_else(|| RepositoryError::Oversized { subject: subject.clone(), id, bytes: size, limit })?;
-
         let before = self.journal(subject).await?;
-        let uploaded = match before.archives.get(&id) {
-            Some(_) => Ok(Uploaded::Held),
+        let created = match before.archives.get(&id) {
+            Some(_) => Ok(Creation::Exists),
             None => {
-                before.require_kept(Revision::unwritten(id))?;
-                self.store.create(&self.key(subject, id), Upload { file, content_type, metadata: &metadata, retain_until }).await
+                before.require_vacant(id)?;
+                self.store.backend.create(&key, Upload { file, content_type, metadata: archive.metadata()?, retain_until }, &self.store.uploads).await
             }
         };
-        let saved = match uploaded {
-            Ok(Uploaded::Stored { version }) => Archive { version, ..archive },
-            Ok(Uploaded::Held) => self.adopt(archive, None).await?,
-            Err(failure) if failure.is_rejected() && failure.status() != Some(StatusCode::CONFLICT) => return Err(failure.into()),
+        let saved = match created {
+            Ok(Creation::Stored { version }) => Archive { version, ..archive },
+            Ok(Creation::Exists) => self.adopt(archive, None).await?,
+            Err(failure) if failure.is_rejected() && !is_occupied(&failure) => return Err(failure.into()),
             Err(failure) => self.adopt(archive, Some(failure)).await?,
         };
         let after = self.journal(subject).await?;
-        after.require_kept(saved.revision())?;
+        after.require_present(&ArchiveId::from(&saved))?;
         match after.archives.get(&id) {
-            None => Err(RepositoryError::Missing { subject: subject.clone(), id }),
-            Some(_) if after.deletion_requests(id).is_subset(&before.deletion_requests(id)) => Ok(saved),
+            None => Err(Problem::Missing.of(subject, id)),
+            Some(_) if after.deletions(id).is_subset(&before.deletions(id)) => Ok(saved),
             Some(_) => self.refresh(&saved).await,
         }
     }
 
     async fn adopt(&self, archive: Archive, failure: Option<ProviderError>) -> Result<Archive, RepositoryError> {
         let Archive { subject, id, .. } = &archive;
-        let key = self.key(subject, *id);
-        let object = match (self.store.find(&key, None).await, failure) {
+        let object = match (self.store.backend.find(&self.key(subject, *id), None).await, failure) {
             (Ok(Some(object)), _) => object,
             (_, Some(failure)) | (Err(failure), None) => return Err(failure.into()),
-            (Ok(None), None) => return Err(RepositoryError::Missing { subject: subject.clone(), id: *id }),
+            (Ok(None), None) => return Err(Problem::Missing.of(subject, *id)),
         };
         let stored = Archive::from_object(subject.clone(), *id, object).ok().filter(|stored| stored.same_capture(&archive));
-        let stored = stored.ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id: *id })?;
+        let stored = stored.ok_or_else(|| Problem::Conflict.of(subject, *id))?;
         drop(self.download(&stored, NamedTempFile::new()?).await?);
         match archive.hold {
-            Some(Hold::Until(until)) => self.store.retain_until(&key, stored.version.as_deref(), until).await?,
-            Some(Hold::Indefinite) | None => (),
+            Some(Hold::Until(until)) => self.extend(stored, until).await,
+            Some(Hold::Indefinite) | None => Ok(stored),
         }
-        Ok(Archive { hold: stored.hold.max(archive.hold), ..stored })
     }
 
     pub async fn download(&self, archive: &Archive, file: NamedTempFile) -> Result<NamedTempFile, RepositoryError> {
         let Archive { subject, id, version, bytes, sha256, .. } = archive;
         file.as_file().set_len(0)?;
-        self.store.download(&self.key(subject, *id), version.as_deref(), file.reopen()?).await?.ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id: *id })?;
+        self.store.backend.download(&self.key(subject, *id), version.as_deref(), file.reopen()?).await?.ok_or_else(|| Problem::Missing.of(subject, *id))?;
         let (file, contents) = spawn_blocking(move || digest(file.as_file()).map(|contents| (file, contents))).await.map_err(io::Error::from)??;
         match contents {
-            (_, found) if found != *sha256 => Err(RepositoryError::Damaged { subject: subject.clone(), id: *id, expected: hex::encode(sha256), found: hex::encode(found) }),
-            (length, _) if length != *bytes => Err(RepositoryError::Conflict { subject: subject.clone(), id: *id }),
+            (_, actual) if actual != *sha256 => Err(Problem::Damaged { actual }.of(subject, *id)),
+            (length, _) if length != *bytes => Err(Problem::Conflict.of(subject, *id)),
             _ => Ok(file),
         }
     }
 
-    pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid, Timestamp) -> bool + Sync, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
-        let journal = self.journal(subject).await?;
-        let is_selected = |key: &str, received| self.parse_key(key).is_some_and(|(_, id)| select(id, received) && journal.reservation(Revision::new(id, None)).is_none());
-        let failures = self.store.discard_unfinished(&self.archive_prefix(subject), &is_selected, concurrency).await?;
-        let failures = failures.into_iter().filter_map(|(key, failure)| self.parse_key(&key).map(|(_, id)| (id, failure))).collect::<Vec<_>>();
-        failures.is_empty().ok_or_else(|| RepositoryError::Unfinished { subject: subject.clone(), failures })
+    // --- [LOCKS]
+
+    pub async fn has_object_lock(&self) -> Result<bool, ProviderError> {
+        match self.store.backend.object_lock() {
+            Some(lock) => lock.is_enabled().await,
+            None => Ok(false),
+        }
+    }
+
+    pub async fn retain_until(&self, archive: &Archive, until: Timestamp) -> Result<Archive, RepositoryError> { self.extend(self.refresh(archive).await?, whole_second(until)).await }
+
+    async fn extend(&self, archive: Archive, until: Timestamp) -> Result<Archive, RepositoryError> {
+        let key = self.key(&archive.subject, archive.id);
+        self.object_lock(&key)?.retain_until(&key, archive.version.as_deref(), until).await?;
+        Ok(Archive { hold: archive.hold.max(Some(Hold::Until(until))), ..archive })
+    }
+
+    fn object_lock(&self, key: &str) -> Result<&dyn ObjectLock, ProviderError> {
+        let Store { backend, .. } = &self.store;
+        backend.object_lock().ok_or_else(|| backend.provider().refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")))
     }
 
     // --- [JOURNAL]
 
     pub(crate) async fn journal(&self, subject: &Subject) -> Result<Journal, ProviderError> {
-        let prefix = self.journal_prefix(subject);
-        let entries = self.store.list(&prefix).await?;
-        let archives = self.store.list(&self.archive_prefix(subject)).await?;
-        let entries = entries.iter().filter_map(|(key, _)| Entry::parse(key.strip_prefix(&prefix)?)).collect();
-        let archives = archives.into_iter().filter_map(|(key, received)| self.parse_key(&key).map(|(_, id)| (id, received))).collect();
-        Ok(Journal::new(subject.clone(), archives, entries))
+        let entries = self.entries(subject).await?.into_iter().map(|(entry, _)| entry).collect();
+        Ok(Journal::new(subject.clone(), self.arrivals(subject).await?, entries))
     }
 
-    pub(crate) async fn announce(&self, subject: &Subject, entry: Entry) -> Result<Journal, RepositoryError> {
-        const LAGGING: &str = "a listing without an object it had already stored";
+    pub(crate) async fn arrivals(&self, subject: &Subject) -> Result<BTreeMap<Uuid, Timestamp>, ProviderError> {
+        let archives = self.store.backend.list(&self.archive_prefix(subject), Versions::Current).await?;
+        Ok(archives.iter().filter_map(|archive| self.parse_key(&archive.key).map(|(_, id)| (id, archive.received))).collect())
+    }
+
+    pub(crate) async fn entries(&self, subject: &Subject) -> Result<Vec<(Entry, Timestamp)>, ProviderError> {
+        let prefix = self.journal_prefix(subject);
+        let objects = self.store.backend.list(&prefix, Versions::Current).await?;
+        Ok(objects.iter().filter_map(|object| Some((Entry::parse(object.key.strip_prefix(&prefix)?)?, object.received))).collect())
+    }
+
+    pub(crate) async fn announce(&self, subject: &Subject, entry: &Entry) -> Result<Journal, RepositoryError> {
         self.write(subject, entry).await?;
         let journal = self.journal(subject).await?;
-        let lagging = || ProviderError::Unusable { provider: self.store.provider(), defect: LAGGING, resource: self.entry_key(subject, entry) };
-        journal.contains(entry).ok_or_else(lagging)?;
+        journal.contains(entry).ok_or_else(|| self.lagging(subject, entry))?;
         journal.admit(entry).map(|()| journal)
     }
 
-    fn entry_key(&self, subject: &Subject, entry: Entry) -> String { format!("{}{entry}", self.journal_prefix(subject)) }
+    pub(crate) fn lagging(&self, subject: &Subject, entry: &Entry) -> ProviderError {
+        ProviderError::Unusable { provider: self.store.backend.provider(), defect: "a listing without an object it had already stored", resource: self.entry_key(subject, entry) }
+    }
 
-    pub(crate) async fn write(&self, subject: &Subject, entry: Entry) -> Result<(), ProviderError> { self.store.create_empty(&self.entry_key(subject, entry)).await }
+    fn entry_key(&self, subject: &Subject, entry: &Entry) -> String { format!("{}{entry}", self.journal_prefix(subject)) }
+
+    pub(crate) async fn write(&self, subject: &Subject, entry: &Entry) -> Result<(), ProviderError> { self.store.backend.create_empty(&self.entry_key(subject, entry), &self.store.uploads).await }
 
     pub(crate) async fn erase(&self, subject: &Subject, entries: &[Entry]) -> Result<(), ProviderError> {
-        stream::iter(entries).then(async |&entry| self.store.remove(&self.entry_key(subject, entry), None).await).try_collect().await
+        stream::iter(entries).then(async |entry| self.store.backend.remove(&self.entry_key(subject, entry), None).await.map(drop)).try_collect().await
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn left_behind(archives: &[ArchiveId]) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| match archives {
+        [] => Ok(()),
+        archives => write!(formatter, ", and left {} past their retention", archives.iter().format(", ")),
+    })
+}
 
 fn digest(mut file: &File) -> io::Result<(u64, [u8; 32])> {
     file.rewind()?;
@@ -240,3 +306,5 @@ fn digest(mut file: &File) -> io::Result<(u64, [u8; 32])> {
     file.rewind()?;
     Ok((bytes, sha256))
 }
+
+fn whole_second(until: Timestamp) -> Timestamp { until.round(TimestampRound::new().smallest(Unit::Second).mode(RoundMode::Ceil)).unwrap_or(until) }

@@ -4,8 +4,9 @@ use std::{io, os::fd::AsFd};
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::errors::{TerminalError, during};
 use crate::process::ignore_closed;
-use crate::raw_mode::{RawGuard, Terminal, TerminalError, during};
+use crate::raw_mode::{RawGuard, Terminal};
 use crate::standard_streams::{Reader, Writer};
 
 // --- [TYPES] ---------------------------------------------------------------------------

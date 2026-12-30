@@ -12,21 +12,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::TcpStream, runtime::Runtime, time::timeout};
 use tokio_util::{context::RuntimeExt, task::AbortOnDropHandle};
 use uuid::Uuid;
-use zirbana_docker::containers::exec::Attached;
+use zirbana_docker::containers::attachment::Attached;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
-use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::published_ports;
 use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_docker::projects::plan::{Change, Plan, Policy};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, engine_socket, own};
-use zirbana_faults::{Fault, Line, sweep, wire};
+use zirbana_faults::{Failpoint, Fault, sweep, wire};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod comparison;
 mod conflicts;
+mod connections;
 mod expiry;
 mod files;
 mod health;
@@ -36,6 +37,7 @@ mod interaction;
 mod pause;
 mod reloads;
 mod replacement;
+mod runs;
 mod scopes;
 mod statistics;
 mod storage;
@@ -74,29 +76,32 @@ fn project(purpose: &str) -> Outcome<Project> {
     Ok(project)
 }
 
-fn cut(folder: &Path, line: &Arc<Line>) -> Outcome<(Docker, AbortOnDropHandle<io::Result<()>>)> {
+fn cut(folder: &Path, point: &Arc<Failpoint>) -> Outcome<(Docker, AbortOnDropHandle<io::Result<()>>)> {
     let socket = folder.join(Uuid::new_v4().simple().to_string());
-    let wire = wire::http(&socket, engine_socket()?, line, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
+    let wire = wire::http(&socket, engine_socket()?, point, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
     Ok((Docker::connect(Host::socket(&socket))?, wire))
 }
 
-async fn until_killed<T>(line: &Line, work: impl Future<Output = T>) -> Outcome<Option<T>> {
-    let interrupted = line.until_killed(work);
-    let process = (!line.lives()).then(Runtime::new).transpose()?.map(|runtime| DropGuard::new(runtime, Runtime::shutdown_background));
-    Ok(match process {
-        Some(runtime) => runtime.wrap(interrupted).await,
-        None => interrupted.await,
-    })
+fn run_program<T>(point: &Failpoint, work: impl Future<Output = T>) -> impl Future<Output = Outcome<Option<T>>> {
+    let program = Box::pin(point.run(work));
+    async move {
+        let process = point.is_crash().then(Runtime::new).transpose()?.map(|runtime| DropGuard::new(runtime, Runtime::shutdown_background));
+        Ok(match process {
+            Some(runtime) => runtime.wrap(program).await,
+            None => program.await,
+        })
+    }
 }
 
-async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Line>) -> Outcome<()>) -> Outcome<()> {
-    sweep(fault, 4, async |line| Box::pin(trial(line)).await).await.map(drop).map_err(|broken| broken.to_string().into())
+async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Outcome<()>) -> Outcome<()> {
+    sweep(fault, 4, async |point| Box::pin(trial(point)).await).await.map(drop).map_err(|broken| broken.to_string().into())
 }
 
 fn changes(engine: &Docker, project: &Project, actions: &[&str]) -> impl Stream<Item = Result<(String, String), bollard::errors::Error>> + use<> {
     let label = format!("{}={project}", project.namespace.key(Label::Project));
     let filters = HashMap::from([("event".to_owned(), actions.iter().map(|&action| action.to_owned()).collect()), ("label".to_owned(), vec![label])]);
-    let options = EventsOptions { since: Some(Timestamp::now().as_second().to_string()), filters: Some(filters), ..EventsOptions::default() };
+    let now = Timestamp::now();
+    let options = EventsOptions { since: Some(format!("{}.{:09}", now.as_second(), now.subsec_nanosecond())), filters: Some(filters), ..EventsOptions::default() };
     engine.api().events(Some(options)).try_filter_map(async |event| Ok(event.action.zip(event.actor.and_then(|actor| actor.attributes?.remove("name")))))
 }
 
@@ -109,7 +114,7 @@ async fn remove_expired(engine: &Docker, project: &Project, deadlines: &Path, no
 fn echoing(project: &Project, name: &str) -> ContainerSpec {
     let entrypoint = Some(["nc", "-lk", "-p", &PORT.to_string(), "-e", "cat"].map(str::to_owned).into());
     let body = ContainerCreateBody { entrypoint, stop_timeout: Some(0), ..ContainerCreateBody::default() };
-    ContainerSpec { project: project.clone(), identity: name.to_owned(), name: project.container_name(name), image: IMAGES.curl.clone(), body, drain: Duration::ZERO, .. }
+    ContainerSpec { project: project.clone(), identity: name.to_owned(), name: project.container_name(name), image: IMAGES.curl.clone(), body: body.into(), drain: Duration::ZERO, .. }
 }
 
 fn with_settings(spec: ContainerSpec, fields: Value) -> Outcome<ContainerSpec> {
@@ -137,12 +142,12 @@ fn orders() -> Upload { Upload { path: STORED.to_owned(), bytes: ORDERS.to_vec()
 
 async fn planned(engine: &Docker, spec: &ContainerSpec) -> Outcome<Change> {
     let observed = engine.observe_project(&spec.project, BOUND).await.map_err(shown)?;
-    let mut steps = Plan::new(&spec.project, slice::from_ref(spec), &[], &observed)?.steps;
+    let mut steps = Plan::new(slice::from_ref(spec), &[], &observed, &Policy::default())?.steps;
     steps.pop().map(|step| step.change).ok_or_else(|| "the plan leaves its container out".into())
 }
 
 async fn port(engine: &Docker, container: &str) -> Outcome<u16> {
-    published(engine.container(container).await?.as_slice()).into_iter().next().map(NonZero::get).ok_or_else(|| "Docker published no port".into())
+    published_ports(engine.container(container).await?.as_slice()).into_iter().next().map(NonZero::get).ok_or_else(|| "Docker published no port".into())
 }
 
 async fn echoed(client: &mut TcpStream) -> io::Result<()> {

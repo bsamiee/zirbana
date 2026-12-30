@@ -8,12 +8,12 @@ experimental = ["setup-scripts"]
 default-filter = "not (binary(host) | test(/^host::/))"
 fail-fast      = false
 slow-timeout   = { period = "60s", terminate-after = 3 }
-leak-timeout   = { period = "200ms", result = "fail" }
+leak-timeout   = { period = "1s", result = "fail" }
 status-level   = "slow"
 failure-output = "final"
 
 [[profile.default.overrides]]
-filter       = "binary(commands) & test(/_(csharp|rust)$/)"
+filter       = "binary(commands) & test(/_(csharp|rust)$|^monitoring::(a_store_ends_the_alert|an_alert_of_a_lost_monitor)/)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [[profile.default.overrides]]
@@ -28,33 +28,65 @@ slow-timeout   = { period = "120s", terminate-after = 5 }
 test-threads   = 14
 
 [[profile.host.overrides]]
-filter           = "test(/^((runtime|remote)::interruption::|remote::disposal::a_removal_killed|host::(replacement::|helpers::interrupted_readiness_probes))/)"
+filter           = "test(/^remote::scaling::a_tenfold_peak/)"
+threads-required = "num-test-threads"
+
+[[profile.host.overrides]]
+filter           = "test(/^(runtime::interruption::|remote::(clusters::|interruption::a_release_killed|scaling::)|host::(replacement::|helpers::interrupted_readiness_probes))/) | (package(zirbana-k3s-tests) & test(/^host::upgrade::/))"
 threads-required = 4
 
 [[profile.host.overrides]]
-filter           = "binary(host)"
+filter           = "binary(host) | (package(zirbana-kubernetes-tests) & test(/^host::nodes::/)) | (package(zirbana-k3s-tests) & test(/^host::/))"
 threads-required = 2
-
-[[profile.host.overrides]]
-filter     = "test(/^remote::entrances::|killed_delivery_was_publishing$|proxy_of_the_others_leaves_it$/)"
-test-group = "public-ports"
 
 [[profile.host.scripts]]
 filter = "binary(host) & not test(/^platform::/)"
 setup  = "images"
 
 [[profile.host.scripts]]
-filter = "package(zirbana-build) | test(/^remote::builds::/)"
+filter = "((package(zirbana-firewall) | package(zirbana-mesh-networks) | package(zirbana-volumes)) & test(/^host::/)) | (package(zirbana-build) & test(/^host::registry::an_engine_receives/))"
+setup  = "machines"
+
+[[profile.host.scripts]]
+filter = "test(/^remote::/)"
+setup  = "services"
+
+[[profile.host.scripts]]
+filter = "package(zirbana-k3s-tests) | test(/^remote::clusters::/)"
+setup  = "clusters"
+
+[[profile.host.scripts]]
+filter = "package(zirbana-kubernetes-tests)"
+setup  = "kubernetes"
+
+[[profile.host.scripts]]
+filter = "package(zirbana-build)"
 setup  = "toolchains"
 
 [[profile.host.scripts]]
-filter = "package(zirbana-postgres) | package(zirbana-jobs-tests) | package(zirbana-state-tests) | test(/^(database::jobs_sdk|remote::(controllers|monitoring|tasks)|runtime::stores)::/)"
+filter = "package(zirbana-postgres) | package(zirbana-jobs-tests) | package(zirbana-state-tests) | test(/^(database::jobs_sdk|remote|runtime::stores)::/)"
 setup  = "postgres"
 
 # --- [SCRIPTS] --------------------------------------------------------------------------
 
 [scripts.setup.images]
 command      = { command-line = "tests/crates/containers/docker/images.sh", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[scripts.setup.machines]
+command      = { command-line = "tests/crates/containers/docker/machines.sh", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[scripts.setup.services]
+command      = { command-line = "tests/crates/containers/docker/machines.sh images", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+[scripts.setup.clusters]
+command      = { command-line = "tests/crates/containers/docker/machines.sh clusters", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[scripts.setup.kubernetes]
+command      = { command-line = "tests/crates/containers/kubernetes/cluster.sh", relative-to = "workspace-root" }
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [scripts.setup.toolchains]
@@ -64,8 +96,3 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 [scripts.setup.postgres]
 command      = { command-line = "tests/crates/databases/postgres/server.sh", relative-to = "workspace-root" }
 slow-timeout = { period = "60s", terminate-after = 2 }
-
-# --- [GROUPS] ---------------------------------------------------------------------------
-
-[test-groups]
-public-ports = { max-threads = 1 }

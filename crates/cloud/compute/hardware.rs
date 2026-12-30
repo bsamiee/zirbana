@@ -1,9 +1,19 @@
-use core::fmt;
+use core::{fmt, num::NonZero};
 
 use bytesize::ByteSize;
 use itertools::Itertools;
 use oci_spec::image::Arch;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use zirbana_accounts::{Provider, is_same};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+#[cfg(feature = "aws")]
+pub(crate) mod aws;
+#[cfg(feature = "azure")]
+pub(crate) mod azure;
+#[cfg(feature = "google")]
+pub(crate) mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,12 +49,39 @@ impl fmt::Display for Hardware {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let parts = [
             Some(self.vcpus.map_or_else(|| "vCPUs unreported".to_owned(), |count| format!("{count} vCPUs"))),
-            Some(self.memory_bytes.map_or_else(|| "memory unreported".to_owned(), |bytes| format!("{} memory", ByteSize::b(bytes).display().iec()))),
+            Some(self.memory_bytes.map_or_else(|| "memory unreported".to_owned(), |bytes| format!("{} memory", ByteSize::b(bytes)))),
             self.gpus.map(|gpus| format!("{gpus} GPUs")),
             (!self.architectures.is_empty()).then(|| self.architectures.iter().join("/")),
             self.warning.as_ref().map(|reason| format!("hardware unavailable ({reason})")),
         ];
         write!(formatter, "{}", parts.into_iter().flatten().format(", "))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DiskKind {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iops: Option<NonZero<u32>> = None,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput: Option<NonZero<u32>> = None,
+}
+
+impl DiskKind {
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "incus"))]
+    pub(crate) const fn has_rates(&self) -> bool { self.iops.is_some() || self.throughput.is_some() }
+
+    #[must_use]
+    pub fn meets(&self, provider: Provider, requested: &Self) -> bool {
+        let rates = [(requested.iops, self.iops), (requested.throughput, self.throughput)];
+        is_same(provider, &requested.name, &self.name) && rates.into_iter().all(|(requested, current)| requested.is_none() || requested == current)
+    }
+}
+
+impl fmt::Display for DiskKind {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rates = [("iops", self.iops), ("throughput", self.throughput)].into_iter().filter_map(|(rate, count)| Some(format!(", {rate} {}", count?)));
+        write!(out, "`{}`{}", self.name, rates.format(""))
     }
 }
 

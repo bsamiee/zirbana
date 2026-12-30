@@ -21,15 +21,15 @@ public sealed class OrderTests
         Orders orders = new(source, shop[Resources.Receipts]);
 
         await worker.StartAsync(cancelled);
-        await orders.PlaceAsync("a-1", 1999, cancelled);
+        Guid job = await orders.PlaceAsync("a-1", 1999, cancelled);
         Guid? receipt = null;
         while (receipt is null)
         {
-            await Task.Delay(50, cancelled);
+            await await Task.WhenAny(worker.ExecuteTask!, Task.Delay(50, cancelled));
             receipt = await orders.FindReceiptAsync("a-1", cancelled);
         }
 
         await worker.StopAsync(cancelled);
-        Assert.NotEqual(Guid.Empty, receipt);
+        Assert.Equal(job, receipt);
     }
 }

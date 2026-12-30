@@ -2,7 +2,7 @@
 name = "zirbana-backup-tests"
 version.workspace = true
 edition.workspace = true
-description = "Archive identity, retention and recovery after interrupted backups"
+description = "Archive identity, retention, locks and recovery after interrupted backups"
 publish = false
 
 [lib]
@@ -17,22 +17,31 @@ path = "main.rs"
 
 [dependencies]
 fs-err.workspace = true
-jiff = { workspace = true, features = ["std"] }
+futures = { workspace = true, features = ["alloc"] }
+jiff = { workspace = true, features = ["serde", "std"] }
 tempfile.workspace = true
-uuid = { workspace = true, features = ["v4"] }
-zirbana-backup.workspace = true
+uuid = { workspace = true, features = ["v4", "v5"] }
+zirbana-backup = { workspace = true, features = ["azure", "google"] }
 zirbana-faults.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
-futures = { workspace = true, features = ["alloc"] }
+google-cloud-gax.workspace = true
+google-cloud-storage.workspace = true
+google-cloud-wkt.workspace = true
+http.workspace = true
 object_store.workspace = true
+percent-encoding.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-zirbana-accounts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+url.workspace = true
+zirbana-accounts = { workspace = true, features = ["azure", "google"] }
+zirbana-accounts-tests.workspace = true
 zirbana-docker-tests.workspace = true
 
 [lints]

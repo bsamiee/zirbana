@@ -1,149 +1,116 @@
-use core::fmt;
+use core::marker::PhantomData;
+use core::ops::Deref;
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use serde_json::value::RawValue;
 use zirbana_resources::{App, AppProcess, Request, Resource, Value};
 
-use crate::engine::read;
-use crate::{FixtureError, Instance, Own};
+use crate::engine::Handle;
+use crate::protocol::{Entry, Properties, Subject};
+use crate::{Container, FixtureError, Instance, Part, Shared};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VALUES]
+// --- [CONNECTIONS]
 
-#[derive(Deserialize)]
-pub struct FixtureValues {
-    resources: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default)]
-    processes: BTreeMap<String, BTreeMap<String, String>>,
+#[derive(Debug)]
+#[expect(unnameable_types, reason = "closes `Selection`, as restricting a trait needs nightly Rust")]
+pub struct Connections {
+    pub(crate) handle: Handle,
+    pub(crate) resources: BTreeMap<String, Properties>,
+    pub(crate) processes: BTreeMap<String, Properties>,
 }
 
-impl FixtureValues {
-    pub fn resource<T: Value>(&self, resource: Resource<T>) -> Result<T, FixtureError> {
-        let key = declared(resource)?.key;
-        connection(self.resources.get(key).ok_or(FixtureError::Absent { part: "resource", key })?, resource)
-    }
+impl Connections {
+    fn resource<T: Value>(&self, resource: &Resource<T, Request>) -> Result<Container<T>, FixtureError> { self.container(Part::Resource(resource.request.key), resource) }
 
-    pub fn process<T: Value>(&self, process: AppProcess<T>) -> Result<T, FixtureError> {
-        let key = process.name();
-        connection(self.processes.get(key).ok_or(FixtureError::Absent { part: "process", key })?, Resource::new(process.app(), key))
-    }
-}
-
-impl fmt::Debug for FixtureValues {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("FixtureValues").field("resources", &self.resources.keys()).field("processes", &self.processes.keys()).finish()
+    fn container<T: Value, R>(&self, part: Part, reader: &Resource<T, R>) -> Result<Container<T>, FixtureError> {
+        let properties = match part {
+            Part::Resource(key) => self.resources.get(key),
+            Part::Process(name) => self.processes.get(name),
+        };
+        let properties = properties.ok_or(FixtureError::Absent { app: reader.app, part })?;
+        let connection = reader.read_from(|name| properties.get(name.strip_prefix(reader.variable)?.strip_prefix('_')?))?;
+        Ok(Container { connection, part, handle: self.handle.clone() })
     }
 }
 
-// --- [ENTRIES]
+// --- [APPS]
 
-#[derive(Serialize)]
-struct Entry {
-    key: &'static str,
-    request: &'static RawValue,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local: Option<&'static RawValue>,
+#[derive(Debug)]
+pub struct RunningApp<I = Shared> {
+    app: App,
+    connections: Connections,
+    instance: PhantomData<I>,
 }
 
-impl Entry {
-    fn new<T>(resource: Resource<T>) -> Result<Self, FixtureError> {
-        let Request { key, declaration, local } = declared(resource)?;
-        Ok(Self { key, request: read(declaration)?, local: local.map(read).transpose()? })
+impl<I: Instance> RunningApp<I> {
+    pub fn resource<T: Value>(&self, resource: Resource<T, Request>) -> Result<impl Deref<Target = I::Connection<T>>, FixtureError> {
+        self.container(Part::Resource(resource.request.key), &resource).map(I::lend).map(Box::new)
+    }
+
+    pub fn process<T: Value>(&self, AppProcess { app, name, .. }: AppProcess<T>) -> Result<impl Deref<Target = Container<T>>, FixtureError> {
+        self.container(Part::Process(name), &Resource::new(app, name)).map(Box::new)
+    }
+
+    fn container<T: Value, R>(&self, part: Part, reader: &Resource<T, R>) -> Result<Container<T>, FixtureError> {
+        (self.app.name == reader.app).ok_or(FixtureError::Absent { app: reader.app, part })?;
+        self.connections.container(part, reader)
     }
 }
 
 // --- [SELECTIONS]
 
-pub trait Leasable {
-    type Connections;
+#[diagnostic::on_unimplemented(message = "`{Self}` cannot be leased", note = "lease `APP` of the generated `resources`, a resource that has a `Request`, or up to eight of these in a tuple")]
+pub trait Selection: Send + 'static {
+    type Contents<I: Instance>;
 
-    fn acquisition(&self, instance: &str) -> Result<serde_json::Value, FixtureError>;
+    fn subject(&self) -> Result<Subject, FixtureError>;
 
-    fn connections(&self, values: FixtureValues) -> Result<Self::Connections, FixtureError>;
+    fn contents<I: Instance>(self, connections: Connections) -> Result<Self::Contents<I>, FixtureError>;
 }
 
-pub trait Group: Leasable {}
+impl Selection for App {
+    type Contents<I: Instance> = RunningApp<I>;
 
-impl<T: Value> Leasable for Resource<T> {
-    type Connections = T;
+    fn subject(&self) -> Result<Subject, FixtureError> { Ok(Subject::App(self.name)) }
 
-    fn acquisition(&self, instance: &str) -> Result<serde_json::Value, FixtureError> { Ok(json!({ "resources": [Entry::new(*self)?], "instance": instance })) }
-
-    fn connections(&self, values: FixtureValues) -> Result<T, FixtureError> { values.resource(*self) }
+    fn contents<I: Instance>(self, connections: Connections) -> Result<RunningApp<I>, FixtureError> { Ok(RunningApp { app: self, connections, instance: PhantomData }) }
 }
 
-macro_rules! groups {
-    ($(($($connection:ident $resource:ident),+)),+ $(,)?) => {$(
-        impl<$($connection: Value),+> Leasable for ($(Resource<$connection>,)+) {
-            type Connections = ($($connection,)+);
+impl<T: Value + 'static> Selection for Resource<T, Request> {
+    type Contents<I: Instance> = I::Connection<T>;
 
-            fn acquisition(&self, instance: &str) -> Result<serde_json::Value, FixtureError> {
-                let ($($resource,)+) = *self;
-                Ok(json!({ "resources": [$(Entry::new($resource)?),+], "instance": instance }))
+    fn subject(&self) -> Result<Subject, FixtureError> { Ok(Subject::Resources(vec![entry(self.request)?])) }
+
+    fn contents<I: Instance>(self, connections: Connections) -> Result<I::Connection<T>, FixtureError> { connections.resource(&self).map(I::lend) }
+}
+
+macro_rules! tuples {
+    () => {};
+    ($first:ident $resource:ident $(, $next:ident $resources:ident)*) => {
+        impl<$first: Value + 'static $(, $next: Value + 'static)*> Selection for (Resource<$first, Request>, $(Resource<$next, Request>,)*) {
+            type Contents<I: Instance> = (I::Connection<$first>, $(I::Connection<$next>,)*);
+
+            fn subject(&self) -> Result<Subject, FixtureError> {
+                let ($resource, $($resources,)*) = self;
+                Ok(Subject::Resources(vec![entry($resource.request)? $(, entry($resources.request)?)*]))
             }
 
-            fn connections(&self, values: FixtureValues) -> Result<Self::Connections, FixtureError> {
-                let ($($resource,)+) = *self;
-                Ok(($(values.resource($resource)?,)+))
+            fn contents<I: Instance>(self, connections: Connections) -> Result<Self::Contents<I>, FixtureError> {
+                let ($resource, $($resources,)*) = self;
+                Ok((I::lend(connections.resource(&$resource)?), $(I::lend(connections.resource(&$resources)?),)*))
             }
         }
 
-        impl<$($connection: Value),+> Group for ($(Resource<$connection>,)+) {}
-    )+};
+        tuples!($($next $resources),*);
+    };
 }
 
-groups! {
-    (First first, Second second),
-    (First first, Second second, Third third),
-    (First first, Second second, Third third, Fourth fourth),
-    (First first, Second second, Third third, Fourth fourth, Fifth fifth),
-    (First first, Second second, Third third, Fourth fourth, Fifth fifth, Sixth sixth),
-    (First first, Second second, Third third, Fourth fourth, Fifth fifth, Sixth sixth, Seventh seventh),
-    (First first, Second second, Third third, Fourth fourth, Fifth fifth, Sixth sixth, Seventh seventh, Eighth eighth),
-}
-
-impl Leasable for App {
-    type Connections = FixtureValues;
-
-    fn acquisition(&self, instance: &str) -> Result<serde_json::Value, FixtureError> { Ok(json!({ "app": self.name, "instance": instance })) }
-
-    fn connections(&self, values: FixtureValues) -> Result<FixtureValues, FixtureError> { Ok(values) }
-}
-
-impl Group for App {}
-
-// --- [PARTS]
-
-#[diagnostic::on_unimplemented(
-    message = "this fixture cannot stop, crash or start `{Self}`",
-    note = "servers of a shared fixture serve other tests too, so lease the resource with `own()`",
-    note = "processes run in a fixture of `resources::APP` alone"
-)]
-pub trait Part<R, I> {
-    const KIND: &'static str;
-
-    fn name(&self) -> Result<&'static str, FixtureError>;
-}
-
-impl<T, R> Part<R, Own> for Resource<T> {
-    const KIND: &'static str = "resource";
-
-    fn name(&self) -> Result<&'static str, FixtureError> { declared(*self).map(|request| request.key) }
-}
-
-impl<T, I: Instance> Part<App, I> for AppProcess<T> {
-    const KIND: &'static str = "process";
-
-    fn name(&self) -> Result<&'static str, FixtureError> { Ok((*self).name()) }
-}
+tuples!(First first, Second second, Third third, Fourth fourth, Fifth fifth, Sixth sixth, Seventh seventh, Eighth eighth);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn declared<T>(resource: Resource<T>) -> Result<Request, FixtureError> { resource.request().ok_or(FixtureError::Undeclared { variable: resource.variable() }) }
-
-fn connection<T: Value>(properties: &BTreeMap<String, String>, reader: Resource<T>) -> Result<T, FixtureError> {
-    Ok(reader.read_from(|name| properties.get(name.strip_prefix(reader.variable())?.strip_prefix('_')?))?)
+fn entry(Request { key, declaration, local }: Request) -> Result<Entry, FixtureError> {
+    let read = |text: &str| text.parse::<serde_json::Value>().map_err(|source| FixtureError::Request { key, source });
+    Ok(Entry { key, request: read(declaration)?, local: local.map(read).transpose()? })
 }

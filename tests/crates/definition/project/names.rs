@@ -3,28 +3,30 @@ use core::{assert_matches, error::Error, fmt::Display, str::FromStr, time};
 use itertools::Itertools;
 use proptest::{collection::vec, prop_assert_eq, property_test, sample::select};
 use rstest::rstest;
-use zirbana::app::process::{Http, Probe, Ready};
-use zirbana::app::source::{BinaryName, ImageDigest, ImageRepository, RegistryHost, RootCertificate};
+use zirbana::app::process::{Grpc, Http, Probe, Ready};
+use zirbana::app::source::{BinaryName, ImageDigest};
 use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
+use zirbana::delivery::{Branch, CronExpression, Repository};
 use zirbana::errors::{InvalidValue, Site};
+use zirbana::file::{DaemonPath, FilePath};
 use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
-use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, UserName, VariableName};
-use zirbana::project::DocumentError;
-use zirbana::provider::github::{Branch, CronExpression, Repository};
+use zirbana::names::{BuildkitEndpoint, ContainerVariable, Domain, Email, Endpoint, Folder, Host, Hostname, HttpsEndpoint, Key, Name, Platform, RoutePath, UserName, VariableName};
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Producer, RecordedAddress, ZoneId};
+use zirbana::registry::{ImageRepository, RegistryHost, RootCertificate};
 use zirbana::resource::Copies;
 use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
-use zirbana::route::{Email, RoutePath};
-use zirbana::{provider::google::BillingExport, provider::incus::SocketPath};
+use zirbana::route::Subdomain;
+use zirbana::{DocumentError, provider::google::BillingExport, provider::incus::SocketPath};
 use zirbana_project_tests::{decode, project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const ADDRESS_SEGMENTS: &[&str] = &["app:shop", "replica:3", "bucket:mainFiles", "queue:uploads-in", "subnet:10.0.1.0/24", "subnet:fd00::/48", "route-table", "zone:example.com"];
+const ADDRESS_SEGMENTS: &[&str] =
+    &["app:shop", "replica:3", "bucket:mainFiles", "queue:uploads-in", "subnet:10.0.1.0/24", "subnet:fd00::/48", "route-table", "zone:example.com", "route:*.example.com"];
 
 fn canonical<T: FromStr + Display>(text: &str) -> Option<String> { text.parse::<T>().ok().map(|value| value.to_string()) }
 
@@ -43,6 +45,8 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
 #[case::platform(canonical::<Platform>, &["linux/amd64", "linux/arm64/v8"], &["linux", "Linux/amd64", "linux/arm64/v8/x", "linux/release"])]
 #[case::variable(canonical::<VariableName>, &["_Log9"], &["1LOG", "A-B"])]
 #[case::folder(canonical::<Folder>, &["", ".", "./apps/..web", "sql/"], &["/srv", "..", "apps/../../web", "a\0b", "https://git.example/shop"])]
+#[case::file_path(canonical::<FilePath>, &["/etc/a b/..conf"], &["", "/", "etc/a", "/etc/", "/etc//a", "/etc/./a", "/etc/../a", "/etc/a\0b"])]
+#[case::daemon_path(canonical::<DaemonPath>, &["~/.config/shop.toml", "/etc/shop.toml"], &["~", "~shop/a", "~/../a"])]
 #[case::container_variable(canonical::<ContainerVariable>, &["1.a"], &["", "MODE=x", "a\0b"])]
 #[case::program(
     canonical::<Program>,
@@ -90,7 +94,8 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
 #[case::registry_host(
     canonical::<RegistryHost>,
     &["registry.internal:5000", "registry:5000", "10.0.0.7", "localhost"],
-    &["", "registry", "Registry.internal", "http://registry.internal", "registry.internal/shop", "studio:hush@registry.internal", "registry.internal:0", "registry.internal:65536", ".."]
+    &["", "registry", "Registry.internal", "registry-.internal", "http://registry.internal", "registry.internal/shop", "studio:hush@registry.internal", "registry.internal:0",
+        "registry.internal:65536", ".."]
 )]
 #[case::root_certificate(
     canonical::<RootCertificate>,
@@ -102,7 +107,10 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
     &["/", ":9100/ready?full=0", "/?next=//other/health"],
     &["health", "9100/a", ":+9100/a", ":09100/a", ":65536/a", "//other/health", ":9100//other/health", "/a\u{a0}b", "/a#b"]
 )]
+#[case::grpc_probe(canonical::<Grpc>, &["", "/", ":9090", ":9090/orders.v1.Orders"], &["orders", ":09090/", ":65536/", "/orders/Get", "/a b"])]
 #[case::route(canonical::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "//other/api", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]
+#[case::subdomain(canonical::<Subdomain>, &["www", "eu.api", "*", "*.eu"], &["", "*eu", "*.", "eu.*", "*.*", "*.*.eu"])]
+#[case::hostname(canonical::<Hostname>, &["example.com", "*.example.com"], &["*", "*.*.example.com", "www.*.example.com", "*example.com", "Shop.example.com"])]
 #[case::email(canonical::<Email>, &["ops@example.com"], &["", "ops", "Ops <ops@example.com>", "ops@"])]
 #[case::extension(canonical::<ExtensionName>, &["pg_trgm", "uuid-ossp"], &["", "-ossp", "uuid-", "uuid--ossp", "../vector"])]
 #[case::extension_version(canonical::<ExtensionVersion>, &["0.8.1", "1.0-beta"], &["", "1.0--1.1", "1/2"])]
@@ -113,6 +121,11 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
     &["mysql://state.internal/studio", "postgresql://state.internal/", "postgresql:/studio", "postgresql://state.internal//"]
 )]
 #[case::https_endpoint(canonical::<HttpsEndpoint>, &["https://a.example/v1"], &["http://a.example/v1"])]
+#[case::buildkit_endpoint(
+    canonical::<BuildkitEndpoint>,
+    &["tcp://builder.internal:1234", "unix:///run/buildkit/buildkitd.sock"],
+    &["tcp:builder", "tcp://builder.internal", "tcp://builder.internal:1234/run", "unix://", "unix://builder.internal/run", "https://builder.internal:1234"]
+)]
 #[case::web_origin(
     canonical::<WebOrigin>,
     &["https://shop.example.com", "http://localhost:5173", "http://[::1]:8080"],
@@ -141,6 +154,17 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
 fn parsers_preserve_valid_spellings_and_reject_invalid_input(#[case] read: fn(&str) -> Option<String>, #[case] admitted: &[&str], #[case] refused: &[&str]) {
     assert_eq!(admitted.iter().copied().map(read).collect_vec(), admitted.iter().map(|text| Some((*text).to_owned())).collect_vec());
     assert_eq!(refused.iter().copied().filter(|text| read(text).is_some()).collect_vec(), Vec::<&str>::new(), "accepted invalid input");
+}
+
+#[rstest]
+#[case::account_at_the_authority("ingress/certificate", None)]
+#[case::operation_on_that_account("operation/ingress/certificate", None)]
+#[case::operation_on_an_entrance("operation/machine:web/ingress", None)]
+#[case::object_of_another_backend("studio/production/app:shop/database:db", Some("studio/production"))]
+#[case::object_of_a_backend_called_like_a_kind("services/release/app:shop/database:db", Some("services/release"))]
+fn only_an_object_behind_a_backend_and_its_environment_comes_from_another_one(#[case] text: &str, #[case] elsewhere: Option<&str>) {
+    let read = text.parse::<Producer>().map(|producer| if let Producer::Recorded(RecordedAddress { producer, .. }) = producer { Some(producer.to_string()) } else { None });
+    assert_eq!(read.ok(), Some(elsewhere.map(str::to_owned)), "`{text}`");
 }
 
 #[test]
@@ -211,7 +235,6 @@ fn database_urls_reject_passwords_without_echoing_them(#[case] text: &str) {
 }
 
 #[rstest]
-#[case::as_text(r#"{"secret":"hush"}"#, "{}")]
 #[case::in_an_option(r#"{"secret":{"value":"hush"}}"#, "{}")]
 #[case::in_a_list(r#"{"secret":["hush"]}"#, "{}")]
 #[case::in_an_override(r#"{"secret":{}}"#, r#"{"stripeKey":"hush"}"#)]
@@ -230,7 +253,7 @@ fn definitions_reject_literal_secrets_without_echoing_them(#[case] setting: &str
 #[case::with_a_bare_secret("https://push.example.com/api?hush#hush", "https://push.example.com/api")]
 fn endpoints_hide_credentials_and_query_values(#[case] text: &str, #[case] want: &str) -> Result<(), InvalidValue> {
     let (endpoint, https) = (text.parse::<Endpoint>()?, text.parse::<HttpsEndpoint>()?);
-    assert_eq!([endpoint.to_string(), format!("{endpoint:?}"), endpoint.disclosed().as_ref().to_string(), https.disclosed().as_ref().to_string()], [want; 4]);
+    assert_eq!([endpoint.to_string(), format!("{endpoint:?}"), https.to_string()], [want; 3]);
     Ok(())
 }
 
@@ -244,19 +267,33 @@ fn joining_folders_removes_current_directory_components() -> Result<(), InvalidV
 }
 
 #[property_test]
-fn moving_an_address_preserves_descendant_segments(
-    #[strategy = vec(select(ADDRESS_SEGMENTS), 1..3)] above: Vec<&'static str>,
-    #[strategy = vec(select(ADDRESS_SEGMENTS), 0..3)] below: Vec<&'static str>,
-    #[strategy = vec(select(ADDRESS_SEGMENTS), 1..3)] target: Vec<&'static str>,
-) {
+fn an_address_contains_the_addresses_below_it(#[strategy = vec(select(ADDRESS_SEGMENTS), 1..3)] above: Vec<&'static str>, #[strategy = vec(select(ADDRESS_SEGMENTS), 0..3)] below: Vec<&'static str>) {
     let join = |prefix: &[&str], suffix: &[&str]| [prefix, suffix].into_iter().flatten().join("/");
     let text = join(&above, &below);
     let parent = above.join("/").parse::<Address>()?;
     let address = text.parse::<Address>()?;
     prop_assert_eq!((address.to_string(), address.segments().len()), (text, above.len() + below.len()));
     prop_assert_eq!((parent.contains(&address), address.contains(&parent)), (true, below.is_empty()));
-    prop_assert_eq!(address.moved(&parent, &target.join("/").parse::<Address>()?), Some(join(&target, &below).parse::<Address>()?));
     prop_assert_eq!(join(&above, &["runtime"]).parse::<Address>()?.parent(), Some(parent));
+}
+
+#[test]
+fn an_abandoned_order_names_its_object_and_its_request() -> Result<(), InvalidValue> {
+    let (disk, request) = ("disk:data", "00000000-0000-0000-0000-000000000007");
+    let order = format!("{disk}/order:{request}").parse::<Address>()?;
+    assert_eq!(order.order().map(|(object, request)| (object.to_string(), request.to_string())), Some((disk.to_owned(), request.to_owned())));
+    assert_eq!(order.ancestors().map(|address| address.to_string()).collect_vec(), [order.to_string(), disk.to_owned()]);
+    assert_eq!(disk.parse::<Address>()?.order(), None);
+    Ok(())
+}
+
+#[test]
+fn operating_records_belong_to_their_subject() -> Result<(), InvalidValue> {
+    let (app, process) = ("app:shop".parse::<Address>()?, "app:shop/process:web".parse::<Address>()?);
+    let record = "operation/app:shop/process:web".parse::<Address>()?;
+    assert_eq!((process.operation(), record.subject(), record.root()), (record.clone(), process, app.root()));
+    assert_eq!([app.contains(&record), record.contains(&record), record.contains(&app)], [true, true, false]);
+    Ok(())
 }
 
 // --- [PATTERNS]

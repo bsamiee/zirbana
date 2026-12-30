@@ -25,13 +25,28 @@ const ISSUED: &str = "issued-store-token";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+struct Generated {
+    value: Workflow,
+}
+
+#[derive(Debug, Deserialize)]
 struct Workflow {
     jobs: BTreeMap<String, Job>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Job {
+    #[serde(default)]
+    needs: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    concurrency: Option<Concurrency>,
     steps: Vec<Step>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Concurrency {
+    group: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,7 +97,7 @@ fn evaluated(text: &str, variables: &[(&str, &str)]) -> String {
     parts.fold(start, |resolved, part| part.split_once("}}").map_or_else(|| resolved.clone(), |(inner, rest)| format!("{resolved}{}{rest}", expression(inner))))
 }
 
-fn generated(project: &Project, arguments: &[&str]) -> Outcome<Workflow> { Ok(CommandOutput::capture(&mut project.engine(arguments))?.report::<Workflow>(ExitCode::Ok)?) }
+fn generated(project: &Project, arguments: &[&str]) -> Outcome<Workflow> { Ok(CommandOutput::capture(&mut project.engine(arguments))?.report::<Generated>(ExitCode::Ok)?.value) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -134,6 +149,32 @@ fn a_store_login_exports_its_token_without_showing_any_in_the_process_list(#[cas
 }
 
 #[test]
+fn a_pipeline_plans_production_from_the_release_that_staging_completed() -> Outcome {
+    let project = Project::new(&[("backend.ts", "")])?;
+    let generate = |from: &'static str| {
+        ["delivery", "--json", "--from", from, "pipeline", "--no-definition", "--environment", "production", "--branch", "main", "--runner", "ubuntu-latest", "--engine-version", "1.2.3"]
+    };
+    let jobs = generated(&project, &generate("staging"))?.jobs;
+    let stages = ["plan-staging", "promote-staging", "plan-production", "promote-production"].map(|name| {
+        let Job { needs, env, concurrency, .. } = jobs.get(name)?;
+        let variable = |name: &str| env.get(name).map(String::as_str);
+        let tested = (variable("ZIRBANA_DELIVERY_ENVIRONMENT"), variable("ZIRBANA_DELIVERY_FROM"), variable("ZIRBANA_DELIVERY_RELEASE"));
+        Some((needs.iter().map(String::as_str).collect_vec(), concurrency.as_ref()?.group.as_str(), tested))
+    });
+    let release = Some("${{ needs.promote-staging.outputs.release }}");
+    let expected = [
+        (vec![], "delivery-staging", (Some("staging"), None, None)),
+        (vec!["plan-staging"], "delivery-staging", (Some("staging"), None, None)),
+        (vec!["promote-staging"], "delivery-production", (Some("production"), Some("staging"), release)),
+        (vec!["promote-staging", "plan-production"], "delivery-production", (Some("production"), Some("staging"), release)),
+    ];
+    assert_eq!(stages, expected.map(Some), "{:?}", jobs.keys());
+    let itself = CommandOutput::capture(&mut project.engine(&generate("production")))?;
+    assert_eq!(itself.status, Ok(ExitCode::DataErr), "production promotes nothing to itself: {itself:?}");
+    Ok(())
+}
+
+#[test]
 fn a_preview_that_starts_with_data_reads_its_archives_with_the_login_of_its_github_environment() -> Outcome {
     let machines = |name: &str| json!([{ "id": format!("machine:{name}"), "capacity": { "ssh": { "host": "203.0.113.7" } } }]);
     let store = json!({ "s3Compatible": { "bucket": "archives", "endpoint": "https://objects.test", "region": "here", "credential": "ARCHIVES" } });
@@ -150,16 +191,16 @@ fn a_preview_that_starts_with_data_reads_its_archives_with_the_login_of_its_gith
     let arguments = ["delivery", "--json", "pipeline", "--language", "typescript", "--branch", "main", "--runner", "ubuntu-latest", "--engine-version", "1.2.3"];
     let mut workflow = generated(&project, &arguments)?;
     let step = workflow.jobs.remove("preview").into_iter().flat_map(|job| job.steps).find(|step| step.id.as_deref() == Some("delivery")).ok_or("the preview job delivers")?;
-    let engine = project.home.path().join("zirbana");
-    fs_err::write(&engine, "#!/bin/sh\nprintf '%s %s' \"$ARCHIVES_S3_ACCESS_KEY_ID\" \"$ARCHIVES_S3_SECRET_ACCESS_KEY\"\n")?;
-    fs_err::set_permissions(&engine, PermissionsExt::from_mode(0o700))?;
     let secrets = [("ARCHIVES_S3_ACCESS_KEY_ID", "reader"), ("ARCHIVES_S3_SECRET_ACCESS_KEY", "reader-secret")];
-    let path = env::join_paths(iter::chain([project.home.path().to_owned()], env::split_paths(&env::var_os("PATH").ok_or("missing PATH")?)))?;
-    let output = std::process::Command::new("bash")
-        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &step.run])
-        .envs(step.env.iter().map(|(name, value)| (name, evaluated(value, &secrets))))
-        .env("PATH", path)
-        .output()?;
-    assert_eq!((output.status.success(), str::from_utf8(&output.stdout)?), (true, "reader reader-secret"), "{output:?}");
+    let tools = project.home.path().join("tools");
+    fs_err::create_dir(&tools)?;
+    fs_err::write(tools.join("zirbana"), "#!/bin/sh\nexec env\n")?;
+    fs_err::set_permissions(tools.join("zirbana"), PermissionsExt::from_mode(0o700))?;
+    let path = env::var_os("PATH").ok_or("missing PATH")?;
+    let mut delivering = std::process::Command::new("bash");
+    delivering.args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &step.run]).envs(step.env.iter().map(|(name, value)| (name, evaluated(value, &secrets))));
+    let given = CommandOutput::capture(delivering.env("PATH", env::join_paths(iter::chain([tools], env::split_paths(&path)))?))?;
+    let archives = given.stdout.lines().filter(|line| line.contains("ARCHIVES_")).map(str::to_owned).sorted().collect_vec();
+    assert_eq!((&given.status, archives), (&Ok(ExitCode::Ok), secrets.map(|(name, value)| format!("{name}={value}")).to_vec()), "what the engine gets from {step:?}");
     Ok(())
 }

@@ -10,9 +10,10 @@ use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::{task::yield_now, time::timeout};
-use zirbana_docker::containers::events::State;
-use zirbana_docker::containers::exec::{Exit, ExitCause};
-use zirbana_docker::containers::output::{self, Selection};
+use zirbana_docker::containers::events::Action;
+use zirbana_docker::containers::logs::Selection;
+use zirbana_docker::containers::{Exit, ExitCause};
+use zirbana_docker::output;
 use zirbana_docker::{DockerError, Namespace, Project};
 
 use crate::pulls::daemon;
@@ -143,19 +144,21 @@ async fn events_cut_after_any_of_them_go_on_without_a_repetition() -> Result<(),
         happened("die", start + 9, &json!({ "exitCode": "137", "execDuration": "0", "restarting": "true" })),
         happened("start", start + 2_000_000_000, &json!({})),
         happened("health_status: healthy", start + 2_000_000_001, &json!({})),
-        happened("die", start + 2_000_000_002, &json!({ "exitCode": "3" })),
+        happened("kill", start + 2_000_000_002, &json!({ "signal": "15" })),
+        happened("die", start + 2_000_000_003, &json!({ "exitCode": "3" })),
     ];
     let killed = Exit { status: 137, cause: Some(ExitCause::OutOfMemory) };
-    let expected = [State::Created, State::Started, State::OutOfMemory, State::Exited { exit: killed.clone(), restarts: true }, State::Started, State::Healthy, State::Exited {
-        exit: Exit { status: 3, cause: None },
-        restarts: false,
-    }];
+    let expected =
+        [Action::Created, Action::Started, Action::OutOfMemory, Action::Exited { exit: killed.clone(), restarts: true }, Action::Started, Action::Healthy, Action::Signalled, Action::Exited {
+            exit: Exit { status: 3, cause: None },
+            restarts: false,
+        }];
     let project = Project::new(Namespace::new("streams"), "shop");
     for at in 1..=events.len() {
         let served = daemon(feed(events.clone(), at, false))?;
         let followed = served.docker.events(&project, Timestamp::from_second(SECOND)?).take(expected.len());
         let followed = collected(followed).await?;
-        assert_eq!(followed.iter().map(|event| event.state.clone()).collect::<Vec<_>>(), expected, "cut after {at} events");
+        assert_eq!(followed.iter().map(|event| event.action.clone()).collect::<Vec<_>>(), expected, "cut after {at} events");
         assert_matches!(followed.first(), Some(first) if first.name == "web" && first.labels == HashMap::from([("team".to_owned(), "maps".to_owned())]));
     }
     assert_eq!((killed.signal(), Exit { status: 3, cause: None }.signal()), (Some(9), None));
@@ -168,6 +171,6 @@ async fn events_a_restarted_engine_no_longer_has_are_reported_as_lost() -> Resul
     let served = daemon(feed(vec![happened("create", start + 1, &json!({})), happened("start", start + 2, &json!({}))], 1, true))?;
     let project = Project::new(Namespace::new("streams"), "shop");
     let followed = timeout(ENDING, served.docker.events(&project, Timestamp::from_second(SECOND)?).collect::<Vec<_>>()).await?;
-    assert_matches!(followed.as_slice(), [Ok(created), Err(DockerError::EventsLost { since })] if created.state == State::Created && created.at == *since);
+    assert_matches!(followed.as_slice(), [Ok(created), Err(DockerError::EventsLost { since })] if created.action == Action::Created && created.at == *since);
     Ok(())
 }

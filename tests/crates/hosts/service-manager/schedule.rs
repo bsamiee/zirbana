@@ -13,7 +13,7 @@ use proptest::{prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_service_manager::supervision::{Period, Restart, Scope, Stop};
-use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError, Timing};
+use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError, Timing, Trigger};
 
 use super::fixtures::{HOURLY, home, property_list, service, services};
 
@@ -24,7 +24,7 @@ const STARTS: usize = 6;
 const DAYS: usize = (STARTS + 1) * 366;
 
 fn export(timing: Timing) -> Service {
-    Service { schedule: Some(Schedule { timing, within: Duration::from_mins(5) }), restart: Restart::Never, ..service("export", Scope::User, &["/opt/bin/export"]) }
+    Service { trigger: Trigger::Schedule { schedule: Schedule { timing, within: Duration::from_mins(5) }, .. }, ..service("export", Scope::User, &["/opt/bin/export"]) }
 }
 
 fn calendar(pattern: &str, zone: Option<TimeZone>) -> Result<Timing, Box<dyn Error>> { Ok(Timing::Calendar { patterns: nev![pattern.parse()?], zone }) }
@@ -43,7 +43,7 @@ fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> 
             "Minute" => ("Hour", 0),
             _ => ("Year", 1),
         };
-        row.get(key).map_or_else(|| row.get(above).is_none() || value == first, |stated| *stated == value)
+        row.get(key).map_or_else(|| row.get(above).is_none() || value == first, |expected| *expected == value)
     };
     let falls = |row: &Value, day: Date| {
         let is_moved = (row.get("Month"), row.get("Day")) == (Some(&json!(2)), Some(&json!(29))) && !day.in_leap_year() && (day.month(), day.day()) == (4, 1);
@@ -60,7 +60,7 @@ fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> 
     };
     let runs = |start: &DateTime| {
         let units = [start.month(), start.day(), start.weekday().to_sunday_zero_offset(), start.hour(), start.minute()];
-        dates.is_none_or(|dates| dates.split('|').any(|date| date.split(' ').zip_eq(units).all(|(stated, unit)| stated == r"\d+" || stated.parse() == Ok(unit))))
+        dates.is_none_or(|dates| dates.split('|').any(|date| date.split(' ').zip_eq(units).all(|(expected, unit)| expected == r"\d+" || expected.parse() == Ok(unit))))
     };
     let days = from.date().series(1.day()).take(DAYS);
     let started = days.flat_map(|day| rows.iter().filter(move |row| falls(row, day)).flat_map(move |row| times(row, day)).sorted().dedup());
@@ -70,10 +70,10 @@ fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> 
 fn compared(patterns: &[String], from: DateTime) -> Result<[Vec<DateTime>; 2], Box<dyn Error>> {
     let crons = patterns.iter().map(|pattern| pattern.parse::<Cron>()).collect::<Result<Vec<_>, _>>()?;
     let end = from.date().checked_add(i64::try_from(DAYS)?.days())?;
-    let stated = crons.iter().flat_map(|cron| cron.iter_from(from, Direction::Forward).take(STARTS)).filter(|start| start.date() < end);
-    let stated = stated.sorted().dedup().take(STARTS).collect::<Vec<_>>();
+    let expected = crons.iter().flat_map(|cron| cron.iter_from(from, Direction::Forward).take(STARTS)).filter(|start| start.date() < end);
+    let expected = expected.sorted().dedup().take(STARTS).collect::<Vec<_>>();
     let timing = Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: None };
-    Ok([starts(&job(timing)?, from)?, stated])
+    Ok([starts(&job(timing)?, from)?, expected])
 }
 
 fn patterns() -> impl Strategy<Value = Vec<String>> {
@@ -87,11 +87,11 @@ fn patterns() -> impl Strategy<Value = Vec<String>> {
 #[property_test(config = Config::with_cases(48))]
 fn launchd_starts_a_job_at_the_times_its_patterns_state(#[strategy = patterns()] patterns: Vec<String>, #[strategy = 0..1_461 * 1_440_i64] minute: i64) {
     let from = date(2023, 1, 1).at(0, 0, 0, 0).checked_add(SignedDuration::from_mins(minute))?;
-    let [started, stated] = compared(&patterns, from).map_err(|failure| match failure.to_string() {
+    let [started, expected] = compared(&patterns, from).map_err(|failure| match failure.to_string() {
         refused if refused.contains(" calendar entries, more than ") => TestCaseError::reject(refused),
         failed => TestCaseError::fail(failed),
     })?;
-    prop_assert_eq!(started, stated);
+    prop_assert_eq!(started, expected);
 }
 
 #[test]
@@ -123,15 +123,15 @@ fn a_schedule_its_manager_cannot_state_is_refused(#[case] manager: Manager, #[ca
 }
 
 #[rstest]
-#[case::kept_running(None, &["/opt/bin/export"], json!([true, {"SuccessfulExit": false}, 1, "backup"]))]
+#[case::kept_running(Trigger::Continuous { restart: Restart::OnFailure, .. }, &["/opt/bin/export"], json!([true, {"SuccessfulExit": false}, 1, "backup"]))]
 #[case::on_a_schedule(
-    Some(Schedule { timing: Timing::Interval(HOURLY), within: Duration::from_millis(1_500) }), &["1.5", "/opt/bin/export"],
+    Trigger::Schedule { schedule: Schedule { timing: Timing::Interval(HOURLY), within: Duration::from_millis(1_500) }, retries: true }, &["1.5", "/opt/bin/export"],
     json!([false, {"SuccessfulExit": false, "AfterInitialDemand": true}, 1, "backup"])
 )]
-fn a_job_starts_repeats_and_ends_as_its_service_states(#[case] schedule: Option<Schedule>, #[case] words: &[&str], #[case] want: Value) -> Result<(), Box<dyn Error>> {
+fn a_job_starts_repeats_and_ends_as_its_service_states(#[case] trigger: Trigger, #[case] words: &[&str], #[case] want: Value) -> Result<(), Box<dyn Error>> {
     let (user, stop) = (Some("backup".to_owned()), Stop { signal: None, within: Duration::ZERO });
-    let stated = Service { schedule, user, stop, ..service("export", Scope::System, &["/opt/bin/export"]) };
-    let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&stated)?;
+    let declared = Service { trigger, user, stop, ..service("export", Scope::System, &["/opt/bin/export"]) };
+    let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&declared)?;
     let list = property_list(&files, "/Library/LaunchDaemons/example.export.plist")?;
     assert_eq!(serde_json::to_value(["RunAtLoad", "KeepAlive", "ExitTimeOut", "UserName"].map(|key| list.get(key)))?, want);
     let command = list.get("ProgramArguments").and_then(Value::as_array).ok_or("the job has no command")?;

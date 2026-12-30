@@ -1,0 +1,65 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        { "id": "app:shop", "source": { "node": { "path": "./shop" } }, "resources": { "db": { "postgres": {} } }, "settings": { "limit": 3 } },
+        { "id": "app:mail", "source": { "node": { "path": "./mail" } }, "processes": { "send": { "after": { "refused": ["container:relay"] } } } },
+        { "id": "app:pg", "source": { "node": { "path": "./pg" } }, "processes": { "web": {}, "work": {} } }
+    ],
+    "local": {
+        "volumes": [{ "id": "volume:kept" }],
+        "containers": [
+            { "id": "container:placed", "image": "busybox:1.37.0", "after": { "refused": ["container:gone", "daemon:net"] }, "mounts": { "/data/kept": "volume:kept" }, "files": { "/data": { "refused": { "refused": "x" } }, "/data/kept/key": { "refused": { "related": "x" } }, "/data/keys": "x" } },
+            { "id": "container:relay", "image": "busybox:1.37.0", "after": { "refused": ["app:mail"] } },
+            { "id": "container:many", "image": "busybox:1.37.0", "after": { "refused": ["app:pg"] } },
+            { "id": "container:told", "image": "busybox:1.37.0", "run": "manual", "keep": { "ready": { "refused": { "exec": ["true"] } }, "live": { "refused": { "exec": ["true"] } } } },
+            { "id": "container:silent", "image": "busybox:1.37.0", "after": { "refused": ["container:told"] }, "keep": { "ready": { "refused": { "http": "/health" } }, "live": { "refused": { "grpc": "/" } } } },
+            {
+                "id": "container:apart",
+                "after": { "refused": ["app:shop/process:web", "container:probed"] },
+                "image": "busybox:1.37.0",
+                "env": { "DATABASE_URL": { "join": { "parts": [{ "refused": { "output": { "from": "app:shop/cache:db", "field": "poolUrl" } } }, { "output": { "from": "app:shop/database:db", "field": "poolUrl" } }, "?sslmode=require"] } } },
+                "keep": { "ready": { "http": ":9100/health" }, "live": { "http": ":9100/live", "every": "5s", "failures": 2 } }
+            },
+            { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "after": { "refused": ["container:apart"] }, "keep": { "ready": { "http": "/health" } } }
+        ],
+        "daemons": [
+            { "id": "daemon:sync", "command": ["sync"], "after": { "refused": { "refused": ["daemon:sync", "daemon:vpn", "daemon:net"] } } },
+            { "id": "daemon:left", "command": ["left"], "after": { "refused": ["daemon:right"] } },
+            { "id": "daemon:right", "command": ["right"], "after": { "refused": ["daemon:left", "daemon:net"] } },
+            { "id": "daemon:outbox-relay", "command": ["relay"], "after": ["daemon:exporter", "daemon:net", "daemon:left"] },
+            { "id": "daemon:exporter", "command": ["exporter", "--port"], "binary": { "file": "./bin/exporter" }, "after": ["daemon:net"] },
+            { "id": "daemon:renamed", "command": ["exporter"], "binary": { "file": "./bin/export" } },
+            { "id": "daemon:rooted", "command": [{ "refused": "/opt/exporter" }], "binary": { "file": "./bin/exporter" } },
+            { "id": "daemon:nameless", "command": ["exporter"], "binary": { "file": { "refused": "./bin/.." } } },
+            { "id": "daemon:signed", "command": ["signed"], "user": { "refused": "backup" }, "files": { "~/.signed": "x", "/etc/signed": { "content": "x", "owner": { "refused": "backup" } } }, "keep": { "start": { "refused": "boot" }, "ready": { "refused": { "http": "/metrics" } } } },
+            { "id": "daemon:rooting", "command": ["rooting"], "scope": "system", "user": "backup", "files": { "~/.rooting": { "refused": "x" }, "/etc/rooting": { "content": "x", "owner": "backup" } }, "keep": { "start": { "refused": "login" }, "ready": { "http": ":9100/metrics" } } },
+            { "id": "daemon:shared", "command": ["shared"], "scope": "system", "after": { "refused": ["daemon:rooting", "daemon:net"] } },
+            { "id": "daemon:nightly", "command": ["nightly"], "schedule": { "cron": "0 3 * * *" }, "files": { "~/.nightly": { "content": "x", "change": { "refused": "reload" } } }, "keep": { "reload": { "refused": { "signal": "HUP" } }, "live": { "refused": { "notify": "30s" } } } },
+            { "id": "daemon:told", "command": ["told"], "keep": { "ready": "notify", "reload": "notify", "live": { "tcp": 9100 } } },
+            { "id": "daemon:untold", "command": ["untold"], "keep": { "ready": { "http": ":9100/health" }, "live": { "refused": { "http": "/health" } }, "reload": { "refused": "notify" } } },
+            { "id": "daemon:once", "command": ["once"], "keep": { "restart": "never", "live": { "refused": { "notify": "30s" } } } },
+            { "id": "daemon:net", "command": ["/opt/net"] }
+        ]
+    },
+    "environments": [
+        {
+            "id": "environment:production",
+            "apps": ["app:shop"],
+            "daemons": [
+                {
+                    "id": "daemon:sync",
+                    "command": ["sync"],
+                    "user": "sync",
+                    "env": { "REGION": { "refused": { "output": { "from": "app:shop/setting:region", "field": "value" } } }, "KEY": { "refused": { "secret": {} } }, "LIMIT": { "output": { "from": "app:shop/setting:limit", "field": "value" } } },
+                    "keep": { "start": "boot", "ready": "notify" }
+                },
+                { "id": "daemon:agent", "command": ["agent"], "keep": { "start": { "refused": "login" }, "live": { "exec": ["agent", "ping"] } } },
+                { "id": "daemon:tray", "command": ["tray"], "scope": "user", "keep": { "live": { "refused": { "tcp": 7000 } } } },
+                { "id": "daemon:bar", "command": ["bar"], "scope": "user", "keep": { "live": { "notify": "30s" } } },
+                { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] },
+                { "id": { "refused": "daemon:backup" }, "command": ["backup"] }
+            ]
+        }
+    ]
+}

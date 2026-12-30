@@ -7,15 +7,18 @@ use proptest::{option, property_test, sample::select};
 use rstest::rstest;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::Address;
-use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::PlanError;
+use zirbana_placement::placement::{Intent, placed};
 use zirbana_placement::services::{Instance, NativeNames};
-use zirbana_placement::{PlanError, placement::placed};
 use zirbana_placement_tests::{Backend, backends};
 use zirbana_project_tests::{assert_refused, checked, decode};
+use zirbana_service_manager::supervision::Manager;
 
 use crate::{DB, Failure, app, planned, production, target};
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const FILES: &str = r#""files":{"bucket":{}}"#;
 
 const S3: &str = r#","hosted":[{"aws.objectStorage":{"region":"eu-west-1"}}]"#;
 
@@ -35,7 +38,7 @@ fn resource_names() -> impl Strategy<Value = String> {
 pub(super) fn recorded_names<P>(instances: &[Instance<P>], current: impl Fn(&Address) -> Address) -> NativeNames {
     let shares = || instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
     let messages = shares().flat_map(|(_, share)| share.kind.messages()).map(|message| (current(&message.name), message.native_name.clone()));
-    let senders = shares().flat_map(|(_, share)| share.kind.received()).flat_map(|(_, senders)| senders).map(|(owner, sender)| (current(owner), sender.role.clone()));
+    let senders = shares().flat_map(|(_, share)| share.kind.senders()).map(|(owner, sender)| (current(owner), sender.role.clone()));
     let held = shares().map(|(instance, share)| (current(&share.owner), instance.name.clone()));
     let declared = instances.iter().filter_map(|instance| Some((current(&Address::from(instance.declared.as_ref()?)), instance.name.clone())));
     let resources = shares().map(|(_, share)| (current(&share.owner), share.native_name.clone())).chain(messages).chain(senders).collect();
@@ -47,8 +50,8 @@ pub(super) fn recorded_names<P>(instances: &[Instance<P>], current: impl Fn(&Add
 #[property_test]
 fn native_names_are_unique_and_within_length_limits(#[strategy = resource_names()] definition: String) {
     let Ok(document) = checked(&definition)? else { return Ok(()) };
-    let Ok(resources) = resolved(&document, Os::Linux, &NativeNames::default()) else { return Ok(()) };
-    let instances = resources.instances.iter();
+    let Ok(intent) = Intent::local(&document, Manager::LOCAL, &NativeNames::default()) else { return Ok(()) };
+    let instances = intent.resources.instances.iter();
     let containers =
         instances.clone().flat_map(|instance| [Some(instance.name.to_string()), (instance.category == ServiceKind::Resource(ResourceKind::Postgres)).then(|| format!("{}-pgbouncer", instance.name))]);
     let containers = containers.flatten().map(|name| ("a container".to_owned(), name, 1..=63));
@@ -119,6 +122,24 @@ fn derived_names_respect_provider_length_limits(#[case] longest: usize, #[case] 
         "resources":{"db":{"adopt":"blog_db"}}}]"#,
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
+#[case::a_database_whose_former_app_still_uses_it(
+    &[app("blog", DB), app("shop", DB)],
+    r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"blog_db"}}},{"app":"app:shop",
+        "resources":{"db":{"adopt":"blog_db"}}}]"#,
+    &[]
+)]
+#[case::a_bucket_two_apps_adopt(
+    &[app("blog", FILES), app("shop", FILES)],
+    r#","instances":[{"service":"bucket","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"files":{"adopt":"media"}}},{"app":"app:shop",
+        "resources":{"files":{"adopt":"media"}}}]"#,
+    &["`app:shop/bucket:files` <- `app:blog/bucket:files`"]
+)]
+#[case::a_bucket_one_app_adopts_and_another_uses(
+    &[app("blog", FILES), app("shop", FILES)],
+    r#","instances":[{"service":"bucket","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"files":{"adopt":"media"}}},{"app":"app:shop",
+        "resources":{"files":{"existing":"media"}}}]"#,
+    &[]
+)]
 #[case::a_database_whose_name_the_pooler_answers_itself(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"pgbouncer"}}}]"#, &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_every_client_decodes(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]
@@ -129,6 +150,20 @@ fn derived_names_respect_provider_length_limits(#[case] longest: usize, #[case] 
 fn name_conflicts_and_reserved_words_follow_provider_rules(#[case] apps: &[String], #[case] fields: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let text = production(apps, fields);
     assert_refused(planned(&text)?, want, &text);
+    Ok(())
+}
+
+#[test]
+fn an_app_that_gives_up_its_bucket_signs_in_under_its_own_name_from_then_on() -> Result<(), Failure> {
+    let overrides = r#","overrides":[{"app":"app:shop","resources":{"files":{"existing":"media"}}}]"#;
+    let document = decode(&production(&[app("shop", FILES)], overrides))?;
+    let owner = "app:shop/bucket:files".parse::<Address>()?;
+    for recorded in [None, Some("media")] {
+        let native = NativeNames { resources: recorded.map(|name| (owner.clone(), name.to_owned())).into_iter().collect(), ..NativeNames::default() };
+        let intent = placed(&document, target(&document)?, &native).map_err(PlanError::Refused)?;
+        let shares = intent.resources.instances.iter().flat_map(|instance| &instance.shares).map(|share| (share.native_name.as_str(), share.object())).collect::<Vec<_>>();
+        assert_eq!(shares, [("shop-files", "media")], "after the app owned {recorded:?}");
+    }
     Ok(())
 }
 
@@ -160,9 +195,11 @@ fn recovery_finds_every_declared_reader_of_the_same_object_on_the_same_server() 
 
 #[test]
 fn published_names_never_change() -> Result<(), Failure> {
-    let document = decode(include_str!("../../../fixtures/definitions/spellings-full/document.json"))?;
-    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
-    let shares = resources.instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), instance.name.as_ref(), share.native_name.as_str())));
+    let desk = app("photo-desk", r#""mainDb":{"postgres":{}},"Files":{"bucket":{}},"sessionCache":{"cache":{}},"loginState":{"kv":{}},"orderEvents":{"stream":{}}"#);
+    let ingest = app("ingest2", r#""db":{"postgres":{}},"THUMBS":{"bucket":{}}"#);
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","apps":[{desk},{ingest}]}}"#))?;
+    let intent = Intent::local(&document, Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let shares = intent.resources.instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), instance.name.as_ref(), share.native_name.as_str())));
     let want = [
         ("app:ingest2/bucket:THUMBS", "bucket-app-ingest2-thumbs", "ingest2-thumbs"),
         ("app:ingest2/database:db", "main-app-ingest2-db", "ingest2_db"),

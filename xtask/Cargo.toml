@@ -5,6 +5,16 @@ edition.workspace = true
 description       = "Maintain the generated packages of this repository"
 publish           = false
 
+[lib]
+path    = "sdks.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "generated"
+path = "../tests/xtask/main.rs"
+
 [[bin]]
 name  = "xtask"
 path  = "main.rs"

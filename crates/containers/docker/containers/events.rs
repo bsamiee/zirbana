@@ -6,11 +6,11 @@ use bollard::query_parameters::EventsOptions;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use jiff::{SignedDuration, Timestamp};
 
+use super::{Exit, ExitCause};
 use crate::client::Docker;
 use crate::client::subscription::{Interruption, Subscription, subscribe};
-use crate::containers::exec::{Exit, ExitCause};
 use crate::errors::DockerError;
-use crate::projects::Project;
+use crate::ownership::Project;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,11 +20,11 @@ pub struct ContainerEvent {
     pub id: String,
     pub name: String,
     pub labels: HashMap<String, String>,
-    pub state: State,
+    pub action: Action,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum State {
+pub enum Action {
     Created,
     Started,
     Exited { exit: Exit, restarts: bool },
@@ -33,6 +33,8 @@ pub enum State {
     Unhealthy,
     Paused,
     Resumed,
+    Updated,
+    Signalled,
     Removed,
 }
 
@@ -45,7 +47,7 @@ struct Events {
 }
 
 impl Events {
-    const ACTIONS: [&str; 9] = ["create", "destroy", "die", "health_status: healthy", "health_status: unhealthy", "oom", "pause", "start", "unpause"];
+    const ACTIONS: [&str; 11] = ["create", "destroy", "die", "health_status: healthy", "health_status: unhealthy", "kill", "oom", "pause", "start", "unpause", "update"];
     const OVERLAP: SignedDuration = SignedDuration::from_secs(1);
 
     fn resumption(&self) -> Timestamp { self.latest.checked_sub(Self::OVERLAP).unwrap_or(Timestamp::UNIX_EPOCH) }
@@ -61,35 +63,37 @@ impl Events {
             return Ok(None);
         }
         let mut labels = attributes.unwrap_or_default();
-        let state = self.state(&id, &action, &mut labels)?;
+        let action = self.action(&id, &action, &mut labels)?;
         let name = labels.remove("name").unwrap_or_default();
         labels.retain(|key, _| !matches!(key.as_str(), "execDuration" | "image"));
-        Ok(state.map(|state| ContainerEvent { at, id, name, labels, state }))
+        Ok(action.map(|action| ContainerEvent { at, id, name, labels, action }))
     }
 
-    fn state(&mut self, id: &str, action: &str, attributes: &mut HashMap<String, String>) -> Result<Option<State>, DockerError> {
+    fn action(&mut self, id: &str, action: &str, attributes: &mut HashMap<String, String>) -> Result<Option<Action>, DockerError> {
         Ok(Some(match action {
-            "create" => State::Created,
+            "create" => Action::Created,
             "start" => {
                 self.out_of_memory.remove(id);
-                State::Started
+                Action::Started
             }
             "oom" => {
                 self.out_of_memory.insert(id.to_owned());
-                State::OutOfMemory
+                Action::OutOfMemory
             }
             "die" => {
                 let status = attributes.remove("exitCode").and_then(|code| code.parse().ok()).ok_or_else(|| DockerError::missing(format!("exit status of container {id}")))?;
                 let restarts = attributes.remove("restarting").is_some_and(|restarting| restarting == "true");
-                State::Exited { exit: Exit { status, cause: self.out_of_memory.contains(id).then_some(ExitCause::OutOfMemory) }, restarts }
+                Action::Exited { exit: Exit { status, cause: self.out_of_memory.contains(id).then_some(ExitCause::OutOfMemory) }, restarts }
             }
-            "health_status: healthy" => State::Healthy,
-            "health_status: unhealthy" => State::Unhealthy,
-            "pause" => State::Paused,
-            "unpause" => State::Resumed,
+            "health_status: healthy" => Action::Healthy,
+            "health_status: unhealthy" => Action::Unhealthy,
+            "pause" => Action::Paused,
+            "unpause" => Action::Resumed,
+            "update" => Action::Updated,
+            "kill" => Action::Signalled,
             "destroy" => {
                 self.out_of_memory.remove(id);
-                State::Removed
+                Action::Removed
             }
             _ => return Ok(None),
         }))

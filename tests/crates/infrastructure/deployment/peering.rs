@@ -6,15 +6,19 @@ use proptest::array::uniform6;
 use proptest::prelude::{ProptestConfig, TestCaseError, any, prop_assert_eq};
 use proptest::sample::{select, subsequence};
 use proptest::{option, property_test};
-use serde_json::{Value, json};
-use zirbana::project::{Document, DocumentError, Project, Version};
-use zirbana::reference::Address;
+use serde_json::json;
+use zirbana::reference::{Address, Origin};
+use zirbana::{Document, DocumentError, Project, project::Version};
+use zirbana_accounts::{Identity, ObjectReference};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::retirement::{Selection, plan};
+use zirbana_deployment::state::work::networks::NetworkDetails;
+use zirbana_deployment::state::work::{self, Infrastructure, Supplied, Work};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::Record;
+use zirbana_virtual_networks::resources::Network;
 
 use crate::environments::{Checkout, runtime};
 
@@ -37,19 +41,20 @@ enum Request {
 impl Request {
     const fn may_stand(self) -> bool { matches!(self, Self::Open | Self::Confirmed) }
 
-    fn record(self, address: &Address, needs: &[&str]) -> Result<Record<Address>, Box<dyn Error>> {
+    fn record(self, address: &Address, needs: &[&str]) -> Result<Record<Infrastructure>, Box<dyn Error>> {
         let mut record = Record::default();
-        let id = record.intend(address, Action::Create, Value::Null, Value::Null, None)?;
+        let id = record.intend(address, Action::Create, Work::None, None, None)?;
         let dependencies = needs.iter().map(|network| format!("network:{network}").parse()).collect::<Result<BTreeSet<Address>, _>>()?;
         record.latest.iter_mut().for_each(|request| request.dependencies.clone_from(&dependencies));
-        let made = Outputs::default().with("object", &json!({ "identity": { "id": id, "immutable": id }, "owner": id }))?;
+        let object = ObjectReference::new::<Network>(Identity { id: id.to_string(), immutable: id.to_string() }, Some(id));
+        let made = Outputs::new(work::Outputs::Network(Supplied { object, origin: Origin::Create, details: NetworkDetails { default: false } }));
         match self {
             Self::Open => (),
             Self::Confirmed => record.complete(made),
             Self::Refused => record.reject("peering limit".to_owned()),
             Self::Removed => {
                 record.complete(made);
-                record.intend(address, Action::Remove, Value::Null, Value::Null, None)?;
+                record.intend(address, Action::Remove, Work::None, None, None)?;
                 record.complete(Outputs::default());
             }
         }

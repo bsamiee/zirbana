@@ -44,13 +44,13 @@ impl HttpConnector for UploadRequests {
 #[case::received_before_the_time("video", 40, &["GET idle", "DELETE idle", "GET receiving"])]
 #[tokio::test]
 async fn only_selected_uploads_are_probed_and_aborted(#[case] key: &str, #[case] until: i64, #[case] want: &[&str]) -> Result<(), ProviderError> {
-    let asked = UploadRequests::default();
-    let shared = asked.clone();
+    let requests = UploadRequests::default();
+    let shared = requests.clone();
     let client = http_client_fn(move |_, _| SharedHttpConnector::new(shared.clone()));
     let login = AccessKey { id: "current", secret: "secret", session_token: None };
     let storage = ObjectStorage::compatible(&Endpoint::compatible("http://store.example", "us-east-1"), login).configured(|config| config.http_client(client));
-    let failed = storage.abort_uploads("files", "", |held, received| held == key && received <= DateTime::from_secs(until), NonZero::<usize>::MIN).await?;
+    let failed = storage.abort_uploads("files", "", |selected, received| selected == key && received <= DateTime::from_secs(until), NonZero::<usize>::MIN).await?;
     assert_eq!(failed.len(), 0, "{failed:?}");
-    assert_eq!(*asked.0.lock(), want, "uploads of {key} until second {until}");
+    assert_eq!(*requests.0.lock(), want, "uploads of {key} until second {until}");
     Ok(())
 }

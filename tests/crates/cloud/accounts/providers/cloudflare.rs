@@ -16,7 +16,9 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     match (method, path) {
         ("GET", [.., "configurations"]) => done(configuration()),
         ("PUT", [.., "configurations"]) => {
-            let written = json!({ "config": at(&call.body, "/config"), "source": "cloudflare", "version": at(configuration(), "/version").as_u64().map(|version| version + 1) });
+            let (config, current) = (at(&call.body, "/config"), configuration());
+            let version = at(current, "/version").as_u64().map(|version| version + u64::from(at(current, "/config") != config));
+            let written = json!({ "config": config, "source": "cloudflare", "version": version });
             objects.insert(place, written.clone());
             done(&written)
         }
@@ -32,9 +34,27 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let written = (method != "DELETE").then(|| merged(call.body.clone(), &json!({ "id": id })));
             objects.edit(&owner, &json!({ "rules": kept.chain(written).collect_vec() })).map_or_else(|| failed(StatusCode::NOT_FOUND, 10_003, "could not find ruleset"), done)
         }
+        ("GET", ["zones", zone, "dns_records", "usage"]) => {
+            let used = objects.values(&format!("zones/{zone}/dns_records")).count();
+            done(&merged(objects.template("usage").cloned().unwrap_or_default(), &json!({ "record_usage": used })))
+        }
+        ("GET", ["zones", _, setting @ ("dns_settings" | "dnssec")]) => done(objects.resources.get(&place).or_else(|| objects.template(setting)).unwrap_or(&Value::Null)),
+        ("PATCH", ["zones", _, "dns_settings"]) => {
+            let held = objects.resources.get(&place).or_else(|| objects.template("dns_settings")).cloned().unwrap_or_default();
+            let settings = merged(held, &call.body);
+            objects.insert(place, settings.clone());
+            done(&settings)
+        }
         ("POST", ["zones", zone, "dns_records", "batch"]) => {
             let records = format!("zones/{zone}/dns_records");
             let rows = |field: &str| array(&call.body, field).iter();
+            let is_enterprise = objects.resources.get(&format!("zones/{zone}")).is_some_and(|zone| *at(zone, "/plan/legacy_id") == "enterprise");
+            let shortest = if is_enterprise { 30 } else { 60 };
+            if rows("/patches").chain(rows("/posts")).filter_map(|row| row["ttl"].as_u64()).any(|ttl| ttl != 1 && !(shortest..=86_400).contains(&ttl)) {
+                let cause = json!({ "code": 9_021, "message": format!("Invalid TTL. Must be between {shortest} and 86400 seconds, or 1 for automatic") });
+                let refusal = json!({ "code": 1_004, "message": "DNS Validation Error", "error_chain": [cause] });
+                return json_reply(StatusCode::BAD_REQUEST, &json!({ "success": false, "errors": [refusal], "messages": [], "result": null }));
+            }
             let record_path = |row: &Value| format!("{records}/{}", row["id"].as_str().unwrap_or_default());
             let deleted = rows("/deletes").map(record_path).collect_vec();
             let patched = rows("/patches").map(|row| (record_path(row), row)).collect_vec();

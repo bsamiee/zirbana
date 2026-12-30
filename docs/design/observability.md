@@ -10,22 +10,31 @@ zirbana metrics production --retain
 
 `metrics production` samples machines in parallel over SSH and reaches hosted PostgreSQL through a machine in the environment. Each sampling step gets up to 60 seconds. The computer running the command contacts declared `scrape` endpoints directly. Omit the environment to sample only this computer.
 
-| [INDEX] | [SOURCE]                   | [MEASUREMENTS]                                                                           |
-| :-----: | :------------------------- | :--------------------------------------------------------------------------------------- |
-|  [01]   | Machine                    | CPU, memory, swap, load, disks, filesystems, network, uptime and Linux pressure          |
-|  [02]   | Project container          | CPU, memory, network, disk, limits, restarts and health. Stopped containers report state |
-|  [03]   | PostgreSQL container       | Connections, oldest transaction and lock wait, WAL, replication, archives and sizes      |
-|  [04]   | PgBouncer                  | Used and idle connections, waiting clients and longest wait                              |
-|  [05]   | Valkey or Redis container  | Clients, memory, commands, hits, evictions, replication and persistence                  |
-|  [06]   | Queues and streams         | Queue state, consumer lag and outbox backlog from PostgreSQL                             |
-|  [07]   | Hosted PostgreSQL          | Database statistics over the recorded connection                                         |
-|  [08]   | Daemons                    | Supervisor activity and restart count when available                                     |
-|  [09]   | Ingress                    | Loaded routes, requests, server errors, latency histograms and certificate expiry        |
-|  [10]   | Declared `scrape` endpoint | Prometheus or OpenMetrics series                                                         |
+| [INDEX] | [SOURCE]                   | [MEASUREMENTS]                                                                                       |
+| :-----: | :------------------------- | :--------------------------------------------------------------------------------------------------- |
+|  [01]   | Machine                    | CPU, memory, swap, load, disks, filesystems, network, uptime and Linux pressure                      |
+|  [02]   | Project container          | CPU, memory, network, disk, limits, restarts and health. Stopped containers report state             |
+|  [03]   | PostgreSQL container       | Connections, oldest transaction and lock wait, WAL, replication, archives, recovery point age, sizes |
+|  [04]   | PgBouncer                  | Used and idle connections, waiting clients and longest wait                                          |
+|  [05]   | Valkey or Redis container  | Clients, memory, commands, hits, evictions, replication and persistence                              |
+|  [06]   | Queues and streams         | Queue state, consumer lag and outbox backlog from PostgreSQL                                         |
+|  [07]   | Hosted PostgreSQL          | Database statistics over the recorded connection                                                     |
+|  [08]   | Daemons                    | Supervisor activity and restart count when available                                                 |
+|  [09]   | Ingress                    | Loaded routes, requests, server errors, latency histograms and certificate expiry                    |
+|  [10]   | Declared `scrape` endpoint | Prometheus or OpenMetrics series                                                                     |
 
-Use `scrape` for other services that publish metrics. Endpoints can share a service name when each has a distinct `instance`. It defaults to the host, port and path. An explicit name keeps the series identifiable when the URL changes. The response limit `maximum` defaults to 16 MiB. Each scrape uses its own `timeout`, then the backend's, then one minute.
+Names and units follow the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/) of OpenTelemetry in version 1.46 where those have one. Databases take the names of the OpenTelemetry Collector.
 
-`route.up` reports whether the ingress proxy loaded the route. Use a probe to measure reachability. The proxy counts requests in `route.requests`, HTTP 5xx responses in `route.errors` and request times in seconds in the `route.request.duration` histogram.
+Use `scrape` for other services that publish metrics. Native histograms of Prometheus arrive with every bucket when the service answers in protobuf. Endpoints can share a service name when each has a distinct `instance`. It defaults to the host, port and path. An explicit name keeps the series identifiable when the URL changes. The response limit `maximum` defaults to 16 MiB. Each scrape uses its own `timeout`, then the backend's, then one minute.
+
+`route.up` reports whether the ingress proxy loaded the route. Use a probe to measure reachability. Histograms hold the request times of a route in seconds, and with them its counts:
+
+| [INDEX] | [HISTOGRAM]                    | [REQUESTS]                                                                                 |
+| :-----: | :----------------------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | `http.server.request.duration` | All that visitors sent, with those the proxy answered itself because no backend was up     |
+|  [02]   | `http.client.request.duration` | Those the proxy forwarded, by `deployment.id`, also while releases share a route by weight |
+
+Neighbouring buckets lie 19% apart. `route.requests` and `route.errors` count the requests of visitors and their failures for `alert`: HTTP 5xx, and the gRPC statuses `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE` and `DATA_LOSS`. gRPC requests carry `rpc.status_code` in place of the HTTP status, where the proxy saw one. The proxy is read and does not push, as its OTLP exporter keeps the series of every former release until it restarts and merges what exceeds 2,000.
 
 ### [01.1]-[ABSENT_SAMPLES]
 
@@ -45,6 +54,9 @@ zirbana telemetry query series --shared production --service storefront --instan
 zirbana telemetry query routes --shared production --route / --deployment <release> --baseline <earlier-release>
 zirbana telemetry query errors --shared production --since 2026-12-01T00:00:00Z
 zirbana telemetry query services --shared production --deployment <release> --baseline <earlier-release>
+zirbana telemetry query releases --shared production --target app:api/process:web --service api --process web --deployment <release> --baseline <earlier-release>
+zirbana telemetry query copies --shared production --service api --process web --metric container.cpu.time --since <5-minutes-ago>
+zirbana telemetry query batches --shared production --signal logs --event collection.failed --attribute collection.source=host
 ```
 
 `--environment` filters records in the selected history. `--shared production` queries the [shared receiver](#033-continuous_collection) directly at its declared URL. For historical queries, the backend and environment become the default filters. History defaults to the last hour and 100 records. Set `--since`, `--until` and `--limit` to change the range. Use `--before` with a batch sequence to read earlier batches.
@@ -53,12 +65,18 @@ zirbana telemetry query services --shared production --deployment <release> --ba
 
 Use `zirbana state history production` for release IDs. Compare `--deployment` with `--baseline` over a range covering both releases. The dashboard and CLI compare request counts, p50, p95, p99 and error rates by source.
 
-- `routes` groups ingress histograms by host, path and method
+- `routes` groups histograms of the proxy and of apps by host, path and method
 - `services` uses retained application spans. Sampling by the app can make these counts smaller than the proxy's
+- `releases` shows requests, latencies and restarts of each release by period
+- `copies` shows the latest value and rate of a metric for each container, and the containers without one
 
-For ingress histograms, the proxy service name identifies the release when it includes a revision. Set `--route` to an exact path or a host and path such as `shop.example.com/`. Percentiles are estimates from the buckets. Use `batches --metric route.request.duration --json` for the buckets.
+`routes` reads the client histogram when you name a `--deployment`, and the server histogram otherwise. Set `--route` to an exact path or a host and path such as `shop.example.com/`. A percentile shows its estimate with the bounds of its bucket. Use `batches --metric http.server.request.duration --json` for the buckets. gRPC calls whose status the proxy did not see count as unknown, beside those that failed.
 
-When samples of the same series share a timestamp, `routes` uses the latest receipt time, then the highest batch sequence. For a cumulative histogram already running at the start of the range, include at least 2 readings to measure growth. `routes` treats a new start time between readings or a decrease in any bucket count as a reset. Correcting the start time to an instant before both readings preserves the increase.
+When samples of the same series share a timestamp, `routes` uses the latest receipt time, then the highest batch sequence. For a cumulative histogram already running at the start of the range, include at least 2 readings to measure growth. A series that appears beside others of its route starts at zero, so the first failure of a release counts. `routes` treats a new start time between readings or a decrease in any bucket count as a reset. Correcting the start time to an instant before both readings preserves the increase.
+
+`releases` tells a release nobody read, which has no periods, from one without requests. It takes the requests from the proxy, from histograms of the app or from its spans, whichever has any in this order. `--target` names the workload behind the routes, and `--step` the length of a period, a minute by default. Without `--deployment`, the report has what visitors got from all releases together, with the requests the proxy refused itself.
+
+`--event` and `--attribute` find log records by their event name and attributes through an index, so they are quick over any range.
 
 Metrics, logs and traces default to seven days from receipt. Probe results default to 90 days from their start. Change the limits in the selected file with `telemetry retention logs --age 30d` or `telemetry retention --checks 180d`. Expiry removes batches even when export is pending.
 
@@ -70,7 +88,7 @@ Receiver acknowledgments follow a batch's SQLite commit. The receiver allows eig
 
 ### [02.1]-[RELEASES]
 
-`telemetry releases production` imports release operations from deployment state. The release ID becomes the trace ID and `deployment.id`. A request contributes a log and, once finished, a span under the release that made it. The import skips requests outside releases.
+`telemetry releases production` imports release operations from deployment state. The release ID becomes the trace ID and `deployment.id`. A finished release has `deployment.status`. A request contributes a log and, once finished, a span under the release that made it. The import skips requests outside releases.
 
 Most addresses retain only their latest request in deployment state. Import after each deployment to preserve request history before later changes replace it. Later imports add newly observed records. Use the release ID for telemetry queries. To [follow or resume an interrupted deployment](releases.md#03-interruption), keep the run ID from the progress events.
 
@@ -149,21 +167,21 @@ Tasks of an environment omit machine and release, and local processes omit the m
 
 ### [03.2]-[EXPORT]
 
-`metrics --otlp` and `telemetry releases --otlp` retain records before sending them. They use `collection.store` when present, then `telemetry`, then the exporter environment. Declared headers use the application secret source. Exporter settings such as timeout, compression and certificates come from `OTEL_EXPORTER_OTLP_*` in the command environment.
+`metrics --otlp` and `telemetry releases --otlp` retain records before sending them. They use the shared stores when present, then `telemetry`, then the exporter environment. Declared headers use the application secret source. Exporter settings such as timeout, compression and certificates come from `OTEL_EXPORTER_OTLP_*` in the command environment.
 
 `telemetry serve --otlp shop/production` forwards incoming batches to the collector in its own `OTEL_EXPORTER_OTLP_*` settings. Choose a collector outside this listener. Every five seconds it retries pending work in the same file for that destination name, including exports from commands. Changing the URL under the same name sends outstanding batches to the new URL.
 
-Temporary failures leave batches for the next export to that name, oldest first per signal. A permanent refusal ends retries. A lost response can repeat a batch. The shared receiver recognizes a repeated batch while it retains the same identity and payload. Use `telemetry retention --abandon shop/production` to stop retrying a removed destination in this file.
+Temporary failures leave batches for the next export to that name, oldest first per signal. A permanent refusal ends retries. A lost response can repeat a batch. The shared receiver recognizes a repeated batch while it retains the same identity and payload. A shared store has the name `shop/production/<machine>` there. Use `telemetry retention --abandon shop/production` to stop retrying a removed destination in this file.
 
 ```sh
 zirbana telemetry query exports --shared production --signal logs
 ```
 
-`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues. Each sending machine keeps its own queues. The report gives pending batches and bytes, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. Only `--signal` filters the report.
+`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues. Each sending machine keeps its own queues. Collectors have a queue for each store. The report gives pending batches and bytes, how many of them are history, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. Only `--signal` filters the report.
 
 ### [03.3]-[CONTINUOUS_COLLECTION]
 
-Declare `collection`, `monitoring`, a metric `alert` or an `alertReceiver` and apply the environment to install collectors and monitors under systemd. An `objective` alone installs monitors. Declaring only `telemetry` or `scrape` leaves sampling to the caller.
+Each declaration that reads observations installs the systemd service `monitor` on every machine with the next `apply`: `collection`, `monitoring`, a metric `alert`, an `alertReceiver`, an `objective` over requests, `limits` of a [rollout](releases.md#012-rollouts), and a range of copies that follows CPU, memory or requests. The service collects observations and, where alerts are evaluated, delivers them. An `objective` over a probe alone installs it on the machine that probes. Declaring only `telemetry` or `scrape` leaves sampling to the caller.
 
 ```ts
 export const production = environment(
@@ -171,30 +189,45 @@ export const production = environment(
     host,
     collection(observationStore(host, '10.20.0.4:4318', 'http://10.20.0.4:4318'), {
         every: '1m',
-        retention: { logs: { age: '30d', size: '2 GiB', backlog: '512 MiB' } },
+        keep: { logs: { age: '30d', size: '2 GiB', backlog: '512 MiB' } },
     }),
 );
 ```
 
-Each collector samples its machine and workloads every minute by default and writes to the project's `observations.sqlite3` on that machine. The host named by `collection.store.on` scrapes the declared Prometheus endpoints. Without a store, the first machine in declaration order scrapes them.
+By default each service samples its machine and workloads every minute. Samples, alerts and deliveries are in the project's `observations.sqlite3` on that machine. Shared stores scrape the declared Prometheus endpoints. Without one, the first machine in declaration order scrapes them.
 
 `observationStore` names a host, its listen address and a private URL reachable by app containers, collecting machines and operators. The receiver combines local and incoming records for the dashboard and query API. It forwards to `telemetry` when configured. Without a shared store, each collector exports directly to `telemetry` or keeps only its own history.
 
+Declare a store on a second machine to keep the history when the first is lost:
+
+```ts
+collection(observationStore(east, '10.20.0.4:4318', 'http://10.20.0.4:4318'), observationStore(west, '10.20.0.5:4318', 'http://10.20.0.5:4318'))
+```
+
+- Collectors deliver everything to all stores, so each has the whole history
+- Commands with `--shared` ask the first store in declaration order, and the next one when it does not answer
+- Apps send to the store on their own machine, else to the first one, which passes their signals on to the others
+- While that store is away, the exporter of the app decides what is kept
+- `telemetry` gets each batch from one store: the first that was in service when the batch was sent
+- Declared Prometheus endpoints are read by the first store in service
+- If the port of a store is taken, it tries again every five seconds. Its machine collects, evaluates and delivers alerts meanwhile
+- What the first store took and had not passed on to `telemetry` when it was lost stays on its disk until it is back. The other stores have it
+
 Collectors read project container output and supervised service logs from the system journal. Lines of JSON keep the severity, trace and exception they state. A line of a daemon that states no severity takes the priority of its journal entry. Collectors start at the log retention horizon, commit the cursor with the records and resume after it on restart. Where the journal has dropped entries before their collection, a `collection.failed` log marks the gap. An entry too large for the history leaves such a log in its place, and collection goes on behind it.
 
-Set `collection.retention` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. Stores refuse individual batches larger than the limit. After removing expired batches, each store enforces `size` by dropping batches in order of receipt. Lower batch sequences expire first on a tie.
+Set `collection.keep` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. Stores refuse individual batches larger than the limit. After removing expired batches, each store enforces `size` by dropping batches in order of receipt. Lower batch sequences expire first on a tie.
 
-`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When the queue exceeds that limit, it drops deliveries in the order they entered the queue. Dropped batches remain queryable until history limits remove them. Outages can leave gaps downstream.
+`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When the queue for an external receiver exceeds that limit, it drops deliveries in the order they entered the queue. Outages can leave gaps downstream. For a shared store, those batches move from the queue to the history it is still to get. Dropped batches remain queryable until history limits remove them.
 
-When you add a shared receiver or change `collection.store.on`, collectors keep pending deliveries and fill the remaining backlog with their newest retained history. Changing only the URL on the same host leaves completed deliveries alone.
+Each store has an ID and names it in every answer. A collector that meets a store for the first time sends new batches first, then its retained history from the newest batch backwards. This covers a new shared receiver, a store that moves to another host, and a machine that was replaced under its name and answers with an empty store. Changing only the URL on the same host leaves completed deliveries alone.
 
 For batches with the same signal and ID, the receiver compares receipt times at the source. Copies with an earlier source time cannot replace a correction, even when both times are ahead of the receiver's clock. Live batches age from first receipt at the receiver. Historical copies skip onward export and age from the earlier of the sending store's receipt and arrival at the new receiver. Repeating the same payload leaves its retention deadline unchanged.
 
-Keep the former receiver running as a collector so it can send its history and pending batches to the new receiver. With `telemetry` configured, the new receiver can finish an export the former receiver still owes, even when the new host already holds the batch. Each collector keeps receipts for completed external exports while it retains the batch.
+Keep the former receiver running as a collector so it can send its history and pending batches to the new receiver. With `telemetry` configured, the new receiver can finish an export the former receiver still owes, even when the new host already holds the batch. Each collector keeps receipts for completed external exports while it retains the batch. When the former receiver was lost, the new one gets what each collector retained. Signals that apps sent to the lost receiver alone are lost with it.
 
-On the former host, use `telemetry query exports --history <path>` with the project's `observations.sqlite3` to see batches still waiting there. The new receiver's `--shared` report covers its own queues.
+On the former host, use `telemetry query exports --history <path>` with the project's `observations.sqlite3` to see batches still waiting there. The new receiver has everything once no sender has any pending. Its `--shared` report covers its own queues.
 
-Restarting a collector without a destination abandons outstanding deliveries. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
+Shared stores that left the declaration still get what waits for them, until they have all or the batches expire. Removing `telemetry` abandons outstanding exports to it. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
 
 ## [04]-[PROBES_AND_ALERTS]
 
@@ -246,58 +279,87 @@ Firing alerts can accompany a successful command. A delivery error can produce a
 export const production = environment(
     'production',
     host,
-    monitoring({ on: host, heartbeat: { endpoint: 'https://uptime.example.com/shop', every: '5m' } }),
-    objective('storefront', 'https://shop.example.com', 0.999, '30d', '1m', {
+    monitoring({ heartbeat: { endpoint: 'https://uptime.example.com/shop', every: '5m' } }),
+    objective('storefront', probe('https://shop.example.com', '1m'), 0.999, '30d', {
         alerts: [{ name: 'page', budget: 0.02, short: '5m', long: '1h' }],
     }),
+    objective('checkout', requests(shop.processes.web, { within: '300ms' }), 0.99, '30d'),
     alertReceiver('ops', alertSlack('SLACK_URL')),
 );
 ```
 
-`monitoring.on` selects the monitor for environment-wide evidence. It defaults to the shared receiver host, then the first reachable machine in name order. Public route probes use `monitoring.probeFrom` when it differs from ingress, then the first reachable machine by name outside ingress. With no other machine they run on the environment monitor. They accept HTTP 200 through 451, so a 404 can show reachability.
+With shared stores, the first of them that answers evaluates the combined history, probes and delivers alerts. The others follow what it knows and take over within seconds of its loss, with open alerts, silences, acknowledgements and the budgets of objectives:
+- Stores that cannot reach each other all evaluate, as a repeated alert is better than a missing one
+- Once such stores meet again, the older alert is told and the younger one stays quiet
+- Alerts that wait for their receiver when a store is lost go out from the next one, and arrive twice if they were sent in its last seconds
+- After an outage or a split of the network, stores first take in what the others hold, for a minute at most, then take their turn
+- Alerts that a store hears of from another one wait there for a minute per place in the order, so that the one that found them can tell first
+- Without a shared store, each machine evaluates its own history, and the first one in name order hears the controllers
 
-`objective` uses the stricter probe defaults above. It probes and evaluates its burn-rate rules at its own interval on `objective.on` or the public probe machine.
+Public routes are probed from `monitoring.probeFrom`, else by the first store in service that is no entrance. If all stores are entrances, the first other machine in name order probes. Once a chosen machine is silent, the stores probe in its place. Wildcard hostnames are left out, as they name no host to connect to. Probes accept HTTP 200 through 451, so a 404 can show reachability. A process with [`api: grpc(...)`](definition.md#062-described_processes) whose route has no path is asked through the gRPC health protocol, as for its readiness. Machines without a store only probe. The store that evaluates gets their results through its history and tells of them, so it can also end the alert of a machine that is lost.
 
-With a shared receiver, only the monitor on `collection.store.on` evaluates metrics, using the combined history. Otherwise each machine evaluates its local collection. The default metric rules accept samples up to 3 collection periods old. Disable a default with `monitoring.disabled` or replace it with an `alert` of the same name.
+Count probes or requests in an `objective`:
+- `probe(url, every)` uses the stricter probe defaults above. Its burn-rate rules are evaluated after each check, on `on` or where routes are probed
+- `requests(program, { within })` counts what visitors sent over the routes of a process or container, as the proxy saw it
+- Answers with status 500 or above are bad, and so are slower ones than `within`. Above, 99% of all requests have to succeed within 300 ms
 
-| [INDEX] | [RULE]                 | [CONDITION]                                                 |
-| :-----: | :--------------------- | :---------------------------------------------------------- |
-|  [01]   | `disk-full`            | Writable filesystem above 90% for one period                |
-|  [02]   | `restart-loop`         | More than 2 container or daemon restarts in five periods    |
-|  [03]   | `database-unreachable` | `postgres.up` reports a failed connection or stopped server |
-|  [04]   | `relay-stuck`          | Oldest pending outbox message older than five periods       |
-|  [05]   | `certificate-expiring` | Route certificate has less than 14 days left                |
-|  [06]   | `route-unreachable`    | Public route probe fails                                    |
+Requests are counted per collection period, and each period becomes one record of the monitor. A window of 30 days so needs no telemetry of 30 days. The newest whole period stays out until the next one, as readings of other entrances can still arrive. A period nobody read counts as an average one of unknown outcome, one without requests not at all. Without a shared store, each entrance judges the requests it served itself.
 
-Incomplete collection can open a metric alert but leaves recovery undetermined. The evaluator needs a successful latest `collection.success` for every expected machine and scrape target within 3 collection periods.
+Default metric rules accept samples up to 3 collection periods old. Disable a default with `monitoring.disabled` or replace it with an `alert` of the same name.
+
+| [INDEX] | [RULE]                 | [CONDITION]                                                                                               |
+| :-----: | :--------------------- | :-------------------------------------------------------------------------------------------------------- |
+|  [01]   | `disk-full`            | Writable filesystem above 90% for one period                                                              |
+|  [02]   | `restart-loop`         | More than 2 restarts of a program in five periods                                                         |
+|  [03]   | `database-unreachable` | `postgres.up` reports a failed connection or stopped server                                               |
+|  [04]   | `relay-stuck`          | Oldest pending outbox message older than five periods                                                     |
+|  [05]   | `certificate-expiring` | Less than a sixth of the lifetime of a route certificate is left                                          |
+|  [06]   | `route-unreachable`    | Public route probe fails                                                                                  |
+|  [07]   | `machine-silent`       | Another machine sent no readings for five periods                                                         |
+|  [08]   | `collection-late`      | Same silence, while a controller still reaches the machine over SSH                                       |
+|  [09]   | `recovery-point-late`  | Changes past [`recoveryPointObjective`](backup-and-movement.md#021-continuous_archives) are in no archive |
+
+Machines and scrape targets are unread unless their latest `collection.success` within 3 collection periods is a success. Alerts about an unread one turn undetermined unless they fire. Alerts about the others can recover meanwhile. `absent` rules open nothing for an unread machine, as `machine-silent` reports it.
+
+`machine-silent` and `collection-late` need a shared store, as each monitor otherwise reads its own machine alone. The five periods begin anew when a monitor starts.
+
+Machines that were switched off with [`machine drain --off`](machines.md#041-drain) are neither silent nor late. The leader names them to the stores, so no alert opens, the heartbeat does not wait for them, and the stores probe in their place at once. A machine that starts again counts as switched off until it answers, for 10 minutes at most. Then the five periods begin anew.
 
 ### [04.4]-[HEARTBEATS]
 
-`monitoring.heartbeat.every` sets the interval between POST requests to the external service. Have the service report missed pings. Monitors on separate machines need a private `collection.store` to combine their reports. Controller leaders report directly to the environment monitor over SSH.
+`monitoring.heartbeat.every` sets the interval between POST requests to the external service. Have the service report missed pings. Monitors on separate machines need a shared store to combine their reports. Controller leaders report to every monitor with a store over SSH.
 
-Before sending a ping, the environment monitor needs a fresh `monitoring.success` value of 1 from each required worker. Only the latest value counts. After a restart the environment monitor needs a new successful evaluation.
+Whichever monitor evaluates also pings. It first needs a fresh `monitoring.success` value of 1 for each `monitoring.worker` below. Only the latest value counts, and after a restart its own evaluation must have succeeded anew. Unread sources make an evaluation unhealthy, except machines that `machine-silent` or `collection-late` reports.
 
-- Environment monitors, metric evaluators and public route probe machines must report within 2 collection periods
-- Each objective must report within twice its interval plus its timeout
-- While the current state store has enrolled controllers, the leader must report within one lease period
+Pings continue while alerts fire. They stop once an alert has waited for longer than `every` and no receiver accepted it, as when a key was revoked, since no alert could report that. Acknowledged alerts do not count, and silenced ones begin to wait when the silence ends. `alert list` shows why the receivers refused.
 
-Installing the first controller or removing the last updates the deployed monitor over SSH without another `apply`. Before each ping, the monitor reads the current requirement and skips the ping when that read fails.
+- `evaluation` and `routes` must be reported within 2 collection periods
+- Each `objective:<name>` must be reported within twice its interval plus its timeout
+- Once a leader of the current enrollment is known, `controller:<session>` must be reported by the leader within one lease period
+- Probes of a machine without a store get 4 collection periods at least, as the stores take over after 3
+- Objectives with `on` are not needed once that machine is reported as silent
 
-`controller install` tells the monitor to require a leader before enrolling the first controller. After an interruption, pings can wait for a leader even when `controller status` lists none. Restore access and repeat the command or run `controller remove` for that machine to abandon installation.
+Monitors learn who leads from each report of the leader, from the installation of the first controller before it starts, and from each `apply`. An installation goes on when a monitor does not answer, as the leader tells it later. When a first installation fails or is interrupted, pings can wait for a leader that never came. Repeat the command, or run `controller remove` for that machine.
 
-`controller remove` withdraws the last controller before clearing the requirement. If the monitor update fails, restore access and repeat removal even if `controller status` no longer lists the machine.
+`controller remove` tells all monitors when the last controller leaves. One that does not answer goes on waiting for a leader, so its pings stop. The command names it and ends as failed. Repeat the removal once it answers, even if `controller status` no longer lists the machine, or run `apply`. Before each ping, the monitor reads the current requirement and skips the ping when that read fails.
 
 When [moving deployment state](definition.md#05-stores) with controller records, `state move` updates the monitor from the destination. SSH failures can leave the environment in `remaining` after its records moved. Restore access to the monitor and repeat the move with the original definition. Rehearsal records move with state. Telemetry and alert history stay on their machines.
 
 Controllers from the previous store do not count toward the heartbeat. Until you [reinstall](releases.md#041-controllers) at the new shared store, pings can resume without a leader. Installing the first controller there starts a new enrollment and requires fresh health reports. Local state does not support controllers.
 
-Controller leaders schedule queue, backup and drift reviews once per leadership lease. With the default one-minute lease, the leader reports health every ten seconds. A review that failed or could not read everything makes the report unhealthy until a later turn succeeds. One that waits behind a deployment or machine upkeep, or for its first turn, does not. Heartbeats can continue while an alert fires or delivery is pending.
+Controller leaders schedule queue, backup and drift reviews once per leadership lease. With the default one-minute lease, the leader reports health every ten seconds. A [duty](releases.md#041-controllers) that has failed for a whole lease stops the heartbeat until it succeeds. One that waits behind a deployment or for its first turn does not.
 
 Without the [retained release inputs](releases.md#041-controllers), the leader can dispatch a new deployment but cannot refresh its health report.
 
 ### [04.5]-[CONTROLLER_ALERTS]
 
-Controller leaders send `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the environment monitor. Drift review runs before automatic repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). Repair does not depend on it: if the review fails or the monitor cannot receive it, the leader logs that and still repairs. Repair proceeds only while the whole-environment release under review remains current.
+Controller leaders send `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the first shared store that answers. Drift review runs before automatic repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). Repair does not depend on it: if the review fails or the monitor cannot receive it, the leader logs that and still repairs. Repair proceeds only while the whole-environment release under review remains current.
+
+When a duty of the leader fails for a whole lease, the monitor opens `duty-failing` for it, with the last reason. One success ends it.
+
+While copies of a [range](machines.md#061-scaling) have no machine for longer than a heartbeat, the monitor opens `demand-unmet` for their process. The alert has the wanted and the placed count and what is in the way. It opens for a pool as well when its `spend` does not pay for its `min`. It ends once every copy has a place or fewer suffice.
+
+When an enrolled controller does not report for a whole lease while its machine is in service, `controller-silent` opens for that machine. It stays closed while no location reaches the machine itself, as `machine-silent` and the [recovery](machines.md#07-loss) attend to that. The next report ends it.
 
 Partial reports can open drift alerts for known differences and still allow repair. While the default `drift` rule is enabled, unread resources prevent the leader from reporting a successful review. Omitting a subject from a partial report leaves its existing drift alert open.
 
@@ -305,7 +367,9 @@ Controllers track each source from the first scheduled start at or after enrollm
 
 If the listing is incomplete, the controller waits for a complete reading before judging the affected source. The controller skips intervals that pruning could have emptied. Changing the schedule starts a new review period. Deployment state carries the last reviewed interval and any missed run awaiting a reply from the monitor.
 
-Set `monitoring.rehearsals` to restore the newest available archive into a disposable instance on the environment monitor or `rehearsals.on`. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
+Set `monitoring.rehearsals` to restore the newest available archive into a disposable instance on the first machine that evaluates alerts, or on `rehearsals.on`. With [`continuous`](backup-and-movement.md#021-continuous_archives), each PostgreSQL server is also replayed to its newest instant, and `rehearsal-late` names the server where that no longer works. A long rehearsal holds up no review of backups. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately, with the time that restore took. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
+
+Each controller, leader or not, also probes the other machines over SSH and each public hostname at the recorded addresses of each other entrance, once per heartbeat. For a wildcard, it asks for a name below it. It leaves out hostnames behind an edge and entrances that are taken out of service, except those taken out because they did not serve. A probe has a third of a lease and runs beside the others. Any answer counts, also a refused login. A machine is silent when no controller that reaches something else has reached it for a lease, by the clock of the store. Behind a jump host that does not answer, it is unknown. While a lost machine waits for you, `machine-silent` shows the reason.
 
 Controllers track each [dead letter](jobs-and-streams.md#04-retries_and_dead_letters) by database, queue, job and finish time. Once a receiver accepts its firing notification, the controller releases that occurrence for ordinary expiry. An operator can use `queue release` explicitly. Acknowledging or silencing an alert leaves an undelivered job retained.
 
@@ -324,43 +388,51 @@ Occurrences span one firing interval for a rule and subject. A newly eligible re
 
 PagerDuty uses the occurrence ID as its deduplication key for trigger and resolve events. When a trigger exceeds 512,000 bytes, the sender omits `custom_details` before sending it. The monitor retains the evidence.
 
-Temporary failures retry with the same delivery ID after a delay. A lost response can cause duplicates. HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures, end retries.
+Temporary failures retry with the same delivery ID, after a second at first and after five minutes at most. If a receiver sends `Retry-After`, no alert goes to it before that time. A lost response can cause duplicates.
+
+HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures, are refusals. The monitor offers a refused notification again every 15 minutes while the alert fires, and after the alert ended if no receiver accepted it. An alert therefore arrives once the receiver works again.
 
 Slack notifications split into parts of up to 4,000 characters. Each part includes the occurrence ID. Before sending a part, the monitor records its number and how many earlier parts Slack confirmed. After restart it skips those confirmed parts. Delivery requires confirmation of every part.
 
-After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part, which a retry sends again. Slack may then show it twice. Other receivers take one part with a key by which they can recognize the repeat. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"uncertainPart": 3` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the uncertainty. Refusal on retry leaves the earlier outcome unknown, even when retries end.
+After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part, which a retry sends again. Slack may then show it twice. Other receivers take one part with a key by which they can recognize the repeat. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"inDoubt": true` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the doubt. Refusal on retry leaves the earlier outcome unknown.
 
 When an alert ends, the monitor sends recovery if Slack confirmed any part of the firing notification or may have posted one. For example, if Slack never replied to part 1 and refused the retry, the monitor still sends recovery.
 
-Before resending an unconfirmed part to Slack, the deployed monitor logs a warning with the receiver, delivery ID, occurrence ID and part number. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
+After sending an unconfirmed part to Slack again, the deployed monitor logs a warning with the receiver, delivery ID, occurrence ID and part number. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
 
 ### [04.7]-[INCIDENTS]
 
 ```sh
 zirbana alert list production --active
-zirbana alert acknowledge production <occurrence> --machine web
+zirbana alert acknowledge production <occurrence>
 zirbana alert silence production --for 30m --rule restart-loop --subject host.name=web
 ```
 
-These commands reach deployed monitors over SSH. Each machine keeps its own `monitoring.sqlite3` with probe results, occurrences, silences and deliveries. They survive restart and stay on that machine when a monitor moves. Manual evaluations use the caller's history.
+These commands reach deployed monitors over SSH. Each machine keeps probe results, occurrences, silences and deliveries beside its observations. They survive restart. Commands and controllers go by the monitors that run. After an `apply` that failed to move monitoring, that is still the former one. Without `--machine`, the commands ask the first shared store that answers, and the others learn of a silence or an acknowledgement within seconds. Without a shared store they ask every machine. Manual evaluations use the caller's history.
 
 `alert list` shows active silences, up to 100 occurrences per machine by default and the evidence for each occurrence. Drift alerts show recorded, observed and declared values. Omit `--active` to include alerts that recovered after repair. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. A partial response names unread machines.
 
-For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, refused or suppressed. Add `--json` for attempt counts, provider receipts and the next retry time in `state.retryAt`. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
+For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, sending, refused or suppressed. With `--json`, `recipients` of each alert has a `firing` and a `recovery` delivery with attempt counts, provider receipts and the next retry time in `state.retryAt`. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
 
-Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.retain` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
+Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.keep` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
 
 ## [05]-[COST]
 
-`zirbana cost production` lists catalog quotes for machines, disks, snapshots, images, reserved addresses and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. A line groups identical machines at the price of one. Snapshots and images show the rate of their supplier per gigabyte, as their size is unknown until they exist. The report keeps provider currencies and gives no environment total.
+`zirbana cost production` lists catalog quotes for machines, disks, snapshots, images, reserved addresses, shared filesystems of a supplier and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. A line groups identical machines at the price of one. Snapshots and images show the rate of their supplier per gigabyte, as their size is unknown until they exist. The report adds up what all of them cost per hour however much they are used, one total for each currency, and names what costs by use beside that, such as the files stored on Amazon EFS. Members of a [machine pool](machines.md) count once they are ordered. Hostinger is paid ahead, so its rate is the renewal amount over the hours of the term. DigitalOcean caps a month, which the line of a server shows.
 
 ```sh
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 ```
 
-Dates request billing from provider accounts with declared machines or entries in `retireMachines`. The end date is excluded. The statement covers the whole account, subscription or project. Accounts used only by databases or buckets fall outside the billing read. Errors or incomplete quotes print the available results with status 69.
+Dates request the bill of each account that holds a machine, disk, shared filesystem, gateway, hosted database or bucket of the environment, or a server in `retireMachines`. The end date is excluded. The statement covers the whole account, subscription or project and names the resources it was asked for. Resources without a bill to read are listed as such: servers reached over SSH or Incus, databases at Neon, and buckets at Cloudflare R2 and DigitalOcean Spaces.
 
-Set `billingExports` by Google Cloud project ID to read charges from BigQuery. BigQuery bills by scan and AWS Cost Explorer by page. DigitalOcean returns estimates. Hostinger returns subscription prices and renewal dates with a warning that period charges are unavailable. [Charges and credentials by provider](../../crates/cloud/costs/README.md#02-charges)
+`cost` ends with status 69 when a quote, a price list or a bill could not be read, as asking again may help. It still prints the rest. The report names everything else that is missing, and the status stays 0:
+- Resources that cost by use, such as a snapshot whose size nobody knows, and those whose price is unknown
+- Resources without a bill to read, and Google Cloud projects without an entry in `billingExports`
+- Support, commitments and other charges that a Google Cloud billing account pays for no project
+- Resources behind the charges at AWS, when it reports them by region alone. The amounts are whole
+
+Set `billingExports` by Google Cloud project ID to read charges from BigQuery. BigQuery bills by scan and AWS Cost Explorer by page. DigitalOcean returns estimates. Hostinger returns subscription prices and renewal dates, and no charges. [Charges and credentials by provider](../../crates/cloud/costs/README.md#02-charges)
 
 ```ts
 const production = environment('production', host, {
@@ -370,6 +442,8 @@ const production = environment('production', host, {
 
 ## [06]-[NOT_BUILT]
 
-- Forward to both destinations during a collector change so the new one can build history before the old one retires
-- Provide durable history across monitor relocation so readers can follow occurrences after a host is lost
+- Take the traces, logs and metrics of a program on its own machine, which passes them on to all stores
+- Signals taken there outlast the loss of any store, and another store then replaces no container
+- Taking them there needs a listener for signals alone, and other addresses in clusters than on machines
+- Until then, the exporter of the app keeps what it can while its store is away
 - Publish a public status view that exposes route availability with no internal evidence

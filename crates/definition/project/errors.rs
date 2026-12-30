@@ -2,10 +2,12 @@ use core::fmt;
 use std::{borrow::Cow, collections::BTreeMap};
 
 use itertools::Itertools;
-use petgraph::{algo::astar, graphmap::DiGraphMap};
+use petgraph::algo::astar;
+use petgraph::graphmap::DiGraphMap;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::reference::Address;
+use crate::reference::{Address, Definition, Rewrite, Rewriter};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,8 +24,10 @@ impl InvalidValue {
     pub fn withheld(expected: impl Into<Cow<'static, str>>) -> Self { Self { expected: expected.into(), found: None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, thiserror::Error)]
 #[error("{at}: {reason}")]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "DefinitionRefusal")]
 pub struct Refusal {
     pub at: Site,
     pub reason: Box<str>,
@@ -45,9 +49,20 @@ impl From<InvalidValue> for Refusal {
     fn from(value: InvalidValue) -> Self { Site::from(Subject::Backend).refuse(value.to_string()) }
 }
 
+impl<Owner> Rewrite<Owner> for Refusal {
+    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
+        let Self { at, reason, related } = self;
+        let mut site = |site: Site| Rewrite::<Definition>::rewritten(site, rewriter);
+        let (at, related) = (site(at), related.into_iter().map(site).collect());
+        Self { at, reason: rewriter.text(reason.into()).into(), related }
+    }
+}
+
 // --- [SITES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, crate::Rewrite)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "DefinitionSite")]
 pub struct Site {
     pub subject: Subject,
     pub field: Pointer,
@@ -95,7 +110,9 @@ impl fmt::Display for Site {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display, crate::Rewrite)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "DefinitionSubject")]
 pub enum Subject {
     #[display("the backend")]
     Backend,
@@ -113,8 +130,9 @@ where Address: From<T>
 
 // --- [POINTERS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, crate::Rewrite)]
 #[serde(transparent)]
+#[schemars(rename = "DefinitionPointer")]
 pub struct Pointer(pub Vec<Segment>);
 
 impl Pointer {
@@ -136,8 +154,9 @@ impl fmt::Display for Pointer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, crate::Rewrite)]
 #[serde(untagged)]
+#[schemars(rename = "DefinitionPointerSegment")]
 pub enum Segment {
     Index(usize),
     Key(String),

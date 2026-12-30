@@ -1,15 +1,16 @@
-#![feature(default_field_values, ip, map_try_insert, type_changing_struct_update)]
+#![feature(default_field_values, macro_derive, macro_metavar_expr, type_changing_struct_update)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod candidates;
 pub mod catalog;
 pub mod connection;
 pub mod dependencies;
-pub mod errors;
-pub mod network;
+mod errors;
+pub mod inventory;
+mod links;
 pub mod placement;
 pub mod postgres;
-pub mod reach;
 pub mod resources;
 pub mod scheduling;
 pub mod selection;
@@ -18,4 +19,4 @@ mod supervision;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use errors::PlanError;
+pub use errors::{Interruption, IssuedValue, PlacementConflict, PlanError, UnconnectedReason};

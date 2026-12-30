@@ -2,10 +2,9 @@
 set -euo pipefail
 (($#)) || set -- crates/containers/docker/containers/images.toml crates/infrastructure/placement/images.toml tests/crates/containers/docker/images.toml tests/host
 acquire() {
-    docker image inspect "$1" &>/dev/null && return
-    for pause in 1 2 4 8; do
-        docker pull --quiet "$1" >/dev/null && docker tag "$1" "${1%@*}" && return
+    for pause in 0 1 2 4 8; do
         sleep "$pause"
+        { docker image inspect "$1" &>/dev/null || docker pull --quiet "$1" >/dev/null; } && docker tag "$1" "${1%@*}" && return
     done
 }
 export -f acquire

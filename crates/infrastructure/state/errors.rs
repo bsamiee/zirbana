@@ -1,33 +1,31 @@
 use core::error::Error;
 use core::fmt::{self, Display};
 use core::iter;
+use std::io::{self, ErrorKind};
 
-use object_store::path::Path;
+use object_store::RetryError;
 
-use crate::{claim::Holder, store::Store};
+use crate::scope::Holder;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateFailure {
-    #[error("{}`{environment}` is claimed {holder}", address.as_ref().map_or_default(|address| format!("{address} in ")))]
-    Held { environment: String, address: Option<String>, holder: Box<Holder> },
-    #[error("the claim on `{environment}` ended. It was released, or another holder took over")]
-    Ended { environment: String },
-    #[error("{address} in `{environment}` changed after the plan was made")]
-    Changed { environment: String, address: String },
+    #[error("{}`{partition}` is claimed {holder}", address.as_ref().map_or_default(|address| format!("{address} in ")))]
+    Held { partition: String, address: Option<String>, holder: Box<Holder> },
+    #[error("the claim on `{partition}` ended. It was released, or another holder took over")]
+    Ended { partition: String },
+    #[error("{address} in `{partition}` changed after the plan was made")]
+    Changed { partition: String, address: String },
     #[error("{subject} {reason}")]
     Conflict { subject: String, reason: String },
-    #[error("the state of `{environment}` moved to {to}. Open it there")]
-    Moved { environment: String, to: String },
-    #[error("the state of `{environment}` is still moving from {from} {holder}. Run that move again there to finish it")]
-    Arriving { environment: String, from: String, holder: Box<Holder> },
+    #[error("the state of `{partition}` moved to {to}. Open it there")]
+    Moved { partition: String, to: String },
+    #[error("the state of `{partition}` is still moving from {from} {holder}. Run that move again there to finish it")]
+    Arriving { partition: String, from: String, holder: Box<Holder> },
     #[error("{store} cannot refuse a stale write, so it cannot keep state. Choose a store with conditional writes")]
     Unconditional { store: String },
-    #[error(
-        "{at} is damaged or in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or restore all records of this environment from one copy. \
-         Without either, begin with empty state, where `adopt` and `mark` take back what suppliers hold"
-    )]
+    #[error("{at} is damaged or in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or restore all records of this partition from one copy")]
     Unread { at: String, source: Box<dyn Error + Send + Sync> },
     #[error("{at} was changed or removed outside this program. Restore it from a copy")]
     Altered { at: String, source: Option<Box<dyn Error + Send + Sync>> },
@@ -47,9 +45,28 @@ impl StateFailure {
     #[must_use]
     pub fn conflict(subject: &impl Display, reason: impl Display) -> Self { Self::Conflict { subject: subject.to_string(), reason: reason.to_string() } }
 
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Held { .. } | Self::Changed { .. } | Self::Arriving { .. } => ErrorKind::ResourceBusy,
+            Self::Ended { .. } => ErrorKind::Interrupted,
+            Self::Key(KeyFault::Missing | KeyFault::Excluded) => ErrorKind::PermissionDenied,
+            Self::Conflict { .. } | Self::Moved { .. } | Self::Reader { .. } | Self::Key(KeyFault::Departing | KeyFault::Unusable { .. }) => ErrorKind::InvalidInput,
+            Self::Unread { .. } | Self::Altered { .. } | Self::Encode(_) => ErrorKind::InvalidData,
+            Self::Unconditional { .. } => ErrorKind::Unsupported,
+            Self::Sealing(_) => ErrorKind::Other,
+            Self::Store(source) => answered(source),
+        }
+    }
+
+    pub(crate) fn unclaimed(address: &impl Display) -> Self {
+        let subject = Some(address.to_string()).filter(|address| !address.is_empty()).unwrap_or_else(|| "the partition as a whole".to_owned());
+        Self::Conflict { subject, reason: "is outside the claimed addresses".to_owned() }
+    }
+
     pub(crate) fn altered(at: impl Display) -> Self { Self::Altered { at: at.to_string(), source: None } }
 
-    pub(crate) fn unread(store: &dyn Store, key: &Path, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Unread { at: format!("`{key}` of {store}"), source: source.into() } }
+    pub(crate) fn unread(at: impl Display, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Unread { at: at.to_string(), source: source.into() } }
 }
 
 impl From<object_store::Error> for StateFailure {
@@ -59,6 +76,10 @@ impl From<object_store::Error> for StateFailure {
             source => Self::Store(source),
         }
     }
+}
+
+impl From<StateFailure> for io::Error {
+    fn from(failure: StateFailure) -> Self { Self::new(failure.kind(), failure) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
@@ -74,6 +95,26 @@ pub enum KeyFault {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn answered(source: &object_store::Error) -> ErrorKind {
+    match source {
+        object_store::Error::NotFound { .. } => ErrorKind::NotFound,
+        object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. } => ErrorKind::PermissionDenied,
+        object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. } => ErrorKind::ResourceBusy,
+        object_store::Error::InvalidPath { .. } | object_store::Error::UnknownConfigurationKey { .. } => ErrorKind::InvalidInput,
+        object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented { .. } => ErrorKind::Unsupported,
+        source => {
+            let mut causes = iter::successors(Some::<&(dyn Error + 'static)>(source), |&cause| cause.source());
+            match causes.find_map(|cause| cause.downcast_ref().and_then(RetryError::status)).map(|status| status.as_u16()) {
+                Some(401 | 403) => ErrorKind::PermissionDenied,
+                Some(408) => ErrorKind::TimedOut,
+                Some(409 | 412 | 423 | 429) => ErrorKind::ResourceBusy,
+                Some(400..500) => ErrorKind::InvalidInput,
+                _ => ErrorKind::Other,
+            }
+        }
+    }
+}
 
 fn display_store_error(source: &object_store::Error) -> impl Display {
     fmt::from_fn(move |out| {

@@ -6,7 +6,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde_json::Value;
 use zirbana_machine::{Machine, files::Entry};
 use zirbana_service_manager::supervision::{Period, Restart, Scope};
-use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager, Trigger};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -20,12 +20,12 @@ pub(super) const fn home(manager: Manager) -> &'static str { if matches!(manager
 
 pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
     let folders = |root: PathBuf| Folders { state: root.join("services"), programs: root.join("programs"), logs: root.join("logs"), working: root };
-    ServiceManager { manager, ..ServiceManager::new(Machine::Local, home.to_owned(), folders(home.join(".example")), folders(PathBuf::from("/var/lib/example"))) }
+    ServiceManager { manager, ..ServiceManager::new(Machine::LOCAL, home.to_owned(), folders(home.join(".example")), folders(PathBuf::from("/var/lib/example"))) }
 }
 
 pub(super) fn service(name: &str, scope: Scope, command: &[&str]) -> Service {
     let (program, arguments) = command.split_first().map_or((String::new(), Vec::new()), |(program, arguments)| ((*program).to_owned(), arguments.iter().map(|word| (*word).to_owned()).collect()));
-    Service { id: ServiceId::new(format!("{PREFIX}{name}"), scope), program, arguments, restart: Restart::OnFailure, .. }
+    Service { id: ServiceId::new(format!("{PREFIX}{name}"), scope), program, arguments, trigger: Trigger::Continuous { restart: Restart::OnFailure, .. }, .. }
 }
 
 pub(super) fn sync() -> Service { service("sync", Scope::User, &["/opt/sync/sync", "--watch"]) }

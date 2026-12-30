@@ -2,12 +2,13 @@ use core::{assert_matches, error::Error, future::ready, time::Duration};
 use std::io;
 
 use bollard::errors::Error::DockerResponseServerError;
-use bollard::models::ContainerState;
+use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::UnixListener, time::timeout};
-use zirbana_docker::{ConnectionError, Docker, DockerError, Host, StartFailure};
+use zirbana_docker::containers::{Container, StartFailure};
+use zirbana_docker::{ConnectionError, Docker, DockerError, Host};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -20,7 +21,7 @@ pub(super) fn listen() -> Result<(TempDir, UnixListener, Docker), Box<dyn Error>
 async fn reply(listener: &UnixListener, id: &str) -> io::Result<()> {
     let (mut connection, _) = listener.accept().await?;
     connection.read_buf(&mut Vec::with_capacity(4096)).await?;
-    let body = format!(r#"{{"Id":"{id}"}}"#);
+    let body = format!(r#"{{"Id":"{id}","State":{{"Status":"running"}}}}"#);
     connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await
 }
 
@@ -41,27 +42,27 @@ async fn a_timeout_identifies_the_stalled_request_and_allows_the_next_request() 
     };
     let (served, answered) = timeout(Duration::from_secs(20), async { tokio::join!(serving, calling) }).await?;
     served?;
-    assert_eq!(answered?.and_then(|held| held.id).as_deref(), Some("next"));
+    assert_eq!(answered?.map(|held| held.id).as_deref(), Some("next"));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_closed_fence_blocks_writes_and_allows_reads() -> Result<(), Box<dyn Error>> {
     let (_home, listener, docker) = listen()?;
-    let docker = docker.fenced(|| Box::pin(ready(Err("the claim ended".into())))).with_request_timeout(Duration::from_secs(10));
+    let docker = docker.fenced(|| Box::pin(ready(Err(io::Error::other("the claim ended"))))).with_request_timeout(Duration::from_secs(10));
     let calling = async {
         assert_matches!(docker.stop("web").await, Err(DockerError::Fenced(reason)) if reason.to_string() == "the claim ended");
         docker.container("web").await
     };
     let (served, read) = timeout(Duration::from_secs(20), async { tokio::join!(reply(&listener, "web"), calling) }).await?;
     served?;
-    assert_eq!(read?.and_then(|held| held.id).as_deref(), Some("web"));
+    assert_eq!(read?.map(|held| held.id).as_deref(), Some("web"));
     Ok(())
 }
 
 #[rstest]
-#[case::asked_once(async |host: Host| host.ping().await)]
-#[case::awaited(async |host: Host| host.wait(Duration::from_secs(20)).await)]
+#[case::asked_once(async |host: Host| host.answer(Duration::ZERO).await)]
+#[case::awaited(async |host: Host| host.answer(Duration::from_secs(20)).await)]
 #[tokio::test(start_paused = true)]
 async fn an_engine_that_accepts_and_never_answers_holds_nobody_for_ever(#[case] reach: impl AsyncFnOnce(Host) -> Result<Docker, DockerError>) -> Result<(), Box<dyn Error>> {
     let (home, _listener, _) = listen()?;
@@ -76,7 +77,7 @@ async fn stopped_engines_report_the_missing_or_stale_socket() -> Result<(), Box<
     let [stale, missing] = ["stale.sock", "missing.sock"].map(|name| home.path().join(name));
     drop(UnixListener::bind(&stale)?);
     for socket in [&stale, &missing] {
-        for answer in [Host::socket(socket).ping().await, Host::socket(socket).wait(Duration::from_millis(50)).await] {
+        for answer in [Host::socket(socket).answer(Duration::ZERO).await, Host::socket(socket).answer(Duration::from_millis(50)).await] {
             assert_matches!(answer, Err(refused) if refused.is_stopped() && refused.to_string().contains(&socket.display().to_string()));
         }
         assert_matches!(
@@ -95,8 +96,11 @@ async fn stopped_engines_report_the_missing_or_stale_socket() -> Result<(), Box<
 #[case::network("failed to set up container networking: network 8f2c0d not found", Some(StartFailure::Network))]
 #[case::command("failed to create task for container: exec: \"serve\": executable file not found in $PATH", None)]
 #[case::none("", None)]
-fn a_failed_start_names_what_docker_could_not_provide(#[case] error: &str, #[case] expected: Option<StartFailure>) {
-    assert_eq!(StartFailure::read(&ContainerState { error: Some(error.to_owned()), ..ContainerState::default() }), expected, "{error}");
+fn a_failed_start_names_what_docker_could_not_provide(#[case] error: &str, #[case] expected: Option<StartFailure>) -> Result<(), DockerError> {
+    let state = ContainerState { status: Some(ContainerStateStatusEnum::CREATED), error: Some(error.to_owned()), ..ContainerState::default() };
+    let container = Container::try_from(ContainerInspectResponse { id: Some("web".to_owned()), state: Some(state), ..ContainerInspectResponse::default() })?;
+    assert_eq!(container.start_failure(), expected, "{error}");
+    Ok(())
 }
 
 #[test]

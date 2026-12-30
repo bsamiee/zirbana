@@ -2,13 +2,14 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
+import type * as definition from "#definition";
 import { build, type Declared } from "#values";
 
 export type TunnelOptions = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#definition").Address>;
+    readonly aliases?: ReadonlyArray<definition.Address>;
     /** Enable Cloudflare caching where the origin's response permits it. */
     readonly cache?: boolean;
     /** Credential prefix for the account managing this tunnel. */
@@ -63,7 +64,7 @@ export type ZoneOptions = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#definition").Address>;
+    readonly aliases?: ReadonlyArray<definition.Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;

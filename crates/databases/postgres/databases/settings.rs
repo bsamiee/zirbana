@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use sqlx::{Connection, PgConnection, types::Json};
 
-use crate::{errors::PostgresError, server::execute};
+use crate::{errors::PostgresError, server::LOCAL_COMMIT, server::execute};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -15,27 +15,42 @@ const LOAD_LIBRARIES: &str = r"DO $body$ DECLARE library text; BEGIN
     LOOP EXECUTE format('LOAD %L', library); END LOOP;
 END $body$";
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) async fn pending(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
-    match changes(connection, database, settings).await? {
-        Some(_) if settings.keys().any(|name| name.contains('.')) => {
-            sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;
-            changes(connection, database, settings).await
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UndeclaredSettings {
+    #[default]
+    Reset,
+    Keep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings<'spec> {
+    pub declared: &'spec BTreeMap<String, String>,
+    pub undeclared: UndeclaredSettings,
+}
+
+impl Settings<'_> {
+    pub(crate) async fn changes(self, connection: &mut PgConnection, database: &str) -> Result<Option<String>, PostgresError> {
+        match self.compare(connection, database).await? {
+            Some(_) if self.declared.keys().any(|name| name.contains('.')) => {
+                sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;
+                self.compare(connection, database).await
+            }
+            changes => Ok(changes),
         }
-        settled => Ok(settled),
     }
-}
 
-pub(crate) async fn apply(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<(), PostgresError> {
-    let mut savepoint = connection.begin().await?;
-    let changes = pending(&mut savepoint, database, settings).await?;
-    savepoint.rollback().await?;
-    Ok(execute(connection, changes.unwrap_or_default()).await?)
-}
+    pub(crate) async fn apply(self, connection: &mut PgConnection, database: &str) -> Result<(), PostgresError> {
+        let mut savepoint = connection.begin().await?;
+        let changes = self.changes(&mut savepoint, database).await?;
+        savepoint.rollback().await?;
+        Ok(execute(connection, format!("{LOCAL_COMMIT}; {}", changes.unwrap_or_default())).await?)
+    }
 
-async fn changes(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
-    let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(CHANGES).bind(Json(settings));
-    let (unusable, changes) = query.fetch_one(connection).await?;
-    unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
+    async fn compare(self, connection: &mut PgConnection, database: &str) -> Result<Option<String>, PostgresError> {
+        let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(CHANGES).bind(Json(self.declared)).bind(self.undeclared == UndeclaredSettings::Reset);
+        let (unusable, changes) = query.fetch_one(connection).await?;
+        unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
+    }
 }

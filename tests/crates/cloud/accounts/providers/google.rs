@@ -52,6 +52,8 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
             let scopes = placed.into_group_map().into_iter().map(|(scope, held)| (scope, json!({ (collection.trim_matches('/')): held })));
             Some(json!({ "items": scopes.collect::<Map<_, _>>() }))
         }
+        ["compute", "v1", "projects", _, "regions", _, "firewallPolicies", "getEffectiveFirewalls"] => effective_firewalls(objects, call.parameter("network")?.split_once("/compute/v1/")?.1),
+        ["compute", "v1", network @ .., "getEffectiveFirewalls"] => effective_firewalls(objects, &network.join("/")),
         [.., "machineTypes", _] => Some(objects.template("machineTypes").cloned().unwrap_or_default()),
         [.., "rrsets"] => {
             let (shown, next) = call.token_page("pageToken", RECORD_SETS, objects.values(place).filter(|set| call.parameter("name").is_none_or(|name| set["name"] == name)));
@@ -73,6 +75,15 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
         [.., collection] if objects.template(collection).is_some() => Some(json!({ "items": objects.rows(place).map(|(held, _)| resource(objects, held)).collect_vec() })),
         _ => resource(objects, place),
     }
+}
+
+fn effective_firewalls(objects: &Objects, network: &str) -> Option<Value> {
+    objects.resources.contains_key(&format!("compute/v1/{network}")).then_some(())?;
+    let (scope, name) = network.split_once("/networks/")?;
+    let firewalls = format!("compute/v1/{scope}/firewalls");
+    let rules = objects.rows(&firewalls).filter_map(|(held, _)| resource(objects, held));
+    let rules = rules.filter(|rule| text(rule, "/network").rsplit('/').next() == Some(name)).collect_vec();
+    Some(merged(objects.template("getEffectiveFirewalls").cloned().unwrap_or_default(), &json!({ "firewalls": rules })))
 }
 
 fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Result<Value, StatusCode> {
@@ -98,6 +109,13 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
             *disk = merged(disk.take(), &json!({ "autoDelete": call.parameter("autoDelete") == Some("true") }));
             edited(objects, &server, &json!({ "disks": disks }))
         }
+        ("POST", [server @ .., action @ ("resume" | "start" | "stop")]) => {
+            let server = server.join("/");
+            let is_suspended = objects.resources.get(&server).ok_or(StatusCode::NOT_FOUND)?["status"] == "SUSPENDED";
+            (is_suspended == (*action == "resume")).ok_or(StatusCode::BAD_REQUEST)?;
+            edited(objects, &server, &json!({ "status": if *action == "stop" { "TERMINATED" } else { "RUNNING" } }))
+        }
+        ("POST", [server @ .., "setMetadata"]) => edited(objects, &server.join("/"), &json!({ "metadata": call.body })),
         ("POST", [disk @ .., "resize"]) => edited(objects, &disk.join("/"), &json!({ "sizeGb": at(&call.body, "/sizeGb") })),
         ("POST", [owner @ .., "addPeering" | "removePeering"]) => {
             let (owner, added, name) = (owner.join("/"), at(&call.body, "/networkPeering"), at(&call.body, "/name"));

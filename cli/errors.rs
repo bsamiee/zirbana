@@ -1,6 +1,6 @@
 use core::error::Error;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::{io, process};
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
@@ -62,26 +62,26 @@ impl Error for CommandFailure {
 }
 
 impl program::Failure for CommandFailure {
-    fn exit_code(&self) -> ExitCode {
+    fn exit_code(&self) -> process::ExitCode {
+        const WAITING_FOR_A_PERSON: u8 = 3;
         match self.error.class() {
-            None => ExitCode::Usage,
-            Some(FailureClass::Refused) => ExitCode::DataErr,
-            Some(FailureClass::Unavailable) => ExitCode::Unavailable,
-            Some(FailureClass::Defect) => ExitCode::Software,
-            Some(FailureClass::Retry) => ExitCode::TempFail,
-            Some(FailureClass::Forbidden) => ExitCode::NoPerm,
+            None => ExitCode::Usage.into(),
+            Some(FailureClass::Paused) => WAITING_FOR_A_PERSON.into(),
+            Some(FailureClass::Refused) => ExitCode::DataErr.into(),
+            Some(FailureClass::Unavailable) => ExitCode::Unavailable.into(),
+            Some(FailureClass::Defect) => ExitCode::Software.into(),
+            Some(FailureClass::Retry) => ExitCode::TempFail.into(),
+            Some(FailureClass::Forbidden) => ExitCode::NoPerm.into(),
         }
     }
 
     fn next_command(&self) -> Option<String> {
         let CliError::Deployment(error) = self.error.as_ref() else { return None };
         let definition = match &self.definition {
-            None => None,
-            Some(CompiledDefinition::File(file)) => Some(file.as_path()),
+            None => String::new(),
+            Some(CompiledDefinition::File(file)) => format!(" --definition={}", shlex::try_quote(&file.display().to_string()).ok()?),
             Some(CompiledDefinition::Input) => return None,
         };
-        let options = [("directory", self.directory.as_deref()), ("definition", definition)].into_iter().filter_map(|(name, path): (_, Option<&Path>)| Some((name, path?)));
-        let selected = options.map(|(name, path)| Some(format!("--{name}={} ", shlex::try_quote(path.to_str()?).ok()?))).collect::<Option<String>>()?;
-        Some(format!("{} {selected}{}", env!("CARGO_BIN_NAME"), error.advice()?))
+        Some(format!("{} {}{definition}", env!("CARGO_BIN_NAME"), error.advice()?.in_directory(self.directory.as_deref())))
     }
 }

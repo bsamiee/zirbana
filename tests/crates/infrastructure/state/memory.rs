@@ -5,8 +5,8 @@ use bytes::Bytes;
 use jiff::{SignedDuration, Timestamp};
 use object_store::{Error, Result, UpdateVersion, memory::InMemory, path::Path};
 use tokio::time::Instant;
-use zirbana_faults::Line;
-use zirbana_state::{Store, store::Stored};
+use zirbana_faults::Failpoint;
+use zirbana_state::{Holder, Partition, Store, store::Stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,16 +16,16 @@ pub struct Memory {
     objects: Arc<InMemory>,
     modified: Arc<Mutex<BTreeMap<Path, Timestamp>>>,
     started: Instant,
-    line: Arc<Line>,
+    point: Arc<Failpoint>,
 }
 
 impl Default for Memory {
-    fn default() -> Self { Self { objects: Arc::default(), modified: Arc::default(), started: Instant::now(), line: Arc::new(Line::intact()) } }
+    fn default() -> Self { Self { objects: Arc::default(), modified: Arc::default(), started: Instant::now(), point: Failpoint::off() } }
 }
 
 impl Memory {
     #[must_use]
-    pub fn behind(&self, line: &Arc<Line>) -> Self { Self { line: Arc::clone(line), ..self.clone() } }
+    pub fn behind(&self, point: &Arc<Failpoint>) -> Self { Self { point: Arc::clone(point), ..self.clone() } }
 
     pub async fn copied(&self) -> Result<Self> {
         let copy = Self::default();
@@ -41,7 +41,7 @@ impl Memory {
 #[async_trait]
 impl Store for Memory {
     async fn read(&self, key: &Path) -> Result<Option<Stored>> {
-        let stored = self.line.call(Store::read(&self.objects, key), lost).await?;
+        let stored = self.point.call(Store::read(&self.objects, key), lost).await?;
         Ok(stored.map(|entry| Stored { modified: self.modified.lock().get(key).copied().unwrap_or(entry.modified), ..entry }))
     }
 
@@ -51,14 +51,20 @@ impl Store for Memory {
             self.modified.lock().extend(written.iter().map(|_| (key.clone(), self.now())));
             Ok(written)
         };
-        self.line.call(writing, lost).await
+        self.point.call(writing, lost).await
     }
 
-    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.line.call(Store::list(&self.objects, prefix), lost).await }
+    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.point.call(Store::list(&self.objects, prefix), lost).await }
 
-    async fn remove(&self, key: &Path) -> Result<()> { self.line.call(Store::remove(&self.objects, key), lost).await }
+    async fn remove(&self, key: &Path) -> Result<()> { self.point.call(Store::remove(&self.objects, key), lost).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn holder(user: impl Into<String>) -> Holder {
+    Holder { user: user.into(), host: "runner".into(), program: "deployer 1.0".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH }
+}
+
+pub fn over(store: impl Store + 'static) -> Partition { Partition { store: Arc::new(store), root: Path::from("shop/production"), .. } }
 
 fn lost() -> Error { Error::Generic { store: "memory", source: "the reply was lost".into() } }

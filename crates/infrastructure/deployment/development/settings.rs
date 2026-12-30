@@ -48,7 +48,7 @@ impl Settings {
 
     pub(crate) fn resolve(self, document: &Document, shell: &Secrets, since: Timestamp) -> (Self, Secrets) {
         let supplied = application_names(document).into_iter().filter(|_| shell.is_ambient());
-        let own = supplied.filter_map(|name| Some((name.to_string(), Setting { since, value: shell.names.get(name.as_ref())?.clone() })));
+        let own = supplied.filter_map(|name| Some((name.to_string(), Setting { since, value: shell.stated(&name)?.clone() })));
         let settings = self.0.into_iter().chain(own).into_grouping_map().max_by_key(|_, setting| setting.since).into_iter().collect::<BTreeMap<_, _>>();
         let values = settings.iter().filter(|_| shell.is_ambient()).map(|(name, setting)| (name.clone(), setting.value.clone()));
         let names = shell.names.iter().map(|(name, value)| (name.clone(), value.clone())).chain(values).collect();

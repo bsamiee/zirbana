@@ -6,11 +6,11 @@ Zirbana composes independent Rust libraries into one `zirbana` executable. Progr
 
 ### [01.1]-[REQUESTS]
 
-[`zirbana_deployment::requests::each`](../crates/infrastructure/deployment/requests.rs) lists operations for the [CLI](../cli/README.md), [MCP server][mcp] and [SDK generator](../xtask/sdks.rs). Each `Operation` defines its arguments, effect, project requirements and output type. [TypeScript, Python and .NET](SHAPE.md#05-operations) exchange JSON with the executable. Job workers and fixtures use separate protocols.
+[`zirbana_deployment::requests::each`](../crates/infrastructure/deployment/requests.rs) lists operations for the [CLI](../cli/README.md), [MCP server][mcp] and [SDK generator](../xtask/sdks.rs). Each request module declares its operations in one table, with name, effect and description. An `Operation` adds its arguments, the project it needs and how it answers. [TypeScript, Python and .NET](SHAPE.md#05-operations) exchange JSON with the executable. Job workers and fixtures use separate protocols.
 
 CLI commands select a runtime from [the terminal library](../crates/hosts/terminal/program.rs), which maps errors to process exit codes. [Rust callers][deployment] supply a `Host` for the checkout, paths and engine and a `Run` for cancellation, deadlines, concurrency and progress.
 
-[`Request`](../crates/infrastructure/deployment/README.md#04-own_interface) sends typed reports through `Reply`. `requests::invoke` collects one report, a list or the latest session update. A `Command` such as `exec` uses process streams in the CLI. SDKs and MCP capture its output and exit status or interruption in `Execution`.
+[An operation](../crates/infrastructure/deployment/README.md#04-own_interface) answers with one report, a list, a report that changes while it runs (`up`) or a process (`exec`). The CLI prints reports as they arrive and gives a process the terminal. `requests::invoke` collects the answer as JSON for SDKs and MCP, with the output and exit status of a process in `Execution`.
 
 SDK calls and MCP tools return an [`OperationResult`](design/releases.md#031-results). Rust callers of `requests::invoke` receive a JSON value or an error with any partial value. For a recorded run, `releases::runs::RunReport` separates the outcome of the worker from the success of the request to follow it.
 
@@ -20,7 +20,7 @@ SDK calls and MCP tools return an [`OperationResult`](design/releases.md#031-res
 
 [`Project::from_json`][project] checks SDK compatibility on decode, then compiles the declarations. `deployment` attaches source positions to errors where available. Rust callers can construct a document and use `Document::compile` directly.
 
-Rust callers pass `Project::document()` to `plan::inspect` or `releases::apply`. For a named environment, [a proposal][deployment] lets callers inspect and apply changes in the same process. The registered `apply` request adds a [run journal and worker](#035-execution_owners).
+Rust callers pass `Project::document()` to `plan::inspect` or `releases::apply` with the name of an environment, and to `development::inspect` or `development::apply` for this computer. For a named environment, [a proposal][deployment] lets callers inspect and apply changes in the same process. The registered `apply` request adds a [run journal and worker](#035-execution_owners).
 
 ### [01.3]-[NAMED_ENVIRONMENTS]
 
@@ -52,30 +52,36 @@ Planning identifies source inputs by digest. Saving a [deployment plan](design/r
 
 Package paths start at `crates/`.
 
-| [INDEX] | [DECISION]                                    | [OWNER]                       | [SOURCE]                                        |
-| :-----: | :-------------------------------------------- | :---------------------------- | :---------------------------------------------- |
-|  [01]   | Schema, addresses and reference rules         | `definition/project`          | `project.rs`, `reference.rs`                    |
-|  [02]   | Definition builders and operation bindings    | `definition/bindings`         | `builders.rs`, `operations.rs`                  |
-|  [03]   | App readers and generated file paths          | `definition/configuration`    | `discovery.rs`, `generated_files.rs`            |
-|  [04]   | Operation registry and result types           | `infrastructure/deployment`   | `requests.rs`, `requests/results.rs`            |
-|  [05]   | Services, app selection and host assignment   | `infrastructure/placement`    | `services.rs`, `selection.rs`, `scheduling.rs`  |
-|  [06]   | Checkout sessions and local changes           | `infrastructure/deployment`   | `development.rs`, `development/graph.rs`        |
-|  [07]   | Observations and saved plans                  | `infrastructure/deployment`   | `plan.rs`, `plan/executable.rs`                 |
-|  [08]   | Changes, ordering and claim scope             | `infrastructure/deployment`   | `changes.rs`, `plan/graph.rs`                   |
-|  [09]   | Graph execution and supplier receipts         | `infrastructure/provisioning` | `execution.rs`, `record.rs`, `supplier.rs`      |
-|  [10]   | Claims, stored values and transfers           | `infrastructure/state`        | `claim.rs`, `environment/transfer.rs`           |
-|  [11]   | Supplier scope, native identity and ownership | `cloud/accounts`              | `resource.rs`, `supplier.rs`                    |
-|  [12]   | Releases and rollback                         | `infrastructure/deployment`   | `releases/apply.rs`, `releases/rollback.rs`     |
-|  [13]   | Recovery and removal of data                  | `infrastructure/deployment`   | `continuity.rs`, `retirement.rs`                |
-|  [14]   | Run journal and retained inputs               | `infrastructure/deployment`   | `releases/runs.rs`, `releases/runs/source.rs`   |
-|  [15]   | Controller membership and duties              | `infrastructure/deployment`   | `controller/{membership,duties}.rs`             |
-|  [16]   | Workload history and container supervision    | `infrastructure/deployment`   | `application/workloads/{journal,command}.rs`    |
-|  [17]   | Volume ownership and directory selection      | `infrastructure/deployment`   | `containers/volumes/{records,selection}.rs`     |
-|  [18]   | What a container belongs to                   | `infrastructure/deployment`   | `host/ownership.rs`                             |
-|  [19]   | Directory changes and package updates         | `hosts/machine`               | `mounts/directories.rs`, `maintenance.rs`       |
-|  [20]   | Services, timers and process lifetimes        | `hosts/service-manager`       | `service.rs`, `supervision.rs`                  |
-|  [21]   | Leases and shared resources                   | `hosts/leases`                | `server.rs`, `pool.rs`                          |
-|  [22]   | Fixtures and their servers                    | `infrastructure/deployment`   | `development/fixtures.rs`                       |
+| [INDEX] | [DECISION]                                    | [OWNER]                       | [SOURCE]                                       |
+| :-----: | :-------------------------------------------- | :---------------------------- | :--------------------------------------------- |
+|  [01]   | Schema, addresses and reference rules         | `definition/project`          | `project.rs`, `reference.rs`, `rules.rs`       |
+|  [02]   | Definition builders and operation bindings    | `definition/bindings`         | `builders.rs`, `operations.rs`                 |
+|  [03]   | App readers and generated file paths          | `definition/configuration`    | `reader.rs`, `generated_files.rs`              |
+|  [04]   | Operation registry and result types           | `infrastructure/deployment`   | `requests.rs`, `requests/results.rs`           |
+|  [05]   | Services, app selection and host assignment   | `infrastructure/placement`    | `services.rs`, `selection.rs`, `scheduling.rs` |
+|  [06]   | Checkout sessions and local changes           | `infrastructure/deployment`   | `development.rs`, `development/graph.rs`       |
+|  [07]   | Observations and saved plans                  | `infrastructure/deployment`   | `plan.rs`, `plan/executable.rs`                |
+|  [08]   | Changes, ordering and claim scope             | `infrastructure/deployment`   | `changes.rs`, `plan/graph.rs`                  |
+|  [09]   | Graph execution and supplier receipts         | `infrastructure/provisioning` | `execution.rs`, `record.rs`, `supplier.rs`     |
+|  [10]   | Claims, stored values and transfers           | `infrastructure/state`        | `claim.rs`, `tree.rs`                          |
+|  [11]   | Supplier scope, native identity and ownership | `cloud/accounts`              | `orders.rs`, `resource.rs`, `supplier.rs`      |
+|  [12]   | Releases and rollback                         | `infrastructure/deployment`   | `releases/apply.rs`, `releases/rollback.rs`    |
+|  [13]   | Recovery and removal of data                  | `infrastructure/deployment`   | `continuity.rs`, `retirement.rs`               |
+|  [14]   | Run journal and retained inputs               | `infrastructure/deployment`   | `releases/runs.rs`, `releases/runs/source.rs`  |
+|  [15]   | Controller leadership and duties              | `infrastructure/deployment`   | `controller/{leadership,duties}.rs`            |
+|  [16]   | Runs of commands and their history            | `infrastructure/deployment`   | `application/workloads.rs`                     |
+|  [17]   | Volumes of an environment and their names     | `infrastructure/deployment`   | `state/volumes.rs`, `containers/volumes.rs`    |
+|  [18]   | What a container belongs to                   | `infrastructure/deployment`   | `host/ownership.rs`                            |
+|  [19]   | Directories of volumes and their owners       | `storage/volumes`             | `ledger.rs`, `catalog.rs`                      |
+|  [20]   | Units of systemd, services and timers         | `hosts/service-manager`       | `units.rs`, `service.rs`, `supervision.rs`     |
+|  [21]   | Leases and shared resources                   | `hosts/leases`                | `server.rs`, `pool.rs`                         |
+|  [22]   | Fixtures and their servers                    | `infrastructure/deployment`   | `development/fixtures.rs`                      |
+|  [23]   | Rules of a host and the owners who share them | `hosts/firewall`              | `ruleset.rs`, `owners.rs`                      |
+|  [24]   | Copies that start, return and leave           | `infrastructure/rollouts`     | `copies.rs`, `rollout.rs`                      |
+|  [25]   | Updates and restarts of a host                | `hosts/maintenance`           | `maintenance.rs`, `updates.rs`                 |
+|  [26]   | Ways from a program to a server               | `networking/reachability`     | `networks.rs`, `paths.rs`                      |
+|  [27]   | Why an image or a former release stays        | `infrastructure/deployment`   | `state/{retention,plans}.rs`, `images.rs`      |
+|  [28]   | Clusters, their namespace and their members   | `infrastructure/deployment`   | `clusters.rs`, `clusters/k3s.rs`               |
 
 ## [03]-[RULES]
 
@@ -83,21 +89,23 @@ Package paths start at `crates/`.
 
 `bindings`, `configuration`, `placement`, `deployment` and `mcp` use the project model. Libraries that operate resources take their own request types. `state` and `provisioning` accept the caller's address type. Schema features let definitions use PostgreSQL settings and supervisor restart policies without building their clients.
 
+Modules of `deployment` have an order, and new code imports from the modules before its own: `errors`, `host`, `accounts`, `definition`, `state`, `operator`, `changes`, `machines`, `network`, `clusters`, `containers`, `services`, `grants`, `continuity`, `observation`, `application`, `retirement`, `plan`, `releases`, `rotation`, `development`, `inspection`, `controller`, `requests`. About 170 of 5,000 imports still go the other way, mostly as `plan/inventory.rs` holds what is known of machines and the helper that reads many of them at once, as `continuity` and `network` start releases, and as `releases/runs.rs` and `controller` take the types of requests.
+
 Apps name connections with stable keys. Local settings and named environments select service instances. Backend defaults and environment overrides select hosted services by category. Suppliers own native requests, comparisons and replay guarantees. A valid definition can request an [unsupported operation](SHAPE.md#02-unsupported_choices).
 
-[References](design/definition.md#04-references) can select properties of another declaration. `project` defines valid properties and encodings. `placement` assigns processes with internal references to the same machine. For remote self-hosted services and proxy backends, it finds [private paths](design/networks.md#04-private_paths) in both directions. Before giving a container a remote service address, `deployment` tries the required ports from the container network.
+[References](design/definition.md#04-references) can select properties of another declaration. `project` defines valid properties and encodings. `placement` assigns a program to a machine from which it reaches what it refers to, and prefers the same machine. For remote processes, self-hosted services and proxy backends, it finds [private paths](design/networks.md#04-private_paths) in both directions. Before giving a container a remote service address, `deployment` tries the required ports from the container network.
 
 `zirbana generate` uses `configuration` to write [app readers](design/definition.md#06-app_access) for declared settings and resources. Apps from existing images or Dockerfiles read variables directly.
 
-`cargo xtask generate` updates SDKs from Rust sources. It uses `bindings` for the definition builders of TypeScript, Python, C# and Rust and for SDK operation bindings, `configuration` for shared connection types and `jobs` for the worker protocol identifier.
+`cargo xtask generate` updates SDKs from Rust sources. It uses `bindings` for the definition builders of TypeScript, Python, C# and Rust, for SDK operation bindings and for the messages of the worker protocol that `jobs` declares, and `configuration` for shared connection types.
 
 ### [03.2]-[EFFECTS]
 
 One typed address identifies a resource in plans, records, claims and reports. Give a part its own address when it can fail, wait or change independently. `state` keeps values by address in local files, object storage or PostgreSQL.
 
-Every container names what it belongs to in the label `zirbana.component`, so commands can identify it after the state is lost. The label holds the address of a container, process or service. Containers that share an owner extend it. `app:shop/process:web/replica:2` is the second replica and `instance:main/container:pgbouncer` the pooler beside a PostgreSQL server. The proxy carries `ingress`, and a tunnel connector carries the address of its tunnel. Tasks and scheduled runs carry the address of their process and differ by container name.
+Every container names what it belongs to in the label `zirbana.component`, so commands can identify it after the state is lost. The label holds the address of a container, process or service. Containers that share an owner extend it. `app:shop/process:web/replica:2` is the second replica `instance:main/container:pgbouncer` the pooler beside a PostgreSQL server, and `instance:main/container:router` one beside the programs that use it. The proxy carries `ingress`, and a tunnel connector carries the address of its tunnel. Tasks and scheduled runs carry the address of their process and differ by container name.
 
-Whole deployments claim the environment. Deployments of selected apps normally [claim](design/releases.md#04-claims_and_state) addresses they write and protect dependencies they read. Pending machine recovery can require an environment claim even for selected apps. Claiming `app:shop` covers `app:shop/bucket:media` and other descendants. Shared `bucket:media` falls outside the app's scope.
+Whole deployments claim the environment, except for what changes while a deployment runs, such as the condition of a machine, and for pool machines they put nothing on. Deployments of selected apps normally [claim](design/releases.md#04-claims_and_state) addresses they write and protect dependencies they read. Pending machine recovery can require an environment claim even for selected apps. Claiming `app:shop` covers `app:shop/bucket:media` and other descendants. Shared `bucket:media` falls outside the app's scope.
 
 Workers check claims before graph steps and state writes. Suppliers can finish accepted orders after a claim ends. Record requests before dispatch when a repeat can duplicate an order or change data. After a [lost reply](design/providers.md#04-lost_replies), `provisioning` consults the receipt, supplier status and live object. Orders can repeat only within a supplier's replay guarantee. Unresolved orders can require an operator to run [`state settle`](../cli/README.md#043-order_without_answer).
 
@@ -105,7 +113,7 @@ Before looking up a recorded object or retrying an order, `Supplier` checks the 
 
 Graph outputs pass identities, endpoints and credentials between steps. Inputs require their producers to succeed. Order alone (`after`) lets a step proceed once its predecessor finishes, even on failure. State keeps recorded results for later runs.
 
-For each partition, [`state move`](design/definition.md#05-stores) stages the destination, transfers nested partitions, marks the origin as moved and activates the destination. `deployment` copies retained inputs before transferring release records and run journals. It removes the originals after moving the run queue. An interruption can leave partitions in both stores. Repeating the move resumes the transfer.
+For each environment, [`state move`](design/definition.md#05-stores) refuses a queued run without a journal and hands the environment to `infrastructure/state`, which moves everything below it as one tree. A live claim in the tree, such as that of a running worker, refuses the move before anything changes. Only the leadership of the controllers ends for it. The whole tree is copied before the environment leaves its former store in one write, so an interruption leaves either a working environment there or one that repeating the move completes. `state share` seals the same tree for its new readers, and running controllers take up their leadership again afterwards.
 
 ### [03.3]-[OUTCOMES]
 
@@ -139,9 +147,9 @@ Workers buffer progress before appending events to the journal. A worker can die
 
 When a worker loses its claim, the leader can take over the pending run. It can dispatch a new deployment even when the inputs from the last whole-environment release are missing. Periodic duties need those inputs to dispatch due commands, inspect drift, attempt repairs, evaluate queue and backup alerts and maintain machines.
 
-[Host supervisors](design/processes.md#05-host_supervisors) run liveness probes, outbox relays, backups, telemetry collectors and monitors independently of the leader. Controller enrollment updates the environment monitor's [heartbeat requirements](design/observability.md#044-heartbeats).
+Services on each host run [liveness probes](design/processes.md#051-supervisor), outbox relays, backups and a monitor that collects telemetry and delivers alerts, independently of the leader. Controller enrollment updates the environment monitor's [heartbeat requirements](design/observability.md#044-heartbeats).
 
-For [scheduled and requested containers](design/processes.md#041-scheduled_and_requested_runs), a host worker records the container ID before dispatch and saves the outcome and available output for the workload journal. During [maintenance](design/machines.md#031-upkeep), package commands save their results on the machine so recovery can skip completed commands after systemd removes the unit.
+For [scheduled and requested containers](design/processes.md#041-scheduled_and_requested_runs), a host worker records the container ID before dispatch and saves the outcome and available output for the workload journal. During [maintenance](design/machines.md#031-upkeep), systemd keeps the result of each package command on the machine until maintenance has read it.
 
 ## [04]-[LIBRARIES]
 
@@ -149,24 +157,29 @@ Each library has its own API and Cargo features. Packages use `zirbana-<name>`, 
 
 Rust callers choose supplier features per library and can enroll mesh peers or order hosted Valkey servers directly. [Designs](design/) distinguish library operations from deployment support.
 
-- Definitions · [Project model][project] · [Builders][bindings] · [App access][configuration] · [Connection types][resources] · [Test fixtures][fixtures]
-- Infrastructure · [Deployment][] · [Placement][] · [Provisioning][] · [State][] · [MCP][] · [Code hosts][code-hosts]
+- Definitions · [Project model][project] · [Declarations in Rust][declarations] · [Builders][bindings] · [Test fixtures][fixtures]
+- Definitions in apps · [App access][configuration] · [Connection types][resources]
+- Infrastructure · [Deployment][] · [Placement][] · [Rollouts][rollouts] · [Provisioning][] · [State][] · [MCP][] · [Code hosts][code-hosts]
 - Cloud · [Accounts][accounts] · [Compute][compute] · [Costs][costs]
-- Containers · [Builds][build] · [Registries][registry] · [Docker][docker]
+- Containers · [Builds][build] · [Registries][registry] · [Docker][docker] · [Kubernetes][kubernetes] · [K3s][k3s]
 - Databases · [PostgreSQL][postgres] · [Valkey][valkey] · [Managed databases][managed-databases]
-- Storage · [Object storage][object-storage] · [Backups][backup]
-- Networking · [Virtual networks][virtual] · [Mesh networks][mesh] · [DNS][dns] · [Reverse proxy][proxy] · [Edge services][edge]
-- Hosts · [Machines][machine] · [SSH][ssh] · [Services][service] · [Leases][leases] · [Lima][lima] · [Files][files] · [Terminal][terminal]
+- Storage · [Object storage][object-storage] · [Volumes][volumes] · [Backups][backup]
+- Networks · [Reachability][] · [Virtual networks][virtual] · [Mesh networks][mesh]
+- Entrances · [DNS][] · [Certificates][] · [Reverse proxy][proxy] · [Edge services][edge]
+- Hosts · [Machines][machine] · [SSH][] · [Services][service] · [Firewall][] · [Updates][maintenance] · [Lima][]
+- Programs on a host · [Leases][] · [Files][] · [Terminal][]
 - Messaging · [Queues, workflows and streams][jobs]
 - Observability · [Telemetry][telemetry] · [Monitoring][monitoring]
 
 [project]: ../crates/definition/project/README.md
+[declarations]: ../crates/definition/declarations/README.md
 [bindings]: ../crates/definition/bindings/README.md
 [configuration]: ../crates/definition/configuration/README.md
 [resources]: ../crates/definition/resources/README.md
 [fixtures]: ../crates/definition/fixtures/README.md
 [deployment]: ../crates/infrastructure/deployment/README.md
 [placement]: ../crates/infrastructure/placement/README.md
+[rollouts]: ../crates/infrastructure/rollouts/README.md
 [provisioning]: ../crates/infrastructure/provisioning/README.md
 [state]: ../crates/infrastructure/state/README.md
 [mcp]: ../crates/infrastructure/mcp/README.md
@@ -177,19 +190,26 @@ Rust callers choose supplier features per library and can enroll mesh peers or o
 [build]: ../crates/containers/build/README.md
 [registry]: ../crates/containers/registry/README.md
 [docker]: ../crates/containers/docker/README.md
+[kubernetes]: ../crates/containers/kubernetes/README.md
+[k3s]: ../crates/containers/k3s/README.md
 [postgres]: ../crates/databases/postgres/README.md
 [valkey]: ../crates/databases/valkey/README.md
 [managed-databases]: ../crates/databases/managed-databases/README.md
 [object-storage]: ../crates/storage/object-storage/README.md
+[volumes]: ../crates/storage/volumes/README.md
 [backup]: ../crates/storage/backup/README.md
+[reachability]: ../crates/networking/reachability/README.md
 [virtual]: ../crates/networking/virtual-networks/README.md
 [mesh]: ../crates/networking/mesh-networks/README.md
 [dns]: ../crates/networking/dns/README.md
+[certificates]: ../crates/networking/certificates/README.md
 [proxy]: ../crates/networking/reverse-proxy/README.md
 [edge]: ../crates/networking/edge/README.md
 [machine]: ../crates/hosts/machine/README.md
 [ssh]: ../crates/hosts/ssh/README.md
 [service]: ../crates/hosts/service-manager/README.md
+[firewall]: ../crates/hosts/firewall/README.md
+[maintenance]: ../crates/hosts/maintenance/README.md
 [leases]: ../crates/hosts/leases/README.md
 [lima]: ../crates/hosts/lima/README.md
 [files]: ../crates/hosts/filesystem/README.md
@@ -206,8 +226,4 @@ Bundles include Linux x64, Linux ARM64 and macOS ARM64 executables. Python wheel
 
 [Remote installation](../cli/README.md#016-installation) uses a matching static Linux executable, staged assets or a release download. `ZIRBANA_ENGINE_ASSETS` can point to the bundle's `engines` directory with its `SHA256SUMS`.
 
-`controller update` stages Linux builds for the enrolled architectures in shared state. Each controller fetches the builds by digest, activates its executable and the updated definition together and restarts. Moving state requires [enrolling controllers again](../crates/infrastructure/deployment/README.md#013-controllers).
-
-## [05]-[NOT_BUILT]
-
-- Automatic failover of data and routes requires spare capacity, a current copy, a path to consumers and a way to stop writes on the former host
+`controller update` stages Linux builds for the enrolled architectures in shared state. Each controller fetches the builds by digest and starts its new executable once beside the running one. If that succeeds, it activates the executable and the updated definition together and restarts. Moving state requires [enrolling controllers again](../crates/infrastructure/deployment/README.md#013-controllers).

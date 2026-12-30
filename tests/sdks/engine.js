@@ -1,19 +1,39 @@
 import { appendFileSync, closeSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
-import { createInterface } from 'node:readline';
 import { setTimeout } from 'node:timers/promises';
 
 import work from './work.json' with { type: 'json' };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const record = async (length = 1) => {
-    const lines = await Array.fromAsync({ length }, async () => (await requests.next()).value);
-    const answers = lines.filter((line) => line !== undefined).join(',');
-    appendFileSync('answers', `[${answers}]\n`);
+async function* readLines() {
+    let partial = '';
+    for await (const chunk of process.stdin.setEncoding('utf8')) {
+        const lines = `${partial}${chunk}`.split('\n');
+        partial = lines.pop() ?? '';
+        yield* lines;
+    }
+}
+
+const kind = (text = 'null') => {
+    const line = JSON.parse(text);
+    return typeof line === 'string' ? line : line && (line.method ?? Object.keys(line).join());
 };
 
-const expire = (milliseconds = 8_000) =>
+const record = async (kinds = [kind()]) => {
+    const lines = [];
+    let isExpected = true;
+    while (isExpected && lines.length < kinds.length) {
+        const { value: line } = await requests.next();
+        if (line === undefined) break;
+        lines.push(line);
+        isExpected = kinds.includes(null) || kinds.includes(kind(line));
+    }
+    appendFileSync('answers', `[${lines.join(',')}]\n`);
+    if (!isExpected) process.exit(70);
+};
+
+const expire = (milliseconds = 15_000) =>
     setTimeout(milliseconds, '"still running"\n').then((line) => {
         appendFileSync('answers', line);
         process.exit(70);
@@ -22,8 +42,8 @@ const expire = (milliseconds = 8_000) =>
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 
 const { turns, close = [], status = 0 } = work;
-const requests = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
-const responses = new Map(turns.filter(({ worker }) => worker.length > 0).map((turn) => [turn, record.bind(null, turn.worker.length)]));
+const requests = readLines();
+const responses = new Map(turns.filter(({ worker }) => worker.length > 0).map((turn) => [turn, record.bind(null, turn.worker.map((line) => kind(JSON.stringify(line))))]));
 const deadline = expire();
 writeFileSync('pid', String(process.pid));
 await record();
@@ -31,9 +51,9 @@ close.forEach((descriptor) => {
     closeSync(descriptor);
 });
 await Array.fromAsync(turns, async (turn) => {
-    const { engine, raw = '' } = turn;
+    const { engine, padding = 0, raw = '' } = turn;
     const lines = engine.map((line) => `${JSON.stringify(line)}\n`).join('');
-    const bytes = Buffer.concat([Buffer.from(lines), Buffer.from(raw, 'latin1')]);
+    const bytes = Buffer.concat([Buffer.alloc(padding, ' '), Buffer.from(lines), Buffer.from(raw, 'latin1')]);
     await new Promise((written) => {
         process.stdout.write(bytes, written);
     });

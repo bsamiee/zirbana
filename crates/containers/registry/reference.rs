@@ -1,43 +1,32 @@
 use core::{fmt, str::FromStr};
 
 use oci_spec::distribution::Reference;
-use oci_spec::image::Digest;
-use serde::{Deserialize, Serialize};
-use serde_with::{As, DisplayFromStr};
+use oci_spec::image::{Digest, Sha256Digest};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::{DeserializeAs, DisplayFromStr};
 
-use crate::credentials::{Credential, Host};
-use crate::errors::{RegistryError, digest};
+use crate::errors::RegistryError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(remote = "Self")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PinnedImage {
-    #[serde(with = "As::<DisplayFromStr>")]
-    pub reference: Reference,
-    pub digest: Digest,
-    #[serde(with = "As::<Option<Credential>>")]
-    pub credential: Option<Credential>,
+    pub mut(self) reference: Reference,
+    pub mut(self) digest: Digest,
 }
 
 impl PinnedImage {
     #[must_use]
-    pub fn new(reference: &Reference, digest: Digest, credential: Option<Credential>) -> Self {
+    pub fn new(reference: &Reference, digest: Digest) -> Self {
         let pinned = match reference.tag() {
             Some(tag) => Reference::with_tag_and_digest(reference.registry().to_owned(), reference.repository().to_owned(), tag.to_owned(), digest.to_string()),
             None => reference.clone_with_digest(digest.to_string()),
         };
-        Self { reference: pinned, digest, credential }
+        Self { reference: pinned, digest }
     }
 
     #[must_use]
-    pub fn with_digest(&self, digest: Digest) -> Self { Self { reference: self.reference.clone_with_digest(digest.to_string()), digest, credential: self.credential.clone() } }
-
-    #[must_use]
-    pub fn mirror(&self) -> Option<Reference> {
-        let has_mirror = Host::from(&self.reference) == Host::DOCKER_HUB;
-        has_mirror.then(|| Reference::with_digest("mirror.gcr.io".to_owned(), self.reference.repository().to_owned(), self.digest.to_string()))
-    }
+    pub fn with_digest(&self, digest: Digest) -> Self { Self { reference: self.reference.clone_with_digest(digest.to_string()), digest } }
 }
 
 impl FromStr for PinnedImage {
@@ -45,18 +34,33 @@ impl FromStr for PinnedImage {
 
     fn from_str(image: &str) -> Result<Self, RegistryError> {
         let reference = image.parse::<Reference>().map_err(|source| RegistryError::Reference { image: image.to_owned(), source })?;
-        Ok(Self::new(&reference, digest(image, reference.digest().unwrap_or_default())?, None))
+        Ok(Self::new(&reference, digest(image, reference.digest().unwrap_or_default())?))
     }
 }
 
 impl fmt::Display for PinnedImage {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}", self.reference)?;
-        self.credential.iter().try_for_each(|_| write!(out, " with the credential of {}", Host::from(&self.reference)))
-    }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.reference.fmt(out) }
+}
+
+impl Serialize for PinnedImage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(self) }
+}
+
+impl<'de> Deserialize<'de> for PinnedImage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { DisplayFromStr::deserialize_as(deserializer) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn tagged(repository: &Reference, tag: &str) -> Reference { Reference::with_tag(repository.registry().to_owned(), repository.repository().to_owned(), tag.to_owned()) }
+
+pub(crate) fn digest(subject: &str, text: &str) -> Result<Digest, RegistryError> {
+    let parsed = text.strip_prefix("sha256:").unwrap_or(text).parse::<Sha256Digest>();
+    parsed.map(Digest::from).map_err(|source| RegistryError::Digest { subject: subject.to_owned(), found: text.to_owned(), source })
+}
+
+pub(crate) fn referrers_tag(subject: &Digest) -> String {
+    const LONGEST_DIGEST: usize = 64;
+    format!("{}-{}", subject.algorithm(), subject.digest().get(..LONGEST_DIGEST).unwrap_or_else(|| subject.digest()))
+}

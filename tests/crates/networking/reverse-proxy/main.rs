@@ -1,9 +1,8 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod certificates;
-mod drain;
 mod host;
 mod switch;
 mod tcp;

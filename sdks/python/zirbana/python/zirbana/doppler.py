@@ -9,7 +9,6 @@ from zirbana._values import Declaration, build
 __all__ = ["Project", "project"]
 
 
-
 class Project(Declaration):
     """Secret values of an existing Doppler project and config."""
 

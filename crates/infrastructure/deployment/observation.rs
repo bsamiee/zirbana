@@ -1,9 +1,11 @@
 use core::fmt::Display;
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::PathBuf;
 
+use futures::future::OptionFuture;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
@@ -17,15 +19,14 @@ use zirbana::errors::{Site, Subject};
 use zirbana::names::{Endpoint, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::quantities::Size;
-use zirbana::reference::LOCAL;
-use zirbana::telemetry::Telemetry;
+use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::telemetry::{ObservationStore, Telemetry};
 use zirbana_docker::Project;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::signals::{log_record, resource_attributes, unix_nanos};
 use zirbana_telemetry::storage::{Export, ExportFailure};
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
-use crate::DeploymentError;
 use crate::accounts::Secrets;
 use crate::accounts::credentials::Secret;
 use crate::accounts::requirements::unset;
@@ -35,41 +36,64 @@ use crate::host::ownership::{Component, checkout_name};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run};
 use crate::observation::metrics::Collection;
+use crate::{DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod collection;
+pub(crate) mod comparison;
+mod contact;
 pub mod cost;
+pub(crate) mod duties;
+pub(crate) mod load;
 pub mod metrics;
 pub mod monitoring;
 pub mod release;
+pub(crate) mod service;
+mod stores;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const HISTORY: &str = "ZIRBANA_OBSERVATIONS";
 pub(crate) const EXPORT_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 pub(crate) const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
+const FRESH_PERIODS: u32 = 3;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 pub(crate) struct Recorder<'store> {
     pub(crate) store: &'store TelemetryStore,
-    pub(crate) destination: Option<&'store str>,
+    pub(crate) destinations: &'store [&'store str],
 }
 
 impl Recorder<'_> {
-    pub(crate) async fn record(self, batch: &Batch, received: Timestamp) -> Result<(), DeploymentError> { Ok(self.store.record(batch, received, None, self.destination.as_slice()).await.map(drop)?) }
+    pub(crate) async fn record(self, batch: &Batch, received: Timestamp) -> Result<(), DeploymentError> { Ok(self.store.record(batch, received, None, self.destinations).await.map(drop)?) }
+}
 
-    async fn deliver(self, document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Option<Export>, DeploymentError> {
-        let Some(destination) = self.destination else { return Ok(None) };
-        let is_shared = environment.and_then(collection::destination).is_some();
-        let needs_secrets = !is_shared && settings(document, environment).is_some_and(|telemetry| !telemetry.headers.is_empty());
+struct Receivers<'declared>(Vec<(String, Option<&'declared ObservationStore>)>);
+
+impl<'declared> Receivers<'declared> {
+    fn new(subject: String, environment: Option<&'declared Environment>) -> Self {
+        let stores = environment.into_iter().flat_map(collection::stores).map(|store| (format!("{subject}/{}", store.on.name()), Some(store))).collect::<Vec<_>>();
+        Self(if stores.is_empty() { vec![(subject, None)] } else { stores })
+    }
+
+    fn names(&self) -> Vec<&str> { self.0.iter().map(|(name, _)| name.as_str()).collect() }
+
+    async fn deliver(&self, store: &TelemetryStore, document: &Document, environment: Option<&Environment>, host: &Host) -> Result<BTreeMap<String, Export>, DeploymentError> {
+        let needs_secrets = self.0.iter().any(|(_, store)| store.is_none()) && settings(document, environment).is_some_and(|telemetry| !telemetry.headers.is_empty());
         let secrets = Secrets::application_if(document, environment, host, needs_secrets).await?;
-        let exporter = OtlpExporter::new(&destinations(document, environment, |name| secrets.names.get(name.as_ref()))?, env::vars_os())?;
-        let export = self.store.deliver(&exporter, destination, Timestamp::now()).await?;
-        export.warnings.iter().for_each(|warning| tracing::warn!(%warning, "OTLP receiver accepted telemetry with a warning"));
-        Ok(Some(export))
+        let exports = stream::iter(&self.0).then(async |(name, receiver)| {
+            let destinations = match receiver {
+                Some(receiver) => collection::receiver(receiver.endpoint.as_ref().clone()),
+                None => destinations(document, environment, None, |name| secrets.names.get(name.as_ref()))?,
+            };
+            let export = store.deliver(&OtlpExporter::new(&destinations, env::vars_os())?, name, Timestamp::now()).await?;
+            export.warnings.iter().for_each(|warning| tracing::warn!(destination = name, %warning, "OTLP receiver accepted telemetry with a warning"));
+            Ok::<_, DeploymentError>((name.clone(), export))
+        });
+        exports.try_collect().await
     }
 }
 
@@ -94,22 +118,24 @@ pub async fn import_releases<'document>(
     host: &Host,
 ) -> Result<release::Import<'document>, DeploymentError> {
     let named = target::environment(document, environment)?;
-    let destination = format!("{}/{environment}", document.backend);
-    let recorder = Recorder { store, destination: otlp.then_some(destination.as_str()) };
+    let receivers = otlp.then(|| Receivers::new(format!("{}/{environment}", document.backend), Some(named)));
+    let names = receivers.as_ref().map_or_default(Receivers::names);
     run.bounded(async || {
-        let imported = release::import(run, recorder, document, named, host).await?;
-        Ok(release::Import { exported: recorder.deliver(document, Some(named), host).await?, ..imported })
+        let imported = release::import(run, Recorder { store, destinations: &names }, document, named, host).await?;
+        let exported = OptionFuture::from(receivers.as_ref().map(|receivers| receivers.deliver(store, document, Some(named), host))).await.transpose()?;
+        Ok(release::Import { exported: exported.unwrap_or_default(), ..imported })
     })
     .await
 }
 
 pub async fn publish(run: &Run, report: &Collection, document: &Document, target: &Target, host: &Host, file: PathBuf, otlp: bool) -> Result<(), DeploymentError> {
     run.bounded(async || {
-        let (store, destination) = (TelemetryStore::new(&file), report.subject());
-        let recorder = Recorder { store: &store, destination: otlp.then_some(destination.as_str()) };
-        let retained = report.retain(recorder, Timestamp::now()).await;
-        let exported = async { recorder.deliver(document, target.environment(document)?, host).await?.map_or(Ok(()), |export| delivered(&destination, export)) };
-        both(retained, exported.await).map(drop)
+        let (store, environment) = (TelemetryStore::new(&file), target.environment(document)?);
+        let receivers = otlp.then(|| Receivers::new(report.subject(), environment));
+        let retained = report.retain(Recorder { store: &store, destinations: &receivers.as_ref().map_or_default(Receivers::names) }, Timestamp::now()).await;
+        let exported = OptionFuture::from(receivers.as_ref().map(|receivers| receivers.deliver(&store, document, environment, host))).await.transpose();
+        let exported = exported.and_then(|exports| DeploymentError::all(exports.into_iter().flatten().filter_map(|(destination, export)| delivered(&destination, export).err())));
+        both(retained, exported).map(drop)
     })
     .await
 }
@@ -118,10 +144,10 @@ fn delivered(destination: &str, Export { failures, refused, pending, .. }: Expor
     let failures = failures.into_iter().map(|ExportFailure { signal, error }| DeploymentError::from(error).during(format!("export {signal} to {destination}")));
     let refused = refused.into_iter().map(|batch| {
         let reason = format!("{destination} refused {} records of {} batch {}: {}", batch.records, batch.signal, batch.sequence, batch.reason);
-        DeploymentError::Reported(reason)
+        DeploymentError::reported(FailureClass::Refused, reason)
     });
     DeploymentError::all(failures.chain(refused))?;
-    (pending == 0).ok_or_else(|| DeploymentError::Reported(format!("{pending} telemetry batches still await export to {destination}")))
+    (pending == 0).ok_or_else(|| DeploymentError::reported(FailureClass::Retry, format!("{pending} telemetry batches still await export to {destination}")))
 }
 
 // --- [FAILURES]
@@ -137,8 +163,13 @@ pub(crate) fn settings<'document>(document: &'document Document, environment: Op
     environment.and_then(|named| named.telemetry.as_ref()).or(document.telemetry.as_ref())
 }
 
-pub(crate) fn destinations<'secret>(document: &Document, environment: Option<&Environment>, secret: impl Fn(&VariableName) -> Option<&'secret SecretString>) -> Result<Destinations, DeploymentError> {
-    match (environment.and_then(collection::destination), settings(document, environment)) {
+pub(crate) fn destinations<'secret>(
+    document: &Document,
+    environment: Option<&Environment>,
+    on: Option<&Id<{ Kind::Machine }>>,
+    secret: impl Fn(&VariableName) -> Option<&'secret SecretString>,
+) -> Result<Destinations, DeploymentError> {
+    match (environment.and_then(|named| collection::destination(named, on)), settings(document, environment)) {
         (Some(receiver), _) => Ok(receiver),
         (None, Some(telemetry)) => external(telemetry, secret),
         (None, None) => Ok(Destinations::default()),
@@ -196,6 +227,13 @@ pub(crate) fn origin(project: &Project, environment: Option<&Environment>) -> Se
     ServiceIdentity { namespace: Some(backend.to_owned()), environment: Some(environment.to_owned()), checkout: checkout.map(str::to_owned), ..ServiceIdentity::default() }
 }
 
+pub(crate) fn container_name<'name>(component: Option<&Component>, label: Option<&'name str>, own: Option<&'name str>) -> Option<&'name str> {
+    match component {
+        Some(Component::Process { replica: Some(_), .. }) => own.or(label),
+        _ => label.or(own),
+    }
+}
+
 pub(crate) fn workload(machine: &ServiceIdentity, component: Option<&Component>, container: Option<&str>, release: Option<&str>) -> ServiceIdentity {
     let (name, process) = match component {
         Some(Component::Process { process, .. }) => (Some(process.app.name().to_string()), Some(process.process.to_string())),
@@ -218,3 +256,7 @@ pub(crate) fn instrumentation(service: &ServiceIdentity, exporter: &[(String, St
     let own = name.into_iter().chain([(RESOURCE_ATTRIBUTES, resource_attributes(service.attributes()))]).chain(runtime);
     own.map(|(variable, value)| (variable.to_owned(), value)).chain(exporter.iter().cloned()).collect()
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use contact::{Contacts, Observer, contacts};

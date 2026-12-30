@@ -4,28 +4,29 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-import zirbana
-
-lazy from typing import Literal, NotRequired
+lazy import zirbana
 lazy from zirbana._lists import ListOf
+lazy from typing import Literal, NotRequired, TypedDict
 
 __all__ = [
     "Blob",
     "Dns",
+    "Files",
     "FlexibleServer",
     "Image",
     "ImageId",
     "ImageMarketplace",
-    "ImageMarketplaceMarketplace",
+    "ImageMarketplaceFields",
     "KeyVault",
     "Launch",
+    "Redundancy",
     "Security",
     "VirtualMachine",
     "VirtualNetwork",
     "blob",
     "dns",
+    "files",
     "flexible_server",
     "key_vault",
     "virtual_machine",
@@ -33,27 +34,26 @@ __all__ = [
 ]
 
 
-
 type Image = ImageId | ImageMarketplace
 """An Azure image resource ID or a version of a platform image."""
 
 
-class ImageId(TypedDict):
+class ImageId(TypedDict, closed=True):
     id: str
 
 
-class ImageMarketplace(TypedDict):
-    marketplace: ImageMarketplaceMarketplace
+class ImageMarketplace(TypedDict, closed=True):
+    marketplace: ImageMarketplaceFields
 
 
-class ImageMarketplaceMarketplace(TypedDict):
-    offer: str
+class ImageMarketplaceFields(TypedDict, closed=True):
     publisher: str
+    offer: str
     sku: str
     version: str
 
 
-class Launch(TypedDict):
+class Launch(TypedDict, closed=True):
     """Image and network of a virtual machine to create."""
 
     image: Image
@@ -61,6 +61,10 @@ class Launch(TypedDict):
     """The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine."""
     security: NotRequired[Security]
     """Security type. Omit to let Azure choose Trusted Launch where image and size allow it."""
+
+
+type Redundancy = Literal["zone", "local"]
+"""Copies of an Azure share within its region."""
 
 
 type Security = Literal["standard", "trusted-launch"]
@@ -75,9 +79,9 @@ class VirtualMachine(Declaration):
 
 def virtual_machine(
     *,
+    subscription: str,
     region: str,
     size: str,
-    subscription: str,
     credential: str | None = None,
     launch: Launch | None = None,
     resource_group: str | None = None,
@@ -86,9 +90,9 @@ def virtual_machine(
     """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
+        subscription: The Azure subscription ID.
         region: The Azure location name.
         size: The virtual machine SKU name.
-        subscription: The Azure subscription ID.
         credential: Credential variable prefix for Azure.
         launch: Image and network of the virtual machine to create.
         resource_group: Resource group for the machine and the objects created with it. Required with `launch`.
@@ -97,9 +101,9 @@ def virtual_machine(
     return build(
         VirtualMachine,
         {
+            "subscription": subscription,
             "region": region,
             "size": size,
-            "subscription": subscription,
             "credential": credential,
             "launch": launch,
             "resourceGroup": resource_group,
@@ -109,40 +113,97 @@ def virtual_machine(
     )
 
 
+class Files(Declaration):
+    """Azure Files share with NFS in a subscription and location."""
+
+    __slots__ = ()
+
+
+def files(
+    *,
+    subscription: str,
+    region: str,
+    resource_group: str,
+    adopt: str | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    iops: int | None = None,
+    mark: str | None = None,
+    redundancy: Redundancy | None = None,
+    size: zirbana.Size | None = None,
+    subnet: str | None = None,
+    throughput: int | None = None,
+) -> Files:
+    """Azure Files share with NFS in a subscription and location.
+
+    Args:
+        subscription: The Azure subscription ID.
+        region: The Azure location name.
+        resource_group: Resource group of the share.
+        adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
+        credential: Credential variable prefix for Azure.
+        existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        iops: Provisioned IOPS. Omit to use what Azure recommends for the size.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+        redundancy: Where Azure keeps copies of the files. Defaults to `zone`.
+        size: Capacity. Required for a new share. A larger size grows it.
+        subnet: The ARM resource ID of an existing subnet for the private endpoint of the share. Leave it out when a declared subnet lists the machines that mount it.
+        throughput: Provisioned throughput in MiB per second. Omit to use what Azure recommends for the size.
+    """
+    return build(
+        Files,
+        {
+            "subscription": subscription,
+            "region": region,
+            "resourceGroup": resource_group,
+            "adopt": adopt,
+            "credential": credential,
+            "existing": existing,
+            "iops": iops,
+            "mark": mark,
+            "redundancy": redundancy,
+            "size": size,
+            "subnet": subnet,
+            "throughput": throughput,
+        },
+        tag="azure.files",
+    )
+
+
 class FlexibleServer(Declaration):
-    """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams."""
+    """Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
 
     __slots__ = ()
 
 
 def flexible_server(
     *,
+    subscription: str,
     region: str,
     resource_group: str,
-    size: str,
-    subscription: str,
     tier: str,
+    size: str,
     admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
 ) -> FlexibleServer:
-    """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams.
+    """Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
 
     Args:
+        subscription: The Azure subscription ID.
         region: The Azure location name.
         resource_group: Resource group of the server.
-        size: The Flexible Server SKU name.
-        subscription: The Azure subscription ID.
         tier: The Flexible Server SKU tier.
+        size: The Flexible Server SKU name.
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return build(
         FlexibleServer,
         {
+            "subscription": subscription,
             "region": region,
             "resourceGroup": resource_group,
-            "size": size,
-            "subscription": subscription,
             "tier": tier,
+            "size": size,
             "admits": admits,
             "credential": credential,
         },
@@ -218,8 +279,8 @@ def dns(
     domain: str,
     /,
     *,
-    resource_group: str,
     subscription: str,
+    resource_group: str,
     adopt: str | None = None,
     aliases: ListOf[zirbana.Address] | None = None,
     credential: str | None = None,
@@ -241,8 +302,8 @@ def dns(
         Dns,
         {
             "id": f"zone:{domain}",
-            "resourceGroup": resource_group,
             "subscription": subscription,
+            "resourceGroup": resource_group,
             "adopt": adopt,
             "aliases": aliases,
             "credential": credential,

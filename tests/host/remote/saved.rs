@@ -1,298 +1,314 @@
 use core::error::Error;
-use std::collections::BTreeSet;
-use std::io;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Output;
 
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::CreateContainerOptions;
 use itertools::Itertools;
-use jiff::Timestamp;
 use rstest::rstest;
 use rustix::process::Signal;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 use sysexits::ExitCode;
 use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::reference::Address;
-use zirbana_faults::{Fault, Line};
+use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_deployment::state::DeploymentIdentity;
+use zirbana_deployment::state::work::Disclosed;
+use zirbana_faults::Fault;
+use zirbana_postgres::schema::catalog::Work;
 use zirbana_postgres::schema::changes::Step;
 use zirbana_provisioning::graph::{Change, DataEffect};
-use zirbana_provisioning::record::Record;
-use zirbana_state::{Holder, Scope, StateFailure};
+use zirbana_state::{Scope, StateFailure};
+use zirbana_state_tests::holder;
 
-use crate::support::machine::{Machine, app, loopback_server, unrouted};
+use crate::support::checkout::with;
+use crate::support::deployment::{Deployment, answering, app, internet, unrouted};
+use crate::support::machines::{Machine, creates_a_component};
 use crate::support::{BUSYBOX, Report, interrupt_worker, succeeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-pub(super) struct Reviewed {
-    pub(super) changes: Vec<Change<Address, Value>>,
+struct Reviewed {
+    changes: Vec<Change<Disclosed>>,
+}
+
+#[derive(Deserialize)]
+struct History {
+    revisions: Vec<Revision>,
+}
+
+#[derive(Deserialize)]
+struct Revision {
+    release: DeploymentIdentity,
+    covers: BTreeSet<String>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn define(machine: &Machine, database: &Value) -> io::Result<()> {
-    let serve = json!({ "entry": ["sh", "-c", "hostname; exec httpd -f -p 8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL", "within": "1s" } } });
+const SERVER: [&str; 2] = ["instance:rows", "instance:rows/container:pgbouncer"];
+
+fn replicated(database: &Value) -> [Value; 2] {
     let environment = json!({
         "instances": [{ "id": "instance:rows", "service": "postgres", "serves": ["app:web"] }],
         "place": [{ "workload": "app:web/process:serve", "on": "machine:web", "replicas": 2 }]
     });
-    machine.define(&json!([app("web", &json!({ "db": { "postgres": database } }), &json!({ "serve": serve }))]), &environment)
+    [json!([app("web", &json!({ "db": { "postgres": database } }), &json!({ "serve": unrouted("rows") }))]), environment]
 }
 
-async fn applied(purpose: &str) -> Result<Machine, Box<dyn Error>> {
-    let machine = Machine::start(purpose).await?;
-    define(&machine, &json!({}))?;
-    machine.saved(&["plan", "production"]).await?;
-    succeeded(machine.replayed().await?)?;
-    Ok(machine)
-}
+async fn review(shop: &Deployment) -> Result<Vec<Change<Disclosed>>, Box<dyn Error>> { Ok(read::<Reviewed>(shop.saved(&["plan", "--json", "production"]).await?.as_bytes())?.changes) }
 
-async fn removed(machine: &Machine, container: &str) -> Result<(), Box<dyn Error>> { Ok(machine.docker.remove(container).await?) }
-
-async fn replaced(machine: &Machine, container: &str) -> Result<(), Box<dyn Error>> {
-    let held = machine.docker.container(container).await?.and_then(|held| held.config).ok_or_else(|| format!("nothing runs as `{container}`"))?;
+async fn impersonate(machine: &Machine, container: &str) -> Result<(), Box<dyn Error>> {
+    let original = machine.docker.api().inspect_container(container, None).await?;
+    let (name, labels) = (original.name.ok_or("Docker omitted the name of a container")?, original.config.and_then(|config| config.labels));
     let command = ["sleep", "infinity"].map(str::to_owned);
-    let body = ContainerCreateBody { image: Some(BUSYBOX.to_owned()), cmd: Some(command.into()), labels: held.labels, stop_timeout: Some(1), ..ContainerCreateBody::default() };
-    removed(machine, container).await?;
-    machine.docker.api().create_container(Some(CreateContainerOptions { name: Some(container.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-    Ok(machine.docker.api().start_container(container, None).await.map(drop)?)
+    let body = ContainerCreateBody { image: Some(BUSYBOX.to_owned()), cmd: Some(command.into()), labels, stop_timeout: Some(1), ..ContainerCreateBody::default() };
+    machine.docker.remove(container).await?;
+    let options = CreateContainerOptions { name: Some(name.trim_start_matches('/').to_owned()), ..CreateContainerOptions::default() };
+    let created = machine.docker.api().create_container(Some(options), body).await?;
+    Ok(machine.docker.api().start_container(&created.id, None).await.map(drop)?)
 }
 
-async fn posts(database: &mut PgConnection) -> Result<Value, Box<dyn Error>> {
-    let rows: String = sqlx::query_scalar("SELECT json_agg(posts ORDER BY id)::text FROM posts").fetch_one(database).await?;
-    Ok(read(rows.as_bytes())?)
+async fn die_beside_its_server(shop: &Deployment) -> Result<BTreeMap<Address, String>, Box<dyn Error>> {
+    let ([web], point) = (&shop.machines, Fault::CrashBefore.at(SERVER.len()));
+    let _docker = web.intercept(&point, creates_a_component)?;
+    let mut apply = shop.engine(&["apply", "--plan"]);
+    assert!(interrupt_worker(&point, apply.arg(shop.path("plan.json")).envs(internet()), Signal::KILL).await?, "the release ended before {point}");
+    let services = web.components().await?;
+    assert_eq!(services.keys().map(ToString::to_string).collect::<Vec<_>>(), SERVER, "the release dies once its server runs and before its app does");
+    Ok(services)
+}
+
+fn refusal(refused: &Output, changed: &str) -> (Option<ExitCode>, bool) {
+    let names_it = [&refused.stdout, &refused.stderr].into_iter().any(|text| String::from_utf8_lossy(text).contains(changed));
+    (ExitCode::try_from(refused.status).ok(), names_it)
+}
+
+fn program(address: &Address) -> String { address.to_string().split("/replica:").take(1).collect() }
+
+fn started(before: &BTreeMap<Address, String>, after: &BTreeMap<Address, String>) -> Vec<String> {
+    after.iter().filter(|(address, id)| before.get(*address) != Some(*id)).map(|(address, _)| program(address)).collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_saved_plan_records_an_existing_engine_once_even_when_nothing_needs_installation() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("saved-engine").await?;
-    machine.define(&json!([]), &json!({}))?;
-    machine.saved(&["plan", "production"]).await?;
-    Report::read(&machine.replayed().await?)?.whole()?;
-    let runtime = "machine:web/runtime".parse::<Address>()?;
-    let state = machine.state().await?;
-    state.record(&runtime).and_then(Record::basis).ok_or("the observed engine has no standing request")?;
-    state.applied().ok_or("the first deployment was not recorded")?;
-
-    Report::read(&machine.replayed().await?)?.whole()?;
-    assert_eq!(machine.state().await?.fingerprint()?, state.fingerprint()?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_saved_app_release_starts_an_absent_dependency_and_replays_without_replacing_it() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("saved-dependency").await?;
-    let serve = loopback_server()?;
-    let api = app("api", &json!({}), &json!({ "serve": serve("api") }));
-    let web = app("web", &json!({ "api": { "process": "app:api/process:serve" } }), &json!({ "serve": unrouted("web") }));
-    machine.define(&json!([api, web]), &json!({}))?;
-    machine.saved(&["plan", "production", "app:web"]).await?;
-    Report::read(&machine.replayed().await?)?.whole()?;
-    let partial = machine.state().await?;
-    let release = partial.history().next().ok_or("the reviewed apps have no release")?;
-    assert_eq!((partial.is_operated(), release.covers), (false, BTreeSet::from([literal!(Name, "api"), literal!(Name, "web")])));
-
-    let running = machine.running().await?;
-    let (replayed, changed) = machine.changes(async { Report::read(&machine.replayed().await?) }).await?;
-    replayed.whole()?;
-    assert!(changed.is_empty(), "{changed:?}");
-    assert_eq!(machine.running().await?, running);
-
-    machine.saved(&["plan", "production"]).await?;
-    Report::read(&machine.replayed().await?)?.whole()?;
-    let operated = machine.state().await?;
-    assert!(operated.is_operated(), "the first whole deployment must activate controller duties even when all apps already run");
-    Report::read(&machine.replayed().await?)?.whole()?;
-    assert_eq!((machine.state().await?.fingerprint()?, machine.running().await?), (operated.fingerprint()?, running));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_saved_caller_cannot_publish_its_running_dependency_or_restart_it_after_loss() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("saved-caller").await?;
-    let serve = loopback_server()?;
-    let api = app("api", &json!({}), &json!({ "serve": serve("api") }));
-    machine.define(&json!([api]), &json!({}))?;
-    machine.converge().await?;
-    let release = "app:api/release".parse::<Address>()?;
-    let prior = machine.state().await?.record(&release).and_then(Record::basis).ok_or("no release for the running dependency")?;
-
-    let web = app("web", &json!({ "api": { "process": "app:api/process:serve" } }), &json!({ "serve": unrouted("web") }));
-    let routes = json!({
-        "ingress": { "machine": "machine:web" },
-        "zone": { "cloudflare.zone": { "id": "zone:example.org", "credential": "API" } },
-        "routes": [{ "target": "app:api/process:serve", "edge": { "cloudflare.tunnel": { "credential": "EDGE" } } }]
-    });
-    machine.define(&json!([api, web]), &routes)?;
-    machine.saved(&["plan", "production", "app:web"]).await?;
-    Report::read(&machine.replayed().await?)?.whole()?;
-    let state = machine.state().await?;
-    let committed = state.history().next().ok_or("no release for the caller")?;
-    assert_eq!(committed.covers, BTreeSet::from([literal!(Name, "web")]));
-    assert_eq!(state.record(&release).and_then(Record::basis), Some(prior));
-    assert!(state.record(&"zone:example.org/tunnel".parse()?).is_none());
-
-    removed(&machine, &machine.project.container_name("app.api.serve.1")).await?;
-    let (refused, changed) = machine.changes(machine.replayed()).await?;
-    assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::DataErr), "{}", String::from_utf8_lossy(&refused.stderr));
-    assert!(changed.is_empty(), "{changed:?}");
-    assert_eq!(machine.state().await?.fingerprint()?, state.fingerprint()?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_saved_app_release_does_not_read_an_unrelated_daemon_binary() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("saved-daemon").await?;
-    let deployed = json!({ "id": "daemon:exporter", "command": ["sleep", "infinity"] });
-    machine.define(&json!([]), &json!({ "daemons": [deployed] }))?;
-    machine.converge().await?;
-    let exporter = "daemon:exporter".parse::<Address>()?;
-    let original = machine.state().await?.record(&exporter).and_then(Record::basis).ok_or("the installed daemon has no standing request")?;
-    let web = app("web", &json!({ "hot": { "cache": {} } }), &json!({ "serve": unrouted("web") }));
-    let daemon = json!({ "id": "daemon:exporter", "command": ["exporter"], "binary": { "file": "./bin/exporter" } });
-    machine.define(&json!([web]), &json!({ "daemons": [daemon] }))?;
-    machine.saved(&["plan", "production", "app:web"]).await?;
-    Report::read(&machine.replayed().await?)?.whole()?;
-    let state = machine.state().await?;
-    assert_eq!(state.record(&exporter).and_then(Record::basis), Some(original));
-    let release = "app:web/release".parse::<Address>()?;
-    state.record(&release).and_then(Record::basis).ok_or("the selected app has no release")?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_saved_plan_applies_from_another_checkout_and_its_replay_changes_nothing() -> Result<(), Box<dyn Error>> {
-    let machine = applied("saved-replay").await?;
-    let (running, basis) = (machine.running().await?, machine.state().await?.fingerprint()?);
-    assert_eq!(running.keys().collect::<Vec<_>>(), ["app.web.serve.1", "app.web.serve.2", "rows", "rows-pgbouncer"]);
-
-    let (_, changed) = machine.changes(async { succeeded(machine.replayed().await?) }).await?;
-    assert_eq!((changed, machine.running().await?), (Vec::new(), running));
-    assert_eq!(machine.state().await?.fingerprint()?, basis, "the replay records no release of its own");
-    Ok(())
-}
 
 #[rstest]
 #[case::recorded(true)]
 #[case::not_yet_recorded(false)]
 #[tokio::test]
-async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("saved-resume").await?, Arc::new(Line::new(Fault::KilledBefore, 0)));
-    define(&machine, &json!({}))?;
-    machine.saved(&["plan", "production"]).await?;
-    machine.through(&line, |_, uri| uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".app.")))?;
-    let mut apply = machine.engine(&["apply", "--plan"]);
-    assert!(interrupt_worker(&line, apply.arg(machine.path("plan.json")), Signal::KILL).await?, "the worker is interrupted at app creation");
-    machine.reconnect()?;
-    sqlx::raw_sql("SET ROLE web_db; CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
-    let (state, services) = (machine.state().await?, machine.running().await?);
-    assert_eq!((state.applied(), services.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["rows", "rows-pgbouncer"]));
-    let pending = state.pending().ok_or("the interrupted plan left no pending release")?;
+async fn a_release_that_died_finishes_from_another_checkout_on_the_database_it_made(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("resumed").await?;
+    let [web] = &shop.machines;
+    let [apps, environment] = replicated(&json!({}));
+    shop.define(&apps, &environment)?;
+    shop.saved(&["plan", "production"]).await?;
+    let services = die_beside_its_server(&shop).await?;
+    sqlx::raw_sql("SET ROLE web_db; CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut shop.postgres(web, "web_db").await?).await?;
     if !is_recorded {
-        let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
-        let claim = machine.store().open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
-        let created = "app:web/database:db".parse::<Address>()?;
-        let forgotten = claim.update(|held| Ok::<_, StateFailure>(held.records.remove(&created))).await;
+        let database = "app:web/database:db".parse::<Address>()?;
+        let claim = shop.store().open(&literal!(Name, "production"), Scope::everything(), &holder("apply")).await?;
+        let forgotten = claim.update(|state| Ok::<_, StateFailure>(state.records.remove(&database))).await;
         claim.release().await?;
-        assert!(forgotten?.is_some(), "the killed run had recorded its database");
+        assert!(forgotten?.is_some(), "the release that died had recorded its database");
     }
 
-    let resumed = Report::read(&machine.replayed().await?)?;
-    let completed = machine.state().await?;
-    assert_eq!((resumed.release.as_ref(), completed.applied(), completed.pending()), (Some(pending), Some(pending), None), "the same plan completes the pending release");
-    resumed.whole()?;
-    let mut running = machine.running().await?;
-    let replicas = ["app.web.serve.1", "app.web.serve.2"].map(|name| running.remove(name).is_some());
-    let kept: String = sqlx::query_scalar("SELECT word FROM kept").fetch_one(&mut machine.postgres("web_db").await?).await?;
-    assert_eq!((replicas, running, kept.as_str()), ([true; 2], services, "kept"), "each replica runs once beside the original services and rows");
-    let (repeated, changed) = machine.changes(async { Report::read(&machine.replayed().await?) }).await?;
-    assert_eq!((repeated.release.as_ref(), changed), (Some(pending), Vec::new()), "the finished plan repeats without a change");
+    let finished = Report::read(&shop.replayed().await?)?;
+    let running = web.components().await?;
+    let kept: String = sqlx::query_scalar("SELECT word FROM kept").fetch_one(&mut shop.postgres(web, "web_db").await?).await?;
+    assert_eq!(kept, "kept");
+    assert_eq!((started(&services, &running), running.len()), (["app:web/process:serve"; 2].map(str::to_owned).into(), 4), "both copies start beside the server that ran: {services:?}");
+
+    let (repeated, events) = web.changes(async { Report::read(&shop.replayed().await?) }).await?;
+    assert_eq!((events, &repeated.release), (Vec::new(), &finished.release), "the finished plan repeats its release without a change");
+    let proposed = review(&shop).await?.into_iter().filter(|change| change.action.is_change()).map(|change| change.address).collect::<Vec<_>>();
+    assert_eq!(proposed, Vec::<Address>::new(), "a new review finds nothing to do");
+    finished.whole()?;
     repeated.whole()
 }
 
-#[rstest]
-#[case::a_replica_is_gone("app.web.serve.2", "app:web/process:serve", removed)]
-#[case::a_running_namesake_took_the_place_of_the_pooler("rows-pgbouncer", "instance:rows/runtime", replaced)]
 #[tokio::test]
-async fn a_saved_plan_is_refused_by_what_changed_on_the_machine_and_a_new_review_restores_that_alone(
-    #[case] unit: &str,
-    #[case] address: &str,
-    #[case] change: impl AsyncFn(&Machine, &str) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let machine = applied("saved-change").await?;
-    change(&machine, &machine.project.container_name(unit)).await?;
-    let mut changed = machine.running().await?;
+async fn a_release_that_died_is_not_finished_once_somebody_changed_what_it_had_made() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("overtaken").await?;
+    let [web] = &shop.machines;
+    let [apps, environment] = replicated(&json!({}));
+    shop.define(&apps, &environment)?;
+    shop.saved(&["plan", "production"]).await?;
+    let services = die_beside_its_server(&shop).await?;
+    let pooler = SERVER[1].parse::<Address>()?;
+    impersonate(web, services.get(&pooler).ok_or("the pooler does not run")?).await?;
 
-    let (refused, touched) = machine.changes(machine.replayed()).await?;
-    let reason = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!((ExitCode::try_from(refused.status), reason.contains(address), touched), (Ok(ExitCode::DataErr), true, Vec::new()), "{reason}");
-
-    machine.saved(&["plan", "production"]).await?;
-    succeeded(machine.replayed().await?)?;
-    let mut restored = machine.running().await?;
-    let renewed = restored.remove(unit).ok_or_else(|| format!("nothing runs as {unit} again"))?;
-    assert_ne!(Some(renewed), changed.remove(unit), "the engine's own container is back");
-    assert_eq!(restored, changed, "every other container stays");
+    let changed = web.components().await?;
+    let (refused, events) = web.changes(shop.replayed()).await?;
+    assert_eq!((refusal(&refused, "instance:rows/runtime"), events), ((Some(ExitCode::TempFail), true), Vec::new()), "nobody reviewed the program that stands in for the pooler: {refused:?}");
+    shop.saved(&["plan", "production"]).await?;
+    Report::read(&shop.replayed().await?)?.whole()?;
+    let running = web.components().await?;
+    assert_eq!(started(&changed, &running), ["app:web/process:serve", "app:web/process:serve", SERVER[1]], "the next plan starts the app and a pooler again, beside the server that ran");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_saved_schema_change_is_refused_once_the_database_changed_and_a_new_review_shows_the_loss() -> Result<(), Box<dyn Error>> {
+async fn logs_name_each_copy_until_a_reviewed_removal_takes_the_workloads_and_leaves_their_data() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("removed").await?;
+    let [web] = &shop.machines;
+    let idle = |script: &str| json!({ "entry": ["sh", "-c", script], "keep": { "stop": { "signal": "KILL" } } });
+    let store = with(idle("exec sleep infinity"), &json!({ "mounts": { "/data": "volume:data" } }));
+    let place = json!([{ "workload": "app:web/process:serve", "on": "machine:web", "replicas": 2 }]);
+    let serve = "app:web/process:serve".parse::<Address>()?;
+    let copies = async || -> Result<Vec<(Address, String)>, Box<dyn Error>> { Ok(web.components().await?.into_iter().filter(|(address, _)| serve.contains(address)).collect()) };
+    for release in ["first", "second"] {
+        let processes = json!({ "serve": idle(&format!("echo {release} $(hostname); exec sleep infinity")), "store": store });
+        shop.define(&json!([app("web", &json!({}), &processes)]), &json!({ "volumes": [{ "id": "volume:data" }], "place": place }))?;
+        shop.converge().await?;
+        let running = copies().await?;
+        let printed = succeeded(shop.elsewhere(&["logs", "app:web", "production"]).output().await?)?;
+        let hostnames = running.iter().map(|(copy, id)| format!("machine:web/{copy} {release} {}", id.chars().take(12).collect::<String>())).collect::<Vec<_>>();
+        assert_eq!(
+            (printed.lines().sorted_unstable().collect::<Vec<_>>(), running.len()),
+            (hostnames.iter().map(String::as_str).collect(), 2),
+            "each line names the copy that printed it, and no copy of a former release prints"
+        );
+    }
+    let [(copy, id), _] = copies().await?.into_iter().collect_array().ok_or("two copies run")?;
+    let inside = succeeded(shop.elsewhere(&["connect", &copy.to_string(), "production", "--", "hostname"]).output().await?)?;
+    let volumes = web.volumes().await?;
+    assert_eq!(id.get(..12), Some(inside.trim()), "a command runs in the copy that serves");
+
+    let (_, events) = web.changes(shop.saved(&["destroy", "production", "--workloads"])).await?;
+    assert_eq!(events, Vec::<String>::new(), "a review removes nothing");
+    succeeded(shop.replayed().await?)?;
+    assert_eq!((web.components().await?, web.volumes().await?, volumes.len()), (BTreeMap::new(), volumes, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reviewed_plan_is_refused_once_its_machine_changed_and_the_next_one_repairs_that_alone() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("reviewed").await?;
+    let [web] = &shop.machines;
+    let [apps, environment] = replicated(&json!({}));
+    shop.define(&apps, &environment)?;
+    shop.saved(&["plan", "production"]).await?;
+    succeeded(shop.replayed().await?)?;
+
+    let (_, events) = web.changes(async { succeeded(shop.replayed().await?) }).await?;
+    assert_eq!(events, Vec::<String>::new(), "a machine that nobody changed keeps what the plan made");
+
+    let repaired = async |lost: &Address, stale: &str| -> Result<(), Box<dyn Error>> {
+        let changed = web.components().await?;
+        let (refused, events) = web.changes(shop.replayed()).await?;
+        assert_eq!((refusal(&refused, stale), events), ((Some(ExitCode::TempFail), true), Vec::new()), "{lost} changed since the review: {refused:?}");
+        shop.saved(&["plan", "production"]).await?;
+        succeeded(shop.replayed().await?)?;
+        let running = web.components().await?;
+        assert_eq!((started(&changed, &running), running.len()), (vec![program(lost)], 4), "two copies, their server and its pooler, of which one is new");
+        Ok(())
+    };
+    let [copy, pooler] = ["app:web/process:serve/replica:2", SERVER[1]].try_map(str::parse::<Address>)?;
+    let running = web.components().await?;
+    web.docker.remove(running.get(&copy).ok_or("the second copy does not run")?).await?;
+    repaired(&copy, "app:web/process:serve").await?;
+    impersonate(web, running.get(&pooler).ok_or("the pooler does not run")?).await?;
+    repaired(&pooler, "instance:rows/runtime").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reviewed_schema_change_is_refused_once_its_database_changed_and_the_next_review_shows_the_loss() -> Result<(), Box<dyn Error>> {
     const TABLE: &str = "create table posts (id int primary key, body text);\n";
-    let machine = Machine::start("saved-schema").await?;
-    define(&machine, &json!({ "structure": { "folder": "./sql", "allow": ["drop-column"] } }))?;
+    let shop = Deployment::start("columns").await?;
+    let [web] = &shop.machines;
+    let [apps, environment] = replicated(&json!({ "structure": { "folder": "./sql", "allow": { "drop-column": ["public.posts.likes"] } } }));
+    shop.define(&apps, &environment)?;
     let write = |sql: &str| {
-        [&machine.author, &machine.runner].into_iter().try_for_each(|checkout| {
+        [&shop.author, &shop.runner].into_iter().try_for_each(|checkout| {
             fs_err::create_dir_all(checkout.path().join("sql"))?;
             fs_err::write(checkout.path().join("sql/posts.sql"), sql)
         })
     };
-    let address = "app:web/database:db".parse::<Address>()?;
-    let review = async || -> Result<_, Box<dyn Error>> {
-        let Reviewed { changes } = read(machine.saved(&["plan", "--json", "production"]).await?.as_bytes())?;
-        let change = changes.into_iter().filter(|change| change.address == address).exactly_one().map_err(|changes| format!("{} changes for {address}", changes.count()))?;
-        let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/schema/steps")).ok_or("the review shows no steps")?;
-        Ok((<[Step; 1]>::deserialize(steps)?, change.data))
-    };
-    let add = "ALTER TABLE public.posts ADD COLUMN stars integer".to_owned();
-
     write(TABLE)?;
-    machine.converge().await?;
-    let mut database = machine.postgres("web_db").await?;
+    shop.converge().await?;
+
+    let mut database = shop.postgres(web, "web_db").await?;
     sqlx::raw_sql("INSERT INTO posts VALUES (1, 'kept')").execute(&mut database).await?;
+    let mut posts = async || -> Result<Value, Box<dyn Error>> {
+        let rows: String = sqlx::query_scalar("SELECT json_agg(posts ORDER BY id)::text FROM posts").fetch_one(&mut database).await?;
+        Ok(read(rows.as_bytes())?)
+    };
+    let address = "app:web/database:db".parse::<Address>()?;
+    let reviewed = async || -> Result<(Vec<Step>, DataEffect), Box<dyn Error>> {
+        let change = review(&shop).await?.into_iter().filter(|change| change.address == address).exactly_one().map_err(|changes| format!("{} changes for {address}", changes.count()))?;
+        let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/database/schema/changes/change/steps/changes/steps")).ok_or("the review shows no steps")?;
+        Ok((Deserialize::deserialize(steps)?, change.data))
+    };
+    let altering = |statements: &[&str]| statements.iter().map(|&statement| Step::Transaction { statements: vec![statement.to_owned()], work: Work::Definition }).collect::<Vec<_>>();
+    let add = "ALTER TABLE public.posts ADD COLUMN stars integer";
     write(&format!("{TABLE}alter table posts add column stars int;\n"))?;
-    assert_eq!(review().await?, ([Step::Transaction(vec![add.clone()])], DataEffect::Retained));
+    assert_eq!(reviewed().await?, (altering(&[add]), DataEffect::Retained));
 
-    sqlx::raw_sql("ALTER TABLE posts ADD COLUMN likes int DEFAULT 7").execute(&mut database).await?;
-    let refused = machine.replayed().await?;
-    let reason = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!((ExitCode::try_from(refused.status), reason.contains(&address.to_string())), (Ok(ExitCode::DataErr), true), "{reason}");
-    assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "likes": 7 }]), "nobody reviewed the loss of the new column");
-
-    assert_eq!(review().await?, ([Step::Transaction(vec!["ALTER TABLE public.posts DROP COLUMN likes".to_owned(), add])], DataEffect::Deleted));
-    fs_err::write(machine.runner.path().join("sql/posts.sql"), format!("{TABLE}alter table posts add column later int;\n"))?;
-    succeeded(machine.replayed().await?)?;
-    assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "stars": null }]), "the plan brings the files that were reviewed");
+    sqlx::raw_sql("ALTER TABLE posts ADD COLUMN likes int DEFAULT 7").execute(&mut shop.postgres(web, "web_db").await?).await?;
+    let refused = shop.replayed().await?;
+    assert_eq!(
+        (refusal(&refused, &address.to_string()), posts().await?),
+        ((Some(ExitCode::TempFail), true), json!([{ "id": 1, "body": "kept", "likes": 7 }])),
+        "nobody reviewed the loss of the new column: {refused:?}"
+    );
+    assert_eq!(reviewed().await?, (altering(&[add, "ALTER TABLE public.posts DROP COLUMN likes"]), DataEffect::Deleted), "what is added commits before anything is dropped");
+    fs_err::write(shop.runner.path().join("sql/posts.sql"), format!("{TABLE}alter table posts add column later int;\n"))?;
+    succeeded(shop.replayed().await?)?;
+    assert_eq!(posts().await?, json!([{ "id": 1, "body": "kept", "stars": null }]), "the plan brings the files that were reviewed");
     Ok(())
 }
 
 #[tokio::test]
-async fn logs_read_every_replica_until_a_saved_removal_takes_the_workloads_and_leaves_their_data() -> Result<(), Box<dyn Error>> {
-    let machine = applied("saved-removal").await?;
-    let replica = |(name, id): (String, String)| Some(format!("machine:web/app:web/process:serve/replica:{} {}", name.strip_prefix("app.web.serve.")?, id.get(..12)?));
-    let replicas = machine.running().await?.into_iter().filter_map(replica).collect::<BTreeSet<_>>();
-    let printed = succeeded(machine.elsewhere(&["logs", "app:web", "production"]).output().await?)?;
-    assert_eq!(printed.lines().map(str::to_owned).collect::<BTreeSet<_>>(), replicas, "each line names its replica, which prints its own container");
+async fn a_reviewed_release_of_one_app_starts_what_that_app_needs_and_leaves_the_rest_alone() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("partial").await?;
+    let [web] = &shop.machines;
+    let define = |word: &str, environment: &Value| {
+        let caller = app("web", &json!({ "api": { "process": "app:api/process:serve" } }), &json!({ "serve": unrouted(word) }));
+        shop.define(&json!([app("api", &json!({}), &json!({ "serve": answering("api") })), caller]), environment)
+    };
+    let release = async |selected: &[&str]| -> Result<(), Box<dyn Error>> {
+        shop.saved(&[&["plan", "production"][..], selected].concat()).await?;
+        Report::read(&shop.replayed().await?)?.whole()
+    };
+    let [api, caller] = ["app:api/process:serve/replica:1", "app:web/process:serve/replica:1"].try_map(str::parse::<Address>)?;
+    let newest = async || -> Result<Revision, Box<dyn Error>> {
+        let History { revisions } = shop.answer(&["state", "history", "production", "--limit", "1"]).await?;
+        Ok(revisions.into_iter().exactly_one().map_err(|revisions| format!("{} newest releases", revisions.count()))?)
+    };
+    let daemon = |fields: &Value| json!({ "daemons": [with(json!({ "id": "daemon:exporter" }), fields)] });
+    let exporter = || web.exec(&["systemctl", "show", "--property=ActiveState,MainPID", &format!("{}exporter.service", service_prefix(&shop.project))]);
 
-    let (_, changed) = machine.changes(machine.saved(&["destroy", "production", "--workloads"])).await?;
-    assert_eq!(changed, Vec::<String>::new(), "a review removes nothing");
-    succeeded(machine.replayed().await?)?;
-    assert_eq!((machine.running().await?.len(), machine.volumes().await?), (0, BTreeSet::from([machine.project.container_name("rows")])));
+    let both = BTreeSet::from(["app:api", "app:web"].map(str::to_owned));
+    define("first", &json!({}))?;
+    release(&["app:web"]).await?;
+    let (first, partial) = (web.components().await?, newest().await?);
+    assert_eq!((first.keys().collect::<Vec<_>>(), &partial.covers), (vec![&api, &caller], &both), "the app and what it calls");
+    let ((), events) = web.changes(release(&[])).await?;
+    let whole = newest().await?;
+    assert_eq!((events, &whole.covers), (Vec::new(), &both), "everything runs already");
+    assert_ne!(whole.release, partial.release, "a whole release is one of its own, also when nothing changes");
+
+    define("first", &daemon(&json!({ "command": ["sleep", "infinity"] })))?;
+    release(&[]).await?;
+    let installed = exporter()?;
+    assert!(installed.contains("ActiveState=active"), "{installed}");
+    let unrelated = json!({
+        "ingress": { "entrances": "machine:web" },
+        "zone": { "cloudflare.zone": { "id": "zone:example.org", "credential": "API" } },
+        "routes": [{ "target": "app:api/process:serve", "edge": { "cloudflare.tunnel": { "credential": "EDGE" } } }],
+    });
+    define("second", &with(daemon(&json!({ "command": ["exporter"], "binary": { "file": "./bin/exporter" } })), &unrelated))?;
+    release(&["app:web"]).await?;
+    let second = web.components().await?;
+    assert_eq!((started(&first, &second), second.len()), (vec![program(&caller)], 2), "the route of the other app belongs to another release");
+    assert_eq!(exporter()?, installed, "a daemon whose next program is missing here goes on as it is");
+    assert_eq!(newest().await?.covers, BTreeSet::from(["app:web".to_owned()]));
+
+    web.docker.remove(second.get(&api).ok_or("the called app does not run")?).await?;
+    let (refused, events) = web.changes(shop.replayed()).await?;
+    assert_eq!((refusal(&refused, "app:api"), events), ((Some(ExitCode::TempFail), true), Vec::new()), "a finished release of one app starts no other: {refused:?}");
     Ok(())
 }

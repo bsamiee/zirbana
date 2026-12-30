@@ -48,13 +48,16 @@ impl Manager {
 
     #[must_use]
     pub const fn honors(self, scope: Scope, field: Field) -> bool {
-        !matches!(
-            (self, scope, field),
-            (_, Scope::User, Field::User)
-                | (Self::Systemd, _, Field::Logs)
-                | (Self::Launchd, _, Field::EnvironmentFile | Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::NotifyReload | Field::StopSignal | Field::TimeZone)
-                | (Self::Launchd, Scope::System, Field::OpenFiles)
-        )
+        match (self, field) {
+            (Self::Launchd | Self::Systemd, Field::User) => matches!(scope, Scope::System),
+            (Self::Launchd, Field::OpenFiles) => matches!(scope, Scope::User),
+            (
+                Self::Launchd,
+                Field::EnvironmentFile | Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::NotifyReload | Field::Watchdog | Field::StopSignal | Field::TimeZone,
+            )
+            | (Self::Systemd, Field::Logs) => false,
+            (Self::Launchd | Self::Systemd, _) => true,
+        }
     }
 }
 
@@ -72,13 +75,12 @@ pub enum Field {
     OpenFiles,
     After,
     Attempts,
-    Readiness,
     #[display("readiness")]
     Notify,
+    Watchdog,
     #[display("reload")]
     NotifyReload,
     StopSignal,
-    Restart,
     Schedule,
     TimeZone,
     Logs,
@@ -285,6 +287,8 @@ pub enum Check {
     Tcp(NonZero<u16>),
     #[display("http://localhost:{port}{path}")]
     Http { port: NonZero<u16>, path: String },
+    #[display("grpc://localhost:{port}/{}", service.as_deref().unwrap_or_default())]
+    Grpc { port: NonZero<u16>, service: Option<String> },
     #[display("`{}`", _0.iter().format(" "))]
     Command(#[cfg_attr(feature = "schema", schemars(with = "Vec<String>", length(min = 1)))] NEVec<String>),
 }

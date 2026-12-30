@@ -4,7 +4,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde_path_to_error::Error;
 use zirbana::errors::Refusal;
-use zirbana::project::{Document, DocumentError, Project, Version};
+use zirbana::{Document, DocumentError, Project, project::Version};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

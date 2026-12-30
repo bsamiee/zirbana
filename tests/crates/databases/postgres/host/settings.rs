@@ -1,44 +1,38 @@
-use core::assert_matches;
 use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::sync::Arc;
+use std::io;
 
 use futures::future::join3;
+use rcgen::generate_simple_self_signed;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, Host};
-use zirbana_faults::{Fault, Line, sweep, wire};
-use zirbana_postgres::databases::{LiveState, ServerPlan};
-use zirbana_postgres::docker::{Configuration, Container, sample};
-use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::pgbouncer::{PoolerLimits, PoolerSample};
-use zirbana_postgres::roles::{IssuedLogin, LoginSpec, RoleChange};
-use zirbana_postgres::statistics::ServerSample;
-use zirbana_postgres::{DatabaseChange, DatabaseSpec, Demand, Hosting, PostgresError, Server, ServerSpec};
+use zirbana_docker_tests::{docker, unique_name};
+use zirbana_faults::{Fault, sweep, wire};
+use zirbana_postgres::connection::Tls;
+use zirbana_postgres::databases::{Applied, DatabaseChanges, UndeclaredSettings};
+use zirbana_postgres::docker::{Configuration, Container, ServerTls, sample};
+use zirbana_postgres::installation::{POOLER_PORT, PORT, RoleNames};
+use zirbana_postgres::pgbouncer::PoolerSample;
+use zirbana_postgres::replication::DefaultLimits;
+use zirbana_postgres::roles::{LoginSpec, RoleChange};
+use zirbana_postgres::statistics::{Sample, ServerSample, WaitEventType};
+use zirbana_postgres::{DatabaseSpec, Demand, Hosting, PostgresError, Server, ServerSpec};
 use zirbana_postgres_tests::{OwnServer, PASSWORD, SharedServer, image, login, options, sqlstate, unique, until};
 
-use super::declared::{Declared, changes};
+use super::declared::{Declared, changes, left, settle};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-async fn reconciled(own: &OwnServer, spec: &ServerSpec<'_>, drain: Duration) -> Result<[ServerPlan; 2], PostgresError> {
-    let server = Server { drain, ..own.server() };
-    let roles = spec.databases.iter().flat_map(|database| database.roles.iter()).chain(spec.logins.iter().map(|login| login.role));
-    let spec = ServerSpec { credentials: &roles.map(|role| (role.to_owned(), &own.password)).collect(), ..*spec };
-    let before = changes(&server, &spec).await?;
-    server.reconcile(&spec).await?;
-    Ok([before, changes(&server, &spec).await?])
-}
 
 async fn serves(own: &OwnServer, wanted: &BTreeMap<String, String>, when: &str) -> Result<(), Box<dyn Error>> {
     let read = "SELECT name, current_setting(name) FROM unnest($1::text[]) given(name)";
@@ -61,6 +55,36 @@ fn with(settings: &BTreeMap<String, String>, changed: &[(&str, &str)]) -> BTreeM
 pub(super) fn stated(settings: &[(&str, &str)]) -> BTreeMap<String, String> { with(&BTreeMap::new(), settings) }
 
 async fn lines(connection: &mut PgConnection, statement: &'static str) -> Result<BTreeSet<String>, sqlx::Error> { Ok(sqlx::query_scalar(statement).fetch_all(connection).await?.into_iter().collect()) }
+
+struct DistantClient {
+    container: String,
+    servers: [String; 2],
+}
+
+impl DistantClient {
+    fn of(own: &OwnServer) -> Result<Self, Box<dyn Error>> {
+        const ADDRESSED: &str = r#"ip address add 198.51.100.7/32 dev eth0
+ip route replace "$(ip route | awk '$2 == "dev" { print $1; exit }')" dev eth0 src 198.51.100.7
+exec sleep infinity"#;
+        let (image, container) = (zirbana_docker_tests::image("postgres_18")?, unique_name("zirbana-distant")?);
+        docker(&["run", "--detach", "--init", "--name", &container, "--network", &own.project.network().name, "--cap-add=NET_ADMIN", "--entrypoint=sh", &image, "-ec", ADDRESSED], "")?;
+        let servers = [("postgres", PORT), ("postgres-pgbouncer", POOLER_PORT)].try_map(|(name, port)| {
+            let unit = own.project.container_name(name);
+            docker(&["run", "--rm", "--network", &format!("container:{unit}"), "--cap-add=NET_ADMIN", "--entrypoint=ip", &image, "route", "add", "198.51.100.7/32", "dev", "eth0"], "")?;
+            let address = docker(&["container", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", &unit], "")?;
+            Ok::<_, io::Error>(format!("host={name} hostaddr={address} port={port} user=postgres sslrootcert=/tmp/authority.pem"))
+        });
+        Ok(Self { container, servers: servers? })
+    }
+
+    fn reaches(&self, password: &SecretString, authority: Option<&str>) -> [bool; 2] {
+        const SIGN_IN: &str = r#"cat >/tmp/authority.pem; exec psql -X -c "SELECT 1" "$1""#;
+        let (password, mode) = (format!("PGPASSWORD={}", password.expose_secret()), authority.map_or("disable", |_| "verify-full"));
+        let reaches =
+            |server| docker(&["exec", "--interactive", "--env", &password, &self.container, "sh", "-ec", SIGN_IN, "sh", &format!("{server} sslmode={mode}")], authority.unwrap_or_default()).is_ok();
+        self.servers.each_ref().map(reaches)
+    }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -93,7 +117,7 @@ async fn settings_hold_or_the_former_ones_stay(own: &OwnServer) -> Result<(), Bo
     assert_eq!(sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut pooled).await?, served, "PgBouncer dropped a session that takes the new setting by itself");
 
     sqlx::raw_sql("ALTER SYSTEM SET work_mem = '5MB'").execute(&mut session).await?;
-    let foreign = Box::pin(Server { system: Some(1), ..server }.run(&own.configuration(&second))).await;
+    let foreign = Box::pin(server.container().server(Server { system: Some(1), ..*server }).run(&own.configuration(&second))).await;
     assert!(matches!(foreign, Err(PostgresError::ClusterMismatch { expected: 1, .. })), "{foreign:?} from another cluster than the recorded one");
     for (name, value) in [("work_mem", "6MB"), ("block_size", "4096"), ("nonexistent_setting", "on"), ("log_min_duration_statement", "often"), ("max_connections", "many")] {
         let refused = Box::pin(server.run(&own.configuration(&with(&second, &[(name, value)])))).await;
@@ -106,8 +130,17 @@ async fn settings_hold_or_the_former_ones_stay(own: &OwnServer) -> Result<(), Bo
     Box::pin(server.run(&own.configuration(&third))).await?;
     serves(own, &third, "after a restart").await?;
 
+    let DefaultLimits(limits) = sample::<DefaultLimits>(&own.docker, &own.project.container_name("postgres")).await?;
+    let workers = limits.get("max_worker_processes").ok_or("no default for max_worker_processes")?.to_string();
+    let restated = own.configuration(&with(&third, &[("max_worker_processes", &workers)]));
+    let mut kept = own.login(own.ports[0], "postgres", "postgres").await?;
+    Box::pin(server.run(&restated)).await?;
+    kept.ping().await.map_err(|ended| format!("a limit stated at the value it has ended an open session: {ended}"))?;
+    let restarts = [server.setting_changes(&restated).await?.restart, server.setting_changes(&own.configuration(&third)).await?.restart];
+    assert_eq!(restarts, [BTreeSet::new(), BTreeSet::from(["max_worker_processes".to_owned()])], "a limit in the file, and one that leaves it");
+
     let mut open = own.login(own.ports[0], "postgres", "postgres").await?;
-    for (changed, reason) in [(&[("shared_preload_libraries", "nope")][..], "nope"), (&[("archive_mode", "on"), ("wal_level", "minimal")], "wal_level")] {
+    for (changed, reason) in [(&[("shared_preload_libraries", "nope")][..], "nope"), (&[("wal_level", "minimal")], "wal_level"), (&[("archive_mode", "on")], "archive_mode")] {
         let refused = Box::pin(server.run(&own.configuration(&with(&third, changed)))).await;
         assert!(matches!(&refused, Err(failure) if Report::new(failure).to_string().contains(reason)), "{refused:?} for {changed:?}");
         open.ping().await.map_err(|ended| format!("{changed:?} was tried by a restart: {ended}"))?;
@@ -120,19 +153,25 @@ async fn settings_hold_or_the_former_ones_stay(own: &OwnServer) -> Result<(), Bo
 
 async fn a_new_value_reaches_pooled_clients_between_transactions(own: &OwnServer) -> Result<(), Box<dyn Error>> {
     let roles = RoleNames::derived("store");
+    let credentials = roles.iter().map(|role| (role.to_owned(), &own.password)).collect();
     let limited = async |limit: &str, drain| {
         let settings = stated(&[("statement_timeout", limit), ("temp_file_limit", "1GB")]);
-        let [_, left] = reconciled(own, &ServerSpec { databases: &[requested(&roles, &settings, 1)], .. }, drain).await?;
-        Ok::<_, PostgresError>(left)
+        let (server, databases) = (Server { drain, ..*own.server() }, [requested(&roles, &settings, 1)]);
+        let spec = ServerSpec { databases: &databases, credentials: &credentials, .. };
+        settle(&server, &spec).await?;
+        let plan = changes(&server, &spec).await?;
+        let is_settled = plan.is_empty();
+        let changes = plan.databases.into_values().map(|database| (database.changes.settings.is_some(), DatabaseChanges { settings: None, ..database.changes } == DatabaseChanges::default()));
+        Ok::<_, PostgresError>((is_settled, changes.collect::<Vec<_>>()))
     };
-    assert_eq!(limited("1s", PATIENCE).await?, ServerPlan::default(), "a plan of the applied database");
+    assert_eq!(limited("1s", PATIENCE).await?, (true, Vec::new()), "a plan of the applied database");
     let mut client = own.login(own.ports[1], "store", "store").await?;
     sqlx::raw_sql("BEGIN").execute(&mut client).await?;
     let undrained = limited("2s", Duration::from_millis(100)).await?;
-    assert!(matches!(undrained.databases.values().flatten().collect::<Vec<_>>().as_slice(), [DatabaseChange::Configure { .. }]), "{undrained:?} while a pooled transaction keeps the former value");
+    assert_eq!(undrained, (false, vec![(true, true)]), "whether the settings alone are left while a pooled transaction keeps the former value");
     sqlx::raw_sql("COMMIT").execute(&mut client).await?;
     assert_eq!(sqlx::query_scalar::<_, String>("SHOW statement_timeout").fetch_one(&mut client).await?, "2s", "the next transaction of the same client");
-    assert_eq!(limited("2s", PATIENCE).await?, ServerPlan::default(), "a plan after the drain");
+    assert_eq!(limited("2s", PATIENCE).await?, (true, Vec::new()), "a plan after the drain");
     client.close().await?;
     Ok(own.server().drop_databases(&ServerSpec { recorded: &[("store".to_owned(), roles)], .. }).await?)
 }
@@ -141,13 +180,12 @@ async fn a_drain_goes_on_after_its_console_is_lost(own: &OwnServer) -> Result<()
     let pooled = own.ports[1];
     let mut client = own.login(own.ports[1], "postgres", "postgres").await?;
     sqlx::raw_sql("BEGIN").execute(&mut client).await?;
-    let line = Arc::new(Line::new(Fault::Unanswered, 2));
-    let (port, _console) = wire::postgres(format!("127.0.0.1:{pooled}"), &line).await?;
+    let point = Fault::LostReply.at(2);
+    let (port, _console) = wire::postgres(format!("127.0.0.1:{pooled}"), &point).await?;
     let server = own.server();
-    let hosting = Hosting::SelfHosted { pooler: Some(port.try_into()?), former_administrator: None, container: server.hosting.container() };
-    let server = Server { hosting, ..server };
+    let server = Server { hosting: Hosting::SelfHosted { pooler: Some(port.try_into()?) }, ..*server };
     let releasing = async {
-        line.intercepted_request().await;
+        point.reached().await;
         sqlx::raw_sql("COMMIT").execute(&mut client).await
     };
     let (drained, released) = tokio::join!(server.reconnect_pooler(None, PATIENCE), releasing);
@@ -161,41 +199,25 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &OwnServer) ->
     let ([direct, pooled], server) = (own.ports, own.server());
     let (shop, blog, bounded) = (RoleNames::derived("shop"), RoleNames::derived("blog"), stated(&[("temp_file_limit", "1GB")]));
     let databases = [requested(&shop, &bounded, 2), requested(&blog, &bounded, 0)];
-    let logins = [LoginSpec { role: COURIER, direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into() }];
-    let spec = ServerSpec { databases: &databases, logins: &logins, .. };
-    let [planned, left] = reconciled(own, &spec, PATIENCE).await?;
-    assert_eq!(left, ServerPlan::default(), "a plan of the applied limits");
-    let limits = planned.pooler_limits.ok_or("a plan without limits of PgBouncer")?;
-    let database = &shop.writer;
-    let actual = server.database_copies(&[database]).await?.get(database).ok_or("missing shop")?.identity.system;
-    let other = Server { system: Some(actual ^ 1), ..server };
-    let increase = ServerPlan { pooler_limits: Some(PoolerLimits { clients: limits.clients + 1, ..limits.clone() }), ..ServerPlan::default() };
-    let refused = Box::pin(other.apply::<PostgresError>(&spec, &increase, async |_, _| Ok(()), async |_, _| ())).await;
-    assert_matches!(refused.as_slice(), [PostgresError::ClusterMismatch { found, .. }] if *found == actual);
-    let (after, _) = server.observe(&spec).await?;
-    assert_eq!(after.pooler.map(|pool| pool.clients), Some(limits.clients), "the cluster mismatch must leave the live client limit untouched");
-    let preview = LiveState { open_files: server.direct().pooler_capacity(), pooler: None, ..after };
-    assert_eq!(spec.plan(&preview, server.concurrency).0.pooler_limits.as_ref(), Some(&limits), "an unpublished pooler needs the full set of limits");
-    let replacement = unique("replacement").replace('-', "_");
-    server.issue(&IssuedLogin { user: &replacement, principal: database, password: &own.password, database, .. }).await?;
-    own.login(pooled, &replacement, database).await?.close().await?;
-    server.direct().remove_login(&replacement).await?;
-    let assigned = async || {
-        let (live, _) = server.observe(&spec).await?;
-        Ok::<_, Box<dyn Error>>(live.pooler.ok_or("no pooler answered")?.users.get(&replacement).copied())
-    };
-    let orphaned = assigned().await?;
-    server.remove_login(&replacement).await?;
-    assert_eq!([orphaned, assigned().await?], [limits.users.get(database).copied(), None], "the orphan loses its pool only when PgBouncer is reachable");
-    assert_eq!(sqlstate(own.login(pooled, &replacement, database).await)?.as_deref(), Some("08P01"), "the former login through PgBouncer");
+    let logins = [LoginSpec { role: COURIER, direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into(), .. }];
+    let of = |password| shop.iter().chain(blog.iter()).chain([COURIER]).map(|role| (role.to_owned(), password)).collect();
+    let credentials = of(&own.password);
+    let spec = ServerSpec { databases: &databases, logins: &logins, credentials: &credentials, .. };
+    let plan = changes(&server, &spec).await?;
+    let consumers = BTreeSet::from(["shop", "blog", COURIER]);
+    let users = plan.limits.poolers(&BTreeMap::from([((), consumers)])).remove(&()).ok_or("a division without the pooler")?.users;
+    let Applied { poolers, failures } = server.apply::<PostgresError>(&plan, async |_| Ok(()), |_, _| (), async |database, result| assert!(result.is_ok(), "{result:?} of {database}")).await;
+    assert!(failures.is_empty(), "{failures:?} of no database");
+    server.limit(&plan).await?;
+    server.follow(poolers).await?;
+    assert_eq!(left(&server, &spec).await?, None, "a plan of the applied limits");
     let administrator = PgPoolOptions::new().max_connections(1).connect_lazy_with(options(direct, "postgres", &own.password, "shop"));
-    sqlx::raw_sql(AssertSqlSafe(format!("GRANT CONNECT ON DATABASE blog, shop TO \"{COURIER}\""))).execute(&administrator).await?;
+    sqlx::raw_sql(AssertSqlSafe(format!("GRANT CONNECT ON DATABASE blog, shop TO \"{COURIER}\"; CREATE TABLE stock (); ALTER TABLE stock OWNER TO shop"))).execute(&administrator).await?;
 
-    let users = limits.users;
     let mut sessions = BTreeMap::new();
-    let roles = planned.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role, limit)) } else { None }));
+    let roles = plan.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((*role, limit)) } else { None }));
     for (role, connections) in roles {
-        let (total, through) = (usize::try_from(*connections)?, usize::try_from(users.get(role).ok_or("a role PgBouncer does not limit")?.connections)?);
+        let (total, through) = (usize::try_from(*connections)?, usize::try_from(users.get(role).map_or(0, |user| user.pool_size))?);
         let homes = if role == COURIER { ["blog", "shop"] } else { [role.trim_end_matches("_read"); 2] };
         let mut held = Vec::with_capacity(total);
         for (index, home) in homes.iter().cycle().take(total).enumerate() {
@@ -205,13 +227,17 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &OwnServer) ->
             held.push(client);
         }
         assert_eq!(sqlstate(own.login(direct, role, homes[0]).await)?.as_deref(), Some("53300"), "a session of {role} past its {total}");
-        sessions.insert(role.as_str(), held);
+        sessions.insert(role, held);
     }
     assert_eq!(sessions.keys().copied().collect::<Vec<_>>(), ["blog", "blog_read", COURIER, "shop", "shop_read"], "roles with a share");
 
     let mut held = sessions.remove("shop").ok_or("no sessions of shop")?;
+    let login = sessions.get_mut("blog").and_then(|sessions| sessions.first_mut()).ok_or("no session of blog")?;
+    let ServerSample { backends, exhausted_roles, oldest, .. } = ServerSample::observe(login).await?;
+    let count = |role: &str| backends.iter().filter(|backend| backend.role.as_deref() == Some(role)).map(|backend| backend.count).sum::<u64>();
+    assert_eq!((exhausted_roles.into_keys().collect::<Vec<_>>(), oldest), (vec!["blog".to_owned()], None), "roles at their limit and the oldest sessions, for a login without the rights of a monitor");
+    assert_eq!(usize::try_from(count("shop"))?, held.len(), "sessions of another role that such a login counts");
     let [freed, .., holder, blocked] = held.as_mut_slice() else { return Err("shop has fewer than three sessions".into()) };
-    sqlx::raw_sql("CREATE TABLE stock ()").execute(&mut *holder).await?;
     sqlx::raw_sql("BEGIN; LOCK TABLE stock").execute(&mut *holder).await?;
     let mut late = own.login(pooled, "shop", "shop").await?;
     let reading = async { Ok::<_, Box<dyn Error>>(sqlx::raw_sql("TABLE stock").execute(blocked).await?) };
@@ -236,7 +262,7 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &OwnServer) ->
     let (sampled, queued) = watched?;
     read.and(asked)?;
     assert_eq!(queued, [("shop".to_owned(), "shop".to_owned(), 1)], "clients that wait for PgBouncer");
-    let locked = sampled.clients().filter(|backends| backends.wait_event_type == "Lock").map(|backends| (backends.database.as_str(), backends.role.as_deref(), backends.count));
+    let locked = sampled.clients().filter(|(_, status)| status.wait_event_type == Some(WaitEventType::Lock)).map(|(client, _)| (client.database.as_str(), client.role.as_deref(), client.count));
     assert_eq!(locked.collect::<Vec<_>>(), [("shop", Some("shop"), 1)], "sessions that wait for a lock");
     assert_eq!(sampled.oldest_lock_wait.map(|wait| (wait.blockers, wait.has_prepared_blocker)), Some((1, false)), "who blocks the oldest of them");
     for client in held {
@@ -244,12 +270,52 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &OwnServer) ->
     }
     until(&administrator, "(SELECT count(*) FROM pg_stat_activity WHERE usename = 'shop') < (SELECT rolconnlimit FROM pg_roles WHERE rolname = 'shop')").await?;
     let changed = SecretString::from(unique("changed"));
-    let credentials = shop.iter().chain(blog.iter()).chain([COURIER]).map(|role| (role.to_owned(), &changed)).collect();
-    server.reconcile(&ServerSpec { credentials: &credentials, ..spec }).await?;
+    settle(&server, &ServerSpec { credentials: &of(&changed), ..spec }).await?;
     own.server().verify_login("shop", &changed, "shop").await?;
     let logged = own.docker.tail_logs(&own.project.container_name("postgres"), 10_000, Limits { .. }).await?;
     assert!(["CREATE ROLE", "ALTER ROLE"].iter().all(|statement| logged.contains(statement)), "a server that logs each definition");
     assert!([&own.password, &changed].iter().all(|password| !logged.contains(password.expose_secret())), "the log holds a password of a login that was made or changed");
+    Ok(())
+}
+
+// --- [CERTIFICATES]
+
+#[tokio::test]
+async fn a_certificate_comes_changes_and_leaves_without_ending_a_session_and_keeps_distant_clients_from_plain_connections() -> Result<(), Box<dyn Error>> {
+    let own = OwnServer::start(image("postgres")?, &BTreeMap::new()).await?;
+    let (server, distant) = (own.server(), DistantClient::of(&own)?);
+    let configured = async |tls| Box::pin(server.run(&Configuration { tls, ..own.configuration(&BTreeMap::new()) })).await;
+    let reached = async |authority: Option<&str>, wanted: [bool; 2], when: &str| {
+        let answering = timeout(PATIENCE, async {
+            while distant.reaches(&own.password, authority) != wanted {
+                sleep(Duration::from_millis(100)).await;
+            }
+        });
+        answering.await.map_err(|_elapsed| format!("PostgreSQL and PgBouncer do not answer a distant client with {wanted:?} {when}"))
+    };
+    reached(None, [true; 2], "without a certificate").await?;
+    let mut sessions = [own.login(own.ports[0], "postgres", "postgres").await?, own.login(own.ports[1], "postgres", "postgres").await?];
+
+    for round in ["the first certificate", "the next one"] {
+        let issued = generate_simple_self_signed(["127.0.0.1", "postgres", "postgres-pgbouncer"].map(str::to_owned))?;
+        let chain = issued.cert.pem();
+        let tls = |plaintext| Some(ServerTls { chain: chain.clone(), key: issued.signing_key.serialize_pem().into(), plaintext });
+        configured(tls(BTreeSet::new())).await?;
+        reached(Some(&chain), [true; 2], &format!("that trusts {round}")).await?;
+        reached(None, [false; 2], &format!("without encryption under {round}")).await?;
+        for port in own.ports {
+            own.login(port, "postgres", "postgres").await?.close().await?;
+            let trusting = zirbana_postgres::Connection { port, tls: &Tls::Authority(chain.clone()), password: &own.password, .. };
+            trusting.with_session(async |session| Ok(session.ping().await?)).await?;
+        }
+        configured(tls(["198.51.100.0/24".parse()?].into())).await?;
+        reached(None, [true; 2], "from a network whose clients may do without").await?;
+    }
+    configured(None).await?;
+    reached(None, [true; 2], "after the certificate left").await?;
+    for session in &mut sessions {
+        session.ping().await.map_err(|ended| format!("a change of certificates ended an open session: {ended}"))?;
+    }
     Ok(())
 }
 
@@ -266,7 +332,7 @@ async fn a_database_takes_its_extensions_and_settings_or_stays_as_it_was() -> Re
     let settings = stated(&[("Statement_Timeout", "0.5min"), ("search_path", "public, \"Tiles\""), ("hnsw.ef_search", "80"), ("temp_file_limit", "15MB")]);
     let applied = DatabaseSpec { extensions: &pinned, settings: &settings, ..declared.spec() };
     declared.reconcile(applied).await?;
-    assert_eq!(declared.plan(applied).await?, ServerPlan::default(), "a plan of what was applied");
+    assert_eq!(declared.left(applied).await?, None, "a plan of what was applied");
     let mut app = login(server.port, &declared.name, &password, &declared.name).await?;
     let read = "SELECT concat_ws(' | ', current_setting('statement_timeout'), current_setting('search_path'), current_setting('hnsw.ef_search'), current_setting('temp_file_limit'),
                        (SELECT extversion FROM pg_extension WHERE extname = 'citext'), cube_dim(ll_to_earth(35, 51)))";
@@ -286,6 +352,14 @@ async fn a_database_takes_its_extensions_and_settings_or_stays_as_it_was() -> Re
     let current = "SELECT name || ' ' || default_version FROM pg_available_extensions WHERE name IN ('citext', 'cube', 'earthdistance', 'plpgsql', 'vector')";
     let newest = lines(&mut app, current).await?;
     assert_eq!(lines(&mut app, HELD).await?, newest, "an unpinned extension moves to its default version and no undeclared one is dropped");
+
+    server.administer(format!("ALTER DATABASE {} SET work_mem = '7MB'", declared.name)).await?;
+    let keeping = DatabaseSpec { undeclared_settings: UndeclaredSettings::Keep, ..declared.spec() };
+    let kept = async || sqlx::query_scalar::<_, String>("SELECT current_setting('work_mem')").fetch_one(&mut login(server.port, &declared.name, &password, &declared.name).await?).await;
+    declared.reconcile(keeping).await?;
+    assert_eq!((declared.left(keeping).await?, kept().await?.as_str()), (None, "7MB"), "a setting nobody declared, where those stay");
+    declared.reconcile(declared.spec()).await?;
+    assert_ne!(kept().await?, "7MB", "the same setting, where those are reset");
     Ok(declared.dropped().await?)
 }
 
@@ -295,22 +369,22 @@ async fn a_reload_killed_at_any_step_reaches_pooled_sessions_with_the_next_run()
     let own = OwnServer::start(image("postgres")?, &first).await?;
     let (Host::Socket(api) | Host::VirtualMachine(api)) = own.docker.host() else { return Err("Docker has no local socket".into()) };
     let ([direct, pooled], server) = (own.ports, own.server());
-    let swept = sweep(Fault::KilledAfter, 1, async |line| {
+    let swept = sweep(Fault::CrashAfter, 1, async |point| {
         let folder = TempDir::new_in("/tmp")?;
         let socket = folder.path().join("docker.sock");
-        let _api = wire::http(&socket, api, line, |method, _| !method.is_safe())?;
-        let (server_port, _server) = wire::postgres(format!("127.0.0.1:{direct}"), line).await?;
-        let (pooler_port, _pooler) = wire::postgres(format!("127.0.0.1:{pooled}"), line).await?;
+        let _api = wire::http(&socket, api, point, |method, _| !method.is_safe())?;
+        let (server_port, _server) = wire::postgres(format!("127.0.0.1:{direct}"), point).await?;
+        let (pooler_port, _pooler) = wire::postgres(format!("127.0.0.1:{pooled}"), point).await?;
         let docker = Docker::connect(Host::socket(&socket))?;
-        let container = Container { docker: &docker, project: &own.project, name: "postgres" };
+        let container = Container { docker: &docker, project: &own.project, name: "postgres", .. };
         let administrator = zirbana_postgres::Connection { port: server_port.try_into()?, ..server.administrator };
-        let hosting = Hosting::SelfHosted { pooler: Some(pooler_port.try_into()?), former_administrator: None, container: Some(container) };
+        let hosting = Hosting::SelfHosted { pooler: Some(pooler_port.try_into()?) };
         server.reload(&own.configuration(&first)).await?;
         serves(&own, &first, "before the cut").await?;
         let wanted = stated(&[("log_disconnections", "on"), ("shop.region", "us")]);
-        line.until_killed(Box::pin(Server { administrator, hosting, ..server }.reload(&own.configuration(&wanted)))).await.transpose()?;
+        point.run(Box::pin(container.server(Server { administrator, hosting, ..*server }).reload(&own.configuration(&wanted)))).await.transpose()?;
         server.reload(&own.configuration(&wanted)).await?;
-        serves(&own, &wanted, &format!("after the next run, {line}")).await
+        serves(&own, &wanted, &format!("after the next run, {point}")).await
     });
     Ok(swept.await.map(drop).map_err(|broken| broken.to_string())?)
 }

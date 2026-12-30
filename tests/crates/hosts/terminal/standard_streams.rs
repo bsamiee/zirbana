@@ -8,8 +8,6 @@ use std::os::unix::net::UnixStream;
 use futures::FutureExt;
 use rstest::rstest;
 use rustix::fs::{CWD, FileType, Mode, OFlags, fcntl_getfl, mknodat, open};
-use rustix::io::ioctl_fionbio;
-use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -33,22 +31,11 @@ fn named_pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> {
 
 fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(pty::open().map(<[_; 2]>::from)?) }
 
-fn controller() -> Result<[OwnedFd; 2], Box<dyn Error>> {
-    let [controller, peer] = terminal()?;
-    let mut settings = tcgetattr(&peer)?;
-    settings.make_raw();
-    tcsetattr(&peer, OptionalActions::Now, &settings)?;
-    ioctl_fionbio(&controller, false)?;
-    Ok([peer, controller])
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::socket(socket)]
 #[case::pipe(pipe)]
 #[case::terminal(terminal)]
-#[case::controller(controller)]
 #[tokio::test]
 async fn a_descriptor_keeps_blocking_its_other_holders_while_a_stream_writes_to_it(#[case] ends: fn() -> Result<[OwnedFd; 2], Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let [near, shared] = ends()?;

@@ -19,7 +19,10 @@ use crate::program::{Assignment, Destination};
 use crate::reference::{Id, Kind};
 use crate::schema::record;
 use crate::values::Expression;
-use crate::volume::MountPath;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ABSOLUTE: &str = r"(?:/[^/\x00]+)+";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -70,7 +73,7 @@ impl<'de> Deserialize<'de> for ContentOrFile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
 #[display("{_0:04o}")]
 #[schemars(with = "String", description = "POSIX permission bits in octal, such as `0640`.", extend("pattern" = "^0?[0-7]{3}$", "examples" = ["0640"]))]
 #[expect(clippy::module_name_repetitions, reason = "`Mode` alone names no file permission where readers import it")]
@@ -84,10 +87,6 @@ impl FileMode {
     pub fn bits(self) -> u32 { self.0.into() }
 }
 
-impl Default for FileMode {
-    fn default() -> Self { Self::PUBLIC }
-}
-
 impl FromStr for FileMode {
     type Err = InvalidValue;
 
@@ -99,12 +98,15 @@ impl FromStr for FileMode {
 }
 
 text! {
-    FilePath(named "an absolute file path without empty components, dot components or NUL")
-        where |text: &str| !text.contains('\0') && text.strip_prefix('/').is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")));
-    DaemonPath(named "an absolute file path, or one below the home folder such as `~/.config/shop.toml`")
+    FilePath(named "an absolute file path without empty components, dot components or NUL", ABSOLUTE)
+        where |text: &str| text.split('/').all(|part| !matches!(part, "." | ".."));
+    DaemonPath(named "an absolute file path, or one below the home folder such as `~/.config/shop.toml`", &format!("~?{ABSOLUTE}"))
         where |text: &str| FilePath::check(text.strip_prefix('~').unwrap_or(text)).is_ok();
     FileOwner(withheld "an owner such as `mosquitto` or `mosquitto:tls`: a user and an optional group, each by name or number", r"[^\x00-\x20\x7F:/]+(?::[^\x00-\x20\x7F:/]+)?");
+    MountPath(named "an absolute directory other than the container's root, such as `/data`", ABSOLUTE) like "/data" where |path: &str| path.parse::<FilePath>().is_ok();
 }
+
+crate::Rewrite! { FilePath, DaemonPath, FileOwner, MountPath }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -11,7 +11,7 @@ use zirbana::project::{Document, Version};
 use zirbana_bindings::{Builders, Language};
 
 use crate::ordered;
-use crate::programs::{Failure, ROOT, output_text, read_evaluation};
+use crate::programs::{Failure, ROOT, assert_lines, output_text, read_evaluation, spellings};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -67,22 +67,16 @@ fn a_rust_definition_keeps_its_names_in_another_file_and_order() -> Result<(), F
     let (moved, sites) = Program::moved()?.evaluate()?;
     let read = |document: Value| zirbana::decoding::read::<Document>(ordered(document).to_string().as_bytes());
     assert_eq!(read(moved)?, read(zirbana::decoding::read(wanted.as_bytes())?)?);
-    let written = ["/local/instances/0", "/environments/0", ""].map(|place| sites.get(place).cloned());
-    let line = |file: &str, start: &str| -> Result<_, Failure> {
-        let text = fs_err::read_to_string(folder.join(file))?;
-        Ok(text.lines().position(|line| line.trim_start().starts_with(start)).map(|index| (file.to_owned(), index + 1)))
-    };
-    let wanted = [line("parts.rs", "pub fn shared")?, line("backend.rs", "let live")?, line("backend.rs", "backend(")?];
-    assert_eq!(written, wanted, "a record stands where its builder was called, inside a function as well");
-    Ok(())
+    Ok(assert_lines(&sites, &folder, [("parts.rs", "pub fn shared"), ("backend.rs", "let live"), ("backend.rs", "backend(")])?)
 }
 
 #[test]
 fn a_rust_compiler_refuses_each_misuse_and_nothing_else() -> Result<(), Failure> {
     let program = Program::moved()?;
     let text = fs_err::read_to_string(program.folder.join("misuse.rs"))?;
-    let misuses = text.lines().zip(1_usize..).skip_while(|(line, _)| line.trim() != "let refused = (").skip(1).take_while(|(line, _)| line.trim() != ");");
-    let wanted = misuses.map(|(_, number)| number).collect::<BTreeSet<_>>();
+    let listed = text.lines().zip(1_usize..).skip_while(|(line, _)| line.trim() != "let refused = (").skip(1).take_while(|(line, _)| line.trim() != ");");
+    let apart = text.lines().zip(1_usize..).filter(|(line, _)| line.starts_with("fn refused_"));
+    let wanted = iter::chain(listed, apart).map(|(_, number)| number).collect::<BTreeSet<_>>();
     let printed = output_text(&program.cargo(["check", "--message-format", "short", "--manifest-path", "misuse.rs"].map(OsStr::new))?);
     let place = |line: &str| line.split_once(": error[").and_then(|(place, _)| place.rsplit_once("misuse.rs:")?.1.split(':').next()?.parse::<usize>().ok());
     assert_eq!(printed.lines().filter_map(place).collect::<BTreeSet<_>>(), wanted, "{printed}");
@@ -91,23 +85,23 @@ fn a_rust_compiler_refuses_each_misuse_and_nothing_else() -> Result<(), Failure>
 
 #[test]
 fn what_no_document_can_say_is_refused_in_rust() -> Result<(), Failure> {
-    let statements = r#"use zirbana_declarations::{Backend, Process, app, backend, container, environment, json, node, postgres, queue, route};
+    let statements = r#"use zirbana_declarations::{Backend, Process, Unnamed, app, backend, container, environment, json, node, postgres, queue, route};
 fn main() -> Backend {
     let (db, both, alone) = (postgres(), postgres(), postgres());
-    let several = app("several", node("api")).process("web", Process::new().port(1)).process("admin", Process::new().port(2));
+    let several = app("several", node("api")).processes("web", Process::new().port(1)).processes("admin", Process::new().port(2));
     let api = app("api", node("api"))
-        .resource("db", &db)
-        .resource("one", &both)
-        .resource("two", &both)
-        .resource("jobs", queue().database(&alone))
-        .resource("mail", queue().database(&both))
+        .resources("db", &db)
+        .resources("one", &both)
+        .resources("two", &both)
+        .resources("jobs", queue(Unnamed).database(&alone))
+        .resources("mail", queue(Unnamed).database(&both))
         .env("NOWHERE", alone.url())
         .env("STRANGE", several.select(&db).url())
         .env("ENDLESS", json(f64::INFINITY));
-    let web = app("web", node("web")).resource("db", &db);
-    let search = container("search").image("i").env("URL", db.url());
-    let live = environment("live").containers([search]).routes([route(&several)]);
-    backend("studio").apps([api, web, several]).environments([live])
+    let web = app("web", node("web")).resources("db", &db);
+    let search = container("search", "i").env("URL", db.url());
+    let live = environment("live").containers(search).routes(route(&several));
+    backend("studio").apps([api, web, several]).environments(live)
 }
 "#;
     let printed = Program::new(&Path::new(ROOT).join(DECLARATIONS), statements)?.evaluate().err().map_or_default(|error| error.to_string());
@@ -130,17 +124,17 @@ fn main() -> Backend {
 
 #[test]
 fn rust_text_and_data_reach_the_document_as_they_are_stated() -> Result<(), Failure> {
-    let statements = r#"use zirbana_declarations::{Backend, app, backend, environment, join, json, node, postgres, queue, route, secret, tree};
+    let statements = r#"use zirbana_declarations::{Backend, Unnamed, app, backend, environment, join, json, node, postgres, queue, route, secret, tree};
 fn main() -> Backend {
     let (version, db) = (3, postgres());
-    let api = app("api", node("api"))
-        .resource("db", &db)
-        .resource("receipts", queue().message(json!({ "type": "object", "properties": { "order": { "type": "string" } } })))
-        .setting("token", secret("TOKEN"))
+    let api = app("api", node("api").env("LABEL", join!(db.host(), ":", version)))
+        .resources("db", &db)
+        .resources("receipts", queue(Unnamed).message(json!({ "type": "object", "properties": { "order": { "type": "string" } } })))
+        .settings("token", secret(format!("{}_{version}", "TOKEN")))
         .env("PATH", format!("/v{version:03}"))
         .env("PORT", join!(db.port()))
         .env("DATA", json(tree!({ "none": null, "half": 0.5, "hosts": [db.host(), "b", 2, join!(db.host(), "/", version)], "empty": {}, "list": [] })));
-    backend("studio").apps([&api]).environments([environment("live").routes([route(&api)])])
+    backend("studio").apps(&api).environments(environment("live").routes(route(&api)))
 }
 "#;
     let (document, sites) = Program::new(&Path::new(ROOT).join(DECLARATIONS), statements)?.evaluate()?;
@@ -149,8 +143,9 @@ fn main() -> Backend {
     let data = json!({ "none": null, "half": 0.5, "hosts": hosts, "empty": { "object": {} }, "list": { "array": [] } });
     let env = json!({ "PATH": "/v003", "PORT": { "join": { "parts": [output("port")] } }, "DATA": { "json": { "value": { "object": data } } } });
     let message = json!({ "type": "object", "properties": { "order": { "type": "string" } } });
-    let wanted = [env, json!({ "secret": { "name": "TOKEN" } }), message, json!("app:api/process:web")];
-    let places = ["/apps/0/env", "/apps/0/settings/token", "/apps/0/resources/receipts/queue/message", "/environments/0/routes/0/target"];
+    let label = json!({ "join": { "parts": [output("host"), ":", 3] } });
+    let wanted = [env, label, json!({ "secret": { "name": "TOKEN_3" } }), message, json!("app:api/process:web")];
+    let places = ["/apps/0/env", "/apps/0/source/node/env/LABEL", "/apps/0/settings/token", "/apps/0/resources/receipts/queue/message", "/environments/0/routes/0/target"];
     assert_eq!(places.map(|place| document.pointer(place).cloned()), wanted.map(Some));
     let lines = ["/apps/0", "/apps/0/settings/token", "/apps/0/env/DATA"].map(|place| sites.get(place).map(|(_, line)| *line));
     assert_eq!(lines, [Some(10), Some(13), Some(16)], "each builder stands at the line of its call");
@@ -161,11 +156,11 @@ fn main() -> Backend {
 fn a_resource_taken_from_an_app_stands_at_the_address_of_its_object_in_rust() -> Result<(), Failure> {
     let statements = r#"use zirbana_declarations::{Backend, app, backend, bucket, environment, grant, node, postgres};
 fn main() -> Backend {
-    let (db, media) = (postgres(), bucket().name("media"));
-    let api = app("api", node("api")).resource("db", &db).resource("files", &media);
-    let site = app("site", node("site")).resource("db", api.select(&db));
-    let grants = [grant(&db), grant(api.select(&db)), grant(&media), grant(api.select(&media))].map(|grant| grant.to(["shop/production"]));
-    backend("studio").apps([&api, &site]).environments([environment("live").grants(grants)])
+    let (db, media, to) = (postgres(), bucket("media"), "shop/production");
+    let api = app("api", node("api")).resources("db", &db).resources("files", &media);
+    let site = app("site", node("site")).resources("db", api.select(&db));
+    let grants = [grant(&db, to), grant(api.select(&db), to), grant(&media, to), grant(api.select(&media), to)];
+    backend("studio").apps([&api, &site]).environments(environment("live").grants(grants))
 }
 "#;
     let (document, _) = Program::new(&Path::new(ROOT).join(DECLARATIONS), statements)?.evaluate()?;
@@ -176,38 +171,39 @@ fn main() -> Backend {
 }
 
 #[test]
+fn what_another_backend_grants_is_read_and_bound_by_its_address_in_rust() -> Result<(), Failure> {
+    let statements = r#"use zirbana_declarations::{Backend, app, backend, environment, granted, node, override_, postgres};
+fn main() -> Backend {
+    let ledger = granted::database("studio/production/app:books/database:db");
+    let shop = app("shop", node("shop")).resources("orders", postgres()).env("LEDGER", ledger.read_url());
+    backend("shop").apps(&shop).environments(environment("production").overrides(override_(&shop).resources("orders", &ledger)))
+}
+"#;
+    let (document, sites) = Program::new(&Path::new(ROOT).join(DECLARATIONS), statements)?.evaluate()?;
+    let read = json!({ "output": { "from": "studio/production/app:books/database:db", "field": "readUrl" } });
+    let found = ["/apps/0/env/LEDGER", "/environments/0/overrides/0/resources/orders"].map(|place| document.pointer(place).cloned());
+    assert_eq!(found, [Some(read), Some(json!({ "granted": "studio/production/app:books/database:db" }))]);
+    assert_eq!(sites.get("/environments/0/overrides/0/resources/orders/granted").map(|(_, line)| *line), Some(9), "the call that states the address");
+    Ok(())
+}
+
+#[test]
 fn a_field_reaches_the_record_under_any_name_in_rust() -> Result<(), Failure> {
-    let rule = |tag: &str| {
-        let payload = json!({ "properties": { "in": { "type": "string" } }, "required": ["in"] });
-        json!({ "x-builder": { "builder": ["in"] }, "properties": { tag: payload }, "required": [tag] })
-    };
-    let schema = schemars::Schema::try_from(json!({
-        "title": "Backend",
-        "x-builder": { "builder": ["max-size"] },
-        "properties": {
-            "2fa": { "type": "boolean" }, "max-size": { "type": "integer" }, "type": { "type": "string" }, "rest": { "$ref": "#/$defs/Rest" },
-            "rules": { "items": { "$ref": "#/$defs/Rule" } }, "window": { "$ref": "#/$defs/Window" }
-        },
-        "required": ["max-size"],
-        "$defs": {
-            "Rest": { "type": "object" }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
-            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
-        }
-    }))?;
+    let (schema, wanted) = spellings()?;
     let package = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let rendered = Builders::compile(&schema).map_err(|errors| errors.first().to_string())?.render(Language::Rust, "zirbana-declarations", "1.0.0");
     let runtime = ["declaration.rs", "evaluation.rs"].map(|file| fs_err::read_to_string(Path::new(ROOT).join(DECLARATIONS).join(file)).map(|text| (file.into(), text)));
     let manifest = "[package]\nname = \"zirbana-declarations\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nserde_json = \"1\"\n[workspace]\n";
     let runtime = runtime.into_iter().collect::<io::Result<Vec<_>>>()?;
     iter::chain(rendered, runtime).chain([("Cargo.toml".into(), manifest.to_owned())]).try_for_each(|(path, text)| fs_err::write(package.path().join(path), text))?;
-    let statements = r#"use zirbana_declarations::{Backend, Rest, Window, WindowFrom, backend, delete, none};
+    let statements = r#"use zirbana_declarations::{Backend, Partition, Rest, Window, WindowFrom, backend, delete, github, none};
 fn main() -> Backend {
-    let window = Window::new().from(WindowFrom::A).max_age(1);
-    backend(5)._2fa(true).type_("t").window(window).rest(Rest::new()).rules([delete("a")]).rules([none("b")])
+    let window = Window::new(WindowFrom::A).max_age(1);
+    backend(5)._2fa(true).read_only(true).window(window).rest(Rest::new()).rules((delete("a"), none("b")))
+        .partitions([Partition::time("1d"), Partition::count(7)]).ports(("http", 7)).labels("a", ("http", 7)).labels("b", "http").delivery(github("c"))
 }
 "#;
     let (document, _) = Program::new(package.path(), statements)?.evaluate()?;
-    let rules = json!([{ "delete": { "in": "a" } }, { "none": { "in": "b" } }]);
-    assert_eq!(document, json!({ "2fa": true, "max-size": 5, "type": "t", "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": rules }));
+    assert_eq!(document, wanted);
     Ok(())
 }

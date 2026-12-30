@@ -91,7 +91,7 @@ fetch() {
 
 stage() {
     if test "$kind" = copy && ! present "$detail"; then
-        absent "$detail"
+        absent -d -- "$detail"
         kind=absent missing="$missing $index "
     fi
     if test -n "$outer"; then
@@ -105,10 +105,10 @@ stage() {
         done
         ! present "$staged" || rm -rf -- "$staged"
     elif present "$path"; then
-        test -w "$parent/" || denied "$path"
+        test -w "$parent/" || reserve "$parent/$batch.new"
         case $kind in absent|copy) ;; *) ! is_folder "$path" || refuse "$path" 'Is a directory';; esac
     else
-        absent "$path"
+        absent -d -- "$path"
     fi
     test "$kind" != absent || return 0
     create "$parent"
@@ -159,7 +159,7 @@ commit() {
         if is_folder "$path" || { present "$path" && is_folder "$staged"; }; then retire "$former"; fi
         mv -f -- "$staged" "$parent/"
     fi
-    printf '%s\0' "$path"
+    printf '%s\0' "$path" || :
 }
 
 restore() { test -n "$outer" || present "$path" || ! present "$former/${path##*/}" || mv -- "$former/${path##*/}" "$parent/"; }
@@ -185,11 +185,11 @@ trap : HUP INT TERM
     set -e
     each stage "$@"
     each 'beside printf %s\0' "$@" | persist ''
-    trap '' HUP INT TERM
+    trap '' HUP INT PIPE TERM
     each commit "$@"
 )
 status=$? discard=keep
-trap '' HUP INT TERM
+trap '' HUP INT PIPE TERM
 test "$status" -ne 0 || { discard='rm -rf --' && each above "$@" | persist -prune; } || status=$?
 (
     set -e

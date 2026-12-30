@@ -16,20 +16,21 @@ name = "ssh"
 path = "main.rs"
 
 [dependencies]
+futures = { workspace = true, features = ["alloc"] }
 rand.workspace = true
 russh.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 zirbana-docker-tests.workspace = true
 zirbana-ssh.workspace = true
 
 [dev-dependencies]
 fs-err.workspace = true
-futures.workspace = true
 jiff.workspace = true
 proptest.workspace = true
 rstest.workspace = true
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
 zirbana-faults.workspace = true
 zirbana-terminal.workspace = true
 

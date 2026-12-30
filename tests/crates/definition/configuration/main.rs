@@ -8,15 +8,17 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::{app::App, literal, project::Document};
-use zirbana_configuration::{Library, ProjectError, Reader, Target};
+use zirbana_configuration::{Inputs, Language, Library, ProjectError, Reader, RenderError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod clients;
+mod descriptions;
 mod discovery;
-#[cfg(feature = "postgres")]
 mod host;
 mod messages;
-#[cfg(feature = "postgres")]
+mod openapi;
+mod protobuf;
 mod queries;
 mod reading;
 
@@ -25,8 +27,7 @@ mod reading;
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const DOTNET_FRAMEWORK: &str = "net11.0";
 const PYTHON_PACKAGES: &str = "sdks/python/zirbana/python";
-const SHARED_CSHARP: &str =
-    concat!(r#"<ItemGroup><Compile Include=""#, env!("CARGO_MANIFEST_DIR"), r#"/csharp/Reading.cs;"#, env!("CARGO_MANIFEST_DIR"), r#"/../../../sdks/dotnet/Zirbana/*.cs" /></ItemGroup>"#);
+const SHARED_CSHARP: &str = concat!(r#"<ItemGroup><ProjectReference Include=""#, env!("CARGO_MANIFEST_DIR"), r#"/../../../sdks/dotnet/Zirbana/Zirbana.csproj" /></ItemGroup>"#);
 
 const RUST: &str = r#"mod orders;
 
@@ -66,9 +67,8 @@ enum Failure {
     Placed(#[from] ProjectError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[cfg(feature = "postgres")]
     #[error("{_0:?}")]
-    Refused(Vec<zirbana_configuration::queries::QueryError>),
+    Refused(Vec<RenderError>),
     #[error("`{}` takes no app file", project.display())]
     Unplaced { project: PathBuf },
 }
@@ -77,8 +77,8 @@ enum Failure {
 
 fn run_command(command: &mut Command) -> Result<String, Failure> {
     let output = command.output()?;
-    let printed = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
-    if output.status.success() { Ok(printed) } else { Err(Failure::Ended { program: command.get_program().into(), status: output.status, printed }) }
+    let [printed, warned] = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    if output.status.success() { Ok(printed) } else { Err(Failure::Ended { program: command.get_program().into(), status: output.status, printed: [printed, warned].concat() }) }
 }
 
 fn type_checker(folder: &Path) -> Command {
@@ -87,13 +87,13 @@ fn type_checker(folder: &Path) -> Command {
     checker
 }
 
-const fn extension(target: Target) -> &'static str {
-    match target {
-        Target::TypeScript => "ts",
-        Target::JavaScript => "js",
-        Target::Python => "py",
-        Target::Rust => "rs",
-        Target::CSharp => "cs",
+const fn extension(language: Language) -> &'static str {
+    match language {
+        Language::TypeScript => "ts",
+        Language::JavaScript => "js",
+        Language::Python => "py",
+        Language::Rust => "rs",
+        Language::CSharp => "cs",
     }
 }
 
@@ -106,16 +106,17 @@ fn write_files(folder: &Path, files: Vec<(PathBuf, String)>) -> io::Result<()> {
     })
 }
 
-fn write_apps(folder: &Path, (target, library): (Target, Library), apps: &[App]) -> io::Result<()> {
+fn write_apps(folder: &Path, (language, library): (Language, Library), apps: &[App]) -> io::Result<()> {
     apps.iter().try_for_each(|app| {
         let name = app.id.name();
-        let path = match target {
-            Target::Python => format!("{name}/__init__.py"),
-            Target::Rust => format!("{name}/mod.rs"),
-            Target::CSharp => format!("{name}/Zirbana.g.cs"),
-            Target::TypeScript | Target::JavaScript => format!("{name}.{}", extension(target)),
+        let path = match language {
+            Language::Python => format!("{name}/__init__.py"),
+            Language::Rust => format!("{name}/mod.rs"),
+            Language::CSharp => format!("{name}/Zirbana.g.cs"),
+            Language::TypeScript | Language::JavaScript => format!("{name}.{}", extension(language)),
         };
-        write_files(folder, Reader { path: path.into(), target, library, .. }.render(&document(apps), app))
+        let files = Reader { path: path.into(), language, library, .. }.render(&document(apps), app, Inputs { .. });
+        write_files(folder, files.map_err(|refusals| io::Error::other(format!("{refusals:?}")))?)
     })
 }
 
@@ -144,7 +145,7 @@ fn build_dotnet(project: &Path) -> Result<Command, Failure> {
 
 #[rstest]
 #[case::typescript(
-    Target::TypeScript,
+    Language::TypeScript,
     ["./server.ts", "zirbana/connections"],
     r#"import type { Endpoint, Identity, Queue, RelationalDatabase } from "<connections>";
 import { fixtures, getDb, getInbox, resources } from "./server.ts";
@@ -175,7 +176,7 @@ export const shared: string = published({}).db.password;
 "#
 )]
 #[case::python(
-    Target::Python,
+    Language::Python,
     ["server.connections", "zirbana.connections"],
     r#"from typing import Literal
 
@@ -202,7 +203,7 @@ guide.resources({}).db.password  # ty: ignore[missing-attribute]
 "#
 )]
 fn app_code_is_checked_against_the_types_of_what_it_reads(
-    #[case] target: Target,
+    #[case] language: Language,
     #[case] modules: [&str; 2],
     #[case] consumer: &str,
     #[values(Library::Embedded, Library::Referenced)] library: Library,
@@ -211,10 +212,10 @@ fn app_code_is_checked_against_the_types_of_what_it_reads(
     let [embedded, referenced] = modules;
     let consumer = consumer.replace("<connections>", if library == Library::Embedded { embedded } else { referenced });
     let apps = reading::app_definitions()?.into_iter().filter(|app| ["server", "guide"].contains(&app.id.name().as_ref())).collect::<Vec<_>>();
-    write_apps(project.path(), (target, library), &apps)?;
-    fs_err::write(project.path().join("consumer").with_extension(extension(target)), consumer)?;
+    write_apps(project.path(), (language, library), &apps)?;
+    fs_err::write(project.path().join("consumer").with_extension(extension(language)), consumer)?;
     let root = Path::new(ROOT);
-    if target == Target::Python {
+    if language == Language::Python {
         return run_command(&mut type_checker(project.path())).map(drop);
     }
     let options = json!({ "isolatedDeclarations": true, "declaration": true, "paths": { "zirbana/*": [root.join("sdks/typescript/zirbana/*.ts")] } });
@@ -226,7 +227,7 @@ fn app_code_is_checked_against_the_types_of_what_it_reads(
 
 #[rstest]
 #[case::typescript(
-    (Target::TypeScript, Library::Referenced),
+    (Language::TypeScript, Library::Referenced),
     r#"import { send, work, type Transaction } from "zirbana/jobs";
 import type { EventsMessage, EventsMessageMoved, ReceiptsMessage, ReceiptsMessageState } from "./messages.ts";
 import { getEvents, getInbox, getReceipts } from "./orders.ts";
@@ -253,7 +254,7 @@ await work(getInbox(), (job) => void job.payload.total);
 "#
 )]
 #[case::javascript(
-    (Target::JavaScript, Library::Referenced),
+    (Language::JavaScript, Library::Referenced),
     r#"import { getInbox } from "./orders.js";
 
 /** @import { EventsMessage, EventsMessageMoved, ReceiptsMessage } from "./messages.js" */
@@ -274,7 +275,7 @@ export const inbox = getInbox();
 "#
 )]
 #[case::python(
-    (Target::Python, Library::Referenced),
+    (Language::Python, Library::Referenced),
     r#"from json import dumps
 from typing import Literal
 from orders import get_inbox, get_origin, get_receipts, resources
@@ -315,7 +316,7 @@ print(dumps([outgoing, {**moved, "visits": 3}]))
 "#
 )]
 #[case::csharp(
-    (Target::CSharp, Library::Referenced),
+    (Language::CSharp, Library::Referenced),
     r#"using System.Text.Json;
 using Zirbana;
 using Zirbana.OrdersApp;
@@ -336,9 +337,9 @@ EventsMessageMoved moved = new()
 Console.Write($"[{JsonSerializer.Serialize(receipt, MessagesJson.Default.ReceiptsMessage)}, {JsonSerializer.Serialize(moved)}]");
 "#
 )]
-#[case::rust((Target::Rust, Library::Embedded), RUST)]
-#[case::rust_with_a_shared_library((Target::Rust, Library::Referenced), RUST)]
-fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case] (target, library): (Target, Library), #[case] consumer: &str) -> Result<(), Failure> {
+#[case::rust((Language::Rust, Library::Embedded), RUST)]
+#[case::rust_with_a_shared_library((Language::Rust, Library::Referenced), RUST)]
+fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case] (language, library): (Language, Library), #[case] consumer: &str) -> Result<(), Failure> {
     let line = json!({ "type": "object", "properties": { "name": { "type": "string" }, "None": { "type": "boolean" } }, "required": ["name"] });
     let receipt = json!({
         "type": "object",
@@ -373,20 +374,20 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
         }
     }))?;
     let (project, root) = (TempDir::new()?, Path::new(ROOT));
-    write_apps(project.path(), (target, library), &[orders])?;
-    let program = project.path().join("consumer").with_extension(extension(target));
+    write_apps(project.path(), (language, library), &[orders])?;
+    let program = project.path().join("consumer").with_extension(extension(language));
     fs_err::write(&program, consumer)?;
-    let printed = match target {
-        Target::Python => {
+    let printed = match language {
+        Language::Python => {
             run_command(&mut type_checker(project.path()))?;
             run_command(Command::new("python3").arg("-B").arg(program).env("PYTHONPATH", root.join(PYTHON_PACKAGES)))?
         }
-        Target::CSharp => {
+        Language::CSharp => {
             let file = project.path().join("Orders.csproj");
             write_csproj(&file, "Exe", SHARED_CSHARP)?;
             run_command(&mut build_dotnet(&file)?)?
         }
-        Target::Rust => {
+        Language::Rust => {
             let shared = if library == Library::Embedded { String::new() } else { format!("zirbana-resources.path = {:?}\n", root.join("crates/definition/resources")) };
             let dependencies = format!("[dependencies]\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\n{shared}");
             let manifest = format!("[workspace]\n\n[package]\nname = \"orders\"\nedition = \"2024\"\n\n[[bin]]\nname = \"orders\"\npath = \"consumer.rs\"\n\n{dependencies}");
@@ -394,7 +395,7 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
             fs_err::copy(root.join("Cargo.lock"), project.path().join("Cargo.lock"))?;
             run_command(Command::new("cargo").args(["run", "--quiet", "--offline"]).current_dir(project.path()))?
         }
-        Target::TypeScript | Target::JavaScript => {
+        Language::TypeScript | Language::JavaScript => {
             let options =
                 json!({ "allowJs": true, "checkJs": true, "types": ["node"], "typeRoots": [root.join("node_modules/@types")], "paths": { "zirbana/*": [root.join("sdks/typescript/zirbana/*.ts")] } });
             fs_err::write(project.path().join("tsconfig.json"), json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": options }).to_string())?;
@@ -424,7 +425,8 @@ RelationalDatabaseConnection remote = new("", 1, "", "", "",
     "postgresql://portfolio%40owner:hush%3Adb%3Bpart@primary.example.test:5544/portfolio%2Ddb?options=-c%20search_path%3Dbilling&sslrootcert=system",
     "", "postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?sslmode=verify-ca&application_name=reports+jobs%3D%22night%22&channel_binding=require&unknown=1", true, null);
 QueueReceiverConnection local = new("postgres", "", "postgresql://local:@[::1]/portfolio", "uploads", false);
-string[] stated = [(string)remote.ConnectionString, (string)remote.ReadConnectionString, (string)local.PoolConnectionString];
+QueueReceiverConnection several = new("postgres", "", "postgresql://one.example.test:5432,two.example.test:5433/shop?user=app&password=hush%26more&target_session_attrs=read-write", "uploads", true);
+string[] stated = [(string)remote.ConnectionString, (string)remote.ReadConnectionString, (string)local.PoolConnectionString, (string)several.PoolConnectionString];
 Console.Write(JsonSerializer.Serialize(stated.Select(text =>
 {
     DbConnectionStringBuilder parsed = new() { ConnectionString = text };
@@ -439,9 +441,11 @@ Console.Write(JsonSerializer.Serialize(stated.Select(text =>
     let want = json!([
         { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "ssl mode": "VerifyFull",
           "options": "-c search_path=billing" },
-        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "VerifyCA",
+        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "verifyca",
           "application name": "reports+jobs=\"night\"", "channel binding": "require" },
-        { "host": "::1", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" }
+        { "host": "::1", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" },
+        { "host": "one.example.test:5432,two.example.test:5433", "username": "app", "password": "hush&more", "database": "shop", "ssl mode": "VerifyFull",
+          "target session attributes": "read-write", "no reset on close": "True" }
     ]);
     assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, want);
     Ok(())

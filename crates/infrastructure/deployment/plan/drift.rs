@@ -1,23 +1,37 @@
 use core::{fmt, mem::take};
+use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
+use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zirbana::reference::Kind;
+use zirbana::route::Addressed;
 use zirbana::{names::Name, project::Document, reference::Address};
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::selection::Selection;
+use zirbana_provisioning::graph::{Graph, Reason};
+use zirbana_state::StateFailure;
 
 use crate::DeploymentError;
 use crate::changes::comparison::{Difference, Field, Reading, fields};
-use crate::definition::disclosure::Disclose;
+use crate::changes::observation::{ObservedState, ResourceObservation};
+use crate::definition::disclosure::disclosed;
+use crate::definition::target;
 use crate::host::{Host, Run};
+use crate::machines::hosts::Reached;
+use crate::observation::monitoring;
+use crate::plan::{Planner, Review, resources::includes_subject};
+use crate::state::Snapshot;
+use crate::state::work::Infrastructure;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod accounts;
 mod resources;
 mod services;
-mod workloads;
+mod volumes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,11 +54,11 @@ pub struct Report {
     pub release: Option<uuid::Uuid>,
     pub differences: Vec<Difference>,
     pub unread: Vec<Unread>,
+    #[serde(skip)]
+    pub(crate) changing: BTreeSet<Address>,
 }
 
 impl Report {
-    pub(crate) fn new(backend: Name, environment: Name) -> Self { Self { backend, environment, observed_at: jiff::Timestamp::now(), release: None, differences: Vec::new(), unread: Vec::new() } }
-
     #[must_use]
     pub fn is_drifted(&self) -> bool { self.differences.iter().flat_map(|difference| &difference.fields).any(Field::is_drifted) }
 
@@ -54,40 +68,23 @@ impl Report {
         self.unread.dedup();
     }
 
-    pub(crate) async fn read(
-        &mut self,
-        planner: &crate::plan::Planner<'_>,
-        intent: &Intent,
-        (placement, selected): (Option<&Placement>, &Selection),
-        inventory: &crate::plan::inventory::Inventory,
-        machines: &std::collections::BTreeMap<Name, crate::plan::inventory::Reached>,
-        state: Option<&crate::state::Snapshot>,
-    ) {
-        self.release = state.and_then(crate::state::Snapshot::whole_release).map(|release| release.revision.id);
-        self.unread.extend(inventory.unscheduled.iter().map(accounts::failure));
-        self.unread.extend(inventory.unresolved().map(|(address, reason)| Unread { address, reason }));
-        let reached = placement.map_or(selected, |placed| &placed.selection);
-        let read = futures::future::OptionFuture::from(state.map(|snapshot| resources::read(planner, intent, (placement, reached), inventory, machines, snapshot)));
-        self.extend(read.await.into_iter().flatten());
+    fn is_changing(&self, address: &Address) -> bool { self.changing.iter().any(|claim| claim.contains(address)) }
+
+    fn withhold(&mut self) {
+        let (differences, unread) = (take(&mut self.differences), take(&mut self.unread));
+        let open = self.changing.iter().map(|address| Unread { address: Some(address.clone()), reason: "it was being changed during the review".to_owned() }).collect_vec();
+        self.differences = differences.into_iter().filter(|difference| !self.is_changing(&difference.address)).collect();
+        self.unread = unread.into_iter().filter(|unread| !unread.address.as_ref().is_some_and(|address| self.is_changing(address))).chain(open).collect();
         self.sort();
     }
 
-    pub(crate) fn extend(&mut self, evidence: impl IntoIterator<Item = Result<Option<Difference>, DeploymentError>>) {
-        evidence.into_iter().for_each(|result| match result {
-            Ok(difference) => self.differences.extend(difference),
-            Err(error) => self.unread.push(accounts::failure(&error)),
-        });
-    }
-
-    pub(crate) fn declarations(&mut self, graph: &zirbana_provisioning::graph::Graph<Address, Value>, state: &crate::state::Snapshot) {
-        use zirbana_provisioning::graph::Reason;
-
-        let changes = graph.iter().filter(|change| !matches!(change.address.kind(), zirbana::reference::Kind::Artifacts | zirbana::reference::Kind::Release)).filter_map(|change| {
+    pub(crate) fn declarations(&mut self, graph: &Graph<Infrastructure>, state: &Snapshot) {
+        let changes = graph.iter().filter(|change| !matches!(change.address.kind(), Kind::Artifacts | Kind::Release)).filter_map(|change| {
             let recorded = state.record(&change.address).and_then(|record| record.current.as_ref());
             let fields: Vec<Field> = match &change.reason {
                 Reason::Declared(_) => {
-                    let declared = change.work.clone().disclosed();
-                    let prior = recorded.map(|request| request.work.clone().disclosed());
+                    let declared = disclosed(change.work.clone()).settings();
+                    let prior = recorded.map(|request| disclosed(request.work.clone()).settings());
                     fields("settings", [Some(&declared), prior.as_ref(), prior.as_ref()]).into_iter().map(|field| Field { observed: Reading::Unknown, ..field }).collect()
                 }
                 Reason::Undeclared if change.recorded => Field::compared("resource", [Reading::Absent, Reading::from(Value::Bool(true)), Reading::Unknown]).into_iter().collect(),
@@ -97,7 +94,62 @@ impl Report {
             Difference::of(change.address.clone(), None, fields)
         });
         self.differences.extend(changes);
-        self.sort();
+        self.withhold();
+    }
+}
+
+pub(crate) struct Subjects<'plan> {
+    planner: &'plan Planner<'plan>,
+    placement: Option<&'plan Placement>,
+    reached: &'plan Selection,
+    routes: &'plan [Addressed],
+}
+
+impl<'plan> Subjects<'plan> {
+    pub(crate) fn new(planner: &'plan Planner<'plan>, intent: &'plan Intent, (placement, selected): (Option<&'plan Placement>, &'plan Selection)) -> Self {
+        let reached = placement.map_or(selected, |placed| &placed.selection);
+        let routes = placement.map_or(intent.routes.as_slice(), |placed| placed.routes.as_slice());
+        Self { planner, placement, reached, routes }
+    }
+
+    fn includes(&self, address: &Address) -> bool { self.planner.is_whole() || includes_subject(self.reached, self.placement.is_some(), (self.planner.named, self.routes), &address.clone().into()) }
+
+    pub(crate) async fn read(&self, machines: &BTreeMap<Name, Reached>, state: &Snapshot) -> Vec<Result<Option<Difference>, DeploymentError>> {
+        resources::read(self.planner, (self.placement, self.routes), machines, state, |address| self.includes(address)).await
+    }
+
+    pub(crate) async fn report(&self, inventory: &crate::plan::inventory::Inventory, state: Option<&Snapshot>, compared: Vec<Result<Option<Difference>, DeploymentError>>) -> Report {
+        let (differences, failed): (Vec<_>, Vec<_>) = compared.into_iter().partition_result();
+        let observed = || inventory.observations.iter().filter(|(address, _)| self.includes(address));
+        let observations = observed().flat_map(|(address, observation)| observation.differences(address, state.is_some_and(|state| state.work(address).is_some())));
+        let silent = observed().filter_map(|(address, observation)| match &observation.state {
+            ObservedState::Unread(reason) => Some(Unread { address: Some(address.clone()), reason: reason.clone() }),
+            ObservedState::Absent | ObservedState::Current | ObservedState::Differs(_) => None,
+        });
+        let unresolved = inventory.unresolved().map(|unresolved| Unread { address: unresolved.address, reason: unresolved.reason });
+        let operator = &self.planner.operator;
+        let later = OptionFuture::from(matches!(self.planner.review, Review::Drift).then(|| operator.state())).await;
+        let changing = state.zip(later.as_ref()).map_or_default(|(earlier, later)| earlier.changing(later.as_ref().unwrap_or(earlier)));
+        let mut report = Report {
+            backend: operator.document.backend.clone(),
+            environment: self.planner.named.id.name().clone(),
+            observed_at: jiff::Timestamp::now(),
+            release: state.and_then(|state| state.releases.whole()).map(|release| release.revision.id),
+            differences: differences.into_iter().flatten().chain(observations).collect(),
+            unread: inventory.unscheduled.iter().chain(&failed).chain(later.as_ref().and_then(|later| later.as_ref().err())).map(accounts::failure).chain(silent).chain(unresolved).collect(),
+            changing,
+        };
+        report.withhold();
+        report
+    }
+}
+
+impl ResourceObservation {
+    fn differences(&self, address: &Address, is_recorded: bool) -> impl Iterator<Item = Difference> {
+        let present = |is_present: bool| is_present.then_some(Value::Bool(true)).into();
+        let absence = matches!(self.state, ObservedState::Absent).then(|| Field::compared("resource", [present(true), present(is_recorded), Reading::Absent])).flatten();
+        let fields = self.fields.iter().map(|(subject, fields)| (subject.clone(), fields.clone()));
+        fields.chain([(None, Vec::from_iter(absence))]).filter_map(|(subject, fields)| Difference::of(address.clone(), subject, fields))
     }
 }
 
@@ -123,13 +175,20 @@ impl fmt::Display for Report {
 
 pub async fn observe(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<Report, DeploymentError> { crate::plan::drift(run, document, environment, host).await }
 
-pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<bool, DeploymentError> {
-    let named = crate::definition::target::environment(document, environment)?;
-    let observing = crate::observation::monitoring::enabled(named).then(async || {
+pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<(), DeploymentError> {
+    let named = target::environment(document, environment)?;
+    let observing = monitoring::enabled(named).then(async || {
         let report = Box::pin(observe(run, document, environment, host)).await?;
-        crate::observation::monitoring::drift(run, document, environment, host, report).await
+        let is_silent = report.unread.iter().any(|unread| !unread.address.as_ref().is_some_and(|address| report.changing.contains(address)));
+        let changing = report.changing.first().filter(|_| !is_silent).map(ToString::to_string);
+        let is_reviewed = monitoring::drift(run, document, environment, host, report).await?;
+        match changing {
+            _ if is_reviewed => Ok(()),
+            Some(address) => Err(StateFailure::Changed { partition: environment.to_string(), address }.into()),
+            None => Err(DeploymentError::Unresolved("resources the drift review could not read")),
+        }
     });
-    futures::future::OptionFuture::from(observing).await.transpose().map(|healthy| healthy.unwrap_or(true))
+    OptionFuture::from(observing).await.unwrap_or(Ok(()))
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

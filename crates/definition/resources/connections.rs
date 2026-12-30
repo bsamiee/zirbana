@@ -1,6 +1,6 @@
 // Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`. Change that file in place of this one.
 
-use crate::reading::{DatabaseUrl, Secret, Value, Variables, record};
+use crate::reading::{DatabaseUrl, Secret, record};
 
 record! {
     /// PostgreSQL database.
@@ -167,6 +167,10 @@ record! {
         host: String = "HOST",
         port: core::num::NonZero<u16> = "PORT",
         url: String = "URL",
+        /// Whether the server proves its name with a certificate.
+        tls: bool = "TLS",
+        /// File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.
+        authority: Option<String> = "AUTHORITY",
     }
 
     /// Process of an app that runs for a test.
@@ -174,6 +178,10 @@ record! {
         host: String = "HOST",
         port: core::num::NonZero<u16> = "PORT",
         url: String = "URL",
+        /// Whether the server proves its name with a certificate.
+        tls: bool = "TLS",
+        /// File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.
+        authority: Option<String> = "AUTHORITY",
         /// Address with a host name of its own, which keeps its cookies apart from those of another lease.
         public_url: String = "PUBLIC_URL",
     }

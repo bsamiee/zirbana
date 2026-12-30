@@ -1,16 +1,17 @@
 # [CODE_HOSTS]
 
-`zirbana-code-hosts` reads GitHub branches and pull requests, checks out commits and records deployments. It also reads the GitHub Actions job a program runs in and writes workflows whose jobs sign in to clouds and secret stores. Use nightly Rust, a Tokio runtime with I/O and time enabled and Git 2.49 or later for [`clone --revision`](https://git-scm.com/docs/git-clone).
+`zirbana-code-hosts` checks out commits of any Git host, reads GitHub branches and pull requests, and records comments, deployments, commit statuses and checks there without repeating one. It also reads the GitHub Actions job a program runs in and writes workflows whose jobs sign in to clouds and secret stores. Use nightly Rust, a Tokio runtime with I/O and time enabled and Git 2.49 or later for [`clone --revision`](https://git-scm.com/docs/git-clone).
 
 ```rust
 use secrecy::SecretString;
 use tokio::process::Command;
-use zirbana_code_hosts::GitHub;
+use zirbana_code_hosts::github::{GitHub, RepositoryName};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = SecretString::from(std::env::var("GITHUB_TOKEN")?);
-    let github = GitHub::open(GitHub::client(Some(&token))?, "acme", "shop").await?;
+    let shop = RepositoryName { owner: "acme".to_owned(), name: "shop".to_owned() };
+    let github = GitHub::open(GitHub::client(Some(&token))?, &shop).await?;
     let head = github.head(github.default_branch()).await?;
     let checkout = github.checkout(head, Some(&token), &std::env::temp_dir()).await?;
     let built = Command::new("make").current_dir(checkout.path()).status().await?;
@@ -20,31 +21,95 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Tokens need to read contents and, for `pull`, pull requests. Public repositories work with `None` in `client` and `checkout`, within GitHub's low limit for anonymous requests. `GitHub::client` reaches the server that `GITHUB_API_URL` names, as Actions sets it, and `https://api.github.com` without it. For GitHub Enterprise Server outside Actions, set it to `https://<host>/api/v3`.
+Tokens need to read contents and, for `pull` and `merged_pulls`, pull requests. Public repositories work with `None` in `client` and `checkout`, within GitHub's low limit for anonymous requests. `GitHub::client` reaches the server that `GITHUB_API_URL` names, as Actions sets it, and `https://api.github.com` without it. For GitHub Enterprise Server outside Actions, set it to `https://<host>/api/v3`.
+
+Each request names version `2026-03-10` of the REST API. `GitHubError::Limited` says until when GitHub takes no further requests. When GitHub names no time, that is one minute later, as its [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit) ask for. `GitHubError::kind` tells a failure that can pass from one that needs another right or input.
 
 ## [01]-[COMMITS]
 
-`GitHub::open` resolves a repository name to its ID and clone URL. `head` and `pull` use the ID across renames. `checkout` rejects a `Commit` with a different repository ID and fetches from the saved clone URL. After a rename, use `GitHub::by_id` to reopen the repository and refresh its clone URL.
+`GitHub::open` resolves a repository name to its ID and clone URL. All later requests use the ID, so they follow a rename. Every operation on a `Commit` refuses one of another repository. `checkout` fetches from the saved clone URL. After a rename, use `GitHub::by_id` to reopen the repository and refresh it.
 
 `GitHub::commit` turns a pull request’s `head.sha` into a `Commit`, even for a fork. Building a fork gives its code access to everything your process can reach. To exclude forks and deleted repositories, build only when `head.repository.map(|repo| repo.id) == Some(github.id())`.
 
-`origin(folder)` reads the owner and repository name from a local `github.com` clone.
+`GitHub::merged_pulls` returns the pull requests that brought commits into a branch. Merge queues push a whole group at once, so pass `job.event.commits()` with the commit of the job last. It starts at the newest one, leaves out what a pull request it found already brought, and stops after 100 commits, as a token of Actions has 1,000 requests an hour.
+
+`RepositoryName::origin(folder)` reads the owner and name from a local clone of `github.com`, and `RepositoryName::from_address` from the address of a remote.
 
 ## [02]-[DELIVERY]
 
-`GitHub::merged_pull` finds a merge by commit and base branch across all pages. `GitHub::comment` returns the ID and URL of an existing comment with matching text or posts a new comment. Include a run URL in each plan to distinguish separate runs. GitHub refuses a comment of more than `GitHub::COMMENT_LIMIT` characters. Comments need write access to pull requests.
+| [INDEX] | [OPERATION]         | [RECORDS]                                      | [FINDS_AN_EARLIER_ONE_BY]      | [TOKEN_WRITES]  |
+| :-----: | :------------------ | :--------------------------------------------- | :----------------------------- | :-------------- |
+|  [01]   | `comment`           | Comment on a pull request                      | Text                           | Pull requests   |
+|  [02]   | `deployment`        | Commit for an environment                      | Commit, environment and `task` | Deployments     |
+|  [03]   | `deployment_status` | State of a deployment, with a reason and links | Latest status, in all fields   | Deployments     |
+|  [04]   | `commit_status`     | State of a commit under a context              | Latest one of the context      | Commit statuses |
+|  [05]   | `check`             | Check run of a commit, with a summary          | Name and `external_id`         | Checks          |
 
-`GitHub::deployment` records a commit for an environment. Pass a unique task per deployment and reuse it on retries to recover its ID. With `None`, each call creates a deployment and recovery is unavailable. Pass the ID to `deployment_status` with a state and optional log and environment URLs. The latest status must match both URLs, including their absence. An inactive deployment stays inactive. Both calls need write access to deployments.
+GitHub takes no idempotency key for any of them, so a reply that got lost can hide a record that exists. Each operation looks for the record first and returns it. For a check, it brings the run that exists to the state you pass. When its own reply gets lost, it looks again, up to four times over seven seconds, and posts nothing more. If the record does not show, the call returns `GitHubError::GitHub(ProviderError::Unconfirmed(_))`.
 
-`commit_status` compares the latest status for a context by state, description and log URL. It needs write access to commit statuses. `workflow_finished` reads a run's conclusion with read access to Actions.
+`Attempt` says what the caller knows. `First` looks once before it posts. `Repeated` looks up to four times, for a call that may have gone out before the program ended. Somebody has to remember that across the restart:
+- In Actions, GitHub does. `Attempt::from(&job.run)` is `Repeated` from the second attempt of a run on
+- Elsewhere, save the arguments with `Attempt::First`. `attempt.begin(save)` stores `Repeated` for a later call and returns the attempt to pass now
 
-When a writer holds a claim, use `github.clone().fenced(claim.fence())` for its publications. The client asks the claim immediately before each write attempt, including retries after a lookup. A refusal returns `GitHubError::GitHub(ProviderError::NotSent(_))`. Reads can still find an existing publication after the claim ends.
+```rust
+use zirbana_code_hosts::github::actions::Context;
+use zirbana_code_hosts::github::{Attempt, Deployment, DeploymentState, DeploymentStatus, DeploymentTier, GitHub, GitHubError};
 
-Save the repository ID, the arguments and `PublicationAttempt::Initial` before sending a comment, a deployment or a status. `attempt.begin(save)` stores `Recovery` for the call after this one and returns the attempt to pass now. The client searches once before posting. After a lost reply, it looks for the record up to four times with exponential backoff. Each search, including all its pages and retries, has a 30-second limit. A partial response, ambiguous page numbers or a missing, repeated or skipped page leaves the search incomplete. If recovery fails or finds nothing, the call returns the original `GitHubError::GitHub(ProviderError::Unconfirmed(_))` without posting again.
+async fn announce(github: &GitHub, job: &Context, environment: &str) -> Result<(), GitHubError> {
+    let task = format!("deploy:{}:{}", job.run.id, job.run.attempt);
+    let preview = Deployment { environment, task: &task, tier: Some(DeploymentTier::Transient), .. };
+    let id = github.deployment(Attempt::First, job.commit, preview).await?;
+    let deployed = DeploymentStatus { state: DeploymentState::Success, log: Some(job.run.attempt_url()), .. };
+    github.deployment_status(Attempt::First, id, &deployed).await?;
+    github.deactivate(environment, Some(id), None).await
+}
+```
 
-If a full page has no next link and GitHub has given no last page, the client reads one more page. An empty reply confirms the end. A match recovers the publication. Other results leave the search incomplete.
+- Give each deployment a `task` of its own, and the same one when you repeat the call. Runs that deploy again on a rerun put their attempt into it
+- Include the URL of the run in a comment to tell the runs apart
+- `edit_comment` replaces the text of a comment you have the ID of
+- Give a check the same `external_id` in every state, and `Repeated` once it exists
+- Checks need the token of a GitHub App, such as that of an Actions job
+- Without a `tier`, GitHub counts an environment called `production` as the one that visitors use, and no other
+- After a success, GitHub deactivates earlier deployments of an environment by itself, except for `Production` and `Transient`
+- For those, call `deactivate`. It goes back from the replacement to the first inactive deployment, as each one it looks at costs a request
+- Older ones can be active behind it when somebody else ended that one. `deployments` streams all of them, and `deployment_status` ends one
+- Failed deployments keep their state, as they do when GitHub deactivates earlier ones by itself
+- Inactive deployments stay inactive. A status that arrives later changes nothing
+- When an earlier version serves again, record a new deployment of its commit
+- When the link to the next page is broken or repeats a page, the outcome stays open and nothing is posted
+- Serialize the writes to one subject. Concurrent writers, or a record that stays hidden for longer than the search, can still leave a duplicate
+- GitHub refuses a comment of more than `GitHub::COMMENT_LIMIT` characters, and the reason of a status beyond `GitHub::DESCRIPTION_LIMIT`
 
-To resume after an interruption, reopen the repository with `GitHub::by_id` and repeat the saved call with the saved attempt, for example `github.comment(PublicationAttempt::Recovery, pull, &body).await?`. Only four complete misses allow another post. A failed or timed out search leaves the operation pending. `GitHubError::Limited` gives GitHub's retry time. Serialize writes per subject. Concurrent writers and records that stay hidden beyond the search can still cause duplicates.
+When a writer holds a claim, use `github.clone().fenced(claim)` for its publications, with a closure that answers whether the claim still holds. The client asks it right before each write. A refusal returns `GitHubError::GitHub(ProviderError::NotSent(_))`. Reads can still find an existing record after the claim ends.
+
+`has_ended` reads whether an attempt of a workflow run has a conclusion, with read access to Actions. A run that somebody deleted has ended too.
+
+### [02.1]-[DEPLOYMENTS_OF_ACTIONS]
+
+Jobs with an `environment` get a deployment from Actions, which ends it with the job. Such a deployment has the task `deploy` and no payload. It says `success` when the job succeeds, and earlier deployments of the environment become inactive, also those of `production`.
+
+`deployments` streams what an environment has, newest first, each with its latest status. Use it to learn which commit an environment runs, or to post a status for a deployment that Actions made:
+
+```rust
+use std::pin::pin;
+
+use futures::TryStreamExt;
+use zirbana_code_hosts::Commit;
+use zirbana_code_hosts::github::{Attempt, DeploymentState, DeploymentStatus, GitHub, GitHubError};
+
+async fn finish(github: &GitHub, released: Commit, log: &url::Url) -> Result<(), GitHubError> {
+    let newest = pin!(github.deployments("production")).try_next().await?;
+    match newest.filter(|deployment| deployment.commit == released) {
+        Some(deployment) => github.deployment_status(Attempt::Repeated, deployment.id, &DeploymentStatus { state: DeploymentState::Success, log: Some(log.clone()), .. }).await,
+        None => Ok(()),
+    }
+}
+```
+
+Releases can go on after the job that began them, as when one waits for a person. `reopen_deployment(&job.run, commit, "production", reason)` then sets the deployment of that run back to `in_progress`. Call it from a [job behind the first one](#05-workflows), as Actions overwrites what a job says about its own deployment. The call waits up to seven seconds for Actions to end the deployment and returns its ID, or `GitHubError::NotEnded`. Repeating it posts nothing more.
+
+`DeploymentState::Other` holds a state that Actions alone gives, such as `waiting` before a reviewer has answered.
 
 ## [03]-[CHECKOUTS]
 
@@ -53,19 +118,22 @@ To resume after an interruption, reopen the repository with `GitHub::by_id` and 
 - Nothing limits the time of a checkout. Set a limit with `tokio::time::timeout`, which stops Git and deletes the folder
 - Checkouts have no history or tags, so `git describe` finds nothing
 - Git settings, hooks and logins of your user have no effect
-- Your token goes to the host of the repository alone. It is used for submodules there too, and needs access to them
+- Your token goes to the host of the repository alone, through a credential helper. Submodules there use it too, so it needs access to them
+- With a token, redirects from that host make the checkout fail, also after a rename of a submodule's repository
 - Private submodules on another host make the checkout fail
 - Submodules use the commits recorded in each parent, including modules with a different update policy in `.gitmodules`
 - Git LFS requires `git-lfs` in `PATH`. Checkout must download all tracked files, including paths excluded by `.lfsconfig`
 
+`Remote` does the same for any other host. Give it the clone URL, a user name with its token (`oauth2` at GitLab) and SSH addresses under which `.gitmodules` may name that host, apart from the usual ones.
+
 ## [04]-[ACTIONS_JOBS]
 
-`actions::Context::current` describes the GitHub Actions job a program runs in, and returns `None` outside Actions.
+`github::actions::Context::current` describes the GitHub Actions job a program runs in, and returns `None` outside Actions.
 
 ```rust
 use secrecy::SecretString;
-use zirbana_code_hosts::actions::{Context, Event};
-use zirbana_code_hosts::{GitHub, GitHubError};
+use zirbana_code_hosts::github::actions::{Context, Event};
+use zirbana_code_hosts::github::{GitHub, GitHubError};
 
 async fn deploy(token: &SecretString) -> Result<(), GitHubError> {
     let Some(job) = Context::current().await? else { return Ok(()) };
@@ -83,44 +151,66 @@ async fn deploy(token: &SecretString) -> Result<(), GitHubError> {
 
 - `commit` is the head of the pull request for either pull request event, and `GITHUB_SHA` for every other event
 - Reruns keep the event and the commit
-- `Event::Push` has no branch for a tag. `Event::Other` holds the name of an event without a case of its own
+- `Event::Push` has the pushed commits, oldest first, and no branch for a tag
+- `Event::MergeGroup` names the branch a merge queue wants to merge into. `commit` then holds the changes of every pull request in the group
+- `Event::WorkflowDispatch` has the inputs as text. Take them from here rather than through an expression in a script
+- `Event::Other` holds the name of an event without a case of its own
 - `run.url` stays the same across attempts. `run.attempt_url()` leads to the log of this one
 - `set_output`, `export` and `add_path` write for later steps and accept values with line breaks
 - `summarize` adds Markdown to the summary of the step. The runner drops a summary of more than `Context::SUMMARY_LIMIT` bytes
-- Call `mask` on a secret before `export`, so the runner hides it in every log. It writes to standard error and leaves standard output to the program
+- `export_secret` hides the value in every log before it exports it
+- `mask` only hides it, over standard error, and leaves standard output to the program
 
 With `id-token: write`, `zirbana_accounts::github::Identity::actions()?.token(audience)` returns an identity token of the job. The Azure client of that crate takes the same `Identity`.
 
 ## [05]-[WORKFLOWS]
 
-`actions::workflow` has the parts of a workflow file. `Display` writes a `Workflow` as JSON, which GitHub reads as YAML.
+`github::actions::workflow` has the parts of a workflow file. `Display` writes a `Workflow` as JSON, which GitHub reads as YAML. This one deploys and, when the release still waits, has a second job say so:
 
 ```rust
 #![feature(default_field_values)]
 
-use serde_json::json;
-use zirbana_code_hosts::actions::login::Login;
-use zirbana_code_hosts::actions::workflow::{Access, Expression, Job, Step, Workflow, escape_pattern};
+use zirbana_code_hosts::github::actions::login::Login;
+use zirbana_code_hosts::github::actions::workflow::{Access, Concurrency, Environment, Expression, Filter, Job, Step, Triggers, Workflow, escape_pattern};
 
 fn main() {
     let login = Login::Aws { role: Expression::variable("AWS_ROLE_ARN"), region: Expression::variable("AWS_REGION"), audience: None };
     let deploy = Job {
-        runs_on: "ubuntu-latest".to_owned(),
+        runs_on: "ubuntu-latest".into(),
+        environment: Some(Environment { name: "production".to_owned(), .. }),
+        concurrency: Some(Concurrency { group: "production".to_owned(), .. }),
         permissions: [("contents".to_owned(), Access::Read), ("id-token".to_owned(), Access::Write)].into(),
-        steps: vec![login.into(), Step::run("./deploy production".to_owned())],
+        outputs: [("waits_for".to_owned(), Expression::context("steps.deploy.outputs.waits_for"))].into(),
+        steps: vec![login.into(), Step { id: Some("deploy".to_owned()), ..Step::run("./deploy production".to_owned()) }],
         ..
     };
-    let push = json!({ "branches": [escape_pattern("release/1.2")] });
-    let workflow = Workflow { name: "Deploy".to_owned(), on: [("push".to_owned(), push)].into(), jobs: [("deploy".to_owned(), deploy)].into(), .. };
+    let reason = Expression::context("needs.deploy.outputs.waits_for");
+    let hold = Job {
+        needs: vec!["deploy".to_owned()],
+        condition: Some(reason.is_set()),
+        runs_on: "ubuntu-latest".into(),
+        permissions: [("contents".to_owned(), Access::Read), ("deployments".to_owned(), Access::Write)].into(),
+        steps: vec![Step { env: [("REASON".to_owned(), reason.embedded())].into(), ..Step::run("./deploy hold production".to_owned()) }],
+        ..
+    };
+    let on = Triggers { push: Some(Filter { branches: vec![escape_pattern("release/1.2")], .. }), .. };
+    let workflow = Workflow { name: "Deploy".to_owned(), on, jobs: [("deploy".to_owned(), deploy), ("hold".to_owned(), hold)].into(), .. };
     print!("{workflow}");
 }
 ```
 
 - Jobs have no permission beyond those they or the workflow state
+- Jobs read an output through `needs`, which has to name the job that sets it. Without that, GitHub reads the output as empty
+- `runs_on` takes one label as text, a list of labels that all have to match, or a runner group with labels of its own
+- `Environment` applies protection rules and records a deployment. With `deployment: false` there is none, and a custom protection rule fails the job
+- `Concurrency` keeps one waiting job per group and cancels an older one that still waits
+- `Queue::Max` keeps up to 100 waiting. `Queue::CancelInProgress` also ends the job that runs
 - `Step::run` uses Bash and stops at the first command that fails, also within a pipeline
 - Pass values of an event through `env`. An expression inside a script becomes part of its code
+- Join expressions with `&`, `|` and `!`. As in GitHub's `||`, `a | b` is also `b` where `a` is empty
+- `Expression::context` takes any property, such as `github.event_name`, and `Expression::call` any function, such as `case` or `cancelled`
 - `escape_pattern` turns a branch name into a filter for that branch alone. `Expression::literal` quotes a text for a condition
-- `other` on a workflow, job or step takes any key without a field here, such as `timeout-minutes`
+- `other` on a workflow, trigger, job or step takes any key without a field here, such as `timeout-minutes`
 
 `Login` signs in through OpenID Connect and needs `id-token: write`. Its step is skipped while the role, provider or identity is empty, so one workflow can serve repositories that configure different suppliers.
 

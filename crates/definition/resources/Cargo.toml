@@ -14,5 +14,11 @@ test    = false
 doctest = false
 bench   = false
 
+[features]
+clients = ["dep:reqwest"]
+
+[dependencies]
+reqwest = { workspace = true, optional = true }
+
 [lints]
 workspace = true

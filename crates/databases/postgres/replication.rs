@@ -1,0 +1,145 @@
+use core::{iter, str::FromStr};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use sqlx::PgConnection;
+use sqlx::types::Text;
+
+use crate::schema::installation::{self, Privileges, SchemaObjects};
+use crate::{errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH, statistics::Sample};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod failover;
+mod limits;
+mod members;
+mod membership;
+mod modes;
+mod quorum;
+mod reads;
+mod routing;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const SCHEMA: SchemaObjects<'static> =
+    SchemaObjects { name: "wal_positions", declaration: include_str!("replication/wal_positions.sql"), rows: "", privileges: Privileges::PublicRoutines, .. };
+
+pub(crate) const SWITCHOVER: i64 = i64::from_be_bytes(*b"failover");
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, derive_more::Display)]
+#[display("{:X}/{:08X}", _0 >> u32::BITS, _0 & u64::from(u32::MAX))]
+pub struct Lsn(pub u64);
+
+impl Lsn {
+    #[must_use]
+    pub const fn bytes_since(self, earlier: Self) -> u64 { self.0.saturating_sub(earlier.0) }
+}
+
+impl FromStr for Lsn {
+    type Err = InvalidPosition;
+
+    fn from_str(text: &str) -> Result<Self, InvalidPosition> {
+        let is_hexadecimal = |digits: &str| digits.len() <= 8 && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+        let half = |digits: &str| is_hexadecimal(digits).then(|| u32::from_str_radix(digits, 16)).and_then(Result::ok).map(u64::from);
+        let halves = text.split_once('/').and_then(|(high, low)| Some((half(high)?, half(low)?)));
+        halves.map(|(high, low)| Self((high << u32::BITS) | low)).ok_or_else(|| InvalidPosition(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SerializeDisplay, DeserializeFromStr, derive_more::Display)]
+#[display("{system}-{timeline}-{lsn}")]
+pub struct Position {
+    pub system: u64,
+    pub timeline: u32,
+    pub lsn: Lsn,
+}
+
+impl FromStr for Position {
+    type Err = InvalidPosition;
+
+    fn from_str(text: &str) -> Result<Self, InvalidPosition> {
+        let parts = text.split_once('-').and_then(|(system, rest)| Some((system, rest.split_once('-')?)));
+        let position = parts.and_then(|(system, (timeline, lsn))| Some(Self { system: system.parse().ok()?, timeline: timeline.parse().ok()?, lsn: lsn.parse().ok()? }));
+        position.ok_or_else(|| InvalidPosition(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is no position in the WAL of PostgreSQL")]
+pub struct InvalidPosition(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, derive_more::Display)]
+pub struct MemberName(String);
+
+impl MemberName {
+    pub fn unused(stem: &str, taken: impl Fn(&Self) -> bool) -> Result<Self, InvalidMemberName> {
+        let own = stem.replace('-', "_");
+        let numbered = (2_u32..).map(|number| {
+            let suffix = format!("_{number}");
+            own.chars().take(MAX_IDENTIFIER_LENGTH - suffix.len()).chain(suffix.chars()).collect::<String>()
+        });
+        let mut names = iter::once(own.clone()).chain(numbered).map(|name| name.parse::<Self>());
+        names.find(|name| name.as_ref().map_or(true, |name| !taken(name))).unwrap_or_else(|| own.parse())
+    }
+}
+
+impl FromStr for MemberName {
+    type Err = InvalidMemberName;
+
+    fn from_str(text: &str) -> Result<Self, InvalidMemberName> {
+        let is_slot_name = matches!(text.len(), 1..=MAX_IDENTIFIER_LENGTH) && text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_')) && text != "pg_conflict_detection";
+        is_slot_name.then(|| Self(text.to_owned())).ok_or_else(|| InvalidMemberName(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` cannot name a member, as its replication slot takes up to {MAX_IDENTIFIER_LENGTH} lowercase letters, digits and underscores")]
+pub struct InvalidMemberName(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPoint {
+    pub time: Timestamp,
+    pub archived_through: Option<Timestamp>,
+}
+
+impl Sample for RecoveryPoint {
+    const QUERY: &'static str =
+        concat!("SELECT json_build_object('time', statement_timestamp(), 'archived_through', CASE WHEN NOT pg_is_in_recovery() THEN (", include_str!("replication/archived_through.sql"), ") END)");
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn install(connection: &mut PgConnection) -> Result<(), PostgresError> { installation::reconcile(connection, &SCHEMA).await.map(drop) }
+
+pub async fn is_followed(connection: &mut PgConnection, position: Lsn) -> Result<bool, PostgresError> {
+    let followed = sqlx::query_scalar(
+        r#"SELECT NOT EXISTS (SELECT FROM pg_stat_replication WHERE state IS DISTINCT FROM 'backup' AND coalesce(coalesce(replay_lsn, flush_lsn) < lsn, true))
+            AND NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_type = 'physical' AND invalidation_reason IS NULL AND restart_lsn < lsn)
+            AND (current_setting('archive_mode') = 'off'
+                OR NOT EXISTS (SELECT FROM pg_stat_archiver WHERE last_failed_time > coalesce(last_archived_time, '-infinity'))
+                AND NOT EXISTS (SELECT FROM pg_ls_archive_statusdir() WHERE name ~ '^[0-9A-F]{8}(\.history|[0-9A-F]{16})\.ready$'
+                    AND (name LIKE '%.history.ready' OR substr(name, 9, 16) COLLATE "C" < substr(pg_walfile_name(lsn), 9))))
+        FROM CAST($1 AS pg_lsn) lsn"#,
+    );
+    Ok(followed.bind(Text(position)).fetch_one(connection).await?)
+}
+
+pub async fn archived_through(connection: &mut PgConnection) -> Result<Option<Timestamp>, PostgresError> { Ok(RecoveryPoint::observe(connection).await?.archived_through) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::failover::{Contact, Election, ElectionError, Fence, Former, Ineligible, LastPosition, Loss, Promotion, ShutdownCheckpoint};
+#[cfg(feature = "docker")]
+pub(crate) use self::failover::{KEEP_PASSED, UNDO_PASSING};
+pub use self::limits::{DefaultLimits, LimitChange};
+pub use self::members::{Member, Role, Standby, WriterPosition};
+#[cfg(feature = "docker")]
+pub(crate) use self::membership::{AUTHORITY, expose, host, identified};
+pub use self::membership::{Address, Membership, StandbyLogin};
+pub use self::modes::{DataDirectory, Doubt, Mode, Verdict};
+pub use self::quorum::{InvalidPolicy, Nonvoter, Policy, Quorum, StillVoting};
+pub use self::reads::{Isolation, Read, Unreached};
+pub use self::routing::{Activity, BootTime, Reading, Routing, Writer};

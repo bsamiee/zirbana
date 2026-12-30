@@ -6,6 +6,7 @@ use itertools::Itertools;
 use jiff::fmt::friendly::{Direction, SpanPrinter};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
+use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, SERVICE_NAMESPACE};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
@@ -22,9 +23,14 @@ use crate::ServiceIdentity;
 
 mod batches;
 pub(super) mod errors;
-pub(super) mod latency;
+mod releases;
+pub(super) mod requests;
 mod series;
 mod traces;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ROUTE_TARGET: &str = "route.target";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,21 +41,32 @@ mod traces;
 pub enum QueryKind {
     #[default]
     Batches,
+    Copies,
     Errors,
     Exports,
+    Releases,
     Routes,
     Series,
     Services,
     Traces,
 }
 
-pub trait Request: Serialize + DeserializeOwned + Send + Sync {
+pub impl(crate) trait Request: Serialize + DeserializeOwned + Send + Sync {
     type Response: Serialize + DeserializeOwned + Send;
 
     const KIND: QueryKind;
 
     #[doc(hidden)]
     fn answer(&self, store: &TelemetryStore, now: Timestamp) -> impl Future<Output = Result<Self::Response, StoreError>> + Send;
+}
+
+pub impl(crate) trait Filter: Serialize + DeserializeOwned + Send + Sync + 'static {
+    type Record: Serialize + DeserializeOwned + Send + 'static;
+
+    const KIND: QueryKind;
+
+    #[doc(hidden)]
+    fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> impl Future<Output = Result<Page<Self::Record>, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,15 +90,37 @@ impl<F> From<F> for Query<F> {
 impl<F> Query<F> {
     fn limit(&self) -> NonZero<u32> { self.limit.unwrap_or(const { NonZero::new(100).unwrap() }) }
 
-    fn period(&self, now: Timestamp, trace: Option<Uuid>) -> Result<[Timestamp; 2], StoreError> {
-        let recent = || self.until.unwrap_or(now).min(now).saturating_sub(SignedDuration::from_hours(1)).unwrap_or(Timestamp::MIN);
-        let [first, last] = match (trace, self.after) {
-            (None, None) => [recent(), now],
-            (Some(_), _) | (None, Some(_)) => [Timestamp::UNIX_EPOCH, Timestamp::MAX],
-        };
+    fn origins<'query>(&'query self, Scope { baseline, target, .. }: Scope<'query>) -> Result<Vec<BTreeMap<&'query str, &'query str>>, StoreError> {
+        let origin = self.origin.pairs().collect::<BTreeMap<_, _>>();
+        let compared = baseline.map(|baseline| {
+            let mut earlier = origin.clone();
+            let is_named = earlier.insert(DEPLOYMENT_ID, baseline).is_some();
+            is_named.then_some(earlier).ok_or_else(|| StoreError::Query("a comparison names both deployments".to_owned()))
+        });
+        let compared = compared.transpose()?;
+        let workloads = iter::once(origin).chain(compared).collect::<Vec<_>>();
+        let routes = workloads.iter().cartesian_product(target).map(|(workload, target)| {
+            let release = workload.iter().filter(|(key, _)| [SERVICE_NAMESPACE, DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID].contains(key));
+            release.map(|(key, value)| (*key, *value)).chain([(ROUTE_TARGET, target)]).collect()
+        });
+        let routes = routes.collect::<Vec<BTreeMap<_, _>>>();
+        Ok(workloads.into_iter().chain(routes).collect())
+    }
+
+    fn period(&self, now: Timestamp, is_unbounded: bool) -> Result<[Timestamp; 2], StoreError> {
+        let recent = self.until.unwrap_or(now).min(now).saturating_sub(SignedDuration::from_hours(1)).unwrap_or(Timestamp::MIN);
+        let [first, last] = if is_unbounded { [Timestamp::UNIX_EPOCH, Timestamp::MAX] } else { [recent, now] };
         let (since, until) = (self.since.unwrap_or(first), self.until.unwrap_or(last));
         (since <= until).then_some([since, until]).ok_or_else(|| StoreError::Query(format!("start {since} is later than end {until}")))
     }
+}
+
+impl<F: Filter> Request for Query<F> {
+    type Response = Page<F::Record>;
+
+    const KIND: QueryKind = F::KIND;
+
+    async fn answer(&self, store: &TelemetryStore, now: Timestamp) -> Result<Page<F::Record>, StoreError> { F::read(self, store, now).await }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -118,11 +157,12 @@ pub enum Omitted {
     Before(i64),
 }
 
+#[derive(Clone, Copy)]
 struct Scope<'query> {
-    snapshot: Transaction<'static, Sqlite>,
-    selection: Selection<'query>,
-    now: Timestamp,
-    latest: i64,
+    after: Option<i64> = None,
+    trace: Option<Uuid> = None,
+    baseline: Option<&'query str> = None,
+    target: Option<&'query str> = None,
 }
 
 #[derive(Serialize)]
@@ -134,6 +174,10 @@ struct Selection<'query> {
     route: Option<&'query str>,
     deployment: Option<&'query str>,
     resources: Vec<i64>,
+    #[serde(skip)]
+    latest: i64,
+    #[serde(skip)]
+    now: Timestamp,
 }
 
 impl Selection<'_> {
@@ -148,11 +192,9 @@ impl Selection<'_> {
 
         Ok(serde_json::to_string(&Parameters { selection: self, filter }).map_err(encoding)?)
     }
-}
 
-impl Scope<'_> {
     fn page<R>(&self, records: Vec<R>, total: u64) -> Page<R> {
-        let [since, until] = [self.selection.since, self.selection.until].map(Timestamp::from);
+        let [since, until] = [self.since, self.until].map(Timestamp::from);
         let omitted = NonZero::new(total.saturating_sub(records.len() as u64)).map(Omitted::Records);
         Page { since, until: until.min(self.now.max(since)), after: self.latest, omitted, records }
     }
@@ -168,8 +210,7 @@ impl Scope<'_> {
 impl TelemetryStore {
     pub async fn read<Q: Request>(&self, request: &Q, now: Timestamp) -> Result<Q::Response, StoreError> { request.answer(self, now).await }
 
-    pub fn follow<F, R: Send>(&self, query: Query<F>) -> impl Stream<Item = Result<Page<R>, StoreError>> + Send + use<F, R>
-    where Query<F>: Request<Response = Page<R>> {
+    pub fn follow<F: Filter>(&self, query: Query<F>) -> impl Stream<Item = Result<Page<F::Record>, StoreError>> + Send + use<F> {
         stream::try_unfold((self.clone(), query), async |(store, mut next)| {
             loop {
                 if let Some(position) = next.after {
@@ -192,12 +233,9 @@ impl TelemetryStore {
         Ok(())
     }
 
-    async fn scope<'query, F>(&self, query: &'query Query<F>, now: Timestamp, trace: Option<Uuid>, baseline: Option<&str>) -> Result<Scope<'query>, StoreError> {
-        let deployment = query.origin.deployment.as_deref();
-        (baseline.is_none() || deployment.is_some()).ok_or_else(|| StoreError::Query("a comparison names both deployments".to_owned()))?;
-        let [since, until] = query.period(now, trace)?.map(UnixNanos::from);
-        let compared = baseline.map(|baseline| ServiceIdentity { deployment: Some(baseline.to_owned()), ..query.origin.clone() });
-        let origins = iter::once(&query.origin).chain(&compared).map(|origin| origin.pairs().collect()).collect::<Vec<BTreeMap<_, _>>>();
+    async fn select<'query, F>(&self, query: &'query Query<F>, now: Timestamp, scope: Scope<'query>) -> Result<(Transaction<'static, Sqlite>, Selection<'query>), StoreError> {
+        let [since, until] = query.period(now, scope.trace.is_some() || scope.after.is_some())?.map(UnixNanos::from);
+        let origins = query.origins(scope)?;
         let mut snapshot = self.indexed_snapshot().await?;
         let matching = sqlx::query_scalar(
             "
@@ -207,10 +245,10 @@ impl TelemetryStore {
             ",
         );
         let resources = matching.bind(Json(origins)).fetch_all(&mut *snapshot).await?;
-        let latest = latest_sequence(&mut *snapshot).await?;
-        let after = query.after.unwrap_or_default();
-        let selection = Selection { since, until, after, limit: query.limit(), route: query.route.as_deref(), deployment, resources };
-        Ok(Scope { snapshot, selection, now, latest: latest.max(after) })
+        let after = scope.after.unwrap_or_default();
+        let latest = latest_sequence(&mut *snapshot).await?.max(query.after.unwrap_or_default());
+        let selection = Selection { since, until, after, limit: query.limit(), route: query.route.as_deref(), deployment: query.origin.deployment.as_deref(), resources, latest, now };
+        Ok((snapshot, selection))
     }
 }
 
@@ -219,15 +257,15 @@ async fn latest_sequence(database: impl SqliteExecutor<'_>) -> sqlx::Result<i64>
     Ok(sequence.fetch_one(database).await?.unwrap_or_default())
 }
 
-pub(super) fn joined(separator: &str, parts: impl IntoIterator<Item = String>) -> String { parts.into_iter().filter(|part| !part.is_empty()).join(separator) }
+pub(super) fn list(separator: &str, parts: impl IntoIterator<Item = String>) -> String { parts.into_iter().filter(|part| !part.is_empty()).join(separator) }
 
-pub(super) fn named(name: &str, value: Option<impl fmt::Display>) -> String { value.map_or_default(|value| format!("{name} {value}")) }
+pub(super) fn field(name: &str, value: Option<impl fmt::Display>) -> String { value.map_or_default(|value| format!("{name} {value}")) }
 
-fn quoted(text: Option<&str>) -> String { text.map_or_default(|text| serde_json::Value::from(text).to_string()) }
+fn literal(text: Option<&str>) -> String { text.map_or_default(|text| serde_json::Value::from(text).to_string()) }
 
-fn labelled(labels: &BTreeMap<String, serde_json::Value>) -> String { labels.iter().map(|(key, value)| format!("{key}={value}")).join(" ") }
+fn label_list(labels: &BTreeMap<String, serde_json::Value>) -> String { labels.iter().map(|(key, value)| format!("{key}={value}")).join(" ") }
 
-fn measured(value: Option<f64>, unit: &str) -> String {
+fn quantity(value: Option<f64>, unit: &str) -> String {
     match (value, unit) {
         (None, _) => "no value".to_owned(),
         (Some(value), "" | "1") => value.to_string(),
@@ -240,7 +278,8 @@ fn severity_name(number: i32) -> Option<&'static str> {
     severity.as_str_name().strip_prefix("SEVERITY_NUMBER_")
 }
 
-fn elapsed(nanos: i128, direction: Direction) -> String {
+fn elapsed(duration: SignedDuration, direction: Direction) -> String {
+    let nanos = duration.as_nanos();
     let unit = 10_i128.pow(nanos.unsigned_abs().checked_ilog10().unwrap_or_default().saturating_sub(2));
     SpanPrinter::new().direction(direction).duration_to_string(&SignedDuration::from_nanos_i128((nanos + nanos.signum() * unit / 2) / unit * unit))
 }
@@ -249,6 +288,7 @@ fn elapsed(nanos: i128, direction: Direction) -> String {
 
 pub use self::batches::{BatchFilter, StoredBatch};
 pub use self::errors::{ErrorFilter, ErrorGroup, Exception};
-pub use self::latency::{Latency, LatencyChange, RouteFilter, RouteStatistics, ServiceFilter};
-pub use self::series::{Sample, SeriesFilter, StoredSeries};
+pub use self::releases::{Outcomes, ReleaseFilter, ReleaseStatistics, RequestPeriod, RequestSource};
+pub use self::requests::{Latency, RouteFilter, RouteStatistics, ServiceFilter};
+pub use self::series::{CopyFilter, CopyUsage, Sample, SeriesFilter, StoredSeries};
 pub use self::traces::{Trace, TraceEvent, TraceFilter, TraceSpan};

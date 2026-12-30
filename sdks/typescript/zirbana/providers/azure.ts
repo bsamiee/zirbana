@@ -2,18 +2,12 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
+import type * as definition from "#definition";
 import { build, type Declared } from "#values";
 
 /** An Azure image resource ID or a version of a platform image. */
-export type Image = {
-    readonly id: string;
-} | {
-    readonly marketplace: {
-        readonly offer: string;
-        readonly publisher: string;
-        readonly sku: string;
-        readonly version: string;
-    };
+export type Image = { readonly id: string } | {
+    readonly marketplace: { readonly publisher: string; readonly offer: string; readonly sku: string; readonly version: string };
 };
 
 /** Image and network of a virtual machine to create. */
@@ -25,22 +19,25 @@ export type Launch = {
     readonly security?: Security;
 };
 
+/** Copies of an Azure share within its region. */
+export type Redundancy = "zone" | "local";
+
 /** `trusted-launch` starts with Secure Boot and a virtual TPM. `standard` has neither, for unsigned drivers and for machine images. */
 export type Security = "standard" | "trusted-launch";
 
 export type VirtualMachineOptions = {
+    /** The Azure subscription ID. */
+    readonly subscription: string;
+    /** The Azure location name. */
+    readonly region: string;
+    /** The virtual machine SKU name. */
+    readonly size: string;
     /** Credential variable prefix for Azure. */
     readonly credential?: string;
     /** Image and network of the virtual machine to create. */
     readonly launch?: Launch;
-    /** The Azure location name. */
-    readonly region: string;
     /** Resource group for the machine and the objects created with it. Required with `launch`. */
     readonly resourceGroup?: string;
-    /** The virtual machine SKU name. */
-    readonly size: string;
-    /** The Azure subscription ID. */
-    readonly subscription: string;
     /** A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings. */
     readonly zone?: string;
 };
@@ -54,34 +51,68 @@ function virtualMachine(...stated: unknown[]): unknown {
     return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
-export type FlexibleServerOptions = {
-    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
-    readonly admits?: ReadonlyArray<import("#definition").Admission>;
+export type FilesOptions = {
+    /** The Azure subscription ID. */
+    readonly subscription: string;
+    /** The Azure location name. */
+    readonly region: string;
+    /** Resource group of the share. */
+    readonly resourceGroup: string;
+    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
+    readonly adopt?: string;
+    /** Credential variable prefix for Azure. */
     readonly credential?: string;
+    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
+    readonly existing?: string;
+    /** Provisioned IOPS. Omit to use what Azure recommends for the size. */
+    readonly iops?: number;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
+    /** Where Azure keeps copies of the files. Defaults to `zone`. */
+    readonly redundancy?: Redundancy;
+    /** Capacity. Required for a new share. A larger size grows it. */
+    readonly size?: definition.Size;
+    /** The ARM resource ID of an existing subnet for the private endpoint of the share. Leave it out when a declared subnet lists the machines that mount it. */
+    readonly subnet?: string;
+    /** Provisioned throughput in MiB per second. Omit to use what Azure recommends for the size. */
+    readonly throughput?: number;
+};
+
+/** Azure Files share with NFS in a subscription and location. */
+export interface Files extends Declared<"azure.files"> {}
+
+/** Azure Files share with NFS in a subscription and location. */
+function files(options: FilesOptions): Files;
+function files(...stated: unknown[]): unknown {
+    return build({"builder":"azure.files","kind":"FilesystemSource","tag":"azure.files"}, stated);
+}
+
+export type FlexibleServerOptions = {
+    /** The Azure subscription ID. */
+    readonly subscription: string;
     /** The Azure location name. */
     readonly region: string;
     /** Resource group of the server. */
     readonly resourceGroup: string;
-    /** The Flexible Server SKU name. */
-    readonly size: string;
-    /** The Azure subscription ID. */
-    readonly subscription: string;
     /** The Flexible Server SKU tier. */
     readonly tier: string;
+    /** The Flexible Server SKU name. */
+    readonly size: string;
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<definition.Admission>;
+    readonly credential?: string;
 };
 
-/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
+/** Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 export interface FlexibleServer extends Declared<"azure.flexibleServer"> {}
 
-/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
+/** Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 function flexibleServer(options: FlexibleServerOptions): FlexibleServer;
 function flexibleServer(...stated: unknown[]): unknown {
     return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
 }
 
-export type VirtualNetworkOptions = {
-    readonly credential?: string;
-};
+export type VirtualNetworkOptions = { readonly credential?: string };
 
 /** Azure virtual network in one region of a resource group. */
 export interface VirtualNetwork extends Declared<"azure.virtualNetwork"> {}
@@ -127,10 +158,12 @@ function blob(...stated: unknown[]): unknown {
 }
 
 export type DnsOptions = {
+    readonly subscription: string;
+    readonly resourceGroup: string;
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#definition").Address>;
+    readonly aliases?: ReadonlyArray<definition.Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -138,8 +171,6 @@ export type DnsOptions = {
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    readonly resourceGroup: string;
-    readonly subscription: string;
 };
 
 /** A public Azure DNS zone in its subscription and resource group. */
@@ -155,4 +186,4 @@ function dns(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"azure.dns","identity":["id","zone"],"kind":"Zone","tag":"azure.dns"}, stated);
 }
 
-export const azure = { virtualMachine, flexibleServer, virtualNetwork, keyVault, blob, dns };
+export const azure = { virtualMachine, files, flexibleServer, virtualNetwork, keyVault, blob, dns };

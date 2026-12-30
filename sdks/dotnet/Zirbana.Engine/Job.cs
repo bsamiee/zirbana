@@ -1,6 +1,6 @@
-using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,9 +11,63 @@ namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [COMMANDS]
+
+public abstract record JobCommand
+{
+    private protected JobCommand()
+    {
+    }
+
+    public static JobCommand Sleep(TimeSpan duration) => new SleepCommand(duration);
+
+    public static SignalWait<TSignal> Wait<TSignal>(string name, TimeSpan timeout) => new(name, timeout);
+
+    internal abstract Task<Outcome?> ExecuteAsync(JobAttempt attempt);
+}
+
+internal sealed record SleepCommand(TimeSpan Duration) : JobCommand
+{
+    internal override async Task<Outcome?> ExecuteAsync(JobAttempt attempt)
+    {
+        await attempt.SuspendAsync(new Protocol.OperationSleep { Sleep = new() { Duration = Duration } }, static over => over).ConfigureAwait(false);
+        return null;
+    }
+}
+
+public sealed record SignalWait<TSignal> : JobCommand
+{
+    internal SignalWait(string name, TimeSpan timeout) => (Name, Timeout) = (name, timeout);
+
+    public string Name { get; }
+
+    public TimeSpan Timeout { get; }
+
+    public SignalResult<TSignal> Result
+    {
+        get => field ?? throw new InvalidOperationException($"A handler yields its wait for `{Name}` before it reads the result");
+        private set;
+    }
+
+    public override string ToString() => $"wait for {Name} within {Timeout}";
+
+    internal override async Task<Outcome?> ExecuteAsync(JobAttempt attempt)
+    {
+        Result = await attempt.SuspendAsync(new Protocol.OperationWait { Wait = new() { Name = Name, Timeout = Timeout } }, attempt.ReadSignal<TSignal>).ConfigureAwait(false);
+        return null;
+    }
+}
+
+public closed record SignalResult<TSignal>
+{
+    public sealed record Signal(TSignal Payload) : SignalResult<TSignal>;
+
+    public sealed record Timeout : SignalResult<TSignal>;
+}
+
 // --- [OUTCOMES]
 
-public closed record Outcome
+public closed record Outcome : JobCommand
 {
     private sealed record Completion : Outcome;
 
@@ -27,11 +81,13 @@ public closed record Outcome
 
     public static Outcome Failed(string? reason = null) => new Rejection(reason);
 
-    internal Settlement Settle() => this switch
+    internal override Task<Outcome?> ExecuteAsync(JobAttempt attempt) => Task.FromResult<Outcome?>(this);
+
+    internal Protocol.Outcome Settle() => this switch
     {
-        Completion => SettlementWord.Completed,
-        Rejection(var reason) => new FailedSettlement(new(reason)),
-        Postponement(var delay, var reason) => new RetrySettlement(new(delay, reason)),
+        Completion => Protocol.OutcomeName.Completed,
+        Rejection(var reason) => new Protocol.OutcomeFailed { Failed = new() { Reason = reason } },
+        Postponement(var delay, var reason) => new Protocol.OutcomeRetry { Retry = new() { Delay = delay, Reason = reason } },
     };
 }
 
@@ -64,13 +120,14 @@ public sealed class CommitUnknownException(string job, string delivery, Exceptio
 
 // --- [DELIVERY]
 
-public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueued, IReadOnlyDictionary<string, string> Headers, TMessage Payload, long? Position = null)
+public sealed record Job<TMessage>(
+    string Id, int Attempt, DateTimeOffset Enqueued, IReadOnlyDictionary<string, string> Headers, TMessage Payload, long? Position = null, DateTimeOffset? Deadline = null)
 {
-    internal JobAttempt Workflow
-    {
-        private get => field ?? throw new InvalidOperationException($"No worker delivered job {Id}, so it can neither take a step nor be suspended");
-        init;
-    }
+    internal JobAttempt? Delivery { private get; init; }
+
+    private JobAttempt Workflow => Delivery ?? throw new InvalidOperationException($"No worker delivered job {Id}, so it can neither take a step nor be suspended");
+
+    public CancellationReason? Cancellation => Delivery?.Cancellation;
 
     public string IdempotencyKey(string name) => new Guid(MD5.HashData(Encoding.UTF8.GetBytes($"{Id}/key:{name}")), bigEndian: true).ToString();
 
@@ -79,11 +136,11 @@ public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueu
     public Task StepAsync(string name, Func<Task> effect) => Workflow.StepAsync(name, async () =>
     {
         await effect().ConfigureAwait(false);
-        return Payloads.Null;
+        return JobAttempt.Nothing;
     });
 
-    public Task<TResult> StepExternalAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> effect) =>
-        Workflow.StepExternalAsync(name, lookup, effect);
+    public Task<TResult> StepExternalAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> dispatch) =>
+        Workflow.StepExternalAsync(name, lookup, dispatch);
 
     public Task<TResult> StepInTransactionAsync<TResult>(string name, DbConnection connection, Func<DbTransaction, Task<TResult>> effect) =>
         Workflow.StepInTransactionAsync(name, connection, effect);
@@ -91,55 +148,76 @@ public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueu
     public Task StepInTransactionAsync(string name, DbConnection connection, Func<DbTransaction, Task> effect) => Workflow.StepInTransactionAsync(name, connection, async transaction =>
     {
         await effect(transaction).ConfigureAwait(false);
-        return Payloads.Null;
+        return JobAttempt.Nothing;
     });
 
     public Task CompleteInTransactionAsync(DbConnection connection, Func<DbTransaction, Task> effect) => Workflow.CompleteInTransactionAsync(connection, effect);
 
-    public Task SleepAsync(TimeSpan duration) => Workflow.SuspendAsync(new SleepOperation(new(duration)), static over => over);
-
-    public async Task<TSignal> WaitAsync<TSignal>(string name, TimeSpan timeout) =>
-        await Workflow.SuspendAsync(new WaitOperation(new(name, timeout)), Workflow.ReadSignal<TSignal>).ConfigureAwait(false) is { Payload: var signal }
-            ? signal
-            : throw new TimeoutException($"No signal {name} arrived within {timeout}");
-
     public override string ToString() => $"{Id} attempt {Attempt}";
+
+    internal async Task<Outcome> FollowAsync(IAsyncEnumerable<JobCommand> commands)
+    {
+        await foreach (JobCommand command in commands.ConfigureAwait(false))
+        {
+            if (await command.ExecuteAsync(Workflow).ConfigureAwait(false) is { } outcome) return outcome;
+        }
+
+        return Outcome.Completed;
+    }
 }
 
-internal sealed record SignalAnswer<TPayload>(TPayload Payload);
-
-internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelWriter<WorkerRequest> requests)
+internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOptions json, ChannelWriter<Protocol.Request> requests)
 {
-    private static readonly ActivitySource s_activities = new("Zirbana");
-    private readonly ConcurrentDictionary<int, TaskCompletionSource<Answer>> _pending = new();
+    internal static readonly JsonElement Nothing = JsonElement.Parse("null"u8);
+
+    private static readonly ActivitySource Activities = new("Zirbana");
+
+    private readonly Lock _gate = new();
+
+    private readonly Dictionary<uint, TaskCompletionSource<Protocol.Answer>> _pending = [];
+
     private readonly TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     private readonly CancellationTokenSource _cancellation = new();
+
     private readonly CancellationTokenSource _lease = new();
-    private readonly AsyncLocal<int?> _enclosingStep = new();
-    private readonly CountdownEvent _calls = new(1);
-    private int _requestCount;
+
+    private readonly AsyncLocal<uint?> _enclosing = new();
+
+    private CancellationReason? _reason;
+
+    private Exception? _failure;
+
+    private uint _requests;
+
+    private int _calls = 1;
+
+    internal CancellationReason? Cancellation
+    {
+        get
+        {
+            lock (_gate) return _reason;
+        }
+    }
 
     // --- [DELIVERY]
 
     internal async Task RunAsync<TMessage>(string source, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, Action<Job<JsonElement>, Exception> failed, CancellationToken stopping)
     {
-        ActivityContext.TryParse(delivered.Headers.GetValueOrDefault("traceparent"), delivered.Headers.GetValueOrDefault("tracestate"), isRemote: true, out ActivityContext sender);
-        using Activity? activity = s_activities.StartActivity($"process {source}", ActivityKind.Consumer, sender);
+        using Activity? activity = Activities.StartActivity($"process {source}", ActivityKind.Consumer, Sender());
         activity?.SetTag("messaging.operation.name", "process").SetTag("messaging.destination.name", source).SetTag("messaging.message.id", delivered.Id);
         Outcome outcome = await HandleAsync().ConfigureAwait(false);
-        Release();
+        Leave();
         await _idle.Task.ConfigureAwait(false);
-        Send(new CompleteRequest(new(delivered.Token, outcome.Settle())));
-        _cancellation.Dispose();
-        _lease.Dispose();
+        Send(new Protocol.RequestComplete { Complete = new() { Delivery = delivered.Delivery, Outcome = outcome.Settle() } });
 
         async Task<Outcome> HandleAsync()
         {
             try
             {
-                return await handler(delivered.Open(payloads.Read<TMessage>(delivered.Payload), this), _cancellation.Token).ConfigureAwait(false);
+                return await handler(Open(Payloads.Read<TMessage>(delivered.Payload, json)), _cancellation.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException cancellation) when (_cancellation.IsCancellationRequested || stopping.IsCancellationRequested && cancellation.CancellationToken == stopping)
+            catch (OperationCanceledException cancelled) when (_cancellation.IsCancellationRequested || stopping.IsCancellationRequested && cancelled.CancellationToken == stopping)
             {
                 return Outcome.Retry();
             }
@@ -153,7 +231,7 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
 
         void Report(Exception error)
         {
-            Job<JsonElement> job = delivered.Open(delivered.Payload, this);
+            Job<JsonElement> job = Open(delivered.Payload);
             try
             {
                 failed(job, error);
@@ -165,33 +243,57 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
         }
     }
 
-    internal void Cancel() => _ = CancelAsync(_cancellation);
-
-    internal void Revoke() => _ = CancelAsync(_cancellation, _lease);
-
-    private async Task CancelAsync(params CancellationTokenSource[] sources)
+    internal void Cancel(CancellationReason reason)
     {
-        if (!_calls.TryAddCount()) return;
-        await Task.WhenAll(sources.Select(static source => source.CancelAsync())).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        Release();
+        lock (_gate)
+        {
+            _reason ??= reason;
+            _ = _cancellation.CancelAsync();
+        }
     }
 
-    internal TaskCompletionSource<Answer>? Pending(int request) => _pending.GetValueOrDefault(request);
+    internal void Revoke(CancellationReason reason)
+    {
+        lock (_gate)
+        {
+            Cancel(reason);
+            _ = _lease.CancelAsync();
+            foreach (TaskCompletionSource<Protocol.Answer> waiting in _pending.Values) waiting.TrySetCanceled(_cancellation.Token);
+            _pending.Clear();
+        }
+    }
+
+    internal void Answer(uint request, Protocol.Answer value) => Take(request)?.TrySetResult(value);
+
+    internal void Refuse(uint request, string reason) => Take(request)?.TrySetException(new EngineException(reason, _failure));
+
+    private Job<TMessage> Open<TMessage>(TMessage payload) =>
+        new(delivered.Id, (int)delivered.Attempt, Instant(delivered.Enqueued), delivered.Headers, payload, delivered.Position, delivered.Deadline is { } deadline ? Instant(deadline) : null) { Delivery = this };
+
+    private ActivityContext Sender()
+    {
+        DistributedContextPropagator.Current.ExtractTraceIdAndState(delivered.Headers, static (object? carrier, string name, out string? value, out IEnumerable<string>? values) =>
+            (value, values) = (((IReadOnlyDictionary<string, string>)carrier!).FirstOrDefault(header => header.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Value, null), out string? parent, out string? state);
+        ActivityContext.TryParse(parent, state, isRemote: true, out ActivityContext sender);
+        return sender;
+    }
+
+    private static DateTimeOffset Instant(string text) => DateTimeOffset.Parse(text, CultureInfo.InvariantCulture);
 
     // --- [STEPS]
 
-    internal Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> effect) => PerformAsync<TResult>(new StepOperation(new(name)), async (request, _) =>
-        await AskAsync(request, new RecordAction(new(payloads.Write(await effect().ConfigureAwait(false))))).ConfigureAwait(false));
+    internal Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> effect) => PerformAsync<TResult>(new Protocol.OperationStep { Step = new() { Name = name } }, async (request, _) =>
+        await RecordAsync(request, Payloads.Write(await effect().ConfigureAwait(false), json)).ConfigureAwait(false));
 
-    internal Task<TResult> StepExternalAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> effect) =>
-        PerformAsync<TResult>(new EffectOperation(new(name)), async (request, reserved) =>
+    internal Task<TResult> StepExternalAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> dispatch) =>
+        PerformAsync<TResult>(new Protocol.OperationEffect { Effect = new() { Name = name } }, async (request, reserved) =>
         {
-            (string key, bool isUnknown, string? saved) = reserved;
-            EffectOutcome<TResult> outcome = isUnknown ? await CertainAsync(() => lookup(key, saved), key, saved).ConfigureAwait(false) : new EffectOutcome<TResult>.Absent();
+            (string key, string? saved) = (reserved.Key, reserved.Receipt);
+            EffectOutcome<TResult> outcome = reserved.Unknown ? await CertainAsync(() => lookup(key, saved), key, saved).ConfigureAwait(false) : new EffectOutcome<TResult>.Absent();
             if (outcome is EffectOutcome<TResult>.Absent)
             {
-                await AskAsync(request, ActionWord.Prepare).ConfigureAwait(false);
-                outcome = await CertainAsync(() => effect(key), key, saved).ConfigureAwait(false);
+                await AskAsync(request, Protocol.ActionName.Prepare).ConfigureAwait(false);
+                outcome = await CertainAsync(() => dispatch(key), key, saved).ConfigureAwait(false);
             }
 
             ((JsonElement? result, Exception? fault), string? receipt) = outcome switch
@@ -200,8 +302,8 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
                 EffectOutcome<TResult>.Unknown uncertain => ((null, null), uncertain.Receipt),
                 EffectOutcome<TResult>.Absent => throw new InvalidOperationException($"The supplier did not apply effect {key}"),
             };
-            Answer answer = await CertainAsync(() => AskAsync(request, new RecordAction(new(result, receipt))), key, receipt ?? saved, fault).ConfigureAwait(false);
-            return answer is OpenedAnswer { Opened.Receipt: var latest } ? throw new EffectUnknownException(key, latest, fault) : answer;
+            Protocol.Answer answer = await CertainAsync(() => RecordAsync(request, result, receipt), key, receipt ?? saved, fault).ConfigureAwait(false);
+            return answer is Protocol.AnswerOpened { Opened.Receipt: var latest } ? throw new EffectUnknownException(key, latest, fault) : answer;
         });
 
     private static async Task<T> CertainAsync<T>(Func<Task<T>> ask, string key, string? receipt, Exception? fault = null)
@@ -220,7 +322,7 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
     {
         try
         {
-            return (payloads.Write(result), null);
+            return (Payloads.Write(result, json), null);
         }
         catch (Exception fault)
         {
@@ -230,25 +332,25 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
 
     // --- [SUSPENSION]
 
-    internal Task<TResult> SuspendAsync<TResult>(WorkflowOperation operation, Func<JsonElement, TResult> read) =>
+    internal Task<TResult> SuspendAsync<TResult>(Protocol.Operation operation, Func<JsonElement, TResult> read) =>
         CallAsync(async request => read(Recorded(await OpenAsync(request, operation).ConfigureAwait(false))));
 
-    internal SignalAnswer<TSignal>? ReadSignal<TSignal>(JsonElement answer) =>
-        answer.ValueKind is JsonValueKind.Object ? new(payloads.Read<TSignal>(answer.GetProperty("signal"))) : null;
+    internal SignalResult<TSignal> ReadSignal<TSignal>(JsonElement answer) =>
+        answer.ValueKind is JsonValueKind.Object ? new SignalResult<TSignal>.Signal(Payloads.Read<TSignal>(answer.GetProperty("signal"u8), json)) : new SignalResult<TSignal>.Timeout();
 
     // --- [TRANSACTIONS]
 
     internal Task<TResult> StepInTransactionAsync<TResult>(string name, DbConnection connection, Func<DbTransaction, Task<TResult>> effect) =>
-        PerformAsync<TResult>(new StepOperation(new(name)), async (request, reserved) => await ConfirmAsync(request, await TransactAsync(connection, async (transaction, execute) =>
+        PerformAsync<TResult>(new Protocol.OperationStep { Step = new() { Name = name } }, async (request, reserved) => await ConfirmAsync(request, await TransactAsync(connection, async (transaction, execute) =>
         {
-            JsonElement result = payloads.Write(await effect(transaction).ConfigureAwait(false));
-            await AskAsync(request, ActionWord.Prepare).ConfigureAwait(false);
+            JsonElement result = Payloads.Write(await effect(transaction).ConfigureAwait(false), json);
+            await AskAsync(request, Protocol.ActionName.Prepare).ConfigureAwait(false);
             await execute("SELECT jobs.finish_step($1::uuid, $2::uuid, $3::uuid, $4::jsonb) IS NOT NULL", [reserved.Key, result.GetRawText()]).ConfigureAwait(false);
         }).ConfigureAwait(false)).ConfigureAwait(false));
 
     internal Task CompleteInTransactionAsync(DbConnection connection, Func<DbTransaction, Task> effect) => CallAsync(async request =>
     {
-        await OpenAsync(request, OperationWord.Completion).ConfigureAwait(false);
+        await OpenAsync(request, Protocol.OperationCompletion.Completion).ConfigureAwait(false);
         Exception? lost = await TransactAsync(connection, async (transaction, execute) =>
         {
             await effect(transaction).ConfigureAwait(false);
@@ -256,20 +358,20 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
                 throw new EngineException($"An earlier transaction already completed job {delivered.Id}");
         }).ConfigureAwait(false);
         if (lost is not null) await ConfirmAsync(request, lost).ConfigureAwait(false);
-        return Payloads.Null;
+        return Nothing;
     });
 
     private async Task<Exception?> TransactAsync(DbConnection connection, Func<DbTransaction, Func<string, string[], Task<object?>>, Task> update)
     {
-        CancellationToken token = _lease.Token;
-        await using DbTransaction transaction = await connection.BeginTransactionAsync(token).ConfigureAwait(false);
+        CancellationToken lease = _lease.Token;
+        await using DbTransaction transaction = await connection.BeginTransactionAsync(lease).ConfigureAwait(false);
         await ExecuteAsync("SELECT jobs.open_operation($1::uuid, $2::uuid)", []).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
+        lease.ThrowIfCancellationRequested();
         await update(transaction, ExecuteAsync).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
+        lease.ThrowIfCancellationRequested();
         try
         {
-            await transaction.CommitAsync(token).ConfigureAwait(false);
+            await transaction.CommitAsync(lease).ConfigureAwait(false);
             return null;
         }
         catch (Exception lost) when ((State(lost) ?? "08")[..2] is "08" or "57" or "58" or "XX")
@@ -277,91 +379,109 @@ internal sealed class JobAttempt(Delivery delivered, Payloads payloads, ChannelW
             return lost;
         }
 
-        Task<object?> ExecuteAsync(string sql, string[] values) => ScalarQuery.SelectAsync<object?>(connection, transaction, sql, [delivered.Id, delivered.Token, .. values], token);
+        Task<object?> ExecuteAsync(string sql, string[] values) => ScalarQuery.SelectAsync<object?>(connection, transaction, sql, [delivered.Id, delivered.Delivery, .. values], lease);
     }
 
-    private async Task<Answer> ConfirmAsync(int request, Exception? lost)
+    private async Task<Protocol.Answer> ConfirmAsync(uint request, Exception? lost)
     {
-        Answer answer;
+        Protocol.Answer answer;
         try
         {
-            answer = await AskAsync(request, ActionWord.Read).ConfigureAwait(false);
+            answer = await AskAsync(request, Protocol.ActionName.Read).ConfigureAwait(false);
         }
         catch (Exception cause) when (lost is not null)
         {
-            throw new CommitUnknownException(delivered.Id, delivered.Token, new AggregateException(lost, cause));
+            throw new CommitUnknownException(delivered.Id, delivered.Delivery, new AggregateException(lost, cause));
         }
 
-        if (answer is RecordedAnswer) return answer;
+        if (answer is Protocol.AnswerRecorded) return answer;
         if (lost is not null) ExceptionDispatchInfo.Throw(lost);
-        throw new CommitUnknownException(delivered.Id, delivered.Token);
+        throw new CommitUnknownException(delivered.Id, delivered.Delivery);
     }
 
     // --- [CALLS]
 
-    private Task<TResult> PerformAsync<TResult>(WorkflowOperation operation, Func<int, Reservation, Task<Answer>> effect) => CallAsync(async request =>
+    private Task<TResult> PerformAsync<TResult>(Protocol.Operation operation, Func<uint, Protocol.Reservation, Task<Protocol.Answer>> effect) => CallAsync(async request =>
     {
-        Answer answer = await OpenAsync(request, operation).ConfigureAwait(false);
-        if (answer is OpenedAnswer { Opened: var reserved })
+        Protocol.Answer answer = await OpenAsync(request, operation).ConfigureAwait(false);
+        if (answer is Protocol.AnswerOpened { Opened: var reserved })
         {
-            _enclosingStep.Value = request;
+            _enclosing.Value = request;
             answer = await effect(request, reserved).ConfigureAwait(false);
         }
 
-        return payloads.Read<TResult>(Recorded(answer));
+        return Payloads.Read<TResult>(Recorded(answer), json);
     });
 
-    private async Task<TResult> CallAsync<TResult>(Func<int, Task<TResult>> run)
+    private async Task<TResult> CallAsync<TResult>(Func<uint, Task<TResult>> run)
     {
-        if (!_calls.TryAddCount()) throw new InvalidOperationException($"Job {delivered.Id} already ended");
-        int request = Interlocked.Increment(ref _requestCount);
+        uint request = Enter();
         try
         {
             TResult result = await run(request).ConfigureAwait(false);
-            Send(new EndRequest(new(delivered.Token, request)));
+            Send(new Protocol.RequestEnd { End = new() { Delivery = delivered.Delivery, Request = request } });
             return result;
         }
         catch (Exception error)
         {
-            Send(new EndRequest(new(delivered.Token, request, new(Describe(error), State(error)))));
+            lock (_gate) _failure ??= error;
+            Send(new Protocol.RequestEnd { End = new() { Delivery = delivered.Delivery, Request = request, Failure = new() { Reason = Describe(error), Code = State(error) } } });
             throw;
         }
         finally
         {
-            Release();
+            Leave();
         }
     }
 
-    private Task<Answer> OpenAsync(int request, WorkflowOperation operation) => AskAsync(request, new OpenAction(new(operation, _enclosingStep.Value)));
+    private Task<Protocol.Answer> OpenAsync(uint request, Protocol.Operation operation) => AskAsync(request, new Protocol.ActionOpen { Open = new() { Operation = operation, Within = _enclosing.Value } });
 
-    private async Task<Answer> AskAsync(int request, CallAction action)
+    private Task<Protocol.Answer> RecordAsync(uint request, JsonElement? result, string? receipt = null) => AskAsync(request, new Protocol.ActionRecord { Record = new() { Result = result, Receipt = receipt } });
+
+    private Task<Protocol.Answer> AskAsync(uint request, Protocol.Action action)
     {
-        CancellationToken token = _lease.Token;
-        token.ThrowIfCancellationRequested();
-        TaskCompletionSource<Answer> received = _pending[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        try
+        lock (_gate)
         {
-            Send(new CallRequest(new(delivered.Token, request, action)));
-            await using CancellationTokenRegistration cancellation = token.Register(() => received.TrySetCanceled(token));
-            return await received.Task.ConfigureAwait(false);
+            if (_lease.IsCancellationRequested) return Task.FromCanceled<Protocol.Answer>(_cancellation.Token);
+            TaskCompletionSource<Protocol.Answer> waiting = _pending[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            requests.TryWrite(new Protocol.RequestCall { Call = new() { Delivery = delivered.Delivery, Request = request, Action = action } });
+            return waiting.Task;
         }
-        finally
+    }
+
+    private TaskCompletionSource<Protocol.Answer>? Take(uint request)
+    {
+        lock (_gate) return _pending.Remove(request, out TaskCompletionSource<Protocol.Answer>? waiting) ? waiting : null;
+    }
+
+    private void Send(Protocol.Request request)
+    {
+        lock (_gate)
         {
-            _pending.TryRemove(request, out _);
+            if (!_lease.IsCancellationRequested) requests.TryWrite(request);
         }
     }
 
-    private void Send(WorkerRequest request)
+    private uint Enter()
     {
-        if (!_lease.IsCancellationRequested) requests.TryWrite(request);
+        lock (_gate)
+        {
+            if (_calls == 0) throw new InvalidOperationException($"Job {delivered.Id} already ended");
+            _calls++;
+            return ++_requests;
+        }
     }
 
-    private void Release()
+    private void Leave()
     {
-        if (_calls.Signal()) _idle.SetResult();
+        lock (_gate)
+        {
+            if (--_calls == 0) _idle.SetResult();
+        }
     }
 
-    private static JsonElement Recorded(Answer answer) => answer is RecordedAnswer { Recorded: var recorded } ? recorded : throw new JsonException("The engine recorded no result for this call");
+    private static JsonElement Recorded(Protocol.Answer answer) =>
+        answer is Protocol.AnswerRecorded { Recorded: var recorded } ? recorded : throw new JsonException("The engine recorded no result for this call");
 
     private static string? State(Exception? error) => error switch
     {

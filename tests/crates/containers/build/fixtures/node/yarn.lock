@@ -43,6 +43,8 @@ __metadata:
 "left-pad@npm:1.3.0":
   version: 1.3.0
   resolution: "left-pad@npm:1.3.0"
+  dependencies:
+    pad: "npm:^1.0.0"
   checksum: 10c0/3fb59c76e281a2f5c810ad71dbbb8eba8b10c6cf94733dc7f27b8c516a5376cacea53543e76f6ae477d866c8954b27f1e15ca349424c2542474eb5bb1d2b6955
   languageName: node
   linkType: hard
@@ -50,7 +52,16 @@ __metadata:
 "left-pad@patch:left-pad@npm%3A1.3.0#~/patches/left-pad.patch":
   version: 1.3.0
   resolution: "left-pad@patch:left-pad@npm%3A1.3.0#~/patches/left-pad.patch::version=1.3.0&hash=449be2"
+  dependencies:
+    pad: "npm:^1.0.0"
   checksum: 10c0/2faad37803b7db4796847fce1ae7c2ef8dc5f859a4fac001a5ce59563b91482353a4c25b1418d7442c202b4dbca4c79e958a9eda4c8fb4e1e3df1cbf48e45f8e
+  languageName: node
+  linkType: hard
+
+"pad@file:./vendor/pad-1.0.0.tgz::locator=studio%40workspace%3A.":
+  version: 1.0.0
+  resolution: "pad@file:./vendor/pad-1.0.0.tgz#./vendor/pad-1.0.0.tgz::hash=ad8669&locator=studio%40workspace%3A."
+  checksum: 10c0/d26efd739121e60df0235fc9247052c955087ea73dd210420fea4aa10954393dbb4387e3369e19c07fec30c06a6756880eb743c4f77db65c1d8b8ff92418612a
   languageName: node
   linkType: hard
 

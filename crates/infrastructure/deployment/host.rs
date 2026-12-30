@@ -1,12 +1,13 @@
 use core::fmt::Display;
 use core::future::pending;
 use core::num::NonZero;
+use core::pin::Pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
+use std::{env, thread};
 
 use futures::future::{BoxFuture, OptionFuture, Shared};
 use futures::{FutureExt, StreamExt, stream};
@@ -16,39 +17,35 @@ use tokio::signal::unix::SignalKind;
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use uuid::Uuid;
 use zirbana::app::App;
+use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::resource::Request;
 use zirbana::resource::postgres::Postgres;
-use zirbana_accounts::fail_fast;
-use zirbana_placement::resources::Os;
+use zirbana_accounts::Identity;
 use zirbana_postgres::{PostgresError, schema};
 use zirbana_service_manager::supervision::Signal;
-use zirbana_ssh::ConnectionGroup;
-use zirbana_state::Holder;
+use zirbana_ssh::Pool;
+use zirbana_state::records::Fingerprint;
+use zirbana_state::{Blob, Holder};
 use zirbana_terminal::signals::wait_for_signal;
 
 use self::engine::Engine;
 use self::progress::Progress;
-use crate::accounts::Secrets;
-use crate::releases::runs::source::Source;
-use crate::state::Claim;
-use crate::{Cancel, DeploymentError, definition};
+use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod duty;
+pub mod docker;
+pub(crate) mod duty;
 pub mod engine;
 pub mod ownership;
 pub mod paths;
 pub mod progress;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    target_os = "linux" => Os::Linux,
-};
 
 const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
 
@@ -77,22 +74,34 @@ impl Sql {
     }
 }
 
+#[derive(derive_more::Debug, Clone, Default)]
+pub enum DefinitionSource {
+    #[default]
+    Project,
+    #[debug("Document")]
+    Document(Arc<[u8]>),
+}
+
 #[derive(Debug, Clone)]
 pub struct Host {
     pub root: PathBuf,
-    pub definition: definition::Source,
-    pub secret_root: Option<PathBuf>,
-    pub sql: Option<Arc<Sql>>,
+    pub definition: DefinitionSource = DefinitionSource::Project,
     pub home: PathBuf,
     pub path: OsString,
     pub engine: Engine,
     pub started: Timestamp,
+    pub workspace: Option<PathBuf> = None,
+    pub sql: Option<Arc<Sql>> = None,
+    pub retained: Option<Blob> = None,
 }
 
 impl Host {
-    pub(crate) fn workspace(&self) -> &Path { self.secret_root.as_deref().unwrap_or(&self.root) }
+    #[must_use]
+    pub fn new(root: PathBuf, home: PathBuf, engine: Engine) -> Self { Self { root, home, path: env::var_os("PATH").unwrap_or_default(), engine, started: Timestamp::now(), .. } }
 
-    pub(crate) fn staged(&self, root: PathBuf) -> Self { Self { root, secret_root: Some(self.workspace().to_owned()), sql: None, ..self.clone() } }
+    pub(crate) fn workspace(&self) -> &Path { self.workspace.as_deref().unwrap_or(&self.root) }
+
+    pub(crate) fn staged(&self, root: PathBuf) -> Self { Self { root, workspace: Some(self.workspace().to_owned()), sql: None, retained: None, ..self.clone() } }
 
     pub(crate) async fn read_sql(&self, folder: &Path) -> Result<Arc<BTreeMap<PathBuf, Vec<u8>>>, PostgresError> {
         let Some(sql) = &self.sql else { return schema::read(&self.root.join(folder)).await.map(Arc::new) };
@@ -103,20 +112,37 @@ impl Host {
     pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Server {
+    pub(crate) project: String,
+    pub(crate) machine: Name,
+    pub(crate) supplied: Option<Identity>,
+    pub(crate) login: Fingerprint,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Attempt {
+    pub release: Uuid,
+    pub lost: Vec<Uuid>,
+}
+
 #[derive(derive_more::Debug, Clone)]
 pub struct Run {
     pub parallel: NonZero<usize>,
     command: &'static str,
     began: Instant,
     timeout: Option<Duration>,
+    waits: bool,
     cancellation: CancellationToken,
-    pub(crate) retained_source: Option<Source>,
+    directory: Option<PathBuf>,
+    attempt: Option<Attempt>,
     signals: Shared<BoxFuture<'static, Signal>>,
     #[debug(skip)]
     progress: Arc<dyn Fn(Progress) + Send + Sync>,
     #[debug(skip)]
     terminal: Option<Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>>,
-    pub(crate) connections: ConnectionGroup,
+    pub(crate) connections: Pool<Server>,
+    pub(crate) cleanups: TaskTracker,
 }
 
 impl Run {
@@ -128,17 +154,29 @@ impl Run {
             command,
             began: now.checked_sub(elapsed).unwrap_or(now),
             timeout: None,
+            waits: true,
             cancellation: CancellationToken::new(),
-            retained_source: None,
+            directory: None,
+            attempt: None,
             signals: pending().boxed().shared(),
             progress: Arc::new(|event| event.trace()),
             terminal: None,
-            connections: ConnectionGroup::default(),
+            connections: Pool::default(),
+            cleanups: TaskTracker::new(),
         }
     }
 
     #[must_use]
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
+
+    #[must_use]
+    pub fn with_directory(self, directory: Option<PathBuf>) -> Self { Self { directory, ..self } }
+
+    pub(crate) fn directory(&self) -> Option<&Path> { self.directory.as_deref() }
+
+    pub(crate) fn with_attempt(self, attempt: Option<Attempt>) -> Self { Self { attempt, ..self } }
+
+    pub(crate) const fn attempt(&self) -> Option<&Attempt> { self.attempt.as_ref() }
 
     #[must_use]
     pub fn with_progress(self, progress: impl Fn(Progress) + Send + Sync + 'static) -> Self { Self { progress: Arc::new(progress), ..self } }
@@ -175,23 +213,31 @@ impl Run {
         tokio::select! {
             biased;
             cancel = self.interrupted() => Err(self.ended(cancel).into()),
-            done = Box::pin(work()) => done,
+            done = boxed(move || work()) => done,
         }
     }
 
-    pub async fn connected<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T {
-        let run = Self { connections: ConnectionGroup::default(), ..self.clone() };
-        let done = Secrets::fresh(Box::pin(work(&run))).await;
+    pub(crate) async fn with_connections<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T {
+        let run = Self { connections: Pool::default(), cleanups: TaskTracker::new(), ..self.clone() };
+        let leaving = async {
+            run.cleanups.close();
+            run.cleanups.wait().await;
+            run.connections.disconnect().await;
+        };
+        run.settling(boxed(|| work(&run)), leaving).await
+    }
+
+    pub(crate) async fn settling<T>(&self, work: impl Future<Output = T>, cleanup: impl Future<Output = ()>) -> T {
+        let done = work.await;
         tokio::select! {
-            () = run.connections.disconnect() => (),
-            () = run.signalled() => (),
+            () = cleanup => (),
+            () = self.signalled() => (),
         }
         done
     }
 
-    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        self.bounded(async || Secrets::during(fail_fast(work())).await).await
-    }
+    #[must_use]
+    pub(crate) fn over(&self, connections: &Pool<Server>) -> Self { Self { connections: connections.clone(), ..self.clone() } }
 
     #[must_use]
     pub(crate) fn renewed(&self) -> Self { Self { began: Instant::now(), ..self.clone() } }
@@ -199,14 +245,17 @@ impl Run {
     #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
 
+    #[must_use]
+    pub(crate) fn without_waiting(self) -> Self { Self { waits: false, ..self } }
+
+    pub(crate) const fn waits(&self) -> bool { self.waits }
+
     pub async fn serve(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
         match self.unlimited().bounded(work).await {
             Err(DeploymentError::Ended { .. }) => Ok(()),
             done => done,
         }
     }
-
-    pub async fn held(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> { self.serve(work).await }
 
     pub(crate) fn cancelled(&self) -> impl Future<Output = Cancel> { self.cancellation.cancelled().map(|()| Cancel::Requested) }
 
@@ -223,7 +272,7 @@ impl Run {
         }
     }
 
-    pub fn progressed(&self, event: Progress) { (self.progress)(event); }
+    pub fn progressed(&self, event: Progress) { (self.progress)(event.in_directory(self.directory())); }
 
     #[must_use]
     pub const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
@@ -242,6 +291,8 @@ impl Run {
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
 
+pub(crate) fn boxed<F: Future>(making: impl FnOnce() -> F) -> Pin<Box<F>> { Box::pin(making()) }
+
 pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     Holder {
         user: rustix::process::getuid().as_raw().to_string(),
@@ -251,5 +302,3 @@ pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
         started,
     }
 }
-
-pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.finish(result).await }

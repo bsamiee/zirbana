@@ -1,3 +1,5 @@
+-- --- [ORIGINS]
+
 CREATE TABLE IF NOT EXISTS telemetry_resource (
     id INTEGER PRIMARY KEY,
     attributes TEXT NOT NULL UNIQUE,
@@ -36,6 +38,8 @@ BEGIN
     ON CONFLICT (signal) DO UPDATE SET bytes = bytes + excluded.bytes;
 END;
 
+-- --- [RECORDS]
+
 CREATE VIRTUAL TABLE IF NOT EXISTS telemetry_text
     USING fts5 (text, keys, content = '', contentless_delete = 1);
 
@@ -52,8 +56,7 @@ CREATE TABLE IF NOT EXISTS telemetry_record (
     route TEXT,
     server TEXT,
     method TEXT,
-    failed INTEGER,
-    histogram BLOB
+    failed INTEGER
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS telemetry_record_span
@@ -65,11 +68,8 @@ CREATE INDEX IF NOT EXISTS telemetry_record_trace
 CREATE INDEX IF NOT EXISTS telemetry_record_request
     ON telemetry_record (last) WHERE kind IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS telemetry_record_histogram
-    ON telemetry_record (first) WHERE histogram IS NOT NULL;
-
 CREATE VIEW IF NOT EXISTS telemetry_observation AS
-SELECT record.id, record.batch, record.resource, record.first, record.last, record.trace, record.span, record.severity, record.kind, record.method, record.failed, record.histogram,
+SELECT record.id, record.batch, record.resource, record.first, record.last, record.trace, record.span, record.severity, record.kind, record.method, record.failed,
        batch.received, origin.attributes, origin.namespace, origin.environment, origin.checkout, origin.session, origin.service, origin.process, origin.container, origin.instance,
        origin.host, origin.version, origin.deployment, coalesce(record.route, origin.attributes ->> 'http.route') AS path,
        coalesce(record.server, origin.attributes ->> 'server.address') || coalesce(record.route, origin.attributes ->> 'http.route') AS address
@@ -101,6 +101,8 @@ CREATE INDEX IF NOT EXISTS telemetry_error_at
 
 CREATE INDEX IF NOT EXISTS telemetry_error_exception
     ON telemetry_error (exception, record);
+
+-- --- [REMOVAL]
 
 CREATE TRIGGER IF NOT EXISTS telemetry_batch_forgotten AFTER DELETE ON telemetry_batch
 BEGIN

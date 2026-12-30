@@ -154,6 +154,7 @@ impl<'de, T: DeserializeOwned> DeserializeAs<'de, NEVec<T>> for OneOrMore {
         UntaggedEnumVisitor::new()
             .expecting("one value, or a list of at least one")
             .string(|word| T::deserialize(word.into_deserializer()).map(NEVec::new))
+            .map(|fields| fields.deserialize().map(NEVec::new))
             .seq(|items| items.deserialize())
             .deserialize(deserializer)
     }
@@ -186,6 +187,12 @@ impl<'de, Fields: MapAccess<'de>> MapAccess<'de> for Peeked<Fields> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) const fn is_undeclared<O>(_: &O) -> bool { size_of::<O>() == 0 }
+
+pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    UntaggedEnumVisitor::new().expecting("an object").map(|fields| T::deserialize(MapAccessDeserializer::new(fields))).deserialize(deserializer)
+}
 
 pub(crate) fn variables<'de, D: Deserializer<'de>, Name: FromStr<Err = InvalidValue> + Ord, V: Deserialize<'de>>(deserializer: D) -> Result<BTreeMap<Name, V>, D::Error> {
     let stated = BTreeMap::<String, V>::deserialize(deserializer)?;

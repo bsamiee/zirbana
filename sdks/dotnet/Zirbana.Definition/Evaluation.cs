@@ -49,6 +49,7 @@ internal sealed class Evaluation
         null => null,
         string text when Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text)) == text => JsonValue.Create(text),
         string => Refuse(position, "text with half a character, which is no Unicode"),
+        JsonNode node => node.DeepClone(),
         bool flag => JsonValue.Create(flag),
         long number => JsonValue.Create(number),
         double number when double.IsFinite(number) => JsonNode.Parse(Fraction(number)),
@@ -57,6 +58,7 @@ internal sealed class Evaluation
         Setting setting when position.Declares(setting) => Write(setting.Value, Record(position.In(setting), setting.Site)),
         Output output => Resolve(output.Producer, output.Name, position, address => new JsonObject { ["output"] = new JsonObject { ["from"] = address, ["field"] = output.Field } }),
         Expression expression => Write(expression.Content, position),
+        IRecorded and Declaration { Reference: { } address, Call.Site: { } site } => Write(address, Record(position, site)),
         Declaration { Reference: { } reference } declaration when !position.Declares(declaration) => JsonValue.Create(reference),
         Declaration { Segment: not null } request when !position.Above.IsEmpty && !position.Declares(request) => Declarations(position).FirstOrDefault(static holder => holder.Named.Any()) is { } app
             ? WriteKey(request, app, position)
@@ -66,6 +68,7 @@ internal sealed class Evaluation
         IFields record => WriteFields(record, position.In(record)),
         Owned owned => WriteRows(owned.Rows, position.In(owned)),
         _ when position.Above.Any(holder => ReferenceEquals(holder, value)) => Refuse(position, "itself"),
+        PublicTree data => Write(data.Content, position),
         Tree { Content: Dictionary<string, Tree?> entries } => new JsonObject { ["object"] = WriteRows(entries, position.In(value).At("object")) },
         Tree { Content: Tree[] items } => new JsonObject { ["array"] = WriteRows(items, position.In(value).At("array")) },
         Tree { Content: var content } => Write(content, position),

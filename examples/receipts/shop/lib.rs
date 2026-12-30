@@ -40,8 +40,8 @@ impl Orders {
         worker.run(const { NonZero::new(10).unwrap() }, stop, async |delivery| self.receive(delivery).await).await
     }
 
-    async fn receive(&self, delivery: &Delivery) -> Result<(), StepError<sqlx::Error>> {
-        let ReceiptsMessage { order, .. } = self.receipts.decode(delivery)?;
+    async fn receive(&self, delivery: Delivery<'_>) -> Result<(), StepError<sqlx::Error>> {
+        let ReceiptsMessage { order, .. } = self.receipts.decode(&delivery)?;
         let receipt = delivery.envelope().lease.id;
         let completed = delivery.complete_in_transaction(async |connection| sqlx::query("UPDATE orders SET receipt = $2 WHERE id = $1").bind(order).bind(receipt).execute(connection).await.map(drop));
         completed.await

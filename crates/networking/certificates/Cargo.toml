@@ -1,0 +1,81 @@
+[package]
+name = "zirbana-certificates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Get, renew and hand on TLS certificates"
+keywords = ["tls", "certificates", "x509", "acme", "letsencrypt"]
+categories = ["cryptography", "network-programming"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "certificates"
+path = "../../../tests/crates/networking/certificates/main.rs"
+required-features = ["acme"]
+
+[features]
+acme = [
+    "derive_more/debug",
+    "dep:aws-lc-rs",
+    "dep:backon",
+    "dep:bytes",
+    "dep:data-encoding",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:instant-acme",
+    "dep:reqwest",
+    "dep:serde_json",
+    "dep:serde_path_to_error",
+    "dep:strum",
+    "dep:tokio",
+    "jiff/serde",
+]
+
+[dependencies]
+aws-lc-rs = { workspace = true, optional = true }
+backon = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+data-encoding = { workspace = true, features = ["std"], optional = true }
+derive_more = { workspace = true, features = ["as_ref", "display", "from"] }
+hex.workspace = true
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+instant-acme = { workspace = true, optional = true }
+ipnet = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["http2", "rustls"], optional = true }
+rustls-pki-types.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+serde_path_to_error = { workspace = true, optional = true }
+serde_with.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+strum = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"], optional = true }
+url.workspace = true
+x509-cert = { workspace = true, features = ["pem", "std"] }
+
+[dev-dependencies]
+axum.workspace = true
+hex-literal.workspace = true
+rstest.workspace = true
+rustls-webpki.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
+
+[lints]
+workspace = true

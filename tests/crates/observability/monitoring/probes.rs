@@ -18,15 +18,19 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::{task::JoinSet, time::timeout};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs};
+use tonic::service::Routes;
+use tonic_health::ServingStatus;
+use tonic_health::server::health_reporter;
 use zirbana_faults::wire::served;
 use zirbana_monitoring::Probe;
-use zirbana_monitoring::probes::{HttpRequest, Target};
+use zirbana_monitoring::probes::{FailureKind, HealthFailure, HttpRequest, Target, TransportFailure, Validity};
 
-use crate::{Failure, PROBE};
+use crate::{Failure, PROBE, at};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_secs(8);
+const TIMEOUT: FailureKind = FailureKind::Transport(TransportFailure::Timeout);
 
 fn answers() -> Router {
     let stalled = || Body::from_stream(stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"begun")) }).chain(stream::once(pending())));
@@ -37,6 +41,12 @@ fn answers() -> Router {
         .route("/endless", get(async || Body::from_stream(stream::repeat_with(|| Ok::<_, io::Error>(Bytes::from_static(&[0; 8_192]))))))
         .route("/stalled", get(async move || stalled()))
         .route("/events", get(async move || ([(CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")], stalled())))
+}
+
+async fn health() -> Router {
+    let (reporter, server) = health_reporter();
+    reporter.set_service_status("shop.Mail", ServingStatus::NotServing).await;
+    Routes::new(server).into_axum_router()
 }
 
 fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), Failure> {
@@ -52,25 +62,44 @@ fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), 
 
 #[rstest]
 #[case::answered("http://HOST/ready", Some(200), None)]
-#[case::missing("http://HOST/missing", Some(404), Some("404"))]
-#[case::moved("http://HOST/moved", Some(307), Some("307"))]
-#[case::stalled("http://HOST/stalled", Some(200), Some("timeout"))]
+#[case::missing("http://HOST/missing", Some(404), Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
+#[case::moved("http://HOST/moved", Some(307), Some(FailureKind::Status(StatusCode::TEMPORARY_REDIRECT)))]
+#[case::stalled("http://HOST/stalled", Some(200), Some(TIMEOUT))]
 #[case::endless("http://HOST/endless", Some(200), None)]
 #[case::events_without_an_end("http://HOST/events", Some(200), None)]
 #[case::connected("tcp://HOST", None, None)]
-#[case::plain_where_tls_is_due("tls://HOST", None, Some("tls"))]
-#[case::plain_where_https_is_due("https://HOST/ready", None, Some("tls"))]
-#[case::closed_tcp_port("tcp://[::1]:1", None, Some("connect"))]
-#[case::closed_tls_port("tls://[::1]:1", None, Some("connect"))]
-#[case::closed_http_port("http://[::1]:1/", None, Some("connect"))]
+#[case::plain_where_tls_is_due("tls://HOST", None, Some(FailureKind::Transport(TransportFailure::Tls)))]
+#[case::plain_where_https_is_due("https://HOST/ready", None, Some(FailureKind::Transport(TransportFailure::Tls)))]
+#[case::closed_tcp_port("tcp://CLOSED", None, Some(FailureKind::Transport(TransportFailure::Connect)))]
+#[case::closed_http_port("http://CLOSED/", None, Some(FailureKind::Transport(TransportFailure::Connect)))]
 #[tokio::test]
-async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &str, #[case] status: Option<u16>, #[case] failure: Option<&str>) -> Result<(), Failure> {
+async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &str, #[case] status: Option<u16>, #[case] failure: Option<FailureKind>) -> Result<(), Failure> {
     let (served, _serving) = served(answers()).await?;
-    let endpoint = endpoint.replace("HOST", served.trim_start_matches("http://"));
-    let limit = if failure == Some("timeout") { Duration::from_millis(300) } else { PATIENCE };
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.to_string();
+    let endpoint = endpoint.replace("HOST", served.trim_start_matches("http://")).replace("CLOSED", &closed);
+    let limit = if failure == Some(TIMEOUT) { Duration::from_millis(300) } else { PATIENCE };
     let check = Probe::new(PROBE, Target::try_from(endpoint.parse::<Url>()?)?, &[], PATIENCE)?.timeout(limit).check().await;
-    let kind = check.failure.as_ref().map(|refusal| refusal.kind.to_string());
-    assert_eq!((&check.endpoint, check.status, kind.as_deref()), (&endpoint, status, failure), "{check:?}");
+    assert_eq!((&check.endpoint, check.status, check.failure.as_ref().map(|refusal| refusal.kind)), (&endpoint, status, failure), "{check:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::the_server_serves(health, None, None)]
+#[case::a_service_is_down(health, Some("shop.Mail"), Some(FailureKind::Health(HealthFailure::NotServing)))]
+#[case::a_service_it_does_not_know(health, Some("shop.Cart"), Some(FailureKind::Health(HealthFailure::UnknownService)))]
+#[case::a_server_without_health_checks(async || Routes::default().into_axum_router(), None, None)]
+#[case::a_service_that_nobody_can_ask_about(async || Routes::default().into_axum_router(), Some("shop.Cart"), Some(FailureKind::Health(HealthFailure::Refused)))]
+#[case::a_server_without_grpc(async || answers(), None, Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
+#[tokio::test]
+async fn a_grpc_check_passes_unless_the_server_denies_that_it_serves(
+    #[case] routes: impl AsyncFn() -> Router,
+    #[case] service: Option<&str>,
+    #[case] failure: Option<FailureKind>,
+) -> Result<(), Failure> {
+    let (served, _serving) = served(routes().await).await?;
+    let target = Target::Grpc { endpoint: served.parse()?, service: service.map(str::to_owned) };
+    let check = Probe::new(PROBE, target, &[], PATIENCE)?.check().await;
+    assert_eq!(check.failure.as_ref().map(|refusal| refusal.kind), failure, "{check:?}");
     Ok(())
 }
 
@@ -121,10 +150,18 @@ async fn a_renewed_certificate_shows_on_the_next_check(#[case] scheme: &str) -> 
     let mut expiries = Vec::new();
     for _ in 0..3 {
         let check = probe.check().await;
-        expiries.push(check.certificate_expires.filter(|_| check.failure.is_none()).map(|at| at.to_string()));
+        expiries.push(check.certificate.filter(|_| check.failure.is_none()).map(|validity| validity.until.to_string()));
     }
     assert_eq!(expiries, [Some("2040-01-01T00:00:00Z".to_owned()), Some("2050-01-01T00:00:00Z".to_owned()), None], "a new connection each time, and no trust in the third");
     Ok(())
+}
+
+#[rstest]
+#[case::before_it_begins(0, 1.0)]
+#[case::after_a_quarter(125, 0.75)]
+#[case::after_its_end(300, 0.0)]
+fn a_certificate_loses_its_lifetime_evenly(#[case] second: i64, #[case] left: f64) {
+    assert_eq!(Validity { from: at(100), until: at(200) }.left(at(second)).to_bits(), left.to_bits());
 }
 
 #[tokio::test]

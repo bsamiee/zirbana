@@ -1,5 +1,5 @@
 use jsonschema::json::JsonText;
-use jsonschema::{ValidationError, Validator, options_for};
+use jsonschema::{Draft, ValidationError, Validator, options_for};
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -33,5 +33,5 @@ impl MessageSchema {
 impl TryFrom<Value> for MessageSchema {
     type Error = MessageSchemaError;
 
-    fn try_from(schema: Value) -> Result<Self, Self::Error> { options_for::<JsonText>().build(&schema).map(Self).map_err(MessageSchemaError) }
+    fn try_from(schema: Value) -> Result<Self, Self::Error> { options_for::<JsonText>().with_draft(Draft::Draft202012).offline().build(&schema).map(Self).map_err(MessageSchemaError) }
 }

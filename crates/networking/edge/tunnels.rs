@@ -1,147 +1,171 @@
-use core::{ops::ControlFlow, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use itertools::Itertools;
-use secrecy::SecretString;
+use futures::{StreamExt, TryFutureExt, future::OptionFuture, lock::Mutex, stream};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use url::{Position, Url};
+use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Comparison, Deadline, Difference, ObjectReference, Observation, Provider, ProviderError, Refusal, Resource, Supplier, SyncStatus};
+use zirbana_accounts::cloudflare::{Account, Client};
+use zirbana_accounts::{
+    Comparison, Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, observed,
+};
 
-use crate::hostnames::hostname;
+use self::routes::{Configuration, PathRoute, Routes};
+use crate::PROVIDER;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod connectors;
+pub(crate) mod routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [TUNNELS]
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Status {
-    Inactive,
-    Down,
-    Degraded,
-    Healthy,
-    #[default]
-    #[serde(other)]
-    Unknown,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tunnel {
-    pub status: Status,
     pub hostname: String,
     pub routes: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub shadowed: BTreeSet<String>,
+    pub path_routes: Vec<PathRoute>,
+}
+
+impl Tunnel {
+    #[must_use]
+    pub fn hostname(id: &str) -> String { format!("{id}.cfargotunnel.com") }
 }
 
 impl Resource for Tunnel {
-    type Change<'input> = BTreeMap<String, Option<Url>>;
+    type Change<'input> = Routes;
     type Request<'input> = ();
 
-    fn compare(tunnel: &Observation<Self>, change: &Self::Change<'_>, provider: Provider, (): ()) -> Comparison {
-        let Self { routes: Some(routes), shadowed, .. } = &tunnel.observed else {
-            return Comparison { refusal: Some(Refusal::State("its routes are configured where its connector runs")), ..Comparison::default() };
-        };
-        let differences = match normalize_routes(change, provider) {
-            Err(error) => return Comparison { refusal: Some(error.refusal().unwrap_or(Refusal::Invalid("the tunnel routes are invalid"))), ..Comparison::default() },
-            Ok(desired) => {
-                let serving = |host: &String| routes.get(host).filter(|_| !shadowed.contains(host));
-                let differing = desired.iter().filter(|(host, service)| shadowed.contains(*host) || routes.get(*host) != service.as_ref());
-                differing.map(|(host, service)| Difference::new(format!("routes.{host}"), service, serving(host))).collect()
-            }
-        };
-        Comparison { differences, ..Comparison::default() }
-    }
-}
+    const KIND: &'static str = "tunnel";
 
-// --- [CONNECTORS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Program {
-    Cloudflared,
-}
-
-impl AsRef<OsStr> for Program {
-    fn as_ref(&self) -> &OsStr {
-        match self {
-            Self::Cloudflared => OsStr::new("cloudflared"),
+    fn compare(tunnel: &Observation<Self>, change: &Routes, _: Provider, (): ()) -> Comparison {
+        match &tunnel.observed.routes {
+            Some(current) => Comparison { differences: change.differences(current), ..Comparison::default() },
+            None => Comparison { refusal: Some(Refusal::State("its routes are configured where its connector runs")), ..Comparison::default() },
         }
     }
 }
 
-#[derive(Debug)]
-pub struct Connector {
-    pub program: Program,
-    pub arguments: Vec<String>,
-    pub environment: BTreeMap<String, SecretString>,
+// --- [ACCOUNTS]
+
+#[derive(Debug, Clone)]
+pub struct Tunnels {
+    api: Client,
+    account: String,
+}
+
+impl Tunnels {
+    pub async fn open(account: Account) -> Result<Self, ProviderError> {
+        let id = account.id().await?;
+        Ok(Self { api: account.client.at(["accounts", &id, "cfd_tunnel"])?.into(), account: id })
+    }
+
+    async fn active(&self, name: Option<&str>) -> Result<Vec<Native>, ProviderError> {
+        self.api.list(|| Ok(self.api.request(Method::GET, [])?.query(&[("is_deleted", Some("false")), ("name", name)]))).await
+    }
+
+    async fn configuration(&self, id: &str) -> Result<ConfigurationVersion, ProviderError> { self.api.read(self.api.request(Method::GET, [id, "configurations"])?).await }
+
+    async fn observe(&self, Native { id, name, config_src, .. }: Native) -> Result<Observation<Tunnel>, ProviderError> {
+        let (revision, routes, path_routes) = match config_src {
+            ConfigurationSource::Local => (None, None, Vec::new()),
+            ConfigurationSource::Cloudflare => {
+                let ConfigurationVersion { version, config } = self.configuration(&id).await?;
+                let config = config.unwrap_or_default();
+                (Some(version.to_string()), Some(config.routes()), config.path_routes())
+            }
+        };
+        let tunnel = Tunnel { hostname: Tunnel::hostname(&id), routes, path_routes };
+        let owner = Owner::named("tunnel", &name);
+        Ok(Observation { name: Some(name), revision, ..Observation::new(&id, &id, owner, true, tunnel) })
+    }
+
+    async fn write_routes(&self, id: &str, routes: &Routes) -> Result<(), ProviderError> {
+        let Ok(writer) = self.api.cache.get(id, async || Ok::<_, !>(Arc::<Mutex<()>>::default())).await;
+        let _writing = writer.lock().await;
+        let ConfigurationVersion { version, config } = self.configuration(id).await?;
+        match config.unwrap_or_default() {
+            current if routes.differences(&current.routes()).is_empty() => Ok(()),
+            current => {
+                let request = self.api.request(Method::PUT, [id, "configurations"])?.json(&json!({ "config": current.with(routes) }));
+                let written = self.api.write::<ConfigurationVersion>(request).await?.version;
+                let replaced = "it has these routes now, and they replaced a change somebody else made at the same moment. Make that change again";
+                (written <= version.saturating_add(1)).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
+            }
+        }
+    }
 }
 
 #[async_trait]
-pub trait TunnelProvider: Supplier<Tunnel> {
-    async fn connector(&self, tunnel: &Observation<Tunnel>) -> Result<Connector, ProviderError>;
+impl Scope for Tunnels {
+    fn provider(&self) -> Provider { PROVIDER }
 
-    async fn connected_revisions(&self, id: &str) -> Result<BTreeMap<String, Option<String>>, ProviderError>;
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[async_trait]
+impl Supplier<Tunnel> for Tunnels {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
-pub async fn serve<E>(
-    provider: &dyn TunnelProvider,
-    reference: &ObjectReference,
-    routes: &BTreeMap<String, Option<Url>>,
-    within: Duration,
-    run: impl AsyncFnOnce(Connector) -> Result<(), E>,
-) -> Result<String, E>
-where
-    E: From<ProviderError>,
-{
-    let supplier: &dyn Supplier<Tunnel> = provider;
-    let (id, deadline) = (reference.identity.id.as_str(), Deadline::after(within));
-    let refuse = |reason| provider.provider().refuse(id, Refusal::State(reason));
-    let expired = |last: Option<ProviderError>| last.unwrap_or_else(|| refuse("the connector did not confirm its routes in time")).unconfirmed();
-    let start = async {
-        let tunnel = supplier.require(reference).await?;
-        let connector = provider.connector(&tunnel).await?;
-        supplier.settle(reference, routes, Uuid::nil(), deadline.left()).await?;
-        run(connector).await
-    };
-    deadline.run(start).await.unwrap_or_else(|| Err(E::from(expired(None))))?;
-    let observe = async || {
-        let connected = provider.connected_revisions(id).await?;
-        let current = supplier.require(reference).await?;
-        match supplier.compare(&current, routes).status() {
-            SyncStatus::Refused(reason) => Err(provider.provider().refuse(id, reason)),
-            SyncStatus::OutOfSync => Err(refuse("the tunnel routes were replaced before its connectors confirmed them")),
-            SyncStatus::Progressing => Ok(ControlFlow::Continue(refuse("the routes are still changing").into())),
-            SyncStatus::Synced if connected.is_empty() => Ok(ControlFlow::Continue(refuse("no connector is connected to it").into())),
-            SyncStatus::Synced => {
-                let behind = connected.into_iter().filter(|(_, revision)| *revision != current.revision).map(|(name, _)| name).join(", ");
-                if behind.is_empty() {
-                    Ok(ControlFlow::Break(current.observed.hostname))
-                } else {
-                    let reason = provider.provider().refuse(format_args!("tunnel {id} with connector {behind}"), Refusal::State("the connector does not run its current routes"));
-                    Ok(ControlFlow::Continue(reason.into()))
-                }
+    fn list(&self) -> Discovery<'_, Tunnel> {
+        let rows = self.active(None).map_ok(|tunnels| stream::iter(tunnels.into_iter().map(Ok))).try_flatten_stream();
+        observed(self.limits(), rows.boxed(), |tunnel| self.observe(tunnel))
+    }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Tunnel>>, ProviderError> {
+        let tunnel = match lookup {
+            Lookup::Id(id) => self.api.find::<Native>([id]).await?.filter(|tunnel| tunnel.deleted_at.is_none()),
+            Lookup::Owner(owner) => {
+                let name = Owner::name("tunnel", owner);
+                PROVIDER.unique(lookup, self.active(Some(&name)).await?.into_iter().filter(|tunnel| tunnel.name == name))?
             }
-        }
-    };
-    let confirm = async || match observe().await {
-        Err(error) if error.refusal().is_none() && error.status().is_none_or(|status| status.is_server_error()) => Ok(ControlFlow::Continue(error.into())),
-        result => result,
-    };
-    deadline.poll(confirm, expired).await.map_err(ProviderError::unconfirmed).map_err(E::from)
+        };
+        OptionFuture::from(tunnel.map(|tunnel| self.observe(tunnel))).await.transpose()
+    }
+
+    async fn create(&self, (): <Tunnel as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let body = json!({ "name": Owner::name("tunnel", owner), "config_src": ConfigurationSource::Cloudflare });
+        let created = self.api.write::<Native>(self.api.request(Method::POST, [])?.json(&body)).await?;
+        Ok(Submission::new(created.id, None))
+    }
+
+    async fn apply(&self, tunnel: &Observation<Tunnel>, routes: &<Tunnel as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.write_routes(&tunnel.identity.id, routes).await.map(|()| None)
+    }
+
+    async fn delete(&self, tunnel: &Observation<Tunnel>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = tunnel.identity.id.as_str();
+        self.api.delete([id, "connections"]).await?;
+        self.api.delete([id]).await.map(|()| None).map_err(ProviderError::unconfirmed)
+    }
 }
 
-pub(crate) fn normalize_routes(changes: &BTreeMap<String, Option<Url>>, provider: Provider) -> Result<BTreeMap<String, Option<String>>, ProviderError> {
-    let routes =
-        changes.iter().map(|(host, origin)| Ok((hostname(host, provider)?, origin.as_ref().map(|url| service(url, provider)).transpose()?))).collect::<Result<BTreeMap<_, _>, ProviderError>>()?;
-    (routes.len() == changes.len()).then_some(routes).ok_or_else(|| provider.refuse("the tunnel routes", "each hostname can have only one change"))
+// --- [RESPONSES]
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigurationSource {
+    Cloudflare,
+    #[default]
+    #[serde(other)]
+    Local,
 }
 
-fn service(origin: &Url, provider: Provider) -> Result<String, ProviderError> {
-    let is_connectable = matches!(origin.scheme(), "unix" | "unix+tls") || origin.has_host() && matches!(&origin[Position::BeforePath..], "" | "/");
-    is_connectable.then(|| origin.as_str().trim_end_matches('/').to_owned()).ok_or_else(|| provider.refuse(origin, "an origin is a scheme, a host and a port. The path of the request is passed on"))
+#[derive(Deserialize)]
+struct Native {
+    id: String,
+    name: String,
+    #[serde(default)]
+    config_src: ConfigurationSource,
+    deleted_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConfigurationVersion {
+    version: i64,
+    config: Option<Configuration>,
 }

@@ -5,9 +5,9 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
-use zirbana_docker::containers::name_of;
-use zirbana_docker::expiry::{Deadline, Lifetime, ended_lifetime};
+use zirbana_docker::expiry::{Deadline, Deadlines, Lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
+use zirbana_machine::Machine;
 
 use super::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, with_settings};
 
@@ -15,15 +15,11 @@ use super::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusa
 
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
 
-fn expiring(project: &Project, name: &str, renews: bool, deadline: Timestamp) -> Outcome<ContainerSpec> {
-    let mut spec = echoing(project, name);
-    spec.body.labels = Some(Lifetime::new(HOUR, renews)?.labels(&project.namespace, deadline));
-    Ok(spec)
-}
+fn expiring(project: &Project, name: &str, renews: bool, deadline: Timestamp) -> Outcome<ContainerSpec> { Ok(echoing(project, name).expiring(Lifetime::new(HOUR, renews)?, deadline)) }
 
 async fn names(engine: &Docker, project: &Project) -> Outcome<BTreeSet<String>> {
     let observed = engine.observe_project(project, BOUND).await.map_err(shown)?;
-    Ok(observed.containers.iter().filter_map(name_of).filter_map(|name| name.rsplit('.').next().map(str::to_owned)).collect())
+    Ok(observed.containers.iter().map(|held| held.name.as_str()).filter_map(|name| name.rsplit('.').next().map(str::to_owned)).collect())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -53,8 +49,11 @@ async fn a_sweep_removes_expired_containers_and_reports_malformed_deadlines() ->
     assert_matches!(refusal(remove_expired(&engine, &project, home.path(), now).await)?, DockerError::Malformed { .. });
     assert_eq!(names(&engine, &project).await?, ["ahead", "extended", "stable", "theirs", "unread"].map(str::to_owned).into());
     assert_eq!((fs_err::exists(&over.0)?, fs_err::exists(&away.0)?), (false, true), "the record of a container this engine does not hold stays until its own time is over");
-    let ended = fs_err::read(ended_lifetime(&project, "ended", home.path()))?;
-    assert_eq!((Lifetime::new(HOUR, false)?.has_ended(&ended), Lifetime::new(HOUR, true)?.has_ended(&ended)), (true, false), "one of this lifetime stays ended, and one of another starts");
+    let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
+    for (renews, want) in [(false, true), (true, false)] {
+        let deadlines = Deadlines::read(&Machine::LOCAL, home.path(), &observed, [("ended".to_owned(), Lifetime::new(HOUR, renews)?)].into()).await?;
+        assert_eq!(deadlines.has_ended("ended"), want, "one of the same lifetime stays ended, and one of another starts");
+    }
     Ok(())
 }
 
@@ -75,7 +74,7 @@ async fn only_new_external_clients_renew_the_deadline_across_homes() -> Outcome<
     assert_eq!(deadline().await?, Some(at(90)), "a client connected since the last sweep");
     echoed(&mut client).await?;
     let neighbor = engine.converge(&echoing(&project, "neighbor")).await.map_err(shown)?;
-    let address = engine.container(&id).await?.and_then(|held| held.network_settings?.networks?.into_values().next()?.ip_address).ok_or("the container has no address")?;
+    let address = engine.container(&id).await?.and_then(|held| held.inspection.network_settings?.networks?.into_values().next()?.ip_address).ok_or("the container has no address")?;
     for (caller, target) in [(&id, "127.0.0.1"), (&neighbor, address.as_str())] {
         engine.output(caller, shell(&format!("nc -z {target} {PORT}"))).await?;
     }

@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 use tokio::runtime::{Builder, Runtime};
 use tokio::{task::spawn_blocking, time::advance};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer};
-use zirbana_faults::{Fault, Line};
+use zirbana_faults::{Failpoint, Fault};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,7 +55,7 @@ pub enum Loss {
 
 impl Loss {
     pub const EVERY: [(Fault, Self); 5] =
-        [(Fault::Unanswered, Self::Closed), (Fault::Unanswered, Self::Garbled), (Fault::Unsent, Self::Closed), (Fault::Unsent, Self::Throttled), (Fault::Unsent, Self::Denied)];
+        [(Fault::LostReply, Self::Closed), (Fault::LostReply, Self::Garbled), (Fault::LostRequest, Self::Closed), (Fault::LostRequest, Self::Throttled), (Fault::LostRequest, Self::Denied)];
 }
 
 // --- [PROXY]
@@ -65,30 +65,30 @@ pub struct Internet {
     cloud: Box<dyn Cloud>,
     #[debug(skip)]
     authority: CertifiedIssuer<'static, KeyPair>,
-    fault: Mutex<Option<(Arc<Line>, Loss, bool)>>,
+    fault: Mutex<Option<(Arc<Failpoint>, Loss, bool)>>,
     connections: AtomicUsize,
     written: AtomicUsize,
     pub address: String,
 }
 
 impl Internet {
-    pub async fn losing<T>(&self, line: &Arc<Line>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(line, loss, false, work).await }
+    pub async fn losing<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, false, work).await }
 
-    pub async fn losing_writes<T>(&self, line: &Arc<Line>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(line, loss, true, work).await }
+    pub async fn losing_writes<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, true, work).await }
 
-    async fn inject<T>(&self, line: &Arc<Line>, loss: Loss, writes_only: bool, work: impl Future<Output = T>) -> T {
-        *self.fault.lock() = Some((Arc::clone(line), loss, writes_only));
+    async fn inject<T>(&self, point: &Arc<Failpoint>, loss: Loss, writes_only: bool, work: impl Future<Output = T>) -> T {
+        *self.fault.lock() = Some((Arc::clone(point), loss, writes_only));
         let answer = work.await;
         *self.fault.lock() = None;
         answer
     }
 
     #[must_use]
-    pub fn losses(&self) -> &'static [(Fault, Loss)] { if self.cloud.is_near() { &Loss::EVERY } else { &[(Fault::Unanswered, Loss::Closed), (Fault::Unsent, Loss::Throttled)] } }
+    pub fn losses(&self) -> &'static [(Fault, Loss)] { if self.cloud.is_near() { &Loss::EVERY } else { &[(Fault::LostReply, Loss::Closed), (Fault::LostRequest, Loss::Throttled)] } }
 
     #[must_use]
     pub fn misreads(&self) -> &'static [(Fault, Loss)] {
-        const MISREADS: [(Fault, Loss); 3] = [(Fault::Unsent, Loss::Closed), (Fault::Unsent, Loss::Denied), (Fault::Unanswered, Loss::Garbled)];
+        const MISREADS: [(Fault, Loss); 3] = [(Fault::LostRequest, Loss::Closed), (Fault::LostRequest, Loss::Denied), (Fault::LostReply, Loss::Garbled)];
         if self.cloud.is_near() { &MISREADS } else { MISREADS.split_at(2).0 }
     }
 
@@ -134,7 +134,7 @@ impl Internet {
         };
         let answer = match fault {
             None => answering.await,
-            Some((line, loss, _)) => line.call(answering, || self.fault_response(loss)).await,
+            Some((point, loss, _)) => point.call(answering, || self.fault_response(loss)).await,
         };
         answer.or_else(|lost| lost.ok_or_else(|| io::ErrorKind::ConnectionAborted.into())).map(|answer| answer.map(Full::new))
     }

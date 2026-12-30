@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::{io, path::PathBuf};
 
 use nonempty_collections::nev;
-use oci_spec::image::{Arch, Os};
 use rstest::rstest;
+use serde_json::Deserializer;
 use tempfile::TempDir;
 use tokio::time::sleep;
-use zirbana_build::{BuildError, Content, Dockerfile, Edit, Image, Refusal, SourceError, WorkingTree, ecosystems::evaluation::Evaluation};
-use zirbana_registry::platforms;
+use zirbana_build::{ArchivedTree, BuildError, Capture, Content, Dockerfile, Ecosystem, Edit, Evaluation, Image, Refusal, SourceError, WorkingTree};
+use zirbana_filesystem::existing;
 
 use crate::shell;
 
@@ -56,15 +56,15 @@ const JUJUTSU: &str = "rm -r .git; jj git init --no-colocate";
 
 const CHECKSUMS: &str = "find . -path ./.jj -prune -o -type f -exec cksum {} + | sort";
 
-const GIT_TREE: &str = r#"project=$1 paths=$2
-cp -a . ../added; cd ../added; [ -d .git ] || git init -q
-export GIT_ALTERNATE_OBJECT_DIRECTORIES=$(find "$PWD/.git" -name objects | paste -sd: -)
+const UNCOMMITTED: &str = "echo third > apps/sub/file.txt; echo new > apps/sub/leaf/new.txt; echo ignored > apps/sub/web.log; echo '*.log' > apps/sub/.gitignore
+git init -q apps/nest; echo first > apps/nest/main.js; echo '*.js' > apps/nest/.gitignore; echo kept > apps/nest/kept.txt
+git config diff.ignoreSubmodules all; git config -f .gitmodules submodule.apps/sub.ignore all";
+
+const GIT_TREE: &str = r#"cp -a . ../added; cd ../added; [ -d .git ] || git init -q
+git ls-files -s | grep ^160000 | cut -f 2 | xargs -r git update-index --force-remove
+find . -mindepth 2 -name .git -prune -exec rm -rf {} +
 git -c filter.lfs.clean=cat add -A
-while link=$(git ls-files -s | grep ^160000); do
-  set -- $link
-  git update-index --force-remove $4; git read-tree --prefix=$4/ $2
-done
-git ls-tree -r "$(git write-tree):$project" $paths"#;
+git ls-tree -r "$(git write-tree):$1" $2"#;
 
 async fn checkout(changes: &[&str]) -> io::Result<(TempDir, PathBuf)> {
     let home = TempDir::new()?;
@@ -79,7 +79,20 @@ async fn captured_paths(working: &WorkingTree, paths: &[&str]) -> Result<String,
     Ok(shell(snapshot.repository(), r#"git ls-tree -r "$1""#, &[&snapshot.tree().to_string()]).await?)
 }
 
+async fn handed_over(working: &WorkingTree) -> Result<TempDir, Box<dyn Error>> {
+    let archive = serde_json::to_vec(&working.archive().await?)?;
+    let received = serde_path_to_error::deserialize::<_, ArchivedTree>(&mut Deserializer::from_slice(&archive))?;
+    Ok(received.materialize().await?)
+}
+
+async fn captured_context(working: &WorkingTree, dockerfile: Dockerfile, generated: BTreeMap<String, String>) -> Result<Capture, BuildError> {
+    let image = Image { content: Content::Dockerfile(dockerfile), generated, .. };
+    working.capture(&image, async |_: Evaluation<'_>| Ok(Vec::new())).await
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [CAPTURES]
 
 #[rstest]
 #[case::staged_and_on_disk(&[EDITS], "", &[""])]
@@ -88,8 +101,7 @@ async fn captured_paths(working: &WorkingTree, paths: &[&str]) -> Result<String,
 #[case::a_file_system_without_modes_and_links(&[PLAIN_FILES], "", &[""])]
 #[case::a_sparse_index(&["git sparse-checkout set --sparse-index apps/web; echo changed > apps/web/index.js"], "", &[""])]
 #[case::the_content_of_a_large_file(&[POINTER, POINTER_IN_THE_INDEX], "", &["apps/web", "libs/x"])]
-#[case::a_submodule_moved_where_settings_hide_it(&[SUBMODULE, "git config diff.ignoreSubmodules all"], "apps", &["sub"])]
-#[case::a_submodule_gitmodules_holds_in_place(&[SUBMODULE, "git config -f .gitmodules submodule.apps/sub.ignore all"], "", &[""])]
+#[case::uncommitted_work_in_nested_repositories_whose_settings_hide_it(&[SUBMODULE, UNCOMMITTED], "apps", &["nest", "sub"])]
 #[case::a_project_folder_named_like_a_pattern(&["mkdir 'app[1]'; echo new > 'app[1]/main.js'"], "app[1]", &[""])]
 #[case::a_folder_outside_git(&["rm -r .git; echo ignored > debug.log"], "", &[""])]
 #[case::a_jujutsu_workspace(&["echo ignored > apps/web/debug.log", JUJUTSU], "apps", &["web"])]
@@ -123,7 +135,11 @@ async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(
 #[case::attributes_above_the_project(&[r"printf 'new\r\n' > apps/web/new.txt"], "echo '*.txt text' > .gitattributes", &[("web/new.txt", Edit::Modified)])]
 #[case::content_of_a_large_file(&[POINTER, FETCHED], "echo content > apps/web/model.bin; touch -d '1 hour ago' apps/web/model.bin; git add -A", &[("web/model.bin", Edit::Created)])]
 #[case::large_text_file_touched_alone(&[POINTER, POINTER_IN_THE_INDEX, TEXT_IN_A_LARGE_FILE], "touch apps/web/model.bin", &[])]
-#[case::commit_in_a_submodule(&[SUBMODULE], "echo third > apps/sub/file.txt; git -C apps/sub commit -qam third", &[("sub/file.txt", Edit::Modified)])]
+#[case::submodules(
+    &[SUBMODULE],
+    "echo third > apps/sub/file.txt; git -C apps/sub commit -qam third; echo new > apps/sub/leaf/new.txt",
+    &[("sub/file.txt", Edit::Modified), ("sub/leaf/new.txt", Edit::Created)]
+)]
 #[case::folder_outside_git(&["rm -r .git"], "echo other > apps/web/index.js", &[("web/index.js", Edit::Modified)])]
 #[case::jujutsu_workspace(&[JUJUTSU], "echo other > apps/web/index.js", &[("web/index.js", Edit::Modified)])]
 #[tokio::test]
@@ -136,7 +152,7 @@ async fn a_later_capture_is_what_a_first_one_reads_and_names_each_edit(#[case] c
     let first = WorkingTree::read(&project, None).await?;
     assert_eq!((later.tree(), later.paths().collect::<BTreeSet<_>>()), (first.tree(), first.paths().collect()), "after `{edit}`");
     let edits = edits.iter().map(|&(path, change)| (PathBuf::from(path), change)).collect::<BTreeMap<_, _>>();
-    assert_eq!([later.changes(&earlier).await?, first.changes(&earlier).await?], [edits.clone(), edits], "in the objects of the earlier capture and in others, after `{edit}`");
+    assert_eq!([later.changes(&earlier), first.changes(&earlier)], [edits.clone(), edits], "from the earlier capture and from the start, after `{edit}`");
     Ok(())
 }
 
@@ -146,12 +162,30 @@ async fn a_later_capture_reads_the_edited_file_alone() -> Result<(), Box<dyn Err
 git config filter.seen.clean "cat; echo read >> '$PWD/../reads'""#])
     .await?;
     let reads = || fs_err::read_to_string(home.path().join("reads")).map(|reads| reads.lines().count());
-    sleep(Duration::from_secs(3)).await;
+    sleep(Duration::from_millis(2_100)).await;
     let earlier = WorkingTree::read(&folder, None).await?;
     let before = reads()?;
     shell(&folder, "echo other > apps/web/index.js", &[]).await?;
     let later = WorkingTree::read(&folder, Some(&earlier)).await?;
-    assert_eq!((later.changes(&earlier).await?, reads()?), (BTreeMap::from([("apps/web/index.js".into(), Edit::Modified)]), before + 1));
+    assert_eq!((later.changes(&earlier), reads()?), (BTreeMap::from([("apps/web/index.js".into(), Edit::Modified)]), before + 1));
+    Ok(())
+}
+
+// --- [CHECKOUTS]
+
+#[tokio::test]
+async fn a_checkout_holds_what_a_compiler_reads_and_its_tree_refuses_what_could_not_be_written() -> Result<(), Box<dyn Error>> {
+    const LOSE_AN_OBJECT: &str = "object=$(git rev-parse :apps/web/index.js); rm -f .git/objects/$(echo $object | cut -c 1-2)/$(echo $object | cut -c 3-)";
+    let (_home, folder) = checkout(&["ln -s ../../root.txt apps/web/root"]).await?;
+    let working = WorkingTree::read(&folder, None).await?;
+    let api = captured_paths(&working, &["apps/api"]).await?;
+    shell(&folder, LOSE_AN_OBJECT, &[]).await?;
+    let (readable, view) = working.checkout(vec![Ecosystem::Node { folder: "apps/web".into(), .. }]).await?;
+    let is_written = |path: &str| Ok::<_, io::Error>(existing(fs_err::symlink_metadata(view.path().join(path)))?.is_some());
+    let written = [is_written("apps/web/package.json")?, is_written("apps/web/root")?, is_written("apps/web/index.js")?, is_written("apps/api/main.py")?];
+    assert_eq!(written, [true, true, false, false], "a manifest, a link, the file without content and one no Node compiler reads");
+    assert_matches!(captured_paths(&readable, &["apps/web"]).await, Err(SourceError::Refused { paths }) if paths == nev![("apps/web/index.js".into(), Refusal::Unreadable)]);
+    assert_eq!(captured_paths(&readable, &["apps/api"]).await?, api);
     Ok(())
 }
 
@@ -159,8 +193,7 @@ git config filter.seen.clean "cat; echo read >> '$PWD/../reads'""#])
 async fn a_handoff_preserves_the_reviewed_tree_and_refuses_only_the_unavailable_inputs() -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(&[POINTER]).await?;
     let working = WorkingTree::read(&folder.join("apps"), None).await?;
-    let (archive, bytes) = working.archive().await?;
-    let staged = archive.materialize(bytes).await?;
+    let staged = handed_over(&working).await?;
     let restored = WorkingTree::read(staged.path(), None).await?;
     let selected = || [PathBuf::from("api")].into();
     assert_eq!(restored.scope(selected()).await?.tree(), working.scope(selected()).await?.tree());
@@ -169,94 +202,124 @@ async fn a_handoff_preserves_the_reviewed_tree_and_refuses_only_the_unavailable_
     assert_eq!(api.scope([PathBuf::new()].into()).await?.tree(), original.tree());
     assert_matches!(
         WorkingTree::read(&staged.path().join("web"), None).await?.scope([PathBuf::from("model.bin")].into()).await,
-        Err(SourceError::Refused { paths }) if paths.len().get() == 1 && paths.first().0.as_slice() == b"model.bin" && paths.first().1 == Refusal::LfsPointer
+        Err(SourceError::Refused { paths }) if paths == nev![("model.bin".into(), Refusal::LfsPointer)]
     );
     assert_eq!(restored.tree(), working.tree());
+    Ok(())
+}
+
+// --- [DOCKERFILE_CONTEXTS]
+
+#[tokio::test]
+async fn a_context_holds_what_the_patterns_of_docker_leave_in_it() -> Result<(), Box<dyn Error>> {
+    const FILES: &str = "mkdir -p build context/docs/deep context/sub/temp context/tempa; echo 'FROM scratch' > build/Dockerfile; cd context
+for file in a.md docs/a.md docs/deep/a.md 'docs/[x].txt' sub/temp/c temp tempa/b; do echo text > \"$file\"; done";
+    const PATTERNS: [(&str, &str); 15] = [
+        ("docs", "sub/temp/c temp tempa/b a.md"),
+        ("*.md", "docs/a.md docs/deep/a.md docs/[x].txt sub/temp/c temp tempa/b"),
+        ("*/a.md", "a.md docs/deep/a.md docs/[x].txt sub/temp/c temp tempa/b"),
+        ("**/a.md", "docs/[x].txt sub/temp/c temp tempa/b"),
+        ("docs/**", "a.md sub/temp/c temp tempa/b"),
+        ("temp?", "a.md docs/a.md docs/deep/a.md docs/[x].txt sub/temp/c temp"),
+        ("temp**", "a.md docs/a.md docs/deep/a.md docs/[x].txt sub/temp/c"),
+        ("**temp", "a.md docs/a.md docs/deep/a.md docs/[x].txt tempa/b"),
+        ("docs\n!docs/deep/*.md", "a.md docs/deep/a.md sub/temp/c temp tempa/b"),
+        ("!a.md\n*.md", "docs/a.md docs/deep/a.md docs/[x].txt sub/temp/c temp tempa/b"),
+        ("docs/[[-^]x].txt", "a.md docs/a.md docs/deep/a.md sub/temp/c temp tempa/b"),
+        ("docs/\\[[^a-w]\\].txt", "a.md docs/a.md docs/deep/a.md sub/temp/c temp tempa/b"),
+        ("/docs/../temp", "a.md docs/a.md docs/deep/a.md docs/[x].txt sub/temp/c tempa/b"),
+        ("*e????????????????????????????????", "a.md docs/a.md docs/deep/a.md docs/[x].txt sub/temp/c temp tempa/b"),
+        ("\u{feff}# temp\n\n  !temp  \n#sub\nsub", "a.md docs/a.md docs/deep/a.md docs/[x].txt temp tempa/b"),
+    ];
+    let home = TempDir::new()?;
+    shell(home.path(), FILES, &[]).await?;
+    let working = WorkingTree::read(home.path(), None).await?;
+    let store = working.scope([PathBuf::new()].into()).await?;
+    let capture = async |patterns: &str| {
+        let dockerfile = Dockerfile { path: "build/Dockerfile".into(), context: Some("context".into()), .. };
+        captured_context(&working, dockerfile, BTreeMap::from([("context/.dockerignore".to_owned(), patterns.to_owned())])).await
+    };
+    for (patterns, files) in PATTERNS {
+        let tree = capture(patterns).await?.context().tree().to_string();
+        let listing = shell(store.repository(), r#"git ls-tree -r --name-only "$1""#, &[&tree]).await?;
+        assert_eq!(listing.lines().filter(|file| *file != ".dockerignore").collect::<BTreeSet<_>>(), files.split(' ').collect(), "`{patterns}`");
+    }
+    for malformed in ["docs/[", "docs/[]", "docs/[z-a]", "docs\\", "!"] {
+        assert_matches!(capture(malformed).await, Err(BuildError::Source(SourceError::Ignore { pattern, .. })) if pattern == malformed);
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_dockerfile_can_exclude_every_unavailable_file_in_its_context_after_handoff() -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(&[POINTER, "mkdir assets; mv apps/web/model.bin assets; echo 'FROM scratch' > Dockerfile; echo '*.bin' > Dockerfile.dockerignore"]).await?;
-    let image = Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), context: Some("assets".into()), .. }), platforms: nev![platforms::new(Os::Linux, Arch::Amd64, None)], .. };
-    let capture = async |tree: &WorkingTree| tree.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
     let working = WorkingTree::read(&folder, None).await?;
-    let (archive, bytes) = working.archive().await?;
-    let staged = archive.materialize(bytes).await?;
+    let staged = handed_over(&working).await?;
     let restored = WorkingTree::read(staged.path(), None).await?;
-    assert_eq!(capture(&working).await?.definition().digest(), capture(&restored).await?.definition().digest());
+    let capture = async |tree: &WorkingTree| captured_context(tree, Dockerfile { path: "Dockerfile".into(), context: Some("assets".into()), .. }, BTreeMap::new()).await;
+    assert_eq!(capture(&working).await?.digest(), capture(&restored).await?.digest());
     Ok(())
 }
 
 #[rstest]
-#[case::committed("echo dirty > apps/sub/new.txt", "sub/leaf/*.txt")]
-#[case::added("git -C apps/sub submodule --quiet add \"$PWD/../leaf\" added", "sub/added/file.txt")]
-#[case::uninitialized("git -C apps/sub submodule --quiet deinit -f leaf; echo dirty > apps/sub/new.txt", "**/asset.txt")]
-#[case::separator_in_class("git -C apps/sub submodule --quiet deinit -f leaf; echo dirty > apps/sub/new.txt", "sub/leaf[^x]file.txt")]
+#[case::by_its_folder("sub/leaf/*.txt")]
+#[case::at_any_depth("**/asset.txt")]
+#[case::by_a_class_that_holds_the_separator("sub/leaf[^x]file.txt")]
 #[tokio::test]
-async fn a_dockerfile_reincluding_a_file_in_a_dirty_submodule_refuses_its_capture_across_handoff(#[case] edit: &str, #[case] include: &str) -> Result<(), Box<dyn Error>> {
+async fn a_dockerfile_reincluding_a_file_of_a_submodule_without_a_checkout_refuses_its_capture_across_handoff(#[case] include: &str) -> Result<(), Box<dyn Error>> {
     let rules = format!(
         r"printf 'FROM scratch\nCOPY . /app\n' > apps/Pick; cp apps/Pick apps/Skip
 printf 'sub\n!{include}\nsub/leaf/?.txt\n' > apps/Pick.dockerignore
 printf 'sub/**\n!sub/leaf\nsub/leaf/**\n!*.txt\n!api/main.py\n' > apps/Skip.dockerignore"
     );
-    let (_home, folder) = checkout(&[SUBMODULE, edit, &rules]).await?;
+    let (_home, folder) = checkout(&[SUBMODULE, "git -C apps/sub submodule --quiet deinit -f leaf", &rules]).await?;
     let working = WorkingTree::read(&folder, None).await?;
-    let (archive, bytes) = working.archive().await?;
-    let staged = archive.materialize(bytes).await?;
+    let staged = handed_over(&working).await?;
     let restored = WorkingTree::read(&staged.path().join("apps"), None).await?;
-    let capture = async |tree: &WorkingTree, path: &str| {
-        let image = Image { content: Content::Dockerfile(Dockerfile { path: path.into(), .. }), platforms: nev![platforms::new(Os::Linux, Arch::Amd64, None)], .. };
-        tree.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
-    };
-    for (tree, recipe, refused) in [(&working, "apps/Pick", "apps/sub"), (&restored, "Pick", "sub")] {
-        assert_matches!(
-            capture(tree, recipe).await,
-            Err(BuildError::Source(SourceError::Refused { paths }))
-                if paths.len().get() == 1 && paths.first().0.as_slice() == refused.as_bytes() && paths.first().1 == Refusal::DirtySubmodule
-        );
+    let capture = async |tree: &WorkingTree, path: &str| captured_context(tree, Dockerfile { path: path.into(), .. }, BTreeMap::new()).await;
+    for (tree, recipe, submodule) in [(&working, "apps/Pick", "apps/sub/leaf"), (&restored, "Pick", "sub/leaf")] {
+        assert_matches!(capture(tree, recipe).await, Err(BuildError::Source(SourceError::Refused { paths })) if paths == nev![(submodule.into(), Refusal::Uninitialized)]);
     }
-    assert_eq!(capture(&working, "apps/Skip").await?.definition().tree, capture(&restored, "Skip").await?.definition().tree);
+    assert_eq!(capture(&working, "apps/Skip").await?.context().tree(), capture(&restored, "Skip").await?.context().tree());
     Ok(())
 }
 
+// --- [REFUSALS]
+
 #[rstest]
-#[case::large_file(&[POINTER], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
-#[case::large_file_by_a_rule_not_added(&[POINTER, "git rm -q --cached .gitattributes"], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_by_a_rule_on_disk_alone(&[POINTER, "cp .gitattributes ..; : > .gitattributes; git add .gitattributes; mv ../.gitattributes ."], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_in_jujutsu(&[POINTER, JUJUTSU], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::unfetched_large_file(
-    &[POINTER, "git update-index --add --cacheinfo 100644,$(git hash-object apps/web/model.bin),apps/web/model.bin; git update-index --skip-worktree apps/web/model.bin"],
+    &[POINTER, "git update-index --add --cacheinfo 100644,$(git hash-object apps/web/model.bin),apps/web/model.bin; git update-index --skip-worktree apps/web/model.bin; rm apps/web/model.bin"],
     &["web"],
     &[("web/model.bin", Refusal::Unfetched)]
 )]
 #[case::conflict(&[DIVERGED, "! git merge -q other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
 #[case::conflict_in_jujutsu(&[DIVERGED, "jj git init --colocate; jj new main other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
-#[case::submodule_with_an_edit_its_setting_hides(
-    &[SUBMODULE, "echo third > apps/sub/file.txt; git config submodule.apps/sub.ignore dirty"],
-    &[""],
-    &[("sub", Refusal::DirtySubmodule)]
-)]
-#[case::folder_inside_a_submodule_with_a_new_file(&[SUBMODULE, "echo new > apps/sub/new.txt"], &["sub/leaf"], &[("sub", Refusal::DirtySubmodule)])]
 #[case::submodule_with_no_checkout(&[SUBMODULE, "git submodule --quiet deinit -f apps/sub"], &[""], &[("sub", Refusal::Uninitialized)])]
-#[case::repository_without_a_commit(&["git init -q apps/nest"], &[""], &[("nest", Refusal::DirtySubmodule)])]
-#[case::new_folder_closed_to_its_reader(&["mkdir apps/shut; echo new > apps/shut/new.txt; chmod a-r apps/shut"], &[""], &[("shut", Refusal::Unreadable)])]
+#[case::submodule_with_no_checkout_inside_another(&[SUBMODULE, "git -C apps/sub submodule --quiet deinit -f leaf"], &["sub"], &[("sub/leaf", Refusal::Uninitialized)])]
+#[case::new_folder_closed_to_its_reader(&["mkdir apps/shut; echo new > apps/shut/new.txt; chmod a-r apps/shut"], &[""], &[("shut", Refusal::UnreadableFolder)])]
+#[case::closed_folder_named_like_the_one_around_it(
+    &["mkdir apps/apps; echo new > apps/apps/new.txt; chmod a-r apps/apps; git rm -q --cached apps/api/main.py"],
+    &[""],
+    &[("apps", Refusal::UnreadableFolder)]
+)]
 #[case::each_ignored_or_absent_path(&["echo ignored > apps/web/debug.log"], &["", "web/debug.log", "web/none"], &[("web/debug.log", Refusal::Absent), ("web/none", Refusal::Absent)])]
 #[case::folder_beside_the_project(&[], &["../libs"], &[("../libs", Refusal::Absent)])]
 #[tokio::test]
 async fn paths_no_builder_can_take_are_refused_by_name_and_those_beside_them_are_taken(
     #[case] changes: &[&str],
-    #[case] asked: &[&str],
+    #[case] selected: &[&str],
     #[case] refusals: &[(&str, Refusal)],
 ) -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(changes).await?;
     let working = WorkingTree::read(&folder.join("apps"), None).await?;
     shell(&folder, "chmod -R u+rwX .", &[]).await?;
-    let refused = match captured_paths(&working, asked).await {
-        Err(SourceError::Refused { paths }) => paths.into_iter().map(|(path, reason)| (path.to_string(), reason)).collect::<Vec<_>>(),
+    let refused = match captured_paths(&working, selected).await {
+        Err(SourceError::Refused { paths }) => paths.into_iter().collect::<Vec<_>>(),
         other => return Err(format!("{other:?}").into()),
     };
-    assert_eq!(refused, refusals.iter().map(|&(path, reason)| (path.to_owned(), reason)).collect::<Vec<_>>());
+    assert_eq!(refused, refusals.iter().map(|&(path, reason)| (PathBuf::from(path), reason)).collect::<Vec<_>>());
     assert_eq!(captured_paths(&working, &["api"]).await?.lines().count(), 1, "the file of `api`, beside {refusals:?}");
     Ok(())
 }

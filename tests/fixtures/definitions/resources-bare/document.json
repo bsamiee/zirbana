@@ -1,1 +1,0 @@
-{ "schema": "<version>", "backend": "studio", "apps": [{ "id": "app:portfolio", "source": { "node": { "path": "./apps/portfolio" } }, "resources": { "db": { "postgres": {} } } }] }

@@ -4,7 +4,8 @@ use core::error::Error;
 use core::time::Duration;
 use std::env;
 use std::ffi::OsStr;
-use std::io::{self, Seek};
+use std::fs::File;
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -12,7 +13,8 @@ use axum::Router;
 use jiff::Timestamp;
 use rustix::fs::{CWD, Mode, mkfifoat};
 use rustix::io::{Errno, read};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sysexits::{ExitCode, error::TryFromExitStatusError};
 use tempfile::TempDir;
@@ -22,6 +24,7 @@ use tokio::net::unix::pipe::{OpenOptions, Receiver, Sender};
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::{literal, reference::LOCAL};
+use zirbana_deployment::RunHandle;
 use zirbana_deployment::host::ownership::checkout;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::requests::OperationResult;
@@ -31,18 +34,14 @@ use zirbana_state::{Files, Holder, Scope};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod checkouts;
 mod definition;
 mod delivery;
 mod exec;
-mod generate;
 mod interruption;
-mod logs;
 mod mcp;
 mod monitoring;
-mod objectives;
 mod outcomes;
-mod prune;
-mod rebind;
 mod restores;
 mod secrets;
 
@@ -63,6 +62,7 @@ struct Project {
 impl Project {
     fn new(files: &[(&str, &str)]) -> io::Result<Self> {
         let project = Self { folder: tempfile::Builder::new().prefix("team's checkout #").tempdir()?, home: TempDir::new_in("/tmp")?, compiled: None };
+        fs_err::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana/evaluation.ts"), project.evaluator())?;
         files.iter().try_for_each(|(name, text)| {
             let path = project.path(name);
             fs_err::create_dir_all(path.with_file_name(""))?;
@@ -78,6 +78,8 @@ impl Project {
     }
 
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
+
+    fn evaluator(&self) -> PathBuf { self.home.path().join("bundle #1.ts") }
 
     fn docker(&self) -> PathBuf { self.home.path().join("docker.sock") }
 
@@ -99,7 +101,7 @@ impl Project {
             .env("HOME", self.home.path())
             .env("DOCKER_HOST", format!("unix://{}", self.docker().display()))
             .env("ZIRBANA_DEFINITION_CRATE", concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/definition/declarations"))
-            .env("ZIRBANA_EVALUATOR", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana/evaluation.ts"))
+            .env("ZIRBANA_EVALUATOR", self.evaluator())
             .env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python"))
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::null());
@@ -108,11 +110,8 @@ impl Project {
 
     fn engine_within(&self, limit: Duration, arguments: &[&str]) -> Command { self.engine(&[&["--timeout", &format!("{}ms", limit.as_millis())], arguments].concat()) }
 
-    fn invoke<T: DeserializeOwned>(&self, name: &str, input: impl Serialize) -> io::Result<OperationResult<T>> {
-        let mut arguments = tempfile::tempfile()?;
-        serde_json::to_writer(&mut arguments, &input)?;
-        arguments.rewind()?;
-        CommandOutput::capture(self.engine(&["internal", "operation", name]).stdin(arguments))?.report(ExitCode::Ok)
+    fn invoke<T: DeserializeOwned>(&self, name: &str, arguments: &Value) -> io::Result<OperationResult<T>> {
+        CommandOutput::capture(self.engine(&["internal", "operation", name]).stdin(input(&arguments.to_string())?))?.report(ExitCode::Ok)
     }
 
     fn state_folder(&self, environment: &str) -> io::Result<PathBuf> {
@@ -142,6 +141,13 @@ fn document(definition: &Value) -> String {
     parts.into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>().to_string()
 }
 
+fn input(text: &str) -> io::Result<File> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(text.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
 // --- [COMMAND_OUTPUT]
 
 #[derive(Debug, PartialEq, Eq)]
@@ -165,6 +171,12 @@ impl CommandOutput {
         assert_eq!(self.status, Ok(status), "{self:?}");
         zirbana::decoding::read(self.stdout.as_bytes()).map_err(io::Error::other)
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+enum Submission {
+    Receipt(RunHandle),
 }
 
 fn parse_json(text: &str) -> io::Result<Value> { zirbana::decoding::read(text.as_bytes()).map_err(io::Error::other) }

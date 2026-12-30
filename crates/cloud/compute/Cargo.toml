@@ -20,10 +20,10 @@ path = "../../../tests/crates/cloud/compute/main.rs"
 required-features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"]
 
 [features]
-aws = ["dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types", "dep:aws-smithy-types-convert", "zirbana-accounts/aws-compute", "zirbana-costs/aws-prices"]
+aws = ["dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types", "dep:aws-smithy-types-convert", "zirbana-accounts/aws-compute", "zirbana-accounts/aws-quotas", "zirbana-costs/aws-prices"]
 azure = ["dep:azure_core", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:google-cloud-api-cloudquotas-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-oslogin-common", "dep:google-cloud-oslogin-v1", "dep:google-cloud-wkt", "zirbana-accounts/google-compute", "zirbana-costs/google"]
+google = ["dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-oslogin-common", "dep:google-cloud-oslogin-v1", "dep:google-cloud-wkt", "zirbana-accounts/google-compute", "zirbana-accounts/google-quotas", "zirbana-costs/google"]
 hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
 incus = ["dep:base64", "dep:sha2", "zirbana-accounts/incus"]
 
@@ -34,7 +34,6 @@ aws-sdk-servicequotas = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
-google-cloud-api-cloudquotas-v1 = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "images", "instances", "machine-types", "projects", "region-disks", "regions", "reservations", "snapshots", "zones"], optional = true }
 google-cloud-monitoring-v3 = { workspace = true, optional = true }
 google-cloud-oslogin-common = { workspace = true, optional = true }
@@ -56,14 +55,13 @@ serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 strum.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+thiserror.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
-zirbana-costs.workspace = true
+zirbana-costs = { workspace = true, features = ["accounts"] }
 
 [dev-dependencies]
 rstest.workspace = true
-serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-accounts-tests.workspace = true

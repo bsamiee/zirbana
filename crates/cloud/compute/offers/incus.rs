@@ -7,13 +7,14 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::Deserialize;
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::incus::{Client, Project};
+use zirbana_accounts::{ProviderError, Refusal};
 
-use super::{Availability, Catalog, HostResources, Location, LocationKind, Offer, notes};
+use super::{Availability, BootVolume, Catalog, HostResources, Location, LocationKind, Offer, notes};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::incus::PROVIDER;
+use crate::quotas::MachineOrder;
 use crate::quotas::incus::usage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -66,8 +67,8 @@ struct Member {
 impl Catalog for Project {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let Some(size) = size else { return Ok(Vec::new()) };
-        let (Self { client, location, .. }, (cpus, memory_bytes)) = (self, size.limits(PROVIDER)?);
-        let member = location.region.as_deref().map(|member| ("target", member));
+        let (Self { client, member, .. }, (cpus, memory_bytes)) = (self, size.limits(PROVIDER)?);
+        let member = member.as_deref().map(|member| ("target", member));
         let (host, usage, architectures) = future::join3(client.read::<Resources>(&["resources"], member.as_slice()), usage(client), architectures(client, member)).await;
         let is_closed = matches!(usage, Ok(None)) || architectures.as_ref().is_ok_and(Vec::is_empty);
         let availability = if is_closed { Availability::Unavailable } else { Availability::Unknown };
@@ -90,6 +91,19 @@ impl Catalog for Project {
             notes,
             ..
         }])
+    }
+
+    async fn boot_disk(&self, machine: &MachineOrder<'_>) -> Result<Option<BootVolume>, ProviderError> {
+        const UNSIZED: Refusal = Refusal::Unsupported("the project limits disk space. Give the disk a size to compare it with that limit");
+        let is_limited = async || {
+            let resources = usage(&self.client).await?.unwrap_or_default();
+            Ok::<_, ProviderError>(resources.iter().any(|(name, resource)| name.split('.').next() == Some("disk") && resource.is_limited()))
+        };
+        match machine.boot.bytes {
+            Some(bytes) => Ok(Some(BootVolume { bytes, kind: None })),
+            None if is_limited().await? => Err(PROVIDER.refuse("the root disk", UNSIZED)),
+            None => Ok(None),
+        }
     }
 }
 

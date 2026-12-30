@@ -48,7 +48,7 @@ Cases can say what happened (`Sent`). What a case holds, a closure takes or a lo
 - Put values that are present together in one case, or in one record behind a single `Option`
 - Let each arm return the finished record. Flags that patch the result after the `match` ask its question again
 - Replace a `bool` parameter with what the callee selects by it (range, policy, closure). Split a function whose flag selects unrelated bodies
-- Give a record that changes in one field between stages a type parameter for that field, as `Change<Address, Work>` has for its work
+- Make each stage a type of its own when operations differ by it, through the [parameter of one record](../rust/Rust.md#023-stages)
 
 ## [02]-[STORED_VALUES]
 
@@ -90,10 +90,29 @@ With `work.get("stopsMachine")` in place of the case, a renamed field, another s
 - Compare typed values. A report that lists the changed fields encodes both sides in one function
 - Make what the plan cannot know yet an `Option`, as `engine` is. A field that can also be absent takes an enum (`Unknown`, `Absent`, `Value`)
 - Let each module declare the type of its own work, and the module that joins them wrap these in one enum. None of them then imports from above
-- Take the work of callers as a type parameter in a library that stores it, and let the caller define the enum
+- Take what a library stores for its caller as associated types of one trait, as `Resources` in `provisioning`, and let the caller define the enums
 - Keep `Value` or `RawValue` for content that passes through and none of our code reads, such as the message of an app
 
-## [03]-[SELECTION]
+## [03]-[INPUTS]
+
+Give a calculation the input whose form already states its preconditions, and build that input where they are first known. Settings of an environment can leave a value to the definition below, replace it or clear it. An `Option` alone has room for only part of that.
+
+```rust
+use std::collections::BTreeMap;
+
+fn setting<'a, Key: Ord, Value>(layers: &'a [BTreeMap<Key, Option<Value>>], key: &Key) -> Option<&'a Value> { layers.iter().rev().find_map(|layer| layer.get(key)).and_then(Option::as_ref) }
+```
+
+Layers stand from lowest to highest priority. Without the key, a layer leaves the answer to the one below. `None` under the key clears the setting and ends the search. With `and_then` inside `find_map`, the search would pass over that `None` and return the older value.
+
+- Take the type of a dependency when it already has the invariant (`NonZero`, `Url`, `Ipv4Net`). Parse a name once and pass on the result
+- Return the key beside a projection when callers have to know whose result it is. Keys of unrelated subjects take distinct types
+- Borrow the original in a transformation that can fail and whose caller goes on with it. One that must own it returns it with the error
+- Accept `IntoIterator` for a single pass, and a slice for indexing or repeated passes
+- Keep what was prepared from an input (compiled pattern, index by key) in the value that owns the input, and no longer than it
+- Copy a small part of a large buffer that outlives its reading. A borrow of ten bytes keeps the whole response in memory
+
+## [04]-[SELECTION]
 
 Look for the operation that already makes the choice: a join, a lookup that returns the entry, a calculation over what the option holds. Branch where cases do different things.
 
@@ -124,10 +143,140 @@ fn actions<'plan>(sizes: &'plan BTreeMap<String, u32>, servers: &'plan BTreeMap<
 
 Both maps are in key order, so one pass pairs them. `Right` is a server without a declaration, which a lookup for each declared name never finds.
 
+Values that hold from one time until the next change need no end time. Store the changes in order and take the last one at or before the time in question:
+
+```rust
+use std::collections::BTreeMap;
+
+fn in_force<'a, Time: Ord, Value>(changes: &'a BTreeMap<Time, Value>, at: &Time) -> Option<(&'a Time, &'a Value)> { changes.range(..=at).next_back() }
+```
+
+Prices that change at `at` already count, and a time before the first change has no answer. The key says which change gave the value. Gaps between values need intervals with both ends. To read or edit both neighbors of a position, take a cursor from `lower_bound` or `upper_bound_mut` (`btree_cursors`).
+
 - Pass an option on to the work that needs its value (`OptionFuture::from(login.map(connect))`). A flag taken from it loses the value
 - Sort by the key before `chunk_by`, which joins neighbors alone, or collect per key with `into_grouping_map`
 
-## [04]-[TRANSITIONS]
+## [05]-[COMPOSITION]
+
+Decide who chooses the variation and who chooses the time. A caller that picks one behavior passes a closure, and a caller that decides when to read or print gets a value that waits.
+
+```rust
+use core::fmt::{self, Display};
+
+use itertools::Itertools;
+
+fn listed<Item: Display>(items: &[Item]) -> impl Display {
+    fmt::from_fn(move |formatter| match items {
+        [] => formatter.write_str("nothing"),
+        [only] => only.fmt(formatter),
+        [others @ .., last] => write!(formatter, "{} and {last}", others.iter().format(", ")),
+    })
+}
+```
+
+`listed(&machines)` borrows the names and builds no text until a message prints it. The slice patterns state every shape a sentence can have. A `String` per caller would allocate where the log level discards the line.
+
+- Take a closure for one operation that varies, and a trait where operations must agree on a type
+- Let the callback of a calculation depend on its arguments and captures alone. The bound `Fn` permits I/O and interior mutation
+- Return a view when its owner outlives the result, and an iterator when the caller may stop early
+- Pass a closure where the other case should do no work. `then_some`, `and`, `or` and `unwrap_or` evaluate their argument first
+
+## [06]-[TRAVERSAL]
+
+Choose a traversal by what its caller gets back and by when the answer is known. Counters of a container start again at zero when it restarts, so the difference of neighboring samples has a case without an answer.
+
+```rust
+use core::ops::Range;
+
+use jiff::Timestamp;
+
+fn increases(samples: &[(Timestamp, u64)]) -> impl Iterator<Item = (Range<Timestamp>, Option<u64>)> {
+    samples.array_windows().map(|&[(start, previous), (end, current)]| (start..end, current.checked_sub(previous)))
+}
+```
+
+Samples stand in order of time. `array_windows` gives complete pairs, and none for a single sample. After a restart, the interval stays in the output with an unknown increase, where `saturating_sub` would report zero. A restart that leaves the counter higher than before needs a mark in the samples.
+
+- `find_map` ends at the first value produced. `try_fold` with `ControlFlow` keeps a stop apart from the end of the items
+- `min_by_key` keeps the first of equal items and `max_by_key` the last
+- `successors` fits states that each determine the next, such as the causes of an error or the parents of an address
+- `None` from the closure of `scan` ends the traversal. Return `Some(None)` to go on without an item, and `flatten` afterwards
+
+### [06.1]-[TREES]
+
+Python, TypeScript and C# each spell the same shapes of a type. Write the descent once, and let each language say how it spells one level whose items are already spelled:
+
+```rust
+enum Shape<Item> {
+    Text,
+    Integer,
+    List(Item),
+    Optional(Item),
+    Tuple(Vec<Item>),
+}
+
+struct Type(Shape<Box<Type>>);
+
+impl Type {
+    fn render<Output>(&self, spell: &impl Fn(Shape<Output>) -> Output) -> Output {
+        spell(match &self.0 {
+            Shape::Text => Shape::Text,
+            Shape::Integer => Shape::Integer,
+            Shape::List(item) => Shape::List(item.render(spell)),
+            Shape::Optional(item) => Shape::Optional(item.render(spell)),
+            Shape::Tuple(items) => Shape::Tuple(items.iter().map(|item| item.render(spell)).collect()),
+        })
+    }
+}
+
+fn python(shape: Shape<String>) -> String {
+    match shape {
+        Shape::Text => "str".to_owned(),
+        Shape::Integer => "int".to_owned(),
+        Shape::List(item) => format!("list[{item}]"),
+        Shape::Optional(item) => format!("{item} | None"),
+        Shape::Tuple(items) => format!("tuple[{}]", items.join(", ")),
+    }
+}
+```
+
+`declared.render(&python)` gives the annotation. `python` has no recursion, so it cannot forget one, and a test of it needs a single level. `Output` can be more than text: with a precedence beside it, a language sets parentheses where they are needed. A new shape stops every language from compiling until it has a spelling.
+
+Each level takes a stack frame, which is right for what a person wrote. Derived `Clone`, `PartialEq` and `Drop` recurse as well, so keep trees whose depth comes from data in an arena.
+
+### [06.2]-[SUMMARIES]
+
+Ask what the next part has to know about the one before. Test leases open and close connections, and the records of a day arrive in parts. The peak of a part does not say where the next one starts, so a summary also has the change over the whole part:
+
+```rust
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    change: i64,
+    peak: i64,
+}
+
+impl Usage {
+    fn new(change: i64) -> Self { Self { change, peak: change.max(0) } }
+
+    fn then(self, next: Self) -> Self { Self { change: self.change + next.change, peak: self.peak.max(self.change + next.peak) } }
+}
+
+fn usage(changes: impl IntoIterator<Item = i64>) -> Usage { changes.into_iter().map(Usage::new).fold(Usage::default(), Usage::then) }
+```
+
+`+3` and `+2, −5` have peaks of 3 and 2, and joined a peak of 5. Changes stand in order of time, and those at one moment are summed first. A lease that ends at noon and one that starts at noon were never open together.
+
+| [INDEX] | [LAW]                       | [EXAMPLE]             | [PERMITS]                             |
+| :-----: | :-------------------------- | :-------------------- | :------------------------------------ |
+|  [01]   | Empty value changes nothing | `Usage::default()`    | Skip an empty part                    |
+|  [02]   | Grouping does not matter    | `Usage::then`         | Sum parts apart and store the results |
+|  [03]   | Order does not matter       | Changes at one moment | Take parts as they arrive             |
+|  [04]   | Repetition does not matter  | Union of IDs          | Receive a record twice                |
+|  [05]   | Each value has an opposite  | Sum of signed changes | Take one part out again               |
+
+Name the law a shortcut needs. `Usage` has rows 01 and 02, so its parts can be stored and joined, and neither reordered nor counted twice.
+
+## [07]-[TRANSITIONS]
 
 Loops belong to races and waits. Write each once, in the operation that owns the race or the wait, and take the decision from the caller as a pure function.
 
@@ -139,7 +288,7 @@ Loops belong to races and waits. Write each once, in the operation that owns the
 |  [04]   | Replies, timers and signals of a worker | One `Input` enum, `step(input, now) -> (Vec<Command>, ControlFlow<Outcome, Wake>)` |
 |  [05]   | Pages of a listing                      | `stream::try_unfold` from the cursor, `try_flatten` over its pages                 |
 
-### [04.1]-[RACES_AND_WAITS]
+### [07.1]-[RACES_AND_WAITS]
 
 ```rust
 trait Versioned {
@@ -169,7 +318,7 @@ trait Versioned {
 - Order the branches of a `biased` `select!` by what may not wait: a request to stop, replies, deadlines, new work
 - Compute the end of a wait once, as an `Instant`, and bound attempts and pauses by it. `with_total_delay` of `backon` counts the pauses alone
 
-### [04.2]-[RESTARTS]
+### [07.2]-[RESTARTS]
 
 Procedures with a point of no return decide per stage what a failure leads to. Write that once, as a function from the stage and the answer to its command.
 
@@ -214,11 +363,11 @@ Drivers save a stage, perform its one command and ask `next`. Failures before `S
 - Let each command look before it acts, as it may have taken effect before the restart
 - Store in the case what the next process needs. Connections, clocks and sleeps stay in the driver
 
-## [05]-[CONCURRENCY]
+## [08]-[CONCURRENCY]
 
 Decide how much runs at once, what one failure means for the rest and who finishes the work of a cancelled caller.
 
-### [05.1]-[LIMITS]
+### [08.1]-[LIMITS]
 
 ```rust
 use core::num::NonZero;
@@ -250,7 +399,7 @@ async fn settle_all<K, T, E>(work: impl IntoIterator<Item = (K, impl Future<Outp
 - Finish the work inside the buffered future. An `await` behind the buffer (`then`, body of a `while let`) stops all others until it returns
 - Apply a limit at one level. Work that runs `limit` items, each with `limit` parts, reaches its square
 
-### [05.2]-[CANCELLATION]
+### [08.2]-[CANCELLATION]
 
 Timeouts and `select!` cancel a caller by dropping its future. After its current `await` only destructors run, and those cannot wait. Move work that needs a cleanup into a task of its own. Leave the caller a guard that tells the task when nobody waits any more.
 
@@ -296,18 +445,40 @@ where
 - Give a drain and an abort a token each. The second request, or the deadline of the first, cancels the abort
 - Panics and killed processes skip the cleanup. Save before the work begins what the next run would then have to finish
 
-## [06]-[FAILURE]
+## [09]-[FAILURE]
 
 Stop a calculation at its first error. Gather the errors of effects, as each one that ran may have changed something.
 
+Keep a value that nobody stated apart from one that nobody can read. The option says whether a limit was given, and the result whether it is one:
+
+```rust
+use core::num::{NonZero, ParseIntError};
+
+fn limit(text: Option<&str>) -> Result<Option<NonZero<u32>>, ParseIntError> { text.map(str::parse).transpose() }
+```
+
+`text.and_then(|text| text.parse().ok())` turns `0` and `ten` into no limit at all.
+
+Consumers of plain values take a sequence of results through `process_results`, without a `Vec` in between:
+
+```rust
+use itertools::process_results;
+
+fn largest<E>(files: impl IntoIterator<Item = Result<(String, u64), E>>) -> Result<Option<(String, u64)>, E> { process_results(files, |files| files.max_by_key(|&(_, bytes)| bytes)) }
+```
+
+Errors end the traversal and are the answer. Consumers that stop early, such as `find`, leave the errors behind their answer unseen.
+
 - Keep `?` and `collect::<Result<_, _>>()` to calculations. After effects they report one failure and lose the other outcomes
 - Flattening a sequence of results drops errors because `Err` contributes zero items
+- Attach the key or position of an item while decoding it, as a collected error no longer says where it came from
+- Total with `try_fold` and `checked_add` where an overflow ends the calculation
 - State one precondition with `check.ok_or(error)?`, or `ok_or_else` when the error costs work. Name the check for what must hold
 - Give a value a type its constructor proves when callers repeat a row of checks over it
 - Give a refusal a case with fields and write its sentence in `Display`. A closure from `&str` to an error leaves callers a text to compare
 - Answer what callers ask of an error (`is_transient`, `refusal`) in a method of its type, which matches the cases once
 
-## [07]-[SMELLS]
+## [10]-[SMELLS]
 
 Follow each form to the decision behind it and rebuild there. Rewriting the expression in place keeps the decision where it was.
 

@@ -29,7 +29,7 @@ pub async fn adopt(token: &str, id: &str, owner: Uuid) -> Result<Option<ObjectRe
 }
 ```
 
-Inspect the disk before adopting it. Save the reference with the request. It identifies the supplier, account when known, location, native ID and immutable identity. Later calls refuse a replacement at the same ID. Hostinger exposes no account ID.
+Inspect the disk before adopting it. Save the reference with the request. It identifies the kind of object, the supplier, account when known, location, native ID and immutable identity. Later calls refuse a replacement at the same ID, and a supplier of disks refuses the reference of a server before it asks. Hostinger exposes no account ID.
 
 ## [02]-[CREDENTIALS]
 
@@ -46,8 +46,9 @@ Enable the features you need. The default build includes the supplier interfaces
 |  [07]   | `cloudflare`   | `cloudflare::Client`, `Account`        | API token                                                             |
 |  [08]   | `doppler`      | `doppler::Client`                      | Service token of one config, or a personal token                      |
 |  [09]   | `openbao`      | `openbao::Client`                      | Token with read access to a KV v2 entry                               |
+|  [10]   | `neon`         | `neon::Client`, `neon::Account`        | API key of an organization or a user                                  |
 
-`Location` limits reads to a region or zone. Cloudflare can infer its account when the token lists exactly one. Google reports the account email when available. Supply new credentials when a fixed Azure access token or AWS session expires.
+`Location` limits reads to a region or zone. Cloudflare and Neon can infer the account or organization when the token reaches exactly one. Google reports the account email when available. `hostinger::Client::subscriptions` gives amounts in the main unit of their currency by ISO 4217, and `None` for a code outside that standard. Supply new credentials when a fixed Azure access token or AWS session expires.
 
 AWS `Environment` uses the SDK credential chain. A missing developer login reports the command that signs you in. Azure `Environment` tries client secrets, workload identity, managed identity and developer tools according to `AZURE_TOKEN_CREDENTIALS`. Only this Azure credential reads `AZURE_AUTHORITY_HOST` when you omit the host. Azure `ManagedIdentity` uses the machine identity unless you give a client ID. `GitHub` exchanges a fresh assertion for each scope.
 
@@ -59,41 +60,153 @@ AWS `Environment` uses the SDK credential chain. A missing developer login repor
 
 ### [02.2]-[OBJECT_STORES]
 
-Enable `object-store` with `azure`, `google` or both `aws` and `aws-s3`. Call `object_store` on the Azure or Google client or the AWS account. For S3, use `bucket_region` to select the account region first. These stores acquire credentials when opened and renew them. With `aws-sdk`, `AccessKey::object_store` opens an S3 endpoint with the key you supply.
+Enable `object-store` with `aws`, `azure` or `google`. Call `object_store` on the Azure or Google client or the AWS account. For S3, use `bucket_region` to select the account region first. These stores acquire credentials when opened and renew them. With `aws-sdk`, `AccessKey::object_store` opens an S3 endpoint with the key you supply.
 
-`Profile::Interactive` uses the defaults of `object_store`. `Profile::Transfer` removes the overall timeout and allows ten minutes per read. For clients you build yourself, `aws_sdk::http_client` and `object_store::RedactingConnector` keep session tokens out of errors.
+`Profile::Interactive` uses the defaults of `object_store`. `Profile::Transfer` removes the overall timeout and allows ten minutes per read. For clients you build yourself, `aws_sdk::http_client` and `object_store::RedactingConnector` keep session tokens out of errors. `aws_sdk::http_client_with` takes the proxy and the certificate authorities to trust.
+
+### [02.3]-[QUOTAS]
+
+`aws::Account::service_quotas` (`aws-quotas`) lists the limits of one AWS service from Service Quotas, those applied to the account before the defaults. `google::Project::service_quotas` (`google-quotas`) lists those of a Google Cloud service from Cloud Quotas. Each client reads a service once.
+
+`quotas::Quota` relates a limit to what is used and what an order requires. Build it with `QuotaScope::quota`, which returns an error when the supplier leaves one of them out. `Quota::is_exceeded` says whether the order goes beyond it.
 
 ## [03]-[OPERATIONS]
 
 - `discover` streams objects and read errors. `survey` keeps both and relates each object to your records and declarations
 - `read` looks up one ID or owner. `compare` reports the desired and observed values of each field that differs
 - `create` places an order. `adopt` claims an unmarked object or one with the former UUID you pass as `lost`
-- `release` clears your mark. `change` applies a difference. `remove` also succeeds when the object is already gone
+- `release` clears your mark, and `change` applies a difference
+- `remove` also succeeds when the object is already gone, and once it was sent when another object has its ID
 
 Save the returned `Submission`. For an operation, `status` follows all receipts and `finish` waits up to your deadline. `Awaiting` needs intervention. `Ending` means the object goes at term end. Read the object again to confirm the result, including after a receipt expires. A failed object can still cost money.
 
-`settle` waits for a change to become possible, sends it once if needed and reads until it sees the result or reaches your deadline. The supplier handles all steps of that change. After a lost reply, `settle` keeps reading. It returns a supplier's refusal immediately, even if the change took effect.
+`settle` sends the part of a change that can go now and follows its operation. The next part goes out once the comparison differs from the one before the last request, and `settle` returns when no difference is left. After a lost reply it looks, and sends the same part again after a pause if the object still lacks it. A read that the supplier refuses is repeated when the supplier says so. A refused change ends `settle`, and so does your deadline, with the last thing it waited for. From the first part on, every failure is unconfirmed, as the object may have changed.
 
-Writable marks use `Owner::KEY`. Another owner's mark prevents changes and removal. Where `marks()` is false, keep your own record of who may act.
+Writable marks use `Owner::KEY`. Another owner's mark prevents changes and removal. Objects without a writable mark need [a record of your own](#041-lost_replies) of who may act.
 
-## [04]-[LOST_REPLIES]
+## [04]-[ORDERS]
 
-Save a fresh UUID and the request before each order. When `is_rejected()` is true, correct the cause before trying again. Otherwise call `recover` with the same request and UUID. A matching name alone cannot prove ownership. If recovery names an unmarked candidate, confirm its identity before calling `adopt`.
+`order` places an order, waits for its object and applies the changes you pass, such as settings a supplier takes only from a running server. It returns the reference and the object. Save a fresh UUID and the request before you call it. When the program runs again, pass how long ago it first sent the order. `order` then goes on with the object it finds.
 
-When recovery finds nothing, consult `replay()`.
+```rust
+use std::time::Duration;
 
-| [INDEX] | [REPLAY] | [NEXT]                                                   |
-| :-----: | :------- | :------------------------------------------------------- |
-|  [01]   | `Token`  | Repeat the same request within the token lifetime        |
-|  [02]   | `Name`   | Repeat it. If the name is taken, recover again           |
-|  [03]   | `Mark`   | Wait for the mark to appear. Another order can buy twice |
-|  [04]   | `Never`  | Inspect the account before ordering again                |
+use uuid::Uuid;
+use zirbana_accounts::{ObjectReference, Observation, ProviderError, Supplier};
+use zirbana_compute::disks::{Change, Disk, Request};
 
-[`zirbana-provisioning`](../../infrastructure/provisioning/README.md) keeps records and applies these [replay rules](../../../docs/design/providers.md#04-lost_replies).
+pub async fn provide(
+    disks: &dyn Supplier<Disk>,
+    request: &Request<'_>,
+    changes: &[Change<'_>],
+    owner: Uuid,
+    earlier: Option<Duration>,
+) -> Result<(ObjectReference, Observation<Disk>), ProviderError> {
+    disks.order(request, owner, earlier, changes, Duration::from_mins(10)).await
+}
+```
+
+When a failure `is_rejected()`, it left nothing behind, so correct its cause before trying again. `order` looks for the object once more before it says so, as the client below it can have sent the request twice. After any other failure, the object can exist and cost money. Call `order` again with the same UUID.
+
+### [04.1]-[LOST_REPLIES]
+
+`guarantees()` says what a supplier can prove after a lost reply. Every supplier has to state both answers.
+
+| [INDEX] | [OWNERSHIP]  | [WHERE_THE_OWNING_REQUEST_STANDS]                                                |
+| :-----: | :----------- | :------------------------------------------------------------------------------- |
+|  [01]   | `Writable`   | In a mark, such as a tag or label. `adopt` and `release` change it               |
+|  [02]   | `ReadOnly`   | In a name or part the object got when it was ordered                             |
+|  [03]   | `Unrecorded` | Nowhere. Keep the reference that the order returned, and a record of who may act |
+
+| [INDEX] | [IDEMPOTENCY] | [SAME_ORDER_SENT_AGAIN]                                                    |
+| :-----: | :------------ | :------------------------------------------------------------------------- |
+|  [01]   | `Token`       | Returns the first object while the token is `valid`                        |
+|  [02]   | `Name`        | Is refused, as the name is taken                                           |
+|  [03]   | `None`        | Buys a second object. Wait for the first, then look for it at the supplier |
+
+`order` follows both. To decide yourself, call `create` and `recover` with the same request and UUID:
+- `Recovery::Object` carries the request
+- `Recovery::Candidate` exists as ordered, and nothing proves who ordered it. Confirm its identity before you call `adopt`
+- `Recovery::Absent` holds the idempotency. Its method `repeats` says whether the order can go out again after the time that passed
+
+### [04.2]-[RECORDS]
+
+`order` and `settle` save nothing. For a program that can be killed at any time, run a `Reconciliation` with a `Journal` of your own, which saves the `Order` before each request and after each answer:
+
+```rust
+use std::error::Error;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::{fs, io, time};
+use uuid::Uuid;
+use zirbana_accounts::reconciliation::{Conclusion, Intent, Journal, Order, Reconciliation};
+use zirbana_accounts::{Deadline, Observation, Supplier};
+use zirbana_compute::disks::{Disk, Request};
+
+struct Notes {
+    file: PathBuf,
+    deadline: Deadline,
+}
+
+impl Notes {
+    async fn save(&self, order: &Order) -> io::Result<()> { fs::write(&self.file, serde_json::to_vec(order)?).await }
+}
+
+impl Journal<Disk> for Notes {
+    type Error = io::Error;
+
+    async fn read<O>(&self, work: impl Future<Output = O>) -> io::Result<O> { self.deadline.run(work).await.ok_or(io::ErrorKind::TimedOut.into()) }
+
+    async fn sleep(&mut self, pause: Duration) -> io::Result<()> { self.read(time::sleep(pause)).await }
+
+    async fn intend(&mut self, order: &Order, _: Option<&Observation<Disk>>) -> io::Result<()> { self.save(order).await }
+
+    async fn send<O>(&self, work: impl Future<Output = O>) -> io::Result<O> { self.read(work).await }
+
+    async fn acknowledge(&mut self, order: &Order) -> io::Result<()> { self.save(order).await }
+}
+
+pub async fn provide(disks: &dyn Supplier<Disk>, request: &Request<'_>, file: PathBuf) -> Result<Observation<Disk>, Box<dyn Error>> {
+    let order = match fs::read(&file).await {
+        Ok(saved) => serde_json::from_slice(&saved)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Order::new(Uuid::new_v4()),
+        Err(error) => return Err(error.into()),
+    };
+    let within = Duration::from_mins(10);
+    let mut notes = Notes { file, deadline: Deadline::after(within) };
+    match Reconciliation::new(disks, Intent::Create(request), order, within).run(&mut notes).await? {
+        Conclusion::Settled(Some(disk)) => Ok(disk),
+        ended => Err(format!("the disk was not provided: {ended:?}").into()),
+    }
+}
+```
+
+Killed at any line, the next run goes on with the saved order. `Intent` has the changes, adoptions, releases and removals too. An error of your journal ends the run at once, and all else is a `Conclusion`:
+
+| [INDEX] | [CONCLUSION] | [MEANING]                                                            | [NEXT]                                         |
+| :-----: | :----------- | :------------------------------------------------------------------- | :--------------------------------------------- |
+|  [01]   | `Settled`    | Object is as you asked, or gone after a removal                      | Record it with its owner                       |
+|  [02]   | `Refused`    | Supplier turned the request down                                     | Correct the cause. A first order left nothing  |
+|  [03]   | `Failed`     | Supplier accepted the request and failed. `object` is what it left   | Remove the object, as it can cost money        |
+|  [04]   | `Awaiting`   | Somebody has to act at the supplier, for example pay                 | Run again with the saved order                 |
+|  [05]   | `Unresolved` | Reply was lost, and nothing shows the object                         | Look at the supplier, then `Order::identified` |
+|  [06]   | `Unread`     | Supplier could not be read, or shows an object that nobody can prove | Run again with the saved order                 |
+
+- `read` bounds a look, and `send` a request under way. When your program is asked to stop, end the first and let the second get its answer
+- `may_send` says whether another request can go out at all. Return an error there once your program winds down
+- `intend` also gets the object as it stands, so you can compare it with what somebody reviewed
+- Refused first orders can stand all the same, as clients of suppliers repeat by themselves
+- If no look shows whether such an order stands, the refusal comes as `Unread`, and the saved order looks again before it goes out a second time
+- If `may_send` says no by then, the order ends as `Refused`
+- Give `Intent::Change` a `forced` change for a supplier that can be made to do it, such as cutting the power of a server that does not shut down
+- Forced changes go out after a refusal, a failure or half of the limit
+
+[`zirbana-provisioning`](../../infrastructure/provisioning/README.md) is such a program, with records for a whole graph. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists what each supplier shows.
 
 ## [05]-[ADD_A_KIND]
 
-Define the request, change and comparison on `Resource`. Here a DigitalOcean certificate has no editable fields, so its change type is `Fixed`. Its name carries the request UUID. DigitalOcean cannot tag it.
+Define the word of the field for the kind, its request, change and comparison on `Resource`. Here a DigitalOcean certificate has no editable fields, so its change type is `Fixed`. Its name carries the request UUID. DigitalOcean cannot tag it.
 
 ```toml
 [dependencies]
@@ -108,7 +221,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Comparison, Fixed, Kind, Observation, Owner, Provider, ProviderError, Replay, Resource, Submission};
+use zirbana_accounts::{Comparison, Fixed, Guarantees, Idempotency, Kind, Observation, Owner, Ownership, Provider, ProviderError, Resource, Submission};
 
 #[derive(Debug)]
 pub struct Certificate {
@@ -127,6 +240,8 @@ impl Resource for Certificate {
     type Request<'input> = &'input str;
     type Change<'input> = Fixed;
 
+    const KIND: &'static str = "certificate";
+
     fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, (): ()) -> Comparison { Comparison::default() }
 }
 
@@ -135,8 +250,7 @@ impl Kind<Team> for Certificate {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "certificates", listings: &[("certificates", &[])], tagged_as: None };
-    const REPLAY: Replay = Replay::Mark;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::None };
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Native { id, name, state, dns_names } = Provider::Digitalocean.decode(native)?;
@@ -153,11 +267,11 @@ impl Kind<Team> for Certificate {
 }
 ```
 
-Give each object an immutable identity, a readiness state and any terminal failure. Use `Replay::Name` only when a second order must fail on the same name. For editable objects, state the supplier’s capabilities in `Kind::capabilities`, compare each requested field and implement `apply`.
+Give each object an immutable identity, a readiness state and any terminal failure. State `Idempotency::Name` only when a second order must fail on the same name. `aws::ec2` (`aws-compute`) and `google::compute_engine` (`google-compute`) have a `Native` for each object of these services, with its listing, marks and deletion. For editable objects, state the supplier’s capabilities in `Kind::capabilities`, compare each requested field and implement `apply`. Let one call send what the supplier accepts now and return its operation without waiting. When a change takes more than one request, each has to alter a field that `compare` reads, as the next one goes out once the comparison differs. For a removal in more than one request, return what is left of the object from `Resource::remainder`. The UUID that `apply` gets stays the same for all parts of a change. `zirbana-provisioning` recognizes a change it has sent by its JSON, so a change that a run sends derives `Serialize`. Of an object that it refers to, encode the ID alone, as the rest can move before the run goes on.
 
 ## [06]-[ADD_A_SUPPLIER]
 
-Harbor names objects by request UUID and accepts JSON. The [machine example](../compute/README.md#07-machines_of_another_company) supplies its first kind.
+Harbor names objects by request UUID and accepts JSON. The [machine example](../compute/README.md#08-machines_of_another_company) supplies its first kind.
 
 ```toml
 [dependencies]
@@ -225,11 +339,22 @@ impl Natives<Value> for Harbor {
 }
 ```
 
-- Set `Company::is_same` for custom ID comparison and `Company::region` to derive a region from a zone
-- Override `Scope::reaches` when one login reaches more than one account. Keep a `Cache` per login for reusable reads
+- Set `Company::ignores_case` when the supplier writes one ID in different cases
+- Unless `Limits::default()` fits, as for most suppliers, state in `Scope::limits`:
+  - How many reads it takes at once
+  - How long an accepted object can be missing from them
+  - How long to repeat a change while another one runs
+  - Pauses between tries
+- Override `Scope::reaches` when one login reaches more than one account
+- Read what stays the same for a login through `cache` of `http::Client`, which every clone of that login shares
 - Return an `Operation` for asynchronous work and implement `Scope::progress` for one `OperationReceipt`
+- Answer a status you do not know with `Progress::unrecognized`, so the request stays open and names it
 - Group writes with `MutationBatch`. A failure after the first accepted write leaves the result unconfirmed
-- Use `http::pages` for cursors. Use `observed_with` for shared reads. Failure passes `None` to each observation and adds the error to the stream
+- Send a change through `uncontended` with those limits when the provider refuses it while another one runs, as Neon and Cloud SQL do
+- Use `http::pages` for cursors, and `observed_with` when observations share a read
+- If a shared read fails, each observation gets `None`, and the error follows in the stream
+
+`ProviderError::kind` answers what a failure asks of you, in the words of the standard library. `ResourceBusy` and `TimedOut` can succeed later, `PermissionDenied` needs a login or right, and `NotFound`, `InvalidInput` or `Unsupported` another request. A 412 is `ResourceBusy` at Azure, where the object changed after your read, and `Unsupported` at Neon, where the plan lacks what you asked for. All others mean that the supplier did not do its work. Ask `is_rejected` as well before you repeat a change.
 
 For your own SDK, fill `Answer` with the response `status` and retry delay `after`. Set `is_unsent` only when the request never left the client. Call `answer.error(provider, operation, source)`. Use `present` on reads to turn 404 into absence and `ProviderError::mutation` on writes to distinguish rejection from a lost reply.
 
@@ -239,6 +364,6 @@ Inside `fail_fast`, call `http::reachability(host).transpose()?` before connecti
 
 Stored operations and object references carry the supplier name. You can reload them without its implementation. Deserializing a `Provider` itself requires a built-in supplier.
 
-`http::Client::fenced` runs a callback before each write attempt, including after a login refresh. A callback failure returns `ProviderError::NotSent`. Queries and bodyless GET and HEAD requests skip it. Use `Client::hosted` or disable redirects in the client you give `Client::new`.
+`http::Client::fenced` runs a callback before each write attempt, including after a login refresh. When the callback fails, the call returns `ProviderError::NotSent` with its `io::Error`. Queries and bodyless GET and HEAD requests skip it. Use `Client::hosted` or disable redirects in the client you give `Client::new`.
 
-DigitalOcean, Cloudflare and Hostinger adapters accept the configured client through `From<http::Client>`. Other built-in clients expose no such callback.
+DigitalOcean, Cloudflare, Hostinger and Neon adapters accept the configured client through `From<http::Client>`. Other built-in clients expose no such callback.

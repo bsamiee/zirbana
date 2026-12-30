@@ -18,9 +18,6 @@ bench   = false
 name = "configuration"
 path = "../../../tests/crates/definition/configuration/main.rs"
 
-[features]
-postgres = ["dep:nonempty-collections", "dep:zirbana-postgres"]
-
 [dependencies]
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -29,29 +26,40 @@ genco.workspace = true
 globset.workspace = true
 heck.workspace = true
 hex.workspace = true
+http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
-nonempty-collections = { workspace = true, optional = true }
+nonempty-collections.workspace = true
+percent-encoding = { workspace = true, features = ["alloc"] }
 petgraph = { workspace = true, features = ["graphmap", "std"] }
+prost = { workspace = true, features = ["derive", "std"] }
+prost-build = { workspace = true, features = ["format"] }
+prost-types = { workspace = true, features = ["std"] }
+protox.workspace = true
 schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 sha2.workspace = true
 strum.workspace = true
 syn.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
 toml.workspace = true
+tonic-prost-build.workspace = true
+url.workspace = true
+walkdir.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
-zirbana-postgres = { workspace = true, features = ["client"], optional = true }
+zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-resources.workspace = true
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 rstest.workspace = true
-serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
-tempfile.workspace = true
 zirbana-postgres-tests.workspace = true
 
 [lints]

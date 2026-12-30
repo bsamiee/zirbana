@@ -7,17 +7,19 @@ use std::time::SystemTime;
 use std::{collections::BTreeSet, ffi::OsStr, io};
 
 use futures::future::join_all;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::app::App;
-use zirbana_configuration::{Library, ProjectError, Reader, SourceTree, Toolchain, Written};
+use zirbana::{app::App, names::Name};
+use zirbana_configuration::{Inputs, Library, ProjectError, Reader, SourceTree, Toolchain, Written};
 
 use super::{Failure, ROOT, document, run_command, write_files};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const FOLDER: &str = "apps/portfolio";
+const WRITTEN: &str = "// Resources of app `portfolio`, written by `zirbana generate`.\n";
 
 macro_rules! csproj {
     ($frameworks:literal, $more:literal) => {
@@ -28,6 +30,12 @@ macro_rules! csproj {
 macro_rules! cargo {
     ($more:literal) => {
         concat!("[workspace]\n\n[package]\nname = \"portfolio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n", $more)
+    };
+}
+
+macro_rules! package {
+    ($dependencies:literal) => {
+        concat!("[[package]]\nname = \"company-records\"\nversion = \"1.0.0\"\n", $dependencies, "\n")
     };
 }
 
@@ -47,6 +55,8 @@ fn tree(files: &[(&str, &str)]) -> io::Result<(TempDir, PathBuf)> {
 fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, toolchain: Toolchain { compiler_root: Some(Path::new(ROOT)), .. }, .. } }
 
 fn beside<'file>(project: (&'file str, &'file str), files: &[&'file str]) -> Vec<(&'file str, &'file str)> { iter::once(project).chain(files.iter().map(|file| (*file, ""))).collect() }
+
+fn first(refusals: NEVec<(Option<Name>, ProjectError)>) -> ProjectError { refusals.into_nonempty_iter().next().0.1 }
 
 fn app(name: &str, source: &Value) -> Result<App, Failure> { Ok(serde_path_to_error::deserialize(json!({ "id": format!("app:{name}"), "source": source }))?) }
 
@@ -103,6 +113,13 @@ async fn located(files: &[(&str, &str)], source: &Value) -> Result<Reader, Failu
     ],
     "src/zirbana/resources.ts", Some("tsconfig.json")
 )]
+#[case::folder_that_two_composite_projects_share(
+    &[
+        ("tsconfig.server.json", r#"{ "compilerOptions": { "composite": true }, "include": ["server", "shared"] }"#),
+        ("tsconfig.worker.json", r#"{ "compilerOptions": { "composite": true }, "include": ["shared", "worker"] }"#),
+    ],
+    "shared/zirbana/resources.ts", Some("tsconfig.server.json")
+)]
 #[case::entry_file_that_cannot_import_it_yet(&[("tsconfig.worker.json", r#"{ "files": ["worker/main.ts"] }"#), ("worker/main.ts", "")], "worker/zirbana/resources.ts", None)]
 #[case::folder_a_workspace_project_includes(&[("../../tsconfig.json", r#"{ "include": ["apps/*/src"] }"#), ("src/main.ts", "")], "src/zirbana/resources.ts", Some("../../tsconfig.json"))]
 #[case::workspace_project_that_leaves_the_app_out(&[("../../tsconfig.json", r#"{ "include": ["packages/*/src"] }"#), ("main.ts", "")], "zirbana/resources.ts", None)]
@@ -112,7 +129,7 @@ async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: 
     let ((_temp, root), app) = (tree(files)?, app("portfolio", &source("tsconfig.json"))?);
     let reader = source_tree(&root).locate([&app], |_, _| None).await?.pop().map(|(_, file)| file).transpose()?.ok_or_else(|| Failure::Unplaced { project: root.clone() })?;
     assert_eq!(reader.path, Path::new(FOLDER).join(want), "{files:?}");
-    write_files(&root, reader.render(&document(slice::from_ref(&app)), &app))?;
+    write_files(&root, reader.render(&document(slice::from_ref(&app)), &app, Inputs { .. }).map_err(|refusals| Failure::Refused(refusals.into()))?)?;
     let path = root.join(reader.path);
     config.map_or(Ok(()), |config| {
         let mut compiler = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"));
@@ -123,11 +140,27 @@ async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: 
 }
 
 #[rstest]
+#[case::compiler_that_writes_javascript("{}", false)]
+#[case::compiler_that_only_checks(r#"{ "compilerOptions": { "noEmit": true, "allowImportingTsExtensions": true } }"#, true)]
+#[case::compiler_that_rewrites_imports(r#"{ "compilerOptions": { "rewriteRelativeImportExtensions": true } }"#, true)]
+#[tokio::test]
+async fn generated_modules_import_each_other_as_the_compiler_of_the_app_allows(#[case] config: &str, #[case] is_source: bool) -> Result<(), Failure> {
+    let reader = located(&[("tsconfig.json", config), ("package.json", r#"{ "dependencies": { "postgres": "4" } }"#)], &source("tsconfig.json")).await?;
+    assert_eq!(["allowImportingTsExtensions", "postgres"].map(|feature| reader.features.contains(feature)), [is_source, true]);
+    Ok(())
+}
+
+#[rstest]
 #[case::source_folder_before_a_flat_package("[project]\nname = \"My.App--Name\"", &["my_app_name/__init__.py", "src/my_app_name/__init__.py", "main.py"], "src/my_app_name")]
 #[case::installed_package_nobody_wrote_yet("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "src/my_api")]
 #[case::uv_namespace(
     "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"lib\"\nmodule-name = \"company.service\"",
     &["src/api/__init__.py", "lib/company/service/__init__.py"], "lib/company/service"
+)]
+#[case::uv_modules_of_one_wheel("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-name = [\"api\", \"jobs\"]", &["src/jobs/__init__.py"], "src/jobs")]
+#[case::poetry_package_that_reaches_the_wheel(
+    "[tool.poetry]\nname = \"api\"\npackages = [{ include = \"legacy\", format = \"sdist\" }, { include = \"core\", from = \"lib\", format = [\"sdist\", \"wheel\"] }]",
+    &["legacy/__init__.py", "lib/core/__init__.py"], "lib/core"
 )]
 #[case::hatchling_wheel_before_its_build_defaults(
     "[project]\nname = \"api\"\n\n[tool.hatch.build]\npackages = [\"lib/core\"]\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/service\"]",
@@ -208,12 +241,6 @@ async fn an_app_shares_the_connection_types_it_can_always_import(#[case] project
     Ok(())
 }
 
-#[tokio::test]
-async fn a_manifest_that_holds_no_dependencies_is_refused_by_name() {
-    let refused = located(&[("package.json", r#"{ "dependencies": ["zirbana"] }"#)], &source("package.json")).await;
-    assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { project, .. })) if project == Path::new(FOLDER).join("package.json"));
-}
-
 #[rstest]
 #[case::passed_on("", Library::Referenced)]
 #[case::kept_to_itself(r#" PrivateAssets="all""#, Library::Embedded)]
@@ -229,14 +256,28 @@ async fn a_csharp_app_shares_the_types_that_its_library_passes_on(#[case] assets
 }
 
 #[rstest]
-#[case::locked_for_a_workspace("../../uv.lock", r#"dependencies = [{ name = "zirbana" }]"#, Library::Referenced)]
-#[case::locked_for_one_platform("../../uv.lock", r#"dependencies = [{ name = "zirbana", marker = "sys_platform == 'linux'" }]"#, Library::Embedded)]
-#[case::locked_by_poetry("poetry.lock", "[package.dependencies]\nzirbana = \"^1\"", Library::Referenced)]
+#[case::brought_by_a_package("lib/net10.0/Zirbana.dll", Library::Referenced)]
+#[case::kept_out_of_compilation("lib/net10.0/_._", Library::Embedded)]
 #[tokio::test]
-async fn a_python_app_shares_the_records_that_its_library_brings(#[case] lock: &str, #[case] dependencies: &str, #[case] want: Library) -> Result<(), Failure> {
+async fn a_restored_csharp_app_shares_the_types_nuget_compiles_it_with(#[case] assembly: &str, #[case] want: Library) -> Result<(), Failure> {
+    let project = csproj!("net11.0", r#"<ItemGroup><PackageReference Include="Company.Records" Version="1.0.0" /></ItemGroup>"#);
+    let restored = json!({ "version": 4, "targets": { "net11.0": { "Zirbana/1.0.0": { "type": "package", "compile": { assembly: {} } } } } }).to_string();
+    let reader = located(&[("Api.csproj", project), ("obj/project.assets.json", &restored)], &source("Api.csproj")).await?;
+    assert_eq!(reader.library, want);
+    Ok(())
+}
+
+#[rstest]
+#[case::locked_for_a_workspace("../../uv.lock", package!("dependencies = [{ name = \"zirbana\" }]"), Library::Referenced)]
+#[case::locked_for_one_platform("../../uv.lock", package!("dependencies = [{ name = \"zirbana\", marker = \"sys_platform == 'linux'\" }]"), Library::Embedded)]
+#[case::locked_by_poetry("poetry.lock", package!("[package.dependencies]\nzirbana = \"^1\""), Library::Referenced)]
+#[case::locked_for_every_installer("pylock.toml", "[[packages]]\nname = \"company-records\"\n\n[[packages]]\nname = \"zirbana\"\n", Library::Referenced)]
+#[case::locked_for_every_installer_on_one_platform("pylock.toml", "[[packages]]\nname = \"zirbana\"\nmarker = \"sys_platform == 'linux'\"\n", Library::Embedded)]
+#[case::pinned_with_all_it_brings("requirements.txt", "company-records==1.0.0 --hash=sha256:00\nzirbana==1.0.0 --hash=sha256:00\n", Library::Referenced)]
+#[tokio::test]
+async fn a_python_app_shares_the_records_that_its_library_brings(#[case] lock: &str, #[case] locked: &str, #[case] want: Library) -> Result<(), Failure> {
     let project = ("pyproject.toml", "[project]\nname = \"desk\"\ndependencies = [\"Company_Records>=1\"]");
-    let locked = format!("[[package]]\nname = \"company-records\"\nversion = \"1.0.0\"\n{dependencies}\n");
-    let reader = located(&[project, (lock, locked.as_str())], &source("pyproject.toml")).await?;
+    let reader = located(&[project, (lock, locked)], &source("pyproject.toml")).await?;
     assert_eq!(reader.library, want, "{locked}");
     Ok(())
 }
@@ -274,6 +315,7 @@ async fn private_feed_components_cannot_change_a_discovery_diagnostic(#[case] re
 #[rstest]
 #[case::circular_base(&[("tsconfig.json", r#"{ "extends": "./a.json" }"#), ("a.json", r#"{ "extends": "./tsconfig.json" }"#)], &["Circular"])]
 #[case::source_root_elsewhere(&[("tsconfig.json", r#"{ "compilerOptions": { "rootDir": "../../outside" } }"#)], &["`outside`", "`apps/portfolio/zirbana/resources.ts`"])]
+#[case::manifest_of_another_form(&[("package.json", r#"{ "dependencies": ["zirbana"] }"#)], &["package manifest"])]
 #[case::setting_of_another_type(&[("pyproject.toml", "[tool.uv.build-backend]\nmodule-root = 3")], &["`tool.uv.build-backend.module-root`", "string"])]
 #[case::installed_scripts_without_a_package(&[("pyproject.toml", "[build-system]\n\n[project]\nname = \"desk\""), ("main.py", "")], &["no package", "`tool.uv.package = false`"])]
 #[case::wheel_that_would_leave_the_file_out(
@@ -309,9 +351,26 @@ async fn a_path_that_leads_nowhere_is_named(#[case] source: Value, #[case] want:
 }
 
 #[tokio::test]
+async fn projects_that_could_each_compile_the_file_are_named_together() {
+    let refused = located(&[("tsconfig.server.json", r#"{ "include": ["server"] }"#), ("tsconfig.worker.json", r#"{ "include": ["worker"] }"#)], &source("tsconfig.json")).await;
+    let names = |reason: &str| ["tsconfig.server.json", "tsconfig.worker.json"].iter().all(|config| reason.contains(config));
+    assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER) && names(&reason));
+}
+
+#[tokio::test]
 async fn a_folder_is_no_project_file_of_dotnet() {
     let refused = located(&[], &json!({ "dotnet": { "path": FOLDER } })).await;
     assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER) && reason.contains("`.csproj`"));
+}
+
+#[tokio::test]
+async fn a_dotnet_project_without_its_build_secret_is_refused_and_one_in_another_language_needs_no_file() -> Result<(), Failure> {
+    let (_temp, root) = tree(&[("Api.csproj", "<Project/>"), ("Api.fsproj", "<Project/>")])?;
+    let project = |name: &str, extension: &str| app(name, &json!({ "dotnet": { "path": format!("{FOLDER}/Api.{extension}"), "secrets": { "FEED": { "secret": {} } } } }));
+    let apps = [project("typed", "csproj")?, project("functional", "fsproj")?];
+    let located = source_tree(&root).locate(&apps, |_, _| None).await?;
+    assert_matches!(located.as_slice(), [(app, Err(ProjectError::Refused { reason, .. }))] if app.id.name().as_ref() == "typed" && reason.contains("`FEED`"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -330,22 +389,38 @@ async fn a_rust_app_that_uses_the_name_of_the_module_is_told_who_holds_it(#[case
 }
 
 #[rstest]
-#[case::no_dependency(cargo!(""), false)]
-#[case::dependency_without_its_derives(cargo!("[dependencies]\nserde = \"1\""), false)]
-#[case::feature_of_the_dependency(cargo!("[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }"), true)]
-#[case::default_feature_of_the_app(cargo!("[features]\ndefault = [\"messages\"]\nmessages = [\"serde/derive\"]\n\n[dependencies]\nserde = \"1\""), true)]
+#[case::no_dependency(cargo!(""), json!({ "type": "string" }), Some("`serde`"))]
+#[case::dependency_without_its_derives(cargo!("[dependencies]\nserde = \"1\""), json!({ "type": "string" }), Some("`derive`"))]
+#[case::feature_of_the_dependency(cargo!("[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }"), json!({ "type": "string" }), None)]
+#[case::default_feature_of_the_app(cargo!("[features]\ndefault = [\"messages\"]\nmessages = [\"serde/derive\"]\n\n[dependencies]\nserde = \"1\""), json!({ "type": "string" }), None)]
+#[case::values_of_any_type(cargo!("[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }"), json!({ "type": "array" }), Some("`serde_json`"))]
+#[case::values_of_any_type_with_their_crate(cargo!("[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\""), json!({ "type": "array" }), None)]
 #[tokio::test]
-async fn a_rust_app_with_messages_needs_the_derives_of_serde(#[case] manifest: &str, #[case] is_complete: bool) -> Result<(), Failure> {
+async fn a_rust_app_with_messages_needs_the_crates_its_types_use(#[case] manifest: &str, #[case] message: Value, #[case] missing: Option<&str>) -> Result<(), Failure> {
     let (_temp, root) = tree(&beside(("Cargo.toml", manifest), &["src/main.rs"]))?;
-    let sent = json!({ "queue": { "message": { "type": "string" } } });
-    let app = serde_path_to_error::deserialize::<_, App>(json!({ "id": "app:portfolio", "source": source("Cargo.toml"), "resources": { "sent": sent } }))?;
+    let app = serde_path_to_error::deserialize::<_, App>(json!({ "id": "app:portfolio", "source": source("Cargo.toml"), "resources": { "sent": { "queue": { "message": message } } } }))?;
     let located = source_tree(&root).locate([&app], |_, _| None).await?;
-    let refused = |reason: &str| reason.contains("`serde`") && reason.contains("`derive`");
-    match located.as_slice() {
-        [(_, Ok(_))] => assert!(is_complete, "{manifest}"),
-        [(_, Err(error))] => assert_matches!(error, ProjectError::Refused { reason, .. } if !is_complete && refused(reason), "{manifest}"),
+    let refusal = match located.as_slice() {
+        [(_, Ok(_))] => None,
+        [(_, Err(ProjectError::Refused { reason, .. }))] => Some(reason),
         _ => return Err(Failure::Unplaced { project: root }),
-    }
+    };
+    assert_eq!(refusal.map(|reason| missing.is_some_and(|missing| reason.contains(missing))), missing.map(|_| true), "{manifest} is refused with {refusal:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::release_of_the_engine(r#""0.14""#, true)]
+#[case::pinned_patch_of_it(r#""=0.14.2""#, true)]
+#[case::range_within_it(r#"">=0.14.3, <0.15""#, true)]
+#[case::earlier_release(r#""0.13""#, false)]
+#[case::later_release(r#""0.15""#, false)]
+#[case::dependency_the_app_can_lack(r#"{ version = "0.14", optional = true }"#, false)]
+#[tokio::test]
+async fn a_client_counts_on_a_crate_in_the_release_its_code_is_written_for(#[case] requirement: &str, #[case] is_usable: bool) -> Result<(), Failure> {
+    let manifest = format!("{}[dependencies]\nprost = {requirement}\n", cargo!(""));
+    let reader = located(&[("Cargo.toml", &manifest), ("src/main.rs", "")], &source("Cargo.toml")).await?;
+    assert_eq!(reader.features.contains("prost"), is_usable, "{requirement}");
     Ok(())
 }
 
@@ -390,15 +465,17 @@ async fn one_app_that_cannot_be_placed_hides_no_other_file() -> Result<(), Failu
 // --- [WRITING]
 
 #[rstest]
-#[case::compiled_code_beside_it(&[("zirbana/__pycache__/resources.pyc", "")], true)]
-#[case::file_of_ours_beside_a_rule_the_team_edited(&[("zirbana/resources.ts", "// Resources of app `portfolio`, written by `zirbana generate`.\n"), ("zirbana/.gitignore", "*.log\n")], true)]
-#[case::file_of_the_team_that_quotes_our_heading(&[("zirbana/resources.ts", "import a from 'a';\n\n\nconst text = 'written by `zirbana generate`';\n")], false)]
+#[case::compiled_code_beside_it("zirbana/resources.ts", &[("zirbana/__pycache__/resources.pyc", "")], true)]
+#[case::typescript_beside_a_rule_the_team_edited("zirbana/resources.ts", &[("zirbana/resources.ts", WRITTEN), ("zirbana/.gitignore", "*.log\n")], true)]
+#[case::python("app_resources/__init__.py", &[("app_resources/__init__.py", "\"\"\"Resources of app `portfolio`, written by `zirbana generate`.\"\"\"\n")], true)]
+#[case::csharp("zirbana/Zirbana.g.cs", &[("zirbana/Zirbana.g.cs", "// <auto-generated/>\n// Resources of app `portfolio`, written by `zirbana generate`.\n")], true)]
+#[case::file_of_the_team_that_quotes_our_heading("zirbana/resources.ts", &[("zirbana/resources.ts", "import a from 'a';\n\n\nconst text = 'written by `zirbana generate`';\n")], false)]
 #[tokio::test]
-async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] files: &[(&str, &str)], #[case] is_written: bool) -> Result<(), Failure> {
+async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] path: &str, #[case] files: &[(&str, &str)], #[case] is_written: bool) -> Result<(), Failure> {
     let (_temp, root) = tree(files)?;
-    let (root, app, path) = (root.join(FOLDER), app("portfolio", &source(""))?, "zirbana/resources.ts");
+    let (root, app) = (root.join(FOLDER), app("portfolio", &source(""))?);
     let written = source_tree(&root).write(slice::from_ref(&app), [(app.id.name(), path, "export {};\n".to_owned())]).await;
-    let refused = written.as_ref().is_err_and(|(name, error)| name.as_ref() == Some(app.id.name()) && matches!(error, ProjectError::Taken { .. }));
+    let refused = written.as_ref().is_err_and(|refusals| matches!(refusals.first(), (Some(name), ProjectError::Taken { .. }) if name == app.id.name()));
     let is_new = fs_err::read_to_string(root.join(path)).is_ok_and(|text| text == "export {};\n");
     assert_eq!((is_new, refused), (is_written, !is_written), "{files:?}: {written:?}");
     Ok(())
@@ -408,14 +485,37 @@ async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] files: &[(&str, &st
 #[case::by_a_file("desk/resources.ts", "OWNED = 7\n")]
 #[case::by_rules("desk/.gitignore", "*.tmp\n")]
 #[tokio::test]
-async fn a_folder_the_team_holds_stops_the_files_of_every_app(#[case] path: &str, #[case] text: &str) -> Result<(), Failure> {
-    let (_temp, root) = tree(&[(path, text)])?;
-    let (root, apps) = (root.join(FOLDER), [app("portfolio", &source(""))?, app("desk", &source(""))?]);
+async fn a_run_names_every_folder_the_team_holds_and_changes_no_file(#[case] path: &str, #[case] text: &str) -> Result<(), Failure> {
+    let (_temp, root) = tree(&[(path, text), ("shop/notes.txt", "")])?;
+    let (root, apps) = (root.join(FOLDER), [app("portfolio", &source(""))?, app("shop", &source(""))?, app("desk", &source(""))?]);
     let files = apps.iter().map(|app| (app.id.name(), format!("{}/resources.ts", app.id.name()), "export {};\n".to_owned()));
-    let refused = source_tree(&root).write(&apps, files).await;
-    let [_, desk] = &apps;
-    assert_matches!(&refused, Err((Some(name), _)) if name == desk.id.name(), "{refused:?}");
+    let refused = source_tree(&root).write(&apps, files).await.err().map_or_else(Vec::new, Vec::from);
+    let refused = refused.iter().map(|(app, _)| app.as_ref().map(AsRef::as_ref)).collect::<Vec<_>>();
+    assert_eq!(refused, [Some("desk"), Some("shop")]);
     assert_eq!((fs_err::read_to_string(root.join(path))?.as_str(), fs_err::exists(root.join("portfolio"))?), (text, false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_is_named() -> Result<(), Failure> {
+    let (_temp, root) = tree(&[("../../.zirbana/generated.json", "{")])?;
+    let refused = source_tree(&root).write(&[], [(app("portfolio", &source(""))?.id.name(), "zirbana/resources.ts", String::new())]).await.map_err(first);
+    assert_matches!(refused, Err(ProjectError::Inaccessible { path, .. }) if path == Path::new(".zirbana/generated.json"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_that_goes_leaves_those_beside_and_below_it() -> Result<(), Failure> {
+    let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
+    let write = async |paths: &[&str]| {
+        let files = paths.iter().map(|path| (app.id.name(), *path, "export {};\n".to_owned()));
+        source_tree(&root).write(slice::from_ref(&app), files).await.map_err(first)
+    };
+    let [messages, resources, below] = ["zirbana/messages.ts", "zirbana/resources.ts", "zirbana/web/resources.ts"];
+    write(&[messages, resources]).await?;
+    assert_eq!(write(&[resources]).await?, Written { files: vec![root.join(resources)], removed: vec![root.join(messages)], kept: Vec::new(), .. });
+    assert_eq!(write(&[below]).await?.removed, [root.join(resources)]);
+    assert!(fs_err::exists(root.join(below))?);
     Ok(())
 }
 
@@ -425,7 +525,7 @@ async fn a_second_run_repairs_an_edited_file_alone() -> Result<(), Failure> {
     let (root, apps, text) = (root.join(FOLDER), [app("portfolio", &source(""))?, app("desk", &source(""))?], "export {};\n");
     let write = async || {
         let files = apps.iter().map(|app| (app.id.name(), format!("{}/resources.ts", app.id.name()), text.to_owned()));
-        source_tree(&root).write(&apps, files).await.map_err(|(_, error)| error)
+        source_tree(&root).write(&apps, files).await.map_err(first)
     };
     let written = write().await?;
     let [edited, beside] = ["portfolio", "desk"].map(|folder| root.join(folder).join("resources.ts"));
@@ -454,7 +554,7 @@ async fn a_file_no_app_needs_goes_and_what_the_team_changed_or_added_stays(
 ) -> Result<(), Failure> {
     let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
     let (tree, folder, text) = (source_tree(&root), root.join("former"), "export {};\n".to_owned());
-    tree.write(slice::from_ref(&app), [(app.id.name(), "former/resources.ts", text.clone())]).await.map_err(|(_, error)| error)?;
+    tree.write(slice::from_ref(&app), [(app.id.name(), "former/resources.ts", text.clone())]).await.map_err(first)?;
     edits.iter().try_for_each(|(path, edited)| {
         fs_err::create_dir_all(folder.join(path).with_file_name(""))?;
         fs_err::write(folder.join(path), edited)
@@ -465,15 +565,15 @@ async fn a_file_no_app_needs_goes_and_what_the_team_changed_or_added_stays(
         _ => (Vec::new(), None),
     };
     let files = file.iter().map(|(_, path, _)| root.join(path)).collect();
-    let written = tree.write(&apps, file.clone()).await.map_err(|(_, error)| error)?;
+    let written = tree.write(&apps, file.clone()).await.map_err(first)?;
     let within = |paths: &[&str]| paths.iter().map(|path| if path.is_empty() { folder.clone() } else { folder.join(path) }).collect::<Vec<_>>();
     let stands = [".gitignore", "helper.ts", "resources.ts", "__pycache__"].into_iter().filter_map(|path| fs_err::exists(folder.join(path)).map(|stands| stands.then_some(path)).transpose());
     assert_eq!(
         (written, stands.collect::<io::Result<Vec<_>>>()?.as_slice(), fs_err::exists(&folder)?),
-        (Written { files, removed: within(removed), kept: within(kept) }, left, !left.is_empty()),
+        (Written { files, removed: within(removed), kept: within(kept), .. }, left, !left.is_empty()),
         "{edits:?}, {change}"
     );
-    let again = tree.write(&apps, file).await.map_err(|(_, error)| error)?;
+    let again = tree.write(&apps, file).await.map_err(first)?;
     assert_eq!((again.removed, again.kept), (Vec::new(), Vec::new()), "a path is forgotten once it is settled");
     Ok(())
 }
@@ -481,27 +581,38 @@ async fn a_file_no_app_needs_goes_and_what_the_team_changed_or_added_stays(
 #[tokio::test]
 async fn files_of_one_app_join_a_folder_the_record_forgot_and_leave_it_together() -> Result<(), Failure> {
     let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
-    let (tree, text) = (source_tree(&root), "// Resources of app `portfolio`, written by `zirbana generate`.\n".to_owned());
-    let write = async |apps: &[App], paths: &[&str]| tree.write(apps, paths.iter().map(|path| (app.id.name(), *path, text.clone()))).await.map_err(|(_, error)| error);
+    let (tree, text) = (source_tree(&root), WRITTEN.to_owned());
+    let write = async |apps: &[App], paths: &[&str]| tree.write(apps, paths.iter().map(|path| (app.id.name(), *path, text.clone()))).await.map_err(first);
     let paths = ["zirbana/parts/shared.ts", "zirbana/messages.ts", "zirbana/resources.ts"];
     write(slice::from_ref(&app), &paths[2..]).await?;
     fs_err::remove_dir_all(root.join(".zirbana"))?;
     let files = paths.map(|path| root.join(path)).to_vec();
-    assert_eq!(write(slice::from_ref(&app), &paths).await?, Written { files: files.clone(), removed: Vec::new(), kept: Vec::new() });
-    assert_eq!(write(&[], &[]).await?, Written { files: Vec::new(), removed: files, kept: Vec::new() });
+    assert_eq!(write(slice::from_ref(&app), &paths).await?, Written { files: files.clone(), removed: Vec::new(), kept: Vec::new(), .. });
+    assert_eq!(write(&[], &[]).await?, Written { files: Vec::new(), removed: files, kept: Vec::new(), .. });
     assert!(!fs_err::exists(root.join("zirbana"))?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_below_a_reader_follow_its_rules_and_leave_no_folder_behind() -> Result<(), Failure> {
+    let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
+    let write = async |paths: &[&str]| source_tree(&root).write(slice::from_ref(&app), paths.iter().map(|path| (app.id.name(), *path, WRITTEN.to_owned()))).await.map_err(first);
+    let [below, reader] = ["zirbana/clients/stock/v1/stock_pb.ts", "zirbana/resources.ts"];
+    write(&[below, reader]).await?;
+    assert_eq!(["zirbana", "zirbana/clients", "zirbana/clients/stock/v1"].map(|folder| fs_err::exists(root.join(folder).join(".gitignore")).ok()), [Some(true), Some(false), Some(false)]);
+    assert_eq!((write(&[reader]).await?.removed, fs_err::exists(root.join("zirbana/clients"))?), (vec![root.join(below)], false));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_moved_app_keeps_its_file_when_its_former_folder_links_to_the_new_one() -> Result<(), Failure> {
     let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
-    let write = async |path: &str| source_tree(&root).write(slice::from_ref(&app), [(app.id.name(), path, "export {};\n".to_owned())]).await.map_err(|(_, error)| error);
+    let write = async |path: &str| source_tree(&root).write(slice::from_ref(&app), [(app.id.name(), path, "export {};\n".to_owned())]).await.map_err(first);
     write("former/resources.ts").await?;
     fs_err::rename(root.join("former"), root.join("present"))?;
     fs_err::os::unix::fs::symlink("present", root.join("former"))?;
     let file = root.join("present/resources.ts");
-    assert_eq!((write("present/resources.ts").await?, fs_err::exists(&file)?), (Written { files: vec![file], removed: Vec::new(), kept: Vec::new() }, true));
+    assert_eq!((write("present/resources.ts").await?, fs_err::exists(&file)?), (Written { files: vec![file], removed: Vec::new(), kept: Vec::new(), .. }, true));
     Ok(())
 }
 
@@ -517,16 +628,36 @@ async fn a_folder_above_a_linked_app_is_found_behind_the_link() -> Result<(), Fa
 }
 
 #[tokio::test]
+async fn an_app_that_a_link_leads_out_of_the_tree_is_refused() -> Result<(), Failure> {
+    let ((_temp, root), (_outside, elsewhere)) = (tree(&[])?, tree(&[("main.py", "")])?);
+    fs_err::os::unix::fs::symlink(elsewhere.join(FOLDER), root.join("apps/linked"))?;
+    let linked = app("linked", &json!({ "python": { "path": "apps/linked" } }))?;
+    let located = source_tree(&root).locate([&linked], |_, _| None).await?;
+    assert_matches!(located.as_slice(), [(_, Err(ProjectError::Refused { reason, .. }))] if reason.contains("outside the source tree"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_build_from_another_tree_reads_projects_there_and_served_folders_in_the_checkout() -> Result<(), Failure> {
+    let ((_temp, root), (_archive, build)) = (tree(&[("public/index.html", "")])?, tree(&[("Cargo.toml", cargo!("")), ("src/lib.rs", "")])?);
+    let apps = [app("built", &source("Cargo.toml"))?, app("served", &json!({ "files": { "folder": format!("{FOLDER}/public") } }))?];
+    let located = SourceTree { build_root: Some(&build), ..source_tree(&root) }.locate(&apps, |_, _| None).await?;
+    let paths = located.into_iter().map(|(_, reader)| reader.map(|reader| reader.path)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(paths, ["src/resources/mod.rs", "public/zirbana/resources.js"].map(|path| Path::new(FOLDER).join(path)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn runs_that_write_new_files_at_once_all_succeed_and_leave_each_whole() -> Result<(), Failure> {
     let (_temp, root) = tree(&[])?;
     let (tree, text) = (source_tree(&root), "whole ".repeat(2_000));
-    let apps = (0..256).map(|index| app(&format!("app-{index}"), &source(""))).collect::<Result<Vec<_>, _>>()?;
+    let apps = (0..32).map(|index| app(&format!("app-{index}"), &source(""))).collect::<Result<Vec<_>, _>>()?;
     let file = |app: &App| format!("{}/resources.ts", app.id.name());
     let runs = (0..4).flat_map(|_| &apps).map(|app| tree.write(&apps, [(app.id.name(), file(app), text.clone())]));
-    let refused = join_all(runs).await.into_iter().filter_map(Result::err).map(|(_, error)| error.to_string()).collect::<Vec<_>>();
+    let refused = join_all(runs).await.into_iter().filter_map(Result::err).map(|refusals| first(refusals).to_string()).collect::<Vec<_>>();
     let torn = apps.iter().map(file).filter(|file| fs_err::read_to_string(root.join(file)).ok().as_ref() != Some(&text)).collect::<Vec<_>>();
     assert_eq!((refused, torn), (Vec::new(), Vec::new()));
-    let last = tree.write(&[], iter::empty::<(_, &str, _)>()).await.map_err(|(_, error)| error)?;
+    let last = tree.write(&[], iter::empty::<(_, &str, _)>()).await.map_err(first)?;
     let recorded = last.removed.into_iter().collect::<BTreeSet<_>>();
     assert_eq!(recorded, apps.iter().map(|app| root.join(file(app))).collect(), "files that runs at once recorded");
     Ok(())

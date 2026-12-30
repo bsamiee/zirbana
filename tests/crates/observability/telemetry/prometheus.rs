@@ -13,12 +13,12 @@ use proptest::{array::uniform2, collection::btree_map, sample::select};
 use proptest::{prop_assert_eq, prop_oneof, property_test, test_runner::TestCaseError};
 use prost::Message;
 use rstest::rstest;
-use zirbana_faults::{ran, wire::served};
-use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, Scraper, SeriesFault};
+use zirbana_faults::wire::served;
+use zirbana_telemetry::prometheus::{Exposition, FamilyError, Scrape, ScrapeError, Scraper, SeriesFault};
 use zirbana_telemetry::signals::text;
 use zirbana_telemetry::{Batch, metrics::points};
 
-use crate::fixtures::{Failure, attributes};
+use crate::fixtures::{Failure, at, attributes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,6 +52,8 @@ struct NativeHistogram {
     positive_span: Vec<BucketSpan>,
     #[prost(sint64, repeated, tag = "13")]
     positive_delta: Vec<i64>,
+    #[prost(double, repeated, tag = "14")]
+    positive_count: Vec<f64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -85,10 +87,7 @@ async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -
     Ok((endpoint, read))
 }
 
-async fn scraped(media: Option<&'static str>, exposition: impl Into<Vec<u8>>) -> Result<Scrape, Failure> {
-    let (_, read) = asked(answering(media, exposition.into()), &[], u64::MAX).await?;
-    Ok(read?)
-}
+fn parsed(format: Exposition, exposition: impl AsRef<[u8]>) -> Scrape { format.parse(exposition.as_ref(), at(1), &Resource::default()) }
 
 fn family(native: NativeHistogram) -> Vec<u8> { MetricFamily("wait_seconds".to_owned(), 4, vec![MetricSample(Some(native))]).encode_length_delimited_to_vec() }
 
@@ -167,7 +166,7 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
         positive_delta,
         ..NativeHistogram::default()
     };
-    let read = ran(scraped(PROTOBUF, family(native)))?;
+    let read = parsed(Exposition::Protobuf, family(native));
     let point = exponential(&read).ok_or_else(|| TestCaseError::fail(format!("no exponential histogram in {read:?}")))?;
     let held = [point.positive, point.negative].map(|side| side.map_or_default(|held| (held.offset + 1..).zip(held.bucket_counts).filter(|(_, count)| *count > 0).collect::<BTreeMap<_, _>>()));
     let finite = sides.map(|side| side.into_iter().filter(|(index, _)| *index <= most).collect::<BTreeMap<_, _>>());
@@ -180,6 +179,8 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
 #[case::native_buckets(NativeHistogram { sum: Some(3.5), bucket: classic_histogram().bucket, ..native_histogram(2, 0, vec![BucketSpan(0, 1)], vec![2]) }, Ok(true))]
 #[case::schema_without_native_buckets(NativeHistogram { schema: Some(0), ..classic_histogram() }, Ok(false))]
 #[case::schema_otlp_lacks(NativeHistogram { sum: Some(3.5), bucket: classic_histogram().bucket, ..native_histogram(2, 9, vec![BucketSpan(0, 1)], vec![2]) }, Ok(false))]
+#[case::whole_float_counts(NativeHistogram { sum: Some(3.5), count_float: 2.0, positive_count: vec![2.0], ..native_histogram(0, 0, vec![BucketSpan(0, 1)], vec![]) }, Ok(true))]
+#[case::native_buckets_that_contradict_the_count(NativeHistogram { sum: Some(3.5), bucket: classic_histogram().bucket, ..native_histogram(2, 0, vec![BucketSpan(0, 1)], vec![9]) }, Ok(false))]
 #[case::float_counts(NativeHistogram { count_float: 2.5, ..native_histogram(0, 0, vec![], vec![]) }, Err(SeriesFault::Fraction))]
 #[case::custom_buckets(native_histogram(2, -53, vec![BucketSpan(0, 1)], vec![2]), Err(SeriesFault::Schema(-53)))]
 #[case::buckets_over_the_count(native_histogram(1, 0, vec![BucketSpan(0, 1)], vec![2]), Err(SeriesFault::Distribution))]
@@ -188,10 +189,9 @@ fn a_native_histogram_keeps_each_bucket_a_double_reaches(
 #[case::spans_that_overlap(native_histogram(2, 0, vec![BucketSpan(0, 1), BucketSpan(-1, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
 #[case::span_without_its_buckets(native_histogram(1, 0, vec![BucketSpan(0, 2)], vec![1]), Err(SeriesFault::Distribution))]
 #[case::bucket_no_double_reaches(native_histogram(2, 0, vec![BucketSpan(0, 1), BucketSpan(i32::MAX, 1)], vec![1, 0]), Err(SeriesFault::Distribution))]
-#[tokio::test]
-async fn a_histogram_reads_in_the_finest_form_otlp_can_hold_or_is_named(#[case] native: NativeHistogram, #[case] expected: Result<bool, SeriesFault>) -> Result<(), Failure> {
-    let read = scraped(PROTOBUF, family(native)).await?;
-    let held = match &*read.refused {
+fn a_histogram_reads_in_the_finest_form_otlp_can_hold_or_is_named(#[case] native: NativeHistogram, #[case] expected: Result<bool, SeriesFault>) -> Result<(), Failure> {
+    let read = parsed(Exposition::Protobuf, family(native));
+    let held = match &*read.errors {
         [] => Ok(exponential(&read).is_some()),
         [FamilyError::Series { metric, source, .. }] if metric == "wait_seconds" => Err(*source),
         refused => return Err(format!("{refused:?}").into()),
@@ -227,12 +227,12 @@ async fn a_protobuf_answer_that_lacks_its_zero_gives_way_to_the_text_of_the_endp
     };
     let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
     let read = read?;
-    assert_eq!((read_as(&read).as_slice(), read.refused.len()), (want.iter().map(|&held| held.to_owned()).collect::<Vec<_>>().as_slice(), refused), "{:?}", read.refused);
+    assert_eq!((read_as(&read).as_slice(), read.errors.len()), (want.iter().map(|&held| held.to_owned()).collect::<Vec<_>>().as_slice(), refused), "{:?}", read.errors);
     Ok(())
 }
 
-#[tokio::test]
-async fn a_classic_histogram_keeps_its_scope_labels_exemplars_and_the_count_of_each_bucket() -> Result<(), Failure> {
+#[test]
+fn a_classic_histogram_keeps_its_scope_labels_exemplars_and_the_count_of_each_bucket() -> Result<(), Failure> {
     let exposition = r#"# TYPE wait_seconds histogram
 # UNIT wait_seconds seconds
 wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="0.25"} 2 25.5 # {trace_id="0af7651916cd43dd8448eb211c80319c",user="7"} 0.2 9.5
@@ -242,7 +242,7 @@ wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"
 wait_seconds_created{route="/cart",otel_scope_name="checkout",otel_scope_version="2"} 20 25.5
 # EOF
 "#;
-    let read = scraped(OPENMETRICS, exposition).await?;
+    let read = parsed(Exposition::OpenMetrics, exposition);
     assert_eq!(read_as(&read), ["wait_seconds_count{route=/cart} Counter 11", "wait_seconds_sum{route=/cart} Counter 17.5"]);
     let Batch::Metrics(request) = &read.batch else { return Err("a scrape holds metrics".into()) };
     let scope = request.resource_metrics.iter().flat_map(|group| &group.scope_metrics).find_map(|scope| scope.scope.clone()).unwrap_or_default();
@@ -279,24 +279,29 @@ async fn an_exposition_is_read_up_to_its_limit() -> Result<(), Failure> {
 #[case::gauge_histogram("# TYPE odd gaugehistogram\nodd_bucket{le=\"+Inf\"} 3\nodd_gcount 3\nodd_gsum 9\n", "odd", SeriesFault::GaugeHistogram)]
 #[case::time_before_the_epoch("# TYPE odd gauge\nodd 1 -5\n", "odd", SeriesFault::Time)]
 #[case::label_stated_twice("# TYPE odd gauge\nodd{a=\"1\",a=\"2\"} 1\n", "odd", SeriesFault::Labels)]
-#[tokio::test]
-async fn a_family_that_cannot_be_read_is_named_and_costs_no_other(#[case] odd: &str, #[case] name: &str, #[case] fault: SeriesFault) -> Result<(), Failure> {
+fn a_family_that_cannot_be_read_is_named_and_costs_no_other(#[case] odd: &str, #[case] name: &str, #[case] fault: SeriesFault) {
     let text = format!("# TYPE before gauge\nbefore 1.5\n{odd}# TYPE jobs counter\njobs_total 7\n# EOF\n");
-    let read = scraped(OPENMETRICS, text).await?;
-    core::assert_matches!(&*read.refused, [FamilyError::Series { metric, series, source }] if metric == name && series.len() == 1 && *source == fault, "{:?}", read.refused);
+    let read = parsed(Exposition::OpenMetrics, text);
+    core::assert_matches!(&*read.errors, [FamilyError::Series { metric, series, source }] if metric == name && series.len() == 1 && *source == fault, "{:?}", read.errors);
     assert_eq!(read_as(&read), ["before{} Gauge 1.5", "jobs_total{} Counter 7"]);
+}
+
+#[test]
+fn a_series_that_cannot_be_read_costs_no_other_of_its_family() -> Result<(), Failure> {
+    let text = "# TYPE jobs counter\njobs_total{queue=\"mail\"} -1\njobs_total{queue=\"cart\"} 9007199254740993\njobs_total{queue=\"cards\"} NaN\n# EOF\n";
+    let read = parsed(Exposition::OpenMetrics, text);
+    let kept = read.batch.metrics().filter_map(|(_, metric)| if let Data::Sum(held) = metric.data.as_ref()? { Some(&held.data_points) } else { None }).flatten();
+    assert_eq!(kept.map(|point| (labels(&point.attributes).join(","), point.value)).collect::<Vec<_>>(), [("queue=cart".to_owned(), Some(Value::AsInt(9_007_199_254_740_993)))]);
+    let [FamilyError::Series { series, source: SeriesFault::Counter, .. }] = &*read.errors else { return Err(format!("{:?}", read.errors).into()) };
+    assert_eq!(series.iter().flat_map(BTreeMap::values).collect::<Vec<_>>(), ["mail", "cards"]);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_series_that_cannot_be_read_costs_no_other_of_its_family() -> Result<(), Failure> {
-    let text = "# TYPE jobs counter\njobs_total{queue=\"mail\"} -1\njobs_total{queue=\"cart\"} 9007199254740993\njobs_total{queue=\"cards\"} NaN\n# EOF\n";
-    let read = scraped(OPENMETRICS, text).await?;
-    let kept = read.batch.metrics().filter_map(|(_, metric)| if let Data::Sum(held) = metric.data.as_ref()? { Some(&held.data_points) } else { None }).flatten();
-    assert_eq!(kept.map(|point| (labels(&point.attributes).join(","), point.value)).collect::<Vec<_>>(), [("queue=cart".to_owned(), Some(Value::AsInt(9_007_199_254_740_993)))]);
-    let [lost @ FamilyError::Series { series, source: SeriesFault::Counter, .. }] = &*read.refused else { return Err(format!("{:?}", read.refused).into()) };
-    assert_eq!(series.iter().flat_map(BTreeMap::values).collect::<Vec<_>>(), ["mail", "cards"]);
-    assert_eq!(lost.to_string(), "metric jobs_total lost 2 series, first {queue=\"mail\"}");
+async fn a_client_that_announces_openmetrics_2_and_writes_the_form_of_1_keeps_its_types() -> Result<(), Failure> {
+    let answer = async || ([(CONTENT_TYPE, "application/openmetrics-text; version=2.0.0; charset=utf-8")], "# TYPE jobs counter\njobs_total 7\njobs_created 20\n# EOF\n");
+    let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
+    assert_eq!(read_as(&read?), ["jobs_total{} Counter 7"]);
     Ok(())
 }
 
@@ -304,30 +309,28 @@ async fn a_series_that_cannot_be_read_costs_no_other_of_its_family() -> Result<(
 async fn an_endpoint_that_refuses_is_heard() -> Result<(), Failure> {
     let refusal = async || (StatusCode::FORBIDDEN, [(CONTENT_TYPE, "text/html")], format!("no such token{}", "é".repeat(100_000)));
     let (_, refused) = asked(Router::new().fallback(refusal), &[], u64::MAX).await?;
-    core::assert_matches!(refused, Err(ScrapeError::Status { status, message }) if status == StatusCode::FORBIDDEN && message.starts_with("no such token") && message.len() < 65_536);
+    core::assert_matches!(refused, Err(ScrapeError::Status { status, message }) if status == StatusCode::FORBIDDEN && message.starts_with("no such token") && message.len() <= 4_096);
     Ok(())
 }
 
 #[rstest]
-#[case::counter_in_openmetrics(OPENMETRICS, "# TYPE jobs counter\njobs_total{queue=\"mail\"} 7\n# EOF\n", &["jobs_total{queue=mail} Counter 7"])]
-#[case::counter_in_openmetrics_without_a_content_type(None, "# TYPE jobs counter\njobs_total 7\n# EOF\n", &["jobs_total{} Counter 7"])]
+#[case::counter_without_a_content_type(Exposition::guessed(b"jobs_total 7\n# EOF\n"), "# TYPE jobs counter\njobs_total 7\n# EOF\n", &["jobs_total{} Counter 7"])]
 #[case::names_without_a_type(
-    Some("text/plain"),
+    Exposition::Text,
     "alloc 1\nalloc_total 2\nalloc_total{of=\"b\"} 3\n# HELP wait of a query\nwait_count 4\nwait_sum 5\n# TYPE jobs gauge\njobs 6\njobs_total 7\n",
     &["alloc{} Gauge 1", "alloc_total{} Gauge 2", "alloc_total{of=b} Gauge 3", "wait_count{} Gauge 4", "wait_sum{} Gauge 5", "jobs{} Gauge 6", "jobs_total{} Gauge 7"]
 )]
-#[case::name_beyond_ascii_words(Some("text/plain; version=1.0.0; escaping=allow-utf-8"), "# TYPE \"jobs.done\" counter\n{\"jobs.done\"} 7\n", &["jobs.done{} Counter 7"])]
-#[case::info(OPENMETRICS, "# TYPE build info\nbuild_info{version=\"2\"} 1\n# EOF\n", &["build_info{version=2} UpDownCounter 1"])]
-#[case::states(OPENMETRICS, "# TYPE door stateset\ndoor{door=\"open\"} 1\ndoor{door=\"shut\"} 0\n# EOF\n", &["door{door=open} UpDownCounter 1", "door{door=shut} UpDownCounter 0"])]
+#[case::name_beyond_ascii_words(Exposition::Text, "# TYPE \"jobs.done\" counter\n{\"jobs.done\"} 7\n", &["jobs.done{} Counter 7"])]
+#[case::name_with_an_escaped_quote(Exposition::Text, "# TYPE \"jobs\\\"done\" counter\n{\"jobs\\\"done\",of=\"b\"} 7\n", &["jobs\"done{of=b} Counter 7"])]
+#[case::info(Exposition::OpenMetrics, "# TYPE build info\nbuild_info{version=\"2\"} 1\n# EOF\n", &["build_info{version=2} UpDownCounter 1"])]
+#[case::states(Exposition::OpenMetrics, "# TYPE door stateset\ndoor{door=\"open\"} 1\ndoor{door=\"shut\"} 0\n# EOF\n", &["door{door=open} UpDownCounter 1", "door{door=shut} UpDownCounter 0"])]
 #[case::summary(
-    OPENMETRICS,
+    Exposition::OpenMetrics,
     "# TYPE wait summary\nwait{quantile=\"0.9\"} 4\nwait{quantile=\"0.5\"} 2\nwait_count 3\nwait_sum 9\n# EOF\n",
     &["wait_count{} Counter 3", "wait_sum{} Counter 9", "wait{quantile=0.5} Gauge 2", "wait{quantile=0.9} Gauge 4"]
 )]
-#[tokio::test]
-async fn a_metric_reads_by_its_type_under_the_name_of_its_samples(#[case] media: Option<&'static str>, #[case] text: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    assert_eq!(read_as(&scraped(media, text).await?), want);
-    Ok(())
+fn a_metric_reads_by_its_type_under_the_name_of_its_samples(#[case] format: Exposition, #[case] text: &str, #[case] want: &[&str]) {
+    assert_eq!(read_as(&parsed(format, text)), want);
 }
 
 #[tokio::test]
@@ -349,21 +352,19 @@ up{job="shop"} 2
     Ok(())
 }
 
-#[tokio::test]
-async fn a_scrape_attributed_to_its_target_keeps_what_other_labels_said() -> Result<(), Failure> {
+#[test]
+fn a_scrape_attributed_to_its_target_keeps_what_other_labels_said() {
     let text = "# TYPE up gauge\nup{job=\"batch\",instance=\"b:1\"} 0\nup{job=\"shop\",instance=\"east\"} 1\n# EOF\n";
     let target = [("service.name", "shop"), ("service.instance.id", "east"), ("collection.source", "prometheus")];
-    let read = scraped(OPENMETRICS, text).await?.attributed(target.map(|(key, value)| opentelemetry::KeyValue::new(key, value)));
+    let read = parsed(Exposition::OpenMetrics, text).attributed(target.map(|(key, value)| opentelemetry::KeyValue::new(key, value)));
     let own = "service.instance.id=east,service.name=shop";
     let want = [format!("collection.source=prometheus,prometheus.instance=b:1,prometheus.job=batch,{own}: up{{}} Gauge 0"), format!("collection.source=prometheus,{own}: up{{}} Gauge 1")];
     assert_eq!(read.batch.metrics().map(|(resource, metric)| format!("{}: {}", labels(resource).join(","), readings(metric).join(", "))).collect::<Vec<_>>(), want);
-    Ok(())
 }
 
-#[tokio::test]
-async fn a_series_that_went_stale_has_no_value() -> Result<(), Failure> {
+#[test]
+fn a_series_that_went_stale_has_no_value() {
     let stale = f64::from_bits(0x7FF0_0000_0000_0002);
-    let read = scraped(PROTOBUF, family(NativeHistogram { sum: Some(stale), schema: Some(0), ..NativeHistogram::default() })).await?;
+    let read = parsed(Exposition::Protobuf, family(NativeHistogram { sum: Some(stale), schema: Some(0), ..NativeHistogram::default() }));
     assert_eq!(read_as(&read), ["wait_seconds_count{} Counter absent", "wait_seconds_sum{} Counter absent"]);
-    Ok(())
 }

@@ -6,7 +6,7 @@ using System.Runtime.CompilerServices;
 
 namespace Zirbana.Definition;
 
-/// <summary>NetBird network that already connects the machines.</summary>
+/// <summary>NetBird network, hosted or on your own server.</summary>
 public sealed partial class NetbirdNetwork : Declaration
 {
     internal NetbirdNetwork(Call call) : base(call) { }
@@ -15,8 +15,9 @@ public sealed partial class NetbirdNetwork : Declaration
 [System.Diagnostics.StackTraceHidden]
 public static class Netbird
 {
-    /// <summary>NetBird network that already connects the machines.</summary>
+    /// <summary>NetBird network, hosted or on your own server.</summary>
     /// <param name="endpoint">Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.</param>
-    public static NetbirdNetwork Network(string @endpoint, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Netbird.Network", new(sourceFilePath, sourceLineNumber)) { Tag = "netbird.network", Fields = [("endpoint", @endpoint), ("credential", @credential)] });
+    /// <param name="groups">Names of the groups that machines join. Policies of the network admit these groups.</param>
+    public static NetbirdNetwork Network(string endpoint, string? credential = null, IEnumerable<string>? groups = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Netbird.Network", new(sourceFilePath, sourceLineNumber)) { Tag = "netbird.network", Fields = [("endpoint", endpoint), ("credential", credential), ("groups", groups)] });
 }

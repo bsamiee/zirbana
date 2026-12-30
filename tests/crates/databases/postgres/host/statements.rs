@@ -7,16 +7,17 @@ use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, Strategy, TestCaseError, any};
 use proptest::sample::select;
 use proptest::test_runner::TestRunner;
-use proptest::{prop_assert, prop_assert_eq, prop_oneof};
+use proptest::{prop_assert_eq, prop_oneof};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row, ValueRef};
 use tokio::runtime::Builder;
+use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
-use zirbana_postgres::statements::{BuiltIn, DescribeError, Digits, Position, Type, describe};
+use zirbana_postgres::statements::{BuiltIn, Descriptions, Digits, Position, Type, describe};
 use zirbana_postgres_tests::SharedServer;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const NULLS: &str = "
+const TABLES: &str = "
 CREATE TABLE sold (required text NOT NULL, optional text);
 CREATE TABLE unchecked (required text, optional text);
 CREATE TABLE parent (required text, optional text, CONSTRAINT own NOT NULL required NO INHERIT);
@@ -36,6 +37,7 @@ CREATE EXTENSION postgres_fdw;
 DO $$ BEGIN EXECUTE format('CREATE SERVER here FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', dbname %L)', current_database()); END $$;
 CREATE USER MAPPING FOR CURRENT_USER SERVER here;
 CREATE FOREIGN TABLE remote (required text NOT NULL, optional text) SERVER here OPTIONS (table_name 'unchecked');
+CREATE DOMAIN label AS text;
 CREATE VIEW shown AS SELECT sold.required, sold.optional FROM sold RIGHT JOIN (VALUES (1)) one ON false;
 INSERT INTO sold VALUES ('a');
 INSERT INTO unchecked VALUES (NULL);
@@ -48,7 +50,7 @@ INSERT INTO descendant (optional) VALUES (NULL);
 ALTER TABLE unchecked ADD CONSTRAINT late NOT NULL required NOT VALID;
 ";
 
-const TABLES: &[(&str, bool)] =
+const RELATIONS: &[(&str, bool)] =
     &[("sold", true), ("unchecked", false), ("parent", false), ("family", true), ("split", true), ("derived", false), ("ancestor", false), ("remote", false), ("shown", false)];
 const JOINS: &[(&str, &str, bool)] = &[
     ("JOIN", "l", true),
@@ -60,7 +62,7 @@ const JOINS: &[(&str, &str, bool)] = &[
     ("FULL JOIN", "l", false),
     ("FULL JOIN", "r", false),
 ];
-const WRAPS: &[(&str, Option<bool>)] = &[
+const SUBQUERIES: &[(&str, Option<bool>)] = &[
     ("(SELECT * FROM @ s)", None),
     ("(SELECT * FROM @ s ORDER BY optional LIMIT 5)", None),
     ("(SELECT DISTINCT * FROM @ s)", None),
@@ -84,7 +86,7 @@ const WRAPS: &[(&str, Option<bool>)] = &[
     ("(SELECT coalesce(required, 'none') AS required, optional FROM @ s)", Some(true)),
     ("(SELECT CASE WHEN optional IS NULL THEN required ELSE 'some' END AS required, optional FROM @ s)", None),
 ];
-const CHANGES: &[(&str, bool)] = &[
+const STATEMENTS: &[(&str, bool)] = &[
     ("INSERT INTO ruled VALUES ('c') RETURNING required, optional", false),
     ("INSERT INTO sold VALUES ('b') RETURNING required, optional", true),
     ("INSERT INTO sold VALUES ('b') RETURNING old.required, optional", false),
@@ -99,9 +101,24 @@ const CHANGES: &[(&str, bool)] = &[
     ("MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.required, s.optional", false),
     ("MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING sold.required, s.optional", true),
     ("WITH gone AS (DELETE FROM sold RETURNING *) SELECT required, optional FROM gone", true),
+    ("MERGE INTO sold USING family f ON sold.required = f.required WHEN MATCHED THEN DELETE RETURNING merge_action(), sold.optional", true),
     ("SELECT count(*), max(optional) FROM sold", true),
+    ("SELECT row_number() OVER (), optional FROM sold", true),
+    ("SELECT lag(required) OVER (), optional FROM sold", false),
+    ("SELECT GROUPING(required), max(optional) FROM sold GROUP BY ROLLUP (required)", true),
     ("SELECT EXISTS (SELECT FROM sold), optional FROM sold", true),
+    ("SELECT ARRAY[optional], optional FROM sold", true),
+    ("SELECT ROW(optional), optional FROM sold", true),
+    ("SELECT optional IS DISTINCT FROM 'a', optional FROM sold", true),
+    ("SELECT optional = 'a', optional FROM sold", false),
+    ("SELECT required COLLATE \"C\", optional FROM sold", true),
+    ("SELECT required::label, optional FROM sold", true),
+    ("SELECT optional::label, optional FROM sold", false),
+    ("SELECT GREATEST(optional, required), optional FROM sold", true),
+    ("SELECT CASE WHEN true THEN required END, optional FROM sold", false),
     ("SELECT tableoid::text, optional FROM sold", true),
+    ("SELECT coalesce(required, 'none'), optional FROM remote", false),
+    ("SELECT coalesce(optional, 'none'), optional FROM remote", true),
     ("SHOW search_path", false),
 ];
 const NUMBERS: &[(&str, Option<(u16, i16)>)] = &[
@@ -113,40 +130,46 @@ const NUMBERS: &[(&str, Option<(u16, i16)>)] = &[
     ("$1::paid", None),
     ("plain", None),
 ];
-const REFUSED: &[(&str, &str)] = &[("absent", "42703"), ("absent()", "42883"), (")", "42601")];
+const ERRORS: &[(&str, &str)] = &[("absent", "42703"), ("absent()", "42883"), (")", "42601")];
 
-fn statements() -> impl Strategy<Value = (String, bool)> {
-    let relations = select(TABLES).prop_map(|(table, is_required)| (table.to_owned(), is_required)).prop_recursive(3, 8, 2, |inner| {
-        let joined = (inner.clone(), inner.clone(), select(JOINS), any::<bool>()).prop_map(|((left, is_left_required), (right, is_right_required), (join, side, is_kept), matches)| {
+fn queries() -> impl Strategy<Value = (String, bool)> {
+    let relations = select(RELATIONS).prop_map(|(table, is_required)| (table.to_owned(), is_required)).prop_recursive(3, 8, 2, |inner| {
+        let joined = (inner.clone(), inner.clone(), select(JOINS), any::<bool>()).prop_map(|((left, is_left_required), (right, is_right_required), (join, side, is_preserved), matches)| {
             let is_required = [("l", is_left_required), ("r", is_right_required)].contains(&(side, true));
-            (format!("(SELECT {side}.required, r.optional FROM {left} l {join} {right} r ON {matches})"), is_kept && is_required)
+            (format!("(SELECT {side}.required, r.optional FROM {left} l {join} {right} r ON {matches})"), is_preserved && is_required)
         });
-        prop_oneof![joined, (inner, select(WRAPS)).prop_map(|((from, is_required), (wrap, result))| (wrap.replace('@', &from), result.unwrap_or(is_required)))]
+        let nested = (inner, select(SUBQUERIES)).prop_map(|((relation, is_required), (subquery, result))| (subquery.replace('@', &relation), result.unwrap_or(is_required)));
+        prop_oneof![joined, nested]
     });
-    let selected = relations.prop_map(|(from, is_required)| (format!("SELECT * FROM {from} drawn"), is_required));
+    let queries = relations.prop_map(|(relation, is_required)| (format!("SELECT * FROM {relation} relation"), is_required));
     let is_simplified = |sql: &str| ["remote", "coalesce"].iter().all(|word| sql.contains(word));
-    prop_oneof![
-        8 => selected.prop_filter("PostgreSQL drops a `coalesce` around a column that a foreign table falsely calls required", move |(sql, _)| !is_simplified(sql)),
-        1 => select(CHANGES).prop_map(|(change, is_required)| (change.to_owned(), is_required)),
-    ]
+    queries.prop_filter("PostgreSQL drops the rest of a `coalesce` after a column that a foreign table declares `NOT NULL`", move |(sql, _)| !is_simplified(sql))
 }
 
-fn on_postgresql<T: Debug + 'static>(cases: &impl Strategy<Value = T>, holds: &impl AsyncFn(&mut PgConnection, T) -> Result<(), TestCaseError>) -> Result<(), Box<dyn Error>> {
+async fn described(connection: &mut PgConnection, sql: &str) -> Result<Descriptions, PostgresError> { describe(connection, [("statement".to_owned(), sql.to_owned())]).await }
+
+fn on_postgresql<T: Debug + 'static>(
+    known: impl IntoIterator<Item = T>,
+    drawn: &impl Strategy<Value = T>,
+    holds: &impl AsyncFn(&mut PgConnection, T) -> Result<(), TestCaseError>,
+) -> Result<(), Box<dyn Error>> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let opening = runtime.block_on(async {
         let server = SharedServer::of_this_run()?;
         let pool = server.pool("statements").await?;
-        sqlx::raw_sql(NULLS).execute(&pool).await?;
+        sqlx::raw_sql(TABLES).execute(&pool).await?;
         Ok::<_, Box<dyn Error>>((server, pool))
     });
     let (server, pool) = opening?;
-    TestRunner::new(ProptestConfig::with_cases(256)).run(cases, |case| {
+    let check = |case: T| -> Result<(), TestCaseError> {
         runtime.block_on(async {
             let mut transaction = pool.begin().await?;
             holds(&mut transaction, case).await?;
             Ok(transaction.rollback().await?)
         })
-    })?;
+    };
+    known.into_iter().try_for_each(check).map_err(|broken| broken.to_string())?;
+    TestRunner::new(ProptestConfig::with_cases(256)).run(drawn, check)?;
     Ok(runtime.block_on(server.drop_database(&pool))?)
 }
 
@@ -154,12 +177,13 @@ fn on_postgresql<T: Debug + 'static>(cases: &impl Strategy<Value = T>, holds: &i
 
 #[test]
 fn a_column_is_called_required_exactly_where_no_row_can_hold_null() -> Result<(), Box<dyn Error>> {
-    on_postgresql(&statements(), &async |connection, (sql, is_required)| {
-        let columns = describe(connection, "drawn", AssertSqlSafe(sql.as_str())).await?.columns;
+    on_postgresql(STATEMENTS.iter().map(|&(sql, is_required)| (sql.to_owned(), is_required)), &queries(), &async |connection, (sql, is_required)| {
+        let descriptions = described(connection, &sql).await?;
+        let columns = descriptions.statements.iter().flat_map(|description| &description.columns).collect::<Vec<_>>();
         let rows = sqlx::query(AssertSqlSafe(sql.as_str())).fetch_all(connection).await?;
-        let holds_null = |at: usize| rows.iter().any(|row| row.try_get_raw(at).is_ok_and(|value| value.is_null()));
-        let wrong = columns.iter().enumerate().filter(|(at, column)| !column.is_nullable && holds_null(*at)).map(|(_, column)| column.name.as_str()).collect::<Vec<_>>();
-        prop_assert!(wrong.is_empty(), "null in {wrong:?}, described as required, from {sql}");
+        let has_null = |at: usize| rows.iter().any(|row| row.try_get_raw(at).is_ok_and(|value| value.is_null()));
+        let wrong = columns.iter().enumerate().filter(|(at, column)| !column.is_nullable && has_null(*at)).map(|(_, column)| column.name.as_str()).collect::<Vec<_>>();
+        prop_assert_eq!(wrong, Vec::<&str>::new(), "columns with a null in their rows, described as required, from {}", sql);
         prop_assert_eq!(columns.first().map(|column| !column.is_nullable), Some(is_required), "the first column of {}", sql);
         Ok(())
     })
@@ -172,23 +196,33 @@ async fn a_number_has_the_precision_of_its_cast_column_or_domain() -> Result<(),
     let pool = server.pool("numbers").await?;
     sqlx::raw_sql(SALES).execute(&pool).await?;
     let sql = format!("SELECT {} FROM sale", NUMBERS.iter().map(|(expression, _)| *expression).collect::<Vec<_>>().join(", "));
-    let described = describe(&mut *pool.acquire().await?, "numbers", AssertSqlSafe(sql.as_str())).await?;
-    let types = described.columns.into_iter().map(|column| column.data_type).collect::<Vec<_>>();
+    let Descriptions { statements, .. } = described(&mut *pool.acquire().await?, &sql).await?;
+    let types = statements.iter().flat_map(|description| &description.columns).map(|column| column.data_type.clone()).collect::<Vec<_>>();
     assert_eq!(types, NUMBERS.iter().map(|(_, digits)| Type::BuiltIn(BuiltIn::Numeric(digits.map(|(precision, scale)| Digits { precision, scale })))).collect::<Vec<_>>(), "{sql}");
-    assert_eq!(described.parameters.iter().map(Type::is_required).collect::<Vec<_>>(), [true], "a domain over one that refuses null");
+    assert_eq!(statements.iter().flat_map(|description| &description.parameters).map(Type::is_nullable).collect::<Vec<_>>(), [false], "a domain over one that refuses null");
+    let mut reader = pool.acquire().await?;
+    let mut transaction = reader.begin_with("BEGIN READ ONLY").await?;
+    let Descriptions { statements, .. } = described(&mut transaction, "SELECT price, total, price IS NULL FROM sale").await?;
+    let columns = statements.into_iter().flat_map(|description| description.columns).map(|column| (column.data_type, column.is_nullable)).collect::<Vec<_>>();
+    let numeric = |precision, scale| Type::BuiltIn(BuiltIn::Numeric(Some(Digits { precision, scale })));
+    assert_eq!(columns, [(numeric(10, 2), true), (numeric(8, 3), true), (Type::BuiltIn(BuiltIn::Bool), true)], "columns described where nothing may be written");
+    transaction.commit().await?;
+    drop(reader);
     Ok(server.drop_database(&pool).await?)
 }
 
 #[test]
-fn a_refused_statement_is_placed_at_the_character_postgresql_refuses() -> Result<(), Box<dyn Error>> {
-    let refused = (vec("[a-zé🎷\t ]{0,8}", 0..4), "[a-zé🎷 ]{0,8}", select(REFUSED));
-    on_postgresql(&refused, &async |connection, (comments, text, (term, state))| {
+fn a_statement_with_an_error_is_rejected_at_its_character_and_the_others_are_described() -> Result<(), Box<dyn Error>> {
+    let errors = (vec("[a-zé🎷\t ]{0,8}", 0..4), "[a-zé🎷 ]{0,8}", select(ERRORS));
+    on_postgresql([], &errors, &async |connection, (comments, text, (term, state))| {
         let before = format!("SELECT '{text}', ");
-        let at = Position { line: comments.len() + 1, column: before.chars().count() + 1 };
+        let position = Position { line: comments.len() + 1, column: before.chars().count() + 1 };
         let sql = comments.iter().map(|comment| format!("-- {comment}\n")).chain([before, term.to_owned()]).collect::<String>();
-        let answer = describe(connection, "drawn", AssertSqlSafe(sql.as_str())).await;
-        let is_placed = matches!(&answer, Err(DescribeError::Rejected { position, error, .. }) if (*position, error.code()) == (Some(at), state));
-        prop_assert!(is_placed, "{answer:?} where {state} belongs at {at:?} of {sql}");
+        let statements = [("first", "SELECT 1"), ("wrong", sql.as_str()), ("last", "SELECT 2")].map(|(name, sql)| (name.to_owned(), sql.to_owned()));
+        let Descriptions { statements, rejections } = describe(connection, statements).await?;
+        prop_assert_eq!(statements.iter().map(|description| (&*description.name, &*description.sql)).collect::<Vec<_>>(), [("first", "SELECT 1"), ("last", "SELECT 2")]);
+        let rejections = rejections.into_iter().map(|rejection| (rejection.name.clone(), rejection.position, PostgresError::from(rejection).code().map(str::to_owned))).collect::<Vec<_>>();
+        prop_assert_eq!(rejections, [("wrong".to_owned(), Some(position), Some(state.to_owned()))], "{}", sql);
         Ok(())
     })
 }

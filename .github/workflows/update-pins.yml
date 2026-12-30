@@ -1,7 +1,7 @@
 # --- [WORKFLOW] -------------------------------------------------------------------------
 
 name: Update pins
-run-name: ${{ format('Update pins{0}', case(inputs.dry-run, ' (dry run)', '')) }}
+run-name: ${{ format('Update pins{0}', case(inputs.dry-run == true, ' (dry run)', '')) }}
 
 on:
     schedule:
@@ -73,7 +73,7 @@ jobs:
               shell: nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail {0}
               timeout-minutes: 15
               env:
-                  RENOVATE_DRY_RUN: ${{ case(inputs.dry-run, 'full', '') }}
+                  RENOVATE_DRY_RUN: ${{ case(inputs.dry-run == true, 'full', '') }}
                   RENOVATE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
               run: renovate "$GITHUB_REPOSITORY"
             - name: Refresh the pins pull request

@@ -9,7 +9,7 @@ internal static class Parts
 
     private static readonly Postgres Books = Postgres(
         settings: new() { ["work_mem"] = 4096, ["statement_timeout"] = "2s", ["jit"] = false },
-        extensions: ["btree_gin", Extension.Create(version: "0.8.7", name: "vector")],
+        extensions: ["btree_gin", Extension.Version(version: "0.8.7", name: "vector")],
         structure: "./sql/ledger");
 
     private static readonly Setting Area = Setting("eu");

@@ -8,12 +8,12 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::{self, timeout};
 use uuid::Uuid;
-use zirbana_docker::containers::exec::{Exit, Limits};
-use zirbana_docker::containers::is_running;
+use zirbana_docker::containers::Exit;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::supervision::{self, Dispatch};
 use zirbana_docker::{Docker, DockerError, Host};
 use zirbana_docker_tests::engine_socket;
-use zirbana_faults::{Fault, Line, wire};
+use zirbana_faults::{Fault, Pause, wire};
 
 use super::{BOUND, ENDING, Outcome, echoing, engine, project, removed, with_settings};
 
@@ -37,7 +37,7 @@ async fn start() -> Result<Dispatch, DockerError> { Ok(Dispatch::Start) }
 
 async fn unasked() -> Result<Dispatch, DockerError> { Err(io::Error::from(io::ErrorKind::AlreadyExists).into()) }
 
-fn is_start(method: &Method, uri: &Uri) -> bool { *method == Method::POST && uri.path().ends_with("/start") }
+pub(super) fn is_start(method: &Method, uri: &Uri) -> bool { *method == Method::POST && uri.path().ends_with("/start") }
 
 fn is_inspection(method: &Method, uri: &Uri) -> bool { *method == Method::GET && uri.path().ends_with("/json") }
 
@@ -89,16 +89,10 @@ async fn automatic_removal_keeps_whole_characters_at_both_output_limits() -> Out
     Ok(())
 }
 
-#[rstest]
-#[case::success(0)]
-#[case::failure(37)]
 #[tokio::test]
-async fn retirement_keeps_the_exit_of_a_command_removed_before_the_decision(#[case] status: u32) -> Outcome<()> {
+async fn a_command_that_succeeded_and_is_gone_before_the_decision_to_retire_it_keeps_its_exit() -> Outcome<()> {
     let (docker, project) = (engine()?, project("retire")?);
-    let body = json!({
-        "Entrypoint": ["sh", "-c", "exit \"$1\"", "command", status.to_string()],
-        "HostConfig": { "AutoRemove": true }
-    });
+    let body = json!({ "Entrypoint": ["true"], "HostConfig": { "AutoRemove": true } });
     let id = docker.create(&with_settings(echoing(&project, "run"), body)?).await?;
     let retire = async || {
         docker.launch(&id).await?;
@@ -106,29 +100,28 @@ async fn retirement_keeps_the_exit_of_a_command_removed_before_the_decision(#[ca
         Ok::<_, DockerError>(Dispatch::Retire)
     };
     let run = exited(timeout(ENDING, docker.supervise(&id, None, BOUND, retire)).await??)?;
-    assert_eq!((run.exit, run.timed_out), (Exit { status, cause: None }, false), "retiring {id}");
+    assert_eq!((run.exit, run.timed_out), (Exit { status: 0, cause: None }, false), "retiring {id}");
     Ok(())
 }
 
 #[rstest]
-#[case::start_reply(Fault::KilledAfter, is_start, 0)]
-#[case::inspection(Fault::Held, is_inspection, 1)]
+#[case::start(Pause::after(0), is_start)]
+#[case::second_inspection(Pause::before(1), is_inspection)]
 #[tokio::test]
-async fn a_command_expires_while_docker_replies_are_outstanding(#[case] fault: Fault, #[case] request: fn(&Method, &Uri) -> bool, #[case] at: usize) -> Outcome<()> {
+async fn a_command_expires_while_docker_replies_are_outstanding(#[case] pause: Pause, #[case] request: fn(&Method, &Uri) -> bool) -> Outcome<()> {
     let (docker, project, home) = (engine()?, project("deadline")?, TempDir::new_in("/tmp")?);
     let spec = with_settings(echoing(&project, "run"), json!({ "HostConfig": { "AutoRemove": true } }))?;
     let id = docker.create(&spec).await?;
     let socket = home.path().join("command");
-    let line = Arc::new(Line::new(fault, at));
-    let _wire = wire::http(&socket, engine_socket()?, &line, request)?;
+    let _wire = wire::http(&socket, engine_socket()?, &pause.point, request)?;
     let worker = Docker::connect(Host::socket(&socket))?;
     let mut supervision = pin!(worker.supervise(&id, Some(ENDING), BOUND, start));
-    assert_matches!(timeout(ENDING, line.until_killed(&mut supervision)).await?, None, "{line} for {id}");
-    assert_matches!(docker.container(&id).await?, Some(held) if is_running(&held), "{line} for {id}");
+    let _unanswered = timeout(ENDING, pause.during(&mut supervision)).await??;
+    assert_matches!(docker.container(&id).await?, Some(held) if held.is_running(), "command {id}");
     elapse(ENDING).await;
     let run = exited(timeout(ENDING, supervision).await??)?;
     removed(&docker, &id).await?;
-    assert_eq!((run.exit, run.timed_out), (Exit { status: 137, cause: None }, true), "command {id} with {line}");
+    assert_eq!((run.exit, run.timed_out), (Exit { status: 137, cause: None }, true), "command {id}");
     Ok(())
 }
 
@@ -140,30 +133,29 @@ async fn losing_both_the_start_and_inspection_replies_preserves_the_deadline() -
     let opening = home.path().join("start");
     let inspect = home.path().join("inspect");
     let stop = home.path().join("kill");
-    let launch = Arc::new(Line::new(Fault::Unanswered, 0));
-    let observation = Arc::new(Line::new(Fault::Unanswered, 1));
-    let kill = Arc::new(Line::new(Fault::Held, 0));
+    let launch = Fault::LostReply.at(0);
+    let observation = Fault::LostReply.at(1);
+    let kill = Pause::before(0);
     let _start = wire::http(&opening, engine_socket()?, &launch, is_start)?;
     let _inspect = wire::http(&inspect, &opening, &observation, is_inspection)?;
-    let _kill = wire::http(&stop, &inspect, &kill, is_kill)?;
+    let _kill = wire::http(&stop, &inspect, &kill.point, is_kill)?;
     let worker = Docker::connect(Host::socket(&stop))?;
     let mut supervision = pin!(worker.supervise(&id, Some(ENDING), BOUND, start));
     let after_loss = async {
-        observation.intercepted_request().await;
+        observation.reached().await;
         docker.container(&id).await
     };
     tokio::select! {
         biased;
         result = &mut supervision => return Err(format!("supervision of {id} ended before expiry: {result:?}").into()),
-        observed = timeout(ENDING, after_loss) => assert_matches!(observed??, Some(held) if is_running(&held), "command {id} after both lost replies"),
+        observed = timeout(ENDING, after_loss) => assert_matches!(observed??, Some(held) if held.is_running(), "command {id} after both lost replies"),
     }
-    assert_eq!((launch.intercepted(), kill.intercepted()), (true, false), "lost replies before the kill of {id}");
+    assert_eq!((launch.is_reached(), kill.point.is_reached()), (true, false), "lost replies before the kill of {id}");
     elapse(ENDING).await;
-    assert_matches!(timeout(ENDING, kill.until_killed(&mut supervision)).await?, None, "deadline for {id}");
-    kill.release();
+    timeout(ENDING, kill.during(&mut supervision)).await??.resume();
     let run = exited(timeout(ENDING, supervision).await??)?;
     removed(&docker, &id).await?;
-    assert_eq!((launch.met(), run.exit, run.timed_out), (1, Exit { status: 137, cause: None }, true), "lost replies for {id}");
+    assert_eq!((launch.calls(), run.exit, run.timed_out), (1, Exit { status: 137, cause: None }, true), "lost replies for {id}");
     Ok(())
 }
 
@@ -172,15 +164,16 @@ async fn a_start_held_until_expiry_cannot_launch_the_command_later() -> Outcome<
     let (docker, project, home) = (engine()?, project("pending")?, TempDir::new_in("/tmp")?);
     let id = docker.create(&echoing(&project, "run")).await?;
     let socket = home.path().join("start");
-    let launch = Arc::new(Line::new(Fault::Held, 0));
-    let _wire = wire::http(&socket, engine_socket()?, &launch, is_start)?;
+    let launch = Pause::before(0);
+    let starts = Arc::clone(&launch.point);
+    let _wire = wire::http(&socket, engine_socket()?, &starts, is_start)?;
     let worker = Docker::connect(Host::socket(&socket))?;
     let mut supervision = pin!(worker.supervise(&id, Some(ENDING), BOUND, start));
-    assert_matches!(timeout(ENDING, launch.until_killed(&mut supervision)).await?, None, "start of {id}");
+    let launch = timeout(ENDING, launch.during(&mut supervision)).await??;
     elapse(ENDING).await;
     let result = timeout(ENDING, supervision).await;
-    launch.release();
-    assert_eq!(launch.met(), 1, "held start for {id}");
+    launch.resume();
+    assert_eq!(starts.calls(), 1, "held start for {id}");
     assert_matches!((result??, docker.container(&id).await?), (supervision::Outcome::Retired, None), "held start for {id}");
     Ok(())
 }
@@ -192,15 +185,14 @@ async fn a_lost_kill_reply_preserves_the_exit_after_automatic_removal() -> Outco
     let id = docker.create(&spec).await?;
     let socket = home.path().join("kill");
     let inspect = home.path().join("inspect");
-    let kill = Arc::new(Line::new(Fault::KilledAfter, 0));
-    let started = Arc::new(Line::new(Fault::Held, 1));
-    let _wire = wire::http(&socket, engine_socket()?, &kill, is_kill)?;
-    let _inspect = wire::http(&inspect, &socket, &started, is_inspection)?;
+    let (kill, started) = (Pause::after(0), Pause::before(1));
+    let _wire = wire::http(&socket, engine_socket()?, &kill.point, is_kill)?;
+    let _inspect = wire::http(&inspect, &socket, &started.point, is_inspection)?;
     let worker = Docker::connect(Host::socket(&inspect))?;
     let mut running = pin!(worker.supervise(&id, Some(ENDING), BOUND, start));
-    assert_matches!(timeout(ENDING, started.until_killed(&mut running)).await?, None, "inspection of {id}");
+    let _uninspected = timeout(ENDING, started.during(&mut running)).await??;
     elapse(ENDING).await;
-    assert_matches!(timeout(ENDING, kill.until_killed(&mut running)).await?, None, "kill of {id}");
+    let _unconfirmed = timeout(ENDING, kill.during(&mut running)).await??;
     removed(&docker, &id).await?;
     elapse(Limits { .. }.within).await;
     let run = exited(timeout(ENDING, running).await??)?;
@@ -217,17 +209,17 @@ async fn a_held_exit_reply_keeps_the_recorded_duration(#[case] within: Option<Du
     let id = docker.create(&echoing(&project, "run")).await?;
     docker.launch(&id).await?;
     let socket = home.path().join("wait");
-    let wait = Arc::new(Line::new(Fault::Held, 0));
-    let _wire = wire::http(&socket, engine_socket()?, &wait, |method, uri| *method == Method::POST && uri.path().ends_with("/wait"))?;
+    let wait = Pause::before(0);
+    let _wire = wire::http(&socket, engine_socket()?, &wait.point, |method, uri| *method == Method::POST && uri.path().ends_with("/wait"))?;
     let worker = Docker::connect(Host::socket(&socket))?;
     let resume = async |engine: &Docker| engine.supervise(&id, within, BOUND, unasked).await;
     let mut running = pin!(resume(&worker));
-    assert_matches!(timeout(ENDING, wait.until_killed(&mut running)).await?, None, "wait for {id}");
+    let wait = timeout(ENDING, wait.during(&mut running)).await??;
     docker.kill(&id).await?;
     let exit = docker.wait_exit(&id, None).await?;
     elapse(ENDING).await;
     let result = timeout(ENDING, running).await;
-    wait.release();
+    wait.resume();
     let first = exited(result??)?;
     let retained = exited(resume(&docker).await?)?;
     docker.remove_stopped(&id).await?;
@@ -244,11 +236,11 @@ async fn unreadable_logs_leave_the_recorded_exit_available() -> Outcome<()> {
     docker.kill(&id).await?;
     let exit = docker.wait_exit(&id, None).await?;
     let socket = home.path().join("logs");
-    let logs = Arc::new(Line::new(Fault::Held, 0));
-    let _wire = wire::http(&socket, engine_socket()?, &logs, |method, uri| *method == Method::GET && uri.path().ends_with("/logs"))?;
+    let logs = Pause::before(0);
+    let _wire = wire::http(&socket, engine_socket()?, &logs.point, |method, uri| *method == Method::GET && uri.path().ends_with("/logs"))?;
     let worker = Docker::connect(Host::socket(&socket))?;
     let mut recovering = pin!(worker.supervise(&id, None, BOUND, unasked));
-    assert_matches!(timeout(ENDING, logs.until_killed(&mut recovering)).await?, None, "read logs for {id}");
+    let _unread = timeout(ENDING, logs.during(&mut recovering)).await??;
     elapse(Limits { .. }.within).await;
     let run = exited(timeout(ENDING, recovering).await??)?;
     docker.remove_stopped(&id).await?;

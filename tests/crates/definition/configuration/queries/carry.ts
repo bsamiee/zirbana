@@ -69,10 +69,10 @@ const write = async (client: ISql) => {
 const verify = async (client: ISql) => {
     assert.deepEqual([...await queries.db.import(client)], expected);
     assert.deepEqual(await write(client), expected);
-    await sql`DELETE FROM carried`;
-    await assert.rejects(queries.db.overlap(client, null, 'infinity', null, null), RangeError);
-    const [row] = await queries.db.overlap(client, [[1n, 2], ['3', null]], new Date(0), [3], 7);
-    assert.deepEqual(row, { grid: [['1', '2'], ['3', null]], at: new Date(0), has_three: true, rounded: '7' });
+    assert.equal((await queries.db.clear(client)).count, rows.length);
+    await assert.rejects(queries.db.overlap(client, null, 'infinity', null, null, null), RangeError);
+    const [row] = await queries.db.overlap(client, [[1n, 2], ['3', null]], new Date(0), [3], 7, '[1,4]');
+    assert.deepEqual(row, { grid: [['1', '2'], ['3', null]], at: new Date(0), has_three: true, rounded: '7', span: '[1,5)' });
 };
 
 const day = { to: 1082, from: [1082, 1184], serialize: (value: { text: string }) => value.text, parse: (text: string) => ({ text }) };

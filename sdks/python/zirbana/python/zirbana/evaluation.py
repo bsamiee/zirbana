@@ -17,7 +17,7 @@ import sysconfig
 from types import CodeType, FunctionType, ModuleType, TracebackType
 from typing import Any, NamedTuple
 from zirbana import App, Backend
-from zirbana._values import addresses, Data, Declaration, Field, holders, keys, Owned, parts, Setting, under, Unresolved
+from zirbana._values import addresses, Data, Declaration, Field, holders, keys, Owned, parts, Recorded, Setting, under, Unresolved
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -104,12 +104,16 @@ class _Reads:
                 pass
 
     def report(self) -> Mapping[str, object]:
-        """Return the paths without packages and the files of Python itself. A test for an absent file is in none of them, as Python announces only what it opens."""
-        installed = (*self._standard, *_folders(*site.getsitepackages(), site.getusersitepackages(), os.path.join(__file__, os.pardir)))
+        """Return the paths without the files of packages and of Python itself, and the folders of packages, which change with each one that an installer adds or removes.
+
+        A test for an absent file is in none of them, as Python announces only what it opens.
+        """
+        packages = {*site.getsitepackages(), site.getusersitepackages()}
+        installed = (*self._standard, *_folders(*packages, os.path.join(__file__, os.pardir)))
         modules = (getattr(module, "__file__", None) for module in tuple(sys.modules.values()))
         sources = {path for path in self._paths if not path.endswith(".pyc")} | {os.path.abspath(file) for file in modules if isinstance(file, str)}
         paths = {path for source in sources for path in (source, os.path.realpath(source)) if not os.path.join(os.path.realpath(path), "").startswith(installed)}
-        return {"paths": [os.fsencode(path).decode(errors="replace") for path in sorted(paths)], "coverage": "partial" if self._is_partial else "reads"}
+        return {"paths": [os.fsencode(path).decode(errors="replace") for path in sorted(paths | packages)], "coverage": "partial" if self._is_partial else "reads"}
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -192,6 +196,8 @@ def _node(value: Any, scope: _Scope, /) -> _Node:
             (file, line), stated = _called(*call)
             line, source = stated.get("value", (line, None))
             return _node(record, _Scope((file, line), source, (*scope.above, value)))
+        case Recorded(_call=call, _reference=str(reference)) if scope.takes_references:
+            return _Node(reference, _called(*call)[0])
         case Declaration(_reference=str(reference)) if scope.takes_references:
             return _Node(reference, scope.site)
         case Declaration(_address=str(address), _tag=str()) if scope.above:

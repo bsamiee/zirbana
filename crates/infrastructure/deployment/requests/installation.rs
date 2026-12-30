@@ -8,25 +8,20 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 use heck::ToKebabCase;
 use itertools::{Either, Itertools};
-use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 use zirbana::machine::Ssh;
 use zirbana::names::{self, Domain, Folder, Name, UserName};
 use zirbana::reference::LOCAL;
-use zirbana_build::{Application, Content, Ecosystem, WorkingTree};
+use zirbana_build::{Content, WorkingTree};
 use zirbana_filesystem::existing;
 
+use super::{Answered, Operation, Project, Reply, Single, operations};
 use crate::DeploymentError;
 use crate::definition::Language;
+use crate::definition::starter::{Remote, Starter, StarterApp};
 use crate::host::{Host, Run};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod builders;
-mod csharp;
-mod rust;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,6 +48,76 @@ pub struct Init {
     pub domain: Option<Domain>,
 }
 
+impl Operation for Init {
+    type Answer<'answer> = Single<Installation>;
+
+    fn project(&self) -> Project { Project::Directory }
+
+    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { name, language, app, port, host: server, user, ssh_port, environment: destination, domain: public_name } = self;
+        let root = &host.root;
+        let refused = |reason: String| DeploymentError::Destination { name: root.display().to_string(), reason };
+        let remote = match server {
+            Some(server) => {
+                let environment = destination.unwrap_or_else(|| zirbana::literal!(Name, "production"));
+                (environment.as_ref() != LOCAL).ok_or_else(|| refused("choose another name for the deployment environment. `local` names this computer".to_owned()))?;
+                (public_name.is_none() || port.is_some()).ok_or_else(|| refused("state the app's listening port to serve a public name".to_owned()))?;
+                Some(Remote { ssh: Ssh { host: server, user, port: ssh_port }, environment, domain: public_name })
+            }
+            None if user.is_some() || ssh_port.is_some() || destination.is_some() || public_name.is_some() => return Err(refused("name the deployment machine with `host`".to_owned())),
+            None => None,
+        };
+        let selected = app.as_deref();
+        let (folder, projects) = run
+            .bounded(async || {
+                let directory = root.clone();
+                let folder = tokio::task::spawn_blocking(move || vacant(directory)).await.map_err(io::Error::from)??;
+                let projects = WorkingTree::read(root, None).await?.discover(selected).await?;
+                Ok::<_, DeploymentError>((folder, projects))
+            })
+            .await?;
+        let (found, skipped): (Vec<_>, BTreeMap<_, _>) = projects.into_iter().partition_map(|(path, candidate)| match candidate {
+            Ok(candidate) => Either::Left((path, candidate)),
+            Err(error) => Either::Right((path, Report::new(error).to_string())),
+        });
+        (!found.is_empty()).ok_or_else(|| {
+            let faults = skipped.iter().format_with("\n", |(path, error), out| out(&format_args!("  {}: {error}", path.display())));
+            let location = selected.map_or_default(|path| format!(" at `{}`", path.display()));
+            refused(format!("found no runnable project{location}. Supply a project with a start command and lockfile, a Dockerfile, or `--app public` for a separate folder with index.html\n{faults}"))
+        })?;
+        (port.is_none() || found.len() == 1).ok_or_else(|| refused("choose one app with `app` before stating its port".to_owned()))?;
+        let language = language.unwrap_or_else(|| found.iter().map(|(_, candidate)| Language::of(&candidate.content)).all_equal_value().unwrap_or(Language::TypeScript));
+        let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default()), Ok)?;
+        let mut sources = BTreeMap::<Name, PathBuf>::new();
+        let apps = found
+            .into_iter()
+            .map(|(path, candidate)| {
+                let label = match &candidate.content {
+                    Content::Application(application) if !application.project.is_empty() => application.project.as_str(),
+                    _ => path.parent().and_then(filename).unwrap_or(backend.as_ref()),
+                };
+                let base = project_name(label)?;
+                let id = sources.get_key_value(&base).map_or(Ok(base), |(taken, _)| {
+                    (2..=sources.len() + 1)
+                        .filter_map(|index| Name::try_new(format!("{taken}-{index}")).or_else(|_| Name::try_new(format!("app-{index}"))).ok())
+                        .find(|id| !sources.contains_key(id))
+                        .ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))
+                })?;
+                sources.insert(id.clone(), path);
+                Ok::<_, DeploymentError>(StarterApp { id, source: candidate.content, entry: candidate.entry, port })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let starter = Starter { backend, apps, remote };
+        let written = tokio::task::spawn_blocking(move || {
+            let excluded = language.exclude(folder.path())?;
+            write(&folder, language, &language.starter(&starter, folder.path())).map(|file| (file, excluded, starter))
+        });
+        let (file, excluded, starter) = written.await.map_err(io::Error::from)??;
+        let (environment, domain) = starter.remote.map_or((None, None), |Remote { environment, domain, .. }| (Some(environment), domain));
+        reply.send(&Installation { file, excluded, backend: starter.backend, apps: sources, skipped, environment, domain })
+    }
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Installation {
@@ -75,117 +140,9 @@ impl fmt::Display for Installation {
     }
 }
 
-struct Starter {
-    backend: Name,
-    apps: Vec<StarterApp>,
-    remote: Option<Remote>,
-}
-
-impl Starter {
-    fn definition(&self, language: Language, folder: &Path) -> String {
-        match language {
-            Language::TypeScript => builders::TYPESCRIPT.definition(self),
-            Language::Python => builders::PYTHON.definition(self),
-            Language::CSharp => csharp::definition(self, folder),
-            Language::Rust => rust::definition(self),
-        }
-    }
-}
-
-struct StarterApp {
-    id: Name,
-    source: Content,
-    entry: Option<NEVec<String>>,
-    port: Option<NonZero<u16>>,
-}
-
-struct Remote {
-    ssh: Ssh,
-    environment: Name,
-    domain: Option<Domain>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DISCOVERY]
-
-pub(super) async fn init(request: Init, run: &Run, host: &Host) -> Result<Installation, DeploymentError> {
-    let Init { name, language, app, port, host: server, user, ssh_port, environment: destination, domain: public_name } = request;
-    let root = &host.root;
-    let refused = |reason: String| DeploymentError::Destination { name: root.display().to_string(), reason };
-    let remote = match server {
-        Some(server) => {
-            let environment = destination.unwrap_or_else(|| zirbana::literal!(Name, "production"));
-            (environment.as_ref() != LOCAL).ok_or_else(|| refused("choose another name for the deployment environment. `local` names this computer".to_owned()))?;
-            (public_name.is_none() || port.is_some()).ok_or_else(|| refused("state the app's listening port to serve a public name".to_owned()))?;
-            Some(Remote { ssh: Ssh { host: server, user, port: ssh_port }, environment, domain: public_name })
-        }
-        None if user.is_some() || ssh_port.is_some() || destination.is_some() || public_name.is_some() => return Err(refused("name the deployment machine with `host`".to_owned())),
-        None => None,
-    };
-    let selected = app.as_deref();
-    let (folder, projects) = run
-        .bounded(async || {
-            let directory = root.clone();
-            let folder = tokio::task::spawn_blocking(move || vacant(directory)).await.map_err(io::Error::from)??;
-            let projects = WorkingTree::read(root, None).await?.discover(selected).await?;
-            Ok::<_, DeploymentError>((folder, projects))
-        })
-        .await?;
-    let (found, skipped): (Vec<_>, BTreeMap<_, _>) = projects.into_iter().partition_map(|(path, candidate)| match candidate {
-        Ok(candidate) => Either::Left((path, candidate)),
-        Err(error) => Either::Right((path, Report::new(error).to_string())),
-    });
-    (!found.is_empty()).ok_or_else(|| {
-        let faults = skipped.iter().format_with("\n", |(path, error), out| out(&format_args!("  {}: {error}", path.display())));
-        let location = selected.map_or_default(|path| format!(" at `{}`", path.display()));
-        refused(format!("found no runnable project{location}. Supply a project with a start command and lockfile, a Dockerfile, or `--app public` for a separate folder with index.html\n{faults}"))
-    })?;
-    (port.is_none() || found.len() == 1).ok_or_else(|| refused("choose one app with `app` before stating its port".to_owned()))?;
-    let language = language.unwrap_or_else(|| {
-        found
-            .iter()
-            .map(|(_, candidate)| match candidate.content {
-                Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Language::Python,
-                Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Language::CSharp,
-                Content::Application(Application { ecosystem: Ecosystem::Rust { .. }, .. }) => Language::Rust,
-                Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files { .. } => Language::TypeScript,
-            })
-            .all_equal_value()
-            .unwrap_or(Language::TypeScript)
-    });
-    let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default()), Ok)?;
-    let mut sources = BTreeMap::<Name, PathBuf>::new();
-    let apps = found
-        .into_iter()
-        .map(|(path, candidate)| {
-            let label = match &candidate.content {
-                Content::Application(application) if !application.project.is_empty() => application.project.as_str(),
-                _ => path.parent().and_then(filename).unwrap_or(backend.as_ref()),
-            };
-            let base = project_name(label)?;
-            let id = sources.get_key_value(&base).map_or(Ok(base), |(taken, _)| {
-                (2..=sources.len() + 1)
-                    .filter_map(|index| Name::try_new(format!("{taken}-{index}")).or_else(|_| Name::try_new(format!("app-{index}"))).ok())
-                    .find(|id| !sources.contains_key(id))
-                    .ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))
-            })?;
-            sources.insert(id.clone(), path);
-            Ok::<_, DeploymentError>(StarterApp { id, source: candidate.content, entry: candidate.entry, port })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let starter = Starter { backend, apps, remote };
-    let written = tokio::task::spawn_blocking(move || {
-        let excluded = match language {
-            Language::CSharp => csharp::exclude(folder.path())?,
-            Language::TypeScript | Language::Python | Language::Rust => BTreeSet::new(),
-        };
-        write(&folder, language, &starter.definition(language, folder.path())).map(|file| (file, excluded, starter))
-    });
-    let (file, excluded, starter) = written.await.map_err(io::Error::from)??;
-    let (environment, domain) = starter.remote.map_or((None, None), |Remote { environment, domain, .. }| (Some(environment), domain));
-    Ok(Installation { file, excluded, backend: starter.backend, apps: sources, skipped, environment, domain })
-}
 
 fn filename(path: &Path) -> Option<&str> { path.file_name().and_then(std::ffi::OsStr::to_str) }
 
@@ -214,4 +171,10 @@ fn write(folder: &fs_err::File, language: Language, text: &str) -> io::Result<Pa
     file.persist_noclobber(&path).map_err(io::Error::from)?;
     folder.sync_all()?;
     Ok(path)
+}
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+operations! {
+    init: Create Init, "Discover apps and write a backend definition";
 }

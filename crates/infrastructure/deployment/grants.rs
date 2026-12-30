@@ -1,333 +1,395 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::sync::Arc;
 
-use futures::{StreamExt, stream};
-use itertools::Itertools;
+use futures::StreamExt;
+use futures::future::OptionFuture;
+use futures::stream::{self, BoxStream};
+use object_store::path::Path;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::grant::Access;
 use zirbana::names::Name;
-use zirbana::project::Renames;
-use zirbana::reference::{Address, EnvironmentAddress, RecordedAddress};
+use zirbana::project::Document;
+use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Kind, RecordedAddress};
 use zirbana::resource::connection::Property;
 use zirbana::values::View;
-use zirbana_placement::reach::Host;
-use zirbana_state::StateFailure;
+use zirbana_reachability::networks::Host;
+use zirbana_state::exchange::{Announcement, Borrowing, ContractId, Grant, Home, Lease, Ledger, Lending, Offer, Participant, Reading, Receipt, Stage, Task, Use};
+use zirbana_state::{Partition, Scope, StateFailure};
 
-use self::exchange::{Admission, Contract, Exchange, Issued, Publication, Usage};
-use self::reach::Server;
+use self::imports::{Absence, demands, identified};
 use crate::DeploymentError;
+use crate::accounts::Secrets;
+use crate::host::Run;
+use crate::network::connectivity::Connectivity;
 use crate::operator::Operator;
-use crate::state::grants::{Granted, Offer};
-use crate::state::{Claim, Snapshot};
+use crate::releases::rollback;
+use crate::state::grants::{Backends, Content, Supply, ends_with_its_program};
+use crate::state::{Claim, Snapshot, state_key, stored};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod exchange;
+pub(crate) mod access;
 pub(crate) mod imports;
-pub(crate) mod logins;
-pub(crate) mod reach;
+mod logins;
+mod supplies;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONSUMERS]
-
-#[derive(Debug, Clone)]
-pub(crate) struct Consumer {
-    pub environment: EnvironmentAddress,
-    pub revision: Uuid,
-    pub access: Access,
-    pub permit: Permit,
-    pub participant: Arc<Publication>,
-    pub uses: Option<BTreeMap<Address, Usage>>,
-    pub is_replaced: bool,
+#[derive(Debug, Clone, Default)]
+enum Exchanged {
+    #[default]
+    Unused,
+    Unread(Arc<DeploymentError>),
+    Read {
+        participant: Participant<Backends>,
+        reading: Reading<Backends>,
+    },
+    Announced {
+        participant: Participant<Backends>,
+        announcement: Announcement<Backends>,
+    },
 }
 
-impl Consumer {
-    fn states_use(&self) -> bool { self.uses.as_ref().is_none_or(|uses| !uses.is_empty()) }
+impl Exchanged {
+    fn unread(failure: impl Into<DeploymentError>) -> Self { Self::Unread(Arc::new(failure.into())) }
 
-    pub(crate) fn holds(&self) -> bool { self.states_use() }
-
-    pub(crate) fn has_left(&self, generation: Uuid) -> bool {
-        let has_moved = |usage: &Usage| usage.on.is_empty() || usage.generation.is_some_and(|current| current != generation);
-        self.uses.as_ref().is_some_and(|uses| uses.values().all(has_moved))
+    async fn announcing(participant: Participant<Backends>, borrowing: &Borrowing<Backends>) -> Self {
+        match participant.begin(borrowing).await {
+            Ok(announcement) => Self::Announced { participant, announcement },
+            Err(failure) => Self::unread(failure),
+        }
     }
 
-    pub(crate) fn replicas(&self) -> usize { self.uses.iter().flat_map(BTreeMap::values).flat_map(|usage| usage.on.values()).sum() }
+    const fn participant(&self) -> Option<&Participant<Backends>> {
+        match self {
+            Self::Unused | Self::Unread(_) => None,
+            Self::Read { participant, .. } | Self::Announced { participant, .. } => Some(participant),
+        }
+    }
 
-    pub(crate) fn reserved_connections(&self) -> u32 { self.uses.iter().flat_map(BTreeMap::values).fold(0, |sum, usage| sum.saturating_add(usage.reserved_connections)) }
+    fn own(&self) -> Option<&EnvironmentAddress> { self.participant().map(|participant| &participant.environment) }
 
-    pub(crate) fn machines(&self) -> impl Iterator<Item = (&Name, &Host)> {
-        let used = self.uses.iter().flat_map(BTreeMap::values).flat_map(|usage| usage.on.keys()).collect::<BTreeSet<_>>();
-        self.participant.machines.iter().filter(move |(machine, _)| used.is_empty() || used.contains(machine))
+    fn reading(&self) -> Result<&Reading<Backends>, Absence> {
+        match self {
+            Self::Unused => Err(Absence::Ungranted),
+            Self::Unread(failure) => Err(Absence::Unread { reason: Report::new(failure).to_string() }),
+            Self::Read { reading, .. } => Ok(reading),
+            Self::Announced { announcement, .. } => Ok(announcement),
+        }
+    }
+
+    fn announcement(&self) -> Result<&Announcement<Backends>, Absence> {
+        match self {
+            Self::Unused | Self::Read { .. } => Err(Absence::Ungranted),
+            Self::Unread(failure) => Err(Absence::Unread { reason: Report::new(failure).to_string() }),
+            Self::Announced { announcement, .. } => Ok(announcement),
+        }
     }
 }
-
-// --- [GRANTS]
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Grants {
-    exchange: Option<Exchange>,
-    own: Publication,
-    others: BTreeMap<EnvironmentAddress, Result<Arc<Publication>, String>>,
-    objects: BTreeMap<Address, Granted>,
-    failure: Option<String>,
+    exchange: Exchanged,
     demands: BTreeMap<Address, BTreeMap<RecordedAddress, BTreeSet<Property>>>,
+    hosts: BTreeMap<ComputeTarget, Host<String>>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Settlement {
-    pub hosts: BTreeMap<Name, Host>,
-    pub objects: BTreeMap<Address, (BTreeMap<Property, String>, Option<Server>)>,
-    pub uses: BTreeMap<Address, BTreeMap<RecordedAddress, Usage>>,
+#[derive(Debug, Clone)]
+pub(crate) struct Declaration {
+    hosts: BTreeMap<ComputeTarget, Option<Host<String>>>,
+    lending: Lending<Backends>,
+    borrowing: Borrowing<Backends>,
+}
+
+impl Declaration {
+    #[must_use]
+    pub(crate) fn without(self, is_leaving: impl Fn(&Address) -> bool) -> Self {
+        let offers = self.lending.offers.into_iter().filter(|offer| !is_leaving(&offer.object)).collect();
+        Self { lending: Lending { offers, ..self.lending }, ..self }
+    }
+
+    pub(crate) fn stranded(&self, grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
+        let is_reached = |object: &Address| self.lending.homes.get(object).is_some_and(|home| home.supply.is_some());
+        borrowers(grants).into_iter().filter(|(object, _)| ends_with_its_program(object) && !is_reached(object)).collect()
+    }
 }
 
 impl Grants {
     // --- [OBSERVATION]
 
     pub(crate) async fn read(operator: &Operator<'_>, state: Option<&Snapshot>) -> Self {
-        match state {
-            Some(state) => Self::observe(operator, state).await.unwrap_or_else(|failure| Self { objects: state.grants.clone(), ..Self::unread(operator, &failure) }),
-            None => Self::unread(operator, &DeploymentError::Unresolved("the state of this environment")),
+        let Some(named) = operator.environment.filter(|named| !named.preview) else { return Self::default() };
+        let demanding = Self { demands: demands(View { document: operator.document, environment: Some(named) }), ..Self::default() };
+        let Some(state) = state else { return Self { exchange: Exchanged::unread(DeploymentError::Unresolved("the state of this environment")), ..demanding } };
+        let is_concerned = !(demanding.demands.is_empty() && named.grants.is_empty() && state.grants.is_empty() && state.waiting.is_empty() && state.imports().is_empty());
+        match participant(operator, named).await {
+            Ok(participant) => {
+                let reading = participant.read(demanding.producers(state)).await;
+                let hosts = reading.hosts(&participant.environment).map_or_default(Clone::clone);
+                let is_used = is_concerned || reading.uses().next().is_some();
+                Self { exchange: if is_used { Exchanged::Read { participant, reading } } else { Exchanged::Unused }, hosts, ..demanding }
+            }
+            Err(failure) if is_concerned => Self { exchange: Exchanged::unread(failure), ..demanding },
+            Err(_) => demanding,
         }
     }
 
-    pub(crate) async fn observe(operator: &Operator<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
-        let Some(named) = operator.environment.filter(|named| !named.preview) else { return Ok(Self::default()) };
-        let demanding = Self { demands: imports::demands(View { document: operator.document, environment: Some(named) }), ..Self::default() };
-        if demanding.concerns(named, state) { demanding.participating(operator, named, state).await } else { Ok(demanding) }
+    fn producers(&self, state: &Snapshot) -> BTreeSet<EnvironmentAddress> {
+        let waiting = state.waiting.values().map(|release| &release.imports);
+        let demanded = self.demands.values().chain(waiting).flat_map(BTreeMap::keys).chain(state.imports().into_values().flat_map(BTreeMap::keys));
+        demanded.map(|contract| contract.producer.clone()).collect()
     }
 
-    async fn participating(self, operator: &Operator<'_>, named: &Environment, state: &Snapshot) -> Result<Self, DeploymentError> {
-        let exchange = Exchange::open(operator, named).await?;
-        let renames = operator.document.renames(Some(named));
-        let published = exchange.read(&exchange.own).await?;
-        let own = Publication { uses: published.uses.into_iter().map(|(owner, uses)| (renames.current(&owner), uses)).collect(), ..published };
-        let objects = offered_objects(named, &renames, &state.grants, &own)?;
-        let consumers = objects.values().flat_map(|granted| granted.offers.values()).flat_map(|offer| offer.consumers.keys());
-        let producers = self.demands.values().flat_map(BTreeMap::keys).chain(own.uses.values().flat_map(BTreeMap::keys)).map(|contract| &contract.producer);
-        let reading = stream::iter(consumers.chain(producers).unique().cloned()).map(async |of| {
-            let read = match exchange.read(&of).await {
-                Err(failure @ StateFailure::Store(_)) => return Err(failure),
-                read => read.map(Arc::new).map_err(|failure| Report::new(failure).to_string()),
+    pub(crate) fn failure(&self) -> Option<&DeploymentError> { if let Exchanged::Unread(failure) = &self.exchange { Some(failure) } else { None } }
+
+    pub(crate) const fn is_used(&self) -> bool { !matches!(self.exchange, Exchanged::Unused) }
+
+    pub(crate) fn located(self, connectivity: &Connectivity<'_>) -> Self { Self { hosts: self.hosts.into_iter().chain(connectivity.located()).collect(), ..self } }
+
+    pub(crate) async fn observed(&self, state: &Snapshot, Declaration { lending, .. }: &Declaration) -> Result<Ledger<Backends>, StateFailure> {
+        match self.exchange.participant() {
+            Some(participant) => participant.observe(state.ledger(), lending).await,
+            None => Ok(state.ledger()),
+        }
+    }
+
+    pub(crate) async fn ended(&self, named: &Environment, state: &Snapshot) -> Result<BTreeSet<Address>, StateFailure> {
+        let declaration = self.recorded(named, state, Scope::everything());
+        let observing = (!state.yielding.is_empty()).then(|| self.observed(state, &declaration));
+        let used = OptionFuture::from(observing).await.transpose()?.map_or_default(|ledger| borrowers(&ledger.grants));
+        Ok(state.yielding.iter().filter(|(_, objects)| !objects.iter().any(|object| used.contains_key(object))).map(|(owner, _)| owner.clone()).collect())
+    }
+
+    // --- [DECLARATION]
+
+    pub(crate) fn declaration(&self, operator: &Operator<'_>, connectivity: &Connectivity<'_>, scope: Scope) -> Declaration {
+        let Connectivity { environment, placement, state, .. } = connectivity;
+        let declared = environment.machines.iter().map(|machine| (ComputeTarget::from(machine.id.clone()), None));
+        let located = connectivity.located().into_iter().map(|(target, host)| (target, Some(host)));
+        let planned = self.planned_uses(View { document: operator.document, environment: Some(environment) }, placement);
+        let lending = Lending { homes: supplies::homes(connectivity), ..lending(environment, scope.clone()) };
+        Declaration { hosts: declared.chain(located).collect(), lending, borrowing: Borrowing { scope, uses: state.announced(planned) } }
+    }
+
+    pub(crate) fn recorded(&self, named: &Environment, state: &Snapshot, scope: Scope) -> Declaration {
+        let hosts = self.hosts.keys().filter(|target| target.try_as_machine_ref().is_none_or(|machine| state.hosts.contains_key(machine)));
+        let objects = named.grants.iter().map(|grant| &grant.from).chain(state.grants.keys()).collect::<BTreeSet<_>>();
+        let homes = objects.into_iter().filter_map(|object| {
+            let server = match object.kind() {
+                Kind::Process | Kind::Container | Kind::Machine => None,
+                _ => Some(supplies::recorded(state, object)?),
             };
-            Ok((of, read))
+            let is_here = |generation| state.lent_login(object, generation).is_some_and(|login| login.server == server);
+            let published = self.exchange.reading().ok().and_then(|reading| reading.supplies(object).find(|(generation, _)| is_here(*generation)));
+            let supply = published.and_then(|(_, supply)| state.resupplied(object, supply));
+            Some((object.clone(), Home { server, supply }))
         });
-        let others = reading.buffer_unordered(operator.parallel.get()).collect::<Vec<_>>().await.into_iter().collect::<Result<_, _>>()?;
-        Ok(Self { exchange: Some(exchange), own, others, objects, failure: None, demands: self.demands })
+        let awaited = self.awaited().filter(|_| !state.is_stopped());
+        Declaration {
+            hosts: hosts.map(|target| (target.clone(), None)).collect(),
+            lending: Lending { homes: homes.collect(), ..lending(named, scope.clone()) },
+            borrowing: Borrowing { scope, uses: state.announced(awaited) },
+        }
     }
 
-    fn unread(operator: &Operator<'_>, failure: &DeploymentError) -> Self {
-        let demands = imports::demands(View { document: operator.document, environment: operator.environment });
-        Self { failure: Some(Report::new(failure).to_string()), demands, ..Self::default() }
-    }
+    pub(crate) fn borrowing_programs(&self) -> impl Iterator<Item = &Address> { self.exchange.reading().into_iter().flat_map(Reading::uses).map(|(program, ..)| program) }
 
-    const fn concerns(&self, named: &Environment, state: &Snapshot) -> bool { !(self.demands.is_empty() && named.grants.is_empty() && state.grants.is_empty() && state.announced.is_empty()) }
-
-    pub(crate) fn failure(&self) -> Option<&str> { self.failure.as_deref() }
-
-    pub(crate) const fn is_used(&self) -> bool { self.exchange.is_some() || self.failure.is_some() }
-
-    pub(crate) fn located(self, named: &Environment, hosts: BTreeMap<Name, Host>) -> Self {
-        let Self { own: Publication { machines, .. }, .. } = &self;
-        let machines = current_machines(named, machines.clone(), hosts);
-        Self { own: Publication { machines, ..self.own }, ..self }
-    }
-
-    pub(crate) fn consumers(&self) -> BTreeMap<Address, Vec<Consumer>> {
-        let consumers = self.objects.iter().map(|(object, granted)| {
-            let offers = granted.offers.iter().flat_map(|(&revision, offer)| offer.consumers.iter().map(move |(environment, &permit)| self.consumer(revision, offer, environment, permit)));
-            (object.clone(), offers.collect())
-        });
-        consumers.collect()
-    }
-
-    pub(crate) fn logins(&self) -> impl Iterator<Item = (Address, Consumer)> {
-        let is_admitted = |consumer: &Consumer| match consumer.permit {
-            Permit::Offered => consumer.uses.is_none() || self.exchange.as_ref().is_some_and(|exchange| exchange.is_open_to(&consumer.participant)),
-            Permit::Withdrawn => consumer.holds(),
+    fn awaited(&self) -> impl Iterator<Item = ((Address, ContractId<EnvironmentAddress>), Use<Backends>)> {
+        let is_demanded = |program: &Address, id: &ContractId<EnvironmentAddress>| {
+            let mut demanded = self.demands.get(program).into_iter().flat_map(BTreeMap::keys);
+            demanded.any(|contract| identified(contract).as_ref() == Some(id))
         };
-        let admitted = self.consumers().into_iter().flat_map(|(object, consumers)| consumers.into_iter().map(move |consumer| (object.clone(), consumer)));
-        admitted.filter(move |(_, consumer)| is_admitted(consumer))
+        let uses = self.exchange.reading().into_iter().flat_map(Reading::uses);
+        uses.filter(move |(program, id, used)| !used.holding.is_taken() && is_demanded(program, id)).map(|(program, id, used)| ((program.clone(), id.clone()), used.clone()))
     }
 
-    fn consumer(&self, revision: Uuid, offer: &Offer, environment: &EnvironmentAddress, permit: Permit) -> Consumer {
-        let read = self.others.get(environment).and_then(|read| read.as_ref().ok());
-        let is_own = |contract: &RecordedAddress| contract.revision == Some(revision) && self.exchange.as_ref().is_some_and(|exchange| exchange.own == contract.producer);
-        let used = |(owner, uses): (&Address, &BTreeMap<RecordedAddress, Usage>)| Some((owner.clone(), uses.iter().find(|(contract, _)| is_own(contract))?.1.clone()));
-        let participant = read.cloned().unwrap_or_default();
-        let issued = self.own.contracts.get(&revision).and_then(|contract| contract.consumers.get(environment)?.issued.as_ref());
-        let former = issued.and_then(|issued| issued.credential.readers());
-        let is_replaced = former.zip(participant.readers.as_ref()).is_some_and(|(former, readers)| readers.iter().all(|reader| former.iter().all(|held| held != reader)));
-        let uses = read.map(|publication| publication.uses.iter().filter_map(used).collect());
-        Consumer { environment: environment.clone(), revision, access: offer.terms.access, permit, participant, uses, is_replaced }
+    // --- [DEPLOYMENT]
+
+    pub(crate) async fn observe(&self, claim: &Claim, declaration: &Declaration) -> Result<(), StateFailure> { claim.keep(&self.observed(&claim.state(), declaration).await?).await }
+
+    pub(crate) async fn begin(&self, claim: &Claim, declaration: &Declaration) -> Result<Self, DeploymentError> {
+        let Ok(Some(participant)) = self.participant(declaration) else { return Ok(self.clone()) };
+        self.observe(claim, declaration).await?;
+        Ok(Self { exchange: Exchanged::announcing(participant, &declaration.borrowing).await, ..self.clone() })
     }
 
-    // --- [CHANGES]
-
-    pub(crate) async fn begin(&self, operator: &Operator<'_>, claim: &Claim, planned: &BTreeMap<Address, BTreeMap<RecordedAddress, Usage>>) -> Result<Self, DeploymentError> {
-        let Some((exchange, named)) = self.exchange.as_ref().zip(operator.environment).filter(|_| !self.is_silent()) else { return Ok(self.clone()) };
-        self.record(claim, &self.objects, announced(planned)).await?;
-        let (granted, hosts) = (claim.state().grants.clone(), self.own.machines.clone());
-        let mut earlier = BTreeMap::new();
-        let starting = exchange.publish(|held| {
-            earlier = held.uses.iter().filter(|(owner, _)| planned.contains_key(*owner)).map(|(owner, uses)| (owner.clone(), uses.clone())).collect();
-            let uses = imports::joined(held.uses.into_iter().chain(planned.clone()));
-            Ok(Publication { machines: current_machines(named, held.machines, hosts), contracts: permitted(claim, held.contracts, &granted), uses, ..held })
-        });
-        starting.await?;
-        let current = Self { demands: self.demands.clone(), ..Self::default() }.participating(operator, named, &claim.state()).await?;
-        let mut started = planned.iter().flat_map(|(owner, uses)| uses.keys().filter(move |contract| self.own.uses.get(owner).is_none_or(|earlier| !earlier.contains_key(*contract))));
-        let Some(refused) = started.find(|contract| current.permit(contract) != Some(Permit::Offered)) else { return Ok(current) };
-        let returning = exchange.publish(|held| {
-            let beside = held.uses.into_iter().filter(|(owner, _)| !planned.contains_key(owner));
-            Ok(Publication { uses: beside.chain(earlier).collect(), ..held })
-        });
-        returning.await?;
-        Err(DeploymentError::Stale { environment: operator.name(), reason: format!("`{}` withdrew {} after the plan was made", refused.producer, refused.address) })
+    pub(crate) async fn announced(&self, state: &Snapshot) -> Self {
+        let Some(participant) = self.exchange.participant() else { return self.clone() };
+        let borrowing = Borrowing { scope: Scope::default(), uses: state.announced([]) };
+        Self { exchange: Exchanged::announcing(participant.clone(), &borrowing).await, ..self.clone() }
     }
 
-    pub(crate) async fn settle(&self, operator: &Operator<'_>, claim: &Claim, settlement: Settlement) -> Result<(), DeploymentError> {
-        self.failure.as_ref().map_or(Ok(()), |reason| Err(DeploymentError::Reported(format!("what this environment grants and imports could not be published: {reason}"))))?;
-        let Settlement { hosts, objects, uses } = settlement;
-        let uses = uses.into_iter().filter(|(owner, contracts)| claim.writes(owner) && !contracts.is_empty()).collect::<BTreeMap<_, _>>();
-        let current = announced(&uses);
-        let Some((exchange, named)) = self.exchange.as_ref().zip(operator.environment).filter(|_| !self.is_silent()) else { return Ok(announce(claim, current).await?) };
-        let consumers = self.consumers();
-        let retained = claim
-            .state()
-            .grants
-            .clone()
-            .into_iter()
-            .filter_map(|(object, granted)| Some((object.clone(), granted.retained(|revision, consumer| states_use(&consumers, &object, revision, consumer))?)))
-            .collect();
-        self.record(claim, &retained, BTreeMap::new()).await?;
-        let (state, renames) = (claim.state(), operator.document.renames(Some(named)));
-        let publishing = exchange.publish(|held| {
-            let contracts = state
-                .grants
-                .iter()
-                .filter(|(object, _)| claim.writes(object))
-                .flat_map(|(object, granted)| granted.offers.iter().map(move |(revision, offer)| (object, granted.identity, revision, offer)));
-            let contracts = contracts.map(|(object, identity, &revision, offer)| {
-                let former = held.contracts.get(&revision);
-                let (known, reached) = former.map_or_default(|contract| (contract.values.clone(), contract.server.clone()));
-                let (values, server) = objects.get(object).cloned().unwrap_or_default();
-                let (values, server) = (known.into_iter().chain(values).collect(), server.or(reached));
-                let admissions = offer.consumers.iter().map(|(consumer, &permit)| {
-                    let issued = former.and_then(|contract| contract.consumers.get(consumer)?.issued.as_ref());
-                    Ok((consumer.clone(), Admission { permit, issued: self.issued(&state, object, (revision, consumer), issued)? }))
-                });
-                let consumers = admissions.collect::<Result<_, StateFailure>>()?;
-                Ok((revision, Contract { identity, object: object.clone(), terms: offer.terms.clone(), values, server, consumers }))
-            });
-            let contracts = contracts.collect::<Result<Vec<_>, StateFailure>>()?;
-            let contracts = held.contracts.into_iter().filter(|(_, contract)| !claim.writes(&renames.current(&contract.object))).chain(contracts).collect();
-            let machines = current_machines(named, held.machines, hosts);
-            let uses = held.uses.into_iter().filter(|(owner, _)| !claim.writes(&renames.current(owner))).chain(uses).collect();
-            Ok(Publication { machines, contracts, uses, ..held })
-        });
-        publishing.await?;
-        Ok(announce(claim, current).await?)
-    }
-
-    pub(crate) async fn withdraw(&self, operator: &Operator<'_>, claim: &Claim, objects: &BTreeSet<Address>) -> Result<Self, DeploymentError> {
-        let Some(exchange) = &self.exchange else { return Ok(self.clone()) };
-        let is_leaving = |object: &Address| objects.iter().any(|above| above.contains(object));
-        let recorded = claim.state().grants.clone().into_iter().map(|(object, granted)| if is_leaving(&object) { (object, granted.withdrawn()) } else { (object, granted) }).collect();
-        self.record(claim, &recorded, BTreeMap::new()).await?;
-        exchange.publish(|held| Ok(Publication { contracts: permitted(claim, held.contracts, &recorded), ..held })).await?;
-        Ok(Self { objects: recorded, ..Self::observe(operator, &claim.state()).await? })
-    }
-
-    // --- [RECORDS]
-
-    const fn is_silent(&self) -> bool { self.objects.is_empty() && self.others.is_empty() && self.own.contracts.is_empty() && self.own.uses.is_empty() }
-
-    async fn record(&self, claim: &Claim, objects: &BTreeMap<Address, Granted>, announced: BTreeMap<Address, BTreeSet<RecordedAddress>>) -> Result<(), StateFailure> {
-        claim
-            .update(|state| {
-                state.grants.retain(|object, _| !claim.writes(object) || objects.contains_key(object));
-                state.grants.extend(objects.iter().filter(|(object, _)| claim.writes(object)).map(|(object, granted)| (object.clone(), granted.clone())));
-                state.announced.extend(announced);
-                Ok(())
+    pub(crate) fn require_receipts(&self, program: &Address, planned: &BTreeMap<RecordedAddress, Receipt>, environment: &Name) -> Result<(), DeploymentError> {
+        let received = self.receipts(program);
+        planned.iter().find(|(contract, receipt)| received.get(*contract) != Some(*receipt)).map_or(Ok(()), |(contract, _)| {
+            Err(DeploymentError::Stale {
+                environment: environment.clone(),
+                reason: format!("`{}` gives {program} another login or server for `{}` than at the plan", contract.producer, contract.address),
             })
-            .await
+        })
     }
 
-    fn permit(&self, contract: &RecordedAddress) -> Option<Permit> {
-        let publication = self.others.get(&contract.producer)?.as_ref().ok()?;
-        Some(publication.contracts.get(&contract.revision?)?.consumers.get(&self.exchange.as_ref()?.own)?.permit)
+    pub(crate) async fn settle(&self, lender: (&Run, &Operator<'_>, &Environment, &Claim), declaration: &Declaration, issues: bool) -> Vec<DeploymentError> {
+        let published = match self.participant(declaration) {
+            Ok(Some(participant)) => participant.publish(&declaration.borrowing).await,
+            Ok(None) | Err(_) => Ok(()),
+        };
+        published.err().map(DeploymentError::from).into_iter().chain(self.lend(lender, declaration, |_| issues).await).collect()
     }
 
-    fn issued(&self, state: &Snapshot, object: &Address, (revision, consumer): (Uuid, &EnvironmentAddress), former: Option<&Issued>) -> Result<Option<Issued>, StateFailure> {
-        let read = self.others.get(consumer).and_then(|read| read.as_ref().ok());
-        match (state.granted_credential(object, consumer, revision), read, &self.exchange) {
-            (Some(credential), Some(participant), Some(exchange)) => exchange.issue(credential, participant, former),
-            (Some(_), None, _) => Ok(former.cloned()),
-            (None, ..) | (_, _, None) => Ok(None),
+    async fn lend(&self, (run, operator, named, claim): (&Run, &Operator<'_>, &Environment, &Claim), declaration: &Declaration, performs: impl Fn(&Task<Backends>) -> bool) -> Vec<DeploymentError> {
+        let participant = match self.participant(declaration) {
+            Ok(Some(participant)) => participant,
+            Ok(None) => return Vec::new(),
+            Err(failure) => return vec![failure],
+        };
+        let perform = async |tasks: Vec<Task<Backends>>| {
+            let (performed, failed) = Box::pin(logins::perform(run, operator, named, claim, tasks.into_iter().filter(&performs).collect())).await;
+            performed.into_iter().map(Ok).chain(failed.into_iter().map(|(object, error)| Err(error.at(object)))).collect()
+        };
+        let settled = participant.reconcile(claim.state().ledger(), &declaration.lending, async |ledger: &Ledger<Backends>| Ok(claim.keep(ledger).await?), perform).await;
+        settled.map_or_else(|failure| vec![failure], |(_, failures)| failures)
+    }
+
+    fn participant(&self, Declaration { hosts, .. }: &Declaration) -> Result<Option<Participant<Backends>>, DeploymentError> {
+        match &self.exchange {
+            Exchanged::Unused => Ok(None),
+            Exchanged::Unread(failure) => Err(DeploymentError::from(Arc::clone(failure)).during("publish what this environment grants and imports")),
+            Exchanged::Read { participant, .. } | Exchanged::Announced { participant, .. } => Ok(Some(Participant { hosts: hosts.clone(), ..participant.clone() })),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn announced(uses: &BTreeMap<Address, BTreeMap<RecordedAddress, Usage>>) -> BTreeMap<Address, BTreeSet<RecordedAddress>> {
-    uses.iter().map(|(owner, uses)| (owner.clone(), uses.keys().cloned().collect())).collect()
+// --- [CONSUMERS]
+
+fn is_holding(object: &Address, lease: &Lease<Backends>) -> bool { lease.uses.values().any(|used| !(used.yields && ends_with_its_program(object))) }
+
+pub(crate) fn borrowers(grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> { consumers(grants, is_holding) }
+
+pub(crate) fn yielding_borrowers(grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
+    consumers(grants, |object, lease| !lease.uses.is_empty() && !is_holding(object, lease))
 }
 
-async fn announce(claim: &Claim, current: BTreeMap<Address, BTreeSet<RecordedAddress>>) -> Result<(), StateFailure> {
-    claim
-        .update(|state| {
-            state.announced.retain(|owner, _| !claim.writes(owner));
-            state.announced.extend(current);
+pub(crate) fn pool_users(grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
+    consumers(grants, |_, lease| {
+        let mut served = lease.logins.iter().filter(|login| !matches!(login.stage, Stage::Ending)).filter_map(|login| login.server.as_ref());
+        lease.terms.fields.contains_key(&Property::PoolUrl) && served.any(|served| served.hosted.is_none() && matches!(served.content, Content::Database(_)))
+    })
+}
+
+pub(crate) fn consumers(grants: &BTreeMap<Address, Grant<Backends>>, concerns: impl Fn(&Address, &Lease<Backends>) -> bool) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
+    let leases = grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)));
+    grouped(leases.filter(|(object, _, lease)| concerns(object, lease)).map(|(object, consumer, _)| (object.clone(), [consumer.clone()])))
+}
+
+// --- [CHANGES]
+
+pub(crate) async fn renew(
+    lender @ (_, operator, named, claim): (&Run, &Operator<'_>, &Environment, &Claim),
+    objects: &BTreeSet<Address>,
+    rotation: Uuid,
+) -> Result<(BTreeMap<Address, BTreeSet<EnvironmentAddress>>, Vec<DeploymentError>), StateFailure> {
+    if objects.is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    claim.keep(&objects.iter().fold(claim.state().ledger(), |ledger, object| ledger.rotate(object, rotation))).await?;
+    let state = claim.state();
+    let grants = Grants::read(operator, Some(&state)).await;
+    let failures = grants.lend(lender, &grants.standing(named, &state, claim.scope().clone()), |_| true).await;
+    let former = consumers(&claim.state().grants, |_, lease| lease.holds_former()).into_iter().filter(|(object, _)| objects.contains(object));
+    Ok((former.collect(), failures))
+}
+
+pub(crate) async fn share(operator: &Operator<'_>) -> Result<(), DeploymentError> {
+    match Grants::read(operator, Some(&operator.state().await?)).await.exchange {
+        Exchanged::Unused => Ok(()),
+        Exchanged::Unread(failure) => Err(DeploymentError::from(failure).during("have other backends seal logins for the present readers")),
+        Exchanged::Read { participant, .. } | Exchanged::Announced { participant, .. } => Ok(participant.share().await?),
+    }
+}
+
+// --- [CONTROLLERS]
+
+pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, host: &crate::host::Host) -> Result<(), DeploymentError> {
+    let named = crate::definition::target::environment(document, environment)?;
+    let operator = Operator::connecting(run, document, Some(named), host);
+    let looking = async || {
+        let grants = Grants::read(&operator, Some(&operator.state().await?)).await;
+        let state = operator.state().await?;
+        let declaration = grants.recorded(named, &state, Scope::everything());
+        let Some(participant) = grants.participant(&declaration)? else { return Ok(None) };
+        let reading = grants.exchange.reading().ok();
+        let is_read = |object: &Address, supply: &Supply| reading.is_some_and(|reading| reading.supplies(object).any(|(_, read)| read == supply));
+        participant.resupply(|object, supply| state.resupplied(object, supply).filter(|_| is_read(object, supply))).await?;
+        let ended = grants.ended(named, &state).await?;
+        let is_ending = state.running_programs().any(|(owner, _)| ended.contains(&owner));
+        let is_settled = participant.is_reconciled(&state.ledger(), &declaration.lending).await? && !is_ending && !grants.brings_logins(&state);
+        Ok::<_, DeploymentError>(state.releases.whole().filter(|_| state.is_operated() && !is_settled).map(|release| release.revision.id))
+    };
+    match run.bounded(looking).await? {
+        Some(revision) => Box::pin(rollback::reconcile(run, document, environment, host, revision)).await,
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn changes(run: &Run, document: &Document, environment: &Name, host: &crate::host::Host, interval: Duration) -> Result<BoxStream<'static, ()>, DeploymentError> {
+    let named = crate::definition::target::environment(document, environment)?;
+    let operator = Operator::connecting(run, document, Some(named), host);
+    let following = async || {
+        let state = operator.state().await?;
+        let grants = Grants::read(&operator, Some(&state)).await;
+        let consumers = named.grants.iter().flat_map(|grant| BTreeSet::from(grant.to.clone())).chain(state.leases().map(|(_, consumer, _)| consumer.clone()));
+        let others = grants.producers(&state).into_iter().chain(consumers).collect::<BTreeSet<_>>();
+        let published = grants.exchange.participant().map(|participant| participant.changes(others, interval));
+        let lent = named.grants.iter().map(|grant| &grant.from).chain(state.grants.keys());
+        let servers = lent.filter_map(|object| Some(state.services.address(state.services.home(object)?.0).operation())).collect::<BTreeSet<_>>();
+        let recorded = operator.store().await?.environment(environment);
+        let moved = (!servers.is_empty()).then(|| recorded.changes(&Scope::write(servers), interval));
+        Ok::<_, DeploymentError>(stream::select(stream::iter(published).flatten(), stream::iter(moved).flatten()).map(drop).boxed())
+    };
+    run.bounded(following).await
+}
+
+// --- [EXCHANGE]
+
+fn lending(named: &Environment, scope: Scope) -> Lending<Backends> {
+    let offers = named.grants.iter().map(|grant| Offer { object: grant.from.clone(), terms: grant.terms(), consumers: grant.to.clone().into() });
+    Lending { scope, offers: offers.collect(), homes: BTreeMap::new() }
+}
+
+async fn participant(operator: &Operator<'_>, named: &Environment) -> Result<Participant<Backends>, DeploymentError> {
+    const ROOT: &str = ".exchange";
+    let Operator { document, host, .. } = operator;
+    let held = Secrets::exchange(document, Some(named), host).await?;
+    let key = match (&document.state, &document.exchange) {
+        (Some(store), _) => Some(state_key(&Secrets::state(document, Some(named), host).await?, store)?),
+        (None, Some(store)) => Some(state_key(&held, store)?),
+        (None, None) => None,
+    };
+    let shared = operator.store().await?.environment(named.id.name()).readers().await?;
+    let store = stored(document.exchange.as_ref().or(document.state.as_ref()), host, &held).await?;
+    let renames = document.renames(Some(named));
+    let current: Arc<dyn Fn(&Address) -> Address + Send + Sync> = Arc::new(move |recorded| renames.current(recorded));
+    Ok(Participant {
+        environment: EnvironmentAddress { backend: document.backend.clone(), environment: named.id.clone() },
+        readers: shared.or_else(|| key.as_ref().map(|key| key.readers().clone())),
+        exchange: Partition { store, root: Path::from(ROOT), key: key.map(Arc::new), .. },
+        renames: Some(current),
+        ..
+    })
+}
+
+impl Claim {
+    async fn keep(&self, ledger: &Ledger<Backends>) -> Result<(), StateFailure> {
+        self.update(|state| {
+            state.grants.clone_from(&ledger.grants);
             Ok(())
         })
         .await
+    }
 }
-
-fn states_use(consumers: &BTreeMap<Address, Vec<Consumer>>, object: &Address, revision: Uuid, environment: &EnvironmentAddress) -> bool {
-    consumers.get(object).into_iter().flatten().any(|consumer| consumer.revision == revision && consumer.environment == *environment && consumer.states_use())
-}
-
-fn offered_objects(named: &Environment, renames: &Renames, recorded: &BTreeMap<Address, Granted>, own: &Publication) -> Result<BTreeMap<Address, Granted>, serde_json::Error> {
-    let known = own.contracts.iter().fold(recorded.clone(), |mut known, (&revision, Contract { identity, object, terms, consumers, .. })| {
-        let granted = known.entry(renames.current(object)).or_insert_with(|| Granted { identity: *identity, offers: BTreeMap::new() });
-        if granted.identity == *identity {
-            let permits = || consumers.iter().map(|(consumer, admission)| (consumer.clone(), admission.permit)).collect();
-            granted.offers.entry(revision).or_insert_with(|| Offer { terms: terms.clone(), consumers: permits() });
-        }
-        known
-    });
-    let grants = named.grants.iter().map(|grant| (&grant.from, Some(grant))).chain(known.keys().map(|object| (object, None)));
-    let grants = grouped::<_, _, Vec<_>>(grants);
-    let objects = grants.into_iter().map(|(object, grants)| {
-        let granted = known.get(object).cloned().unwrap_or_else(|| Granted { identity: Uuid::new_v4(), offers: BTreeMap::new() });
-        Ok((object.clone(), granted.offered(grants)?))
-    });
-    objects.collect()
-}
-
-fn current_machines(named: &Environment, published: BTreeMap<Name, Host>, observed: BTreeMap<Name, Host>) -> BTreeMap<Name, Host> {
-    let is_declared = |name: &Name| named.machines.iter().any(|machine| machine.id.name() == name);
-    published.into_iter().chain(observed).filter(|(name, _)| is_declared(name)).collect()
-}
-
-fn permitted(claim: &Claim, contracts: BTreeMap<Uuid, Contract>, objects: &BTreeMap<Address, Granted>) -> BTreeMap<Uuid, Contract> {
-    let offers = objects.iter().filter(|(object, _)| claim.writes(object)).flat_map(|(_, granted)| &granted.offers).collect::<BTreeMap<_, _>>();
-    let stated = contracts.into_iter().map(|(revision, contract)| {
-        let Some(offer) = offers.get(&revision) else { return (revision, contract) };
-        let permits = contract.consumers.into_iter().map(|(consumer, admission)| {
-            let permit = offer.consumers.get(&consumer).copied().unwrap_or(admission.permit);
-            (consumer, Admission { permit, ..admission })
-        });
-        (revision, Contract { consumers: permits.collect(), ..contract })
-    });
-    stated.collect()
-}
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use crate::state::grants::Permit;

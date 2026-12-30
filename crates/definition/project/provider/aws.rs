@@ -1,6 +1,8 @@
-use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
+use core::num::NonZero;
+
 use crate::names::VariableName;
-use crate::provider::ProviderName;
+use crate::provider::{AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::reference::Origin;
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -53,7 +55,8 @@ pub struct Launch {
 #[record(PartialOrd, Ord)]
 #[schemars(
     rename = "aws.Rds",
-    description = "Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams."
+    description = "Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from \
+        PostgreSQL 19, and require databases without schema files."
 )]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
@@ -65,6 +68,43 @@ pub struct Rds {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub security_groups: Vec<ProviderName> = Vec::new(),
     pub credential: Option<VariableName> = None,
+}
+
+#[record]
+#[schemars(rename = "aws.Efs", description = "Amazon EFS filesystem in an AWS region. It grows and shrinks with its files.")]
+pub struct Efs {
+    #[schemars(description = "The AWS region.")]
+    pub region: ProviderName,
+    #[schemars(description = "An Availability Zone in that region that alone keeps the files. Omit to keep them in several zones.")]
+    pub zone: Option<ProviderName> = None,
+    #[schemars(description = "Throughput of the filesystem. Defaults to `elastic`.")]
+    pub throughput: Throughput = Throughput::Elastic,
+    #[schemars(description = "Daily backups that AWS keeps and charges for. Omit to leave them to AWS, which makes them for a filesystem in a single `zone`. \
+        The `backup` of an environment is separate and writes archives of its own.")]
+    pub automatic_backups: Option<bool> = None,
+    #[schemars(description = "IDs of existing subnets to mount the filesystem from, one per Availability Zone. Leave it out when declared subnets list the machines that mount it.")]
+    pub subnets: Vec<ProviderName> = Vec::new(),
+    #[schemars(description = "IDs of existing security groups, whose rules decide who connects to the filesystem. Leave it out when declared subnets list the machines that mount it.")]
+    pub security_groups: Vec<ProviderName> = Vec::new(),
+    #[schemars(description = "Credential variable prefix for the AWS account.")]
+    pub credential: Option<VariableName> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+}
+
+impl Efs {
+    pub(crate) fn scope(&self) -> ProviderScope<'_> { ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() } } }
+}
+
+#[record(Copy)]
+#[schemars(rename = "aws.Throughput", description = "Throughput mode of an EFS filesystem.")]
+pub enum Throughput {
+    #[schemars(description = "Follow the load, and pay for each byte read or written.")]
+    Elastic,
+    #[schemars(description = "Follow the amount of stored data, with credits for bursts.")]
+    Bursting,
+    #[schemars(description = "Hold a fixed throughput in MiB per second.")]
+    Provisioned(NonZero<u32>),
 }
 
 #[record]

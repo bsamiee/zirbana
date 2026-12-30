@@ -3,8 +3,8 @@ use core::num::NonZero;
 use crate::names::Key;
 use crate::quantities::{Duration, Size};
 use crate::reference::ResourceOptions;
+use crate::resource::WEEK;
 use crate::resource::message::Message;
-use crate::resource::retention;
 use crate::schema::{Annotation, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -12,9 +12,9 @@ use crate::schema::{Annotation, record};
 #[record(Default)]
 #[schemars(description = "A stream with separate retained history and an optional transactional publishing database.")]
 pub struct Stream {
-    #[schemars(description = "Retention for unread entries. Defaults to 7 days.")]
-    pub retention: Duration = retention(),
-    #[schemars(description = "Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000.")]
+    #[schemars(description = "Time to keep an entry, read or not. Defaults to 7 days.")]
+    pub keep: Duration = WEEK,
+    #[schemars(description = "Entries stored together in one partition. `keep` and `size` remove whole partitions. Defaults to 200,000.")]
     pub entries_per_partition: Option<NonZero<u32>> = None,
     #[schemars(description = "Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.")]
     pub size: Option<Size> = None,

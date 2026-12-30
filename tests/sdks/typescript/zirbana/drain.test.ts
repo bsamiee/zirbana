@@ -6,7 +6,7 @@ import { queue, scriptEngine, SHUTDOWN, workflow } from './exchange.ts';
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-await test('SIGTERM drains workers, and a late worker cannot intercept the second signal', { timeout: 20_000 }, async (context) => {
+await test('SIGTERM drains a program once, and the next one ends it, whatever worker starts between them', { timeout: 20_000 }, async (context) => {
     const program = `
         import { once } from 'node:events';
         import { Engine } from 'zirbana/engine';
@@ -25,7 +25,7 @@ await test('SIGTERM drains workers, and a late worker cannot intercept the secon
         }, { engine: new Engine({ directory, executable: process.execPath }) });
     `;
     await Promise.all(([undefined, 'SIGTERM'] as const).map((interrupt) => context.test(interrupt ?? 'drained', async (row) => {
-        const { turns } = workflow({ engine: [], worker: ['shutdown'] }, { engine: [], worker: [null] });
+        const { turns } = workflow(['shutdown'], { engine: [], worker: [null] });
         const { path, answers } = await scriptEngine(row, { turns: interrupt ? turns.slice(0, -1) : turns });
         const child = spawn(process.execPath, ['--input-type=module', '--eval', program, path, interrupt ?? ''], {
             cwd: import.meta.dirname, stdio: ['ignore', 'inherit', 'pipe'], signal: row.signal,
@@ -36,15 +36,11 @@ await test('SIGTERM drains workers, and a late worker cannot intercept the secon
     })));
 });
 
-await test('one signal during startup drains every worker and releases both signal handlers', { timeout: 20_000 }, async (context) => {
-    const workers = await Promise.all(Array.from({ length: process.getMaxListeners() + 1 }, () =>
-        scriptEngine(context, { turns: [{ engine: [], worker: ['shutdown'] }, SHUTDOWN] })));
+await test('a signal while workers start drains all of them and leaves the next one to the program', { timeout: 20_000 }, async (context) => {
+    const workers = await Promise.all([1, 2].map(() => scriptEngine(context, { turns: [{ engine: [], worker: ['shutdown'] }, SHUTDOWN] })));
     const program = `
         import { Engine } from 'zirbana/engine';
         import { work } from 'zirbana/jobs';
-        process.on('warning', (warning) => {
-            if (warning.name === 'MaxListenersExceededWarning') throw warning;
-        });
         const working = process.argv.slice(1).map(directory =>
             work(${JSON.stringify(queue)}, () => {}, { engine: new Engine({ directory, executable: process.execPath }) }));
         process.emit('SIGINT');

@@ -1,33 +1,40 @@
 use core::{fmt, num::NonZero};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use futures::TryStreamExt;
 use futures::future::OptionFuture;
 use jiff::Timestamp;
 use reqwest::Url;
+use serde_json::json;
 use url::Host;
 use uuid::Uuid;
+use zirbana::filesystem::Source;
 use zirbana::names::VariableName;
 use zirbana::provider::{self, DnsZone};
 use zirbana::{hosting::HostedService, machine::Capacity, machine::assets::DiskPlacement, network};
-use zirbana_accounts::{Location, Observation, Provider, Resource, Scope, Supplier, aws, azure, cloudflare, digitalocean, google, incus};
+use zirbana_accounts::{Location, Observation, Provider, Resource, Scope, Supplier, aws, azure, cloudflare, digitalocean, google, incus, neon};
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Disk, Image, Snapshot};
 use zirbana_compute::inventory::{Compute, Suppliers};
 use zirbana_compute::machines::{Machine, hostinger};
-use zirbana_dns::{ZoneClient, ZoneProvider, zones::Zone};
+use zirbana_dns::name_servers::resolver;
+use zirbana_dns::records::{RecordKey, RecordSet};
+use zirbana_dns::{DnsError, ZoneClient, ZoneProvider, zones::Zone};
 use zirbana_edge::{CacheRules, Tunnels};
 use zirbana_managed_databases::endpoints::ServerName;
 use zirbana_managed_databases::offers::{Catalog, Offer, Terms};
-use zirbana_managed_databases::servers::{self, Engine};
-use zirbana_mesh_networks::{netbird, peers::Peer};
+use zirbana_managed_databases::{pools::Pooling, servers::Engine};
+use zirbana_mesh_networks::{Mesh, access::Policies, netbird, peers::Peer};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{self, Bucket};
-use zirbana_virtual_networks::Networks;
+use zirbana_postgres::installation::OLDEST_MAJOR;
+use zirbana_virtual_networks::networks::Networks;
+use zirbana_volumes::offers::Offers;
 
-use super::credentials::{Aws, Azure, Cloudflare, CredentialSets, Digitalocean, Google, Hostinger, Incus, Login, Netbird, R2Buckets, Secret, Spaces, Tailscale};
+use super::credentials::{Aws, Azure, Cloudflare, CredentialSets, Digitalocean, Google, Hostinger, Incus, Login, Neon, Netbird, R2Buckets, Secret, Spaces, Tailscale};
 use super::{AccountError, Accounts};
 use crate::DeploymentError;
+use crate::state::work::filesystems::{HostedFilesystem, Service};
+use crate::state::work::storage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,6 +52,7 @@ pub(crate) enum Place<'declared> {
     Google { project: &'declared str, region: Option<&'declared str>, zone: Option<&'declared str> },
     Hostinger { data_center: Option<NonZero<u64>> },
     Incus { endpoint: &'declared provider::incus::Endpoint, project: &'declared str, pool: Option<&'declared str> },
+    Neon { organization: Option<&'declared str>, region: &'declared str },
     Netbird { endpoint: &'declared Url },
     Tailscale { tailnet: &'declared str },
 }
@@ -76,6 +84,36 @@ impl<'declared> Place<'declared> {
         })
     }
 
+    pub(crate) fn of_mesh(mesh: &'declared network::Mesh) -> Option<Self> {
+        match mesh {
+            network::Mesh::Netbird(network::Netbird { endpoint, .. }) => Some(Self::Netbird { endpoint: endpoint.as_ref() }),
+            network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => Some(Self::Tailscale { tailnet }),
+            network::Mesh::Wireguard(_) => None,
+        }
+    }
+
+    pub(crate) fn of_filesystem(source: &'declared Source) -> Option<Self> {
+        Some(match source {
+            Source::Nfs { .. } | Source::NfsExport { .. } => return None,
+            Source::AwsEfs(spec) => Self::Aws { region: &spec.region, zone: spec.zone.as_deref() },
+            Source::AzureFiles(spec) => Self::Azure { subscription: &spec.subscription, group: Some(&spec.resource_group), region: Some(&spec.region), zone: None },
+            Source::GoogleFilestore(spec) => match &spec.location {
+                provider::google::Location::Region(region) => Self::Google { project: &spec.project, region: Some(region), zone: None },
+                provider::google::Location::Zone(zone) => Self::Google { project: &spec.project, region: None, zone: Some(zone) },
+            },
+        })
+    }
+
+    pub(crate) fn of_recorded_filesystem(filesystem: &'declared HostedFilesystem) -> Option<Self> {
+        match (&filesystem.scope.location, &filesystem.service) {
+            (storage::Location::Aws { region, zone }, Service::Efs { .. }) => Some(Self::Aws { region, zone: zone.as_deref() }),
+            (storage::Location::Azure { subscription, region, .. }, Service::AzureFiles { resource_group, .. }) =>
+                Some(Self::Azure { subscription, group: Some(resource_group), region: Some(region), zone: None }),
+            (storage::Location::Google { project, zone }, Service::Filestore { region, .. }) => Some(Self::Google { project, region: region.as_deref(), zone: zone.as_deref() }),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn follows_server(self) -> bool { matches!(self, Self::Aws { zone: None, .. } | Self::Azure { zone: None, .. } | Self::Digitalocean { region: None }) }
 
     fn of_database(host: &Host<String>, name: Option<&'declared ServerName>, declared: &'declared str) -> Option<Self> {
@@ -85,6 +123,7 @@ impl<'declared> Place<'declared> {
             (Host::Domain(_), Some(ServerName { provider: Provider::Aws, region: Some(region), .. })) => Some(Self::Aws { region, zone: None }),
             (Host::Domain(_), Some(ServerName { provider: Provider::Azure, .. })) => Some(Self::Azure { subscription: declared, group: None, region: None, zone: None }),
             (Host::Domain(_), Some(ServerName { provider: Provider::Digitalocean, .. })) => Some(Self::Digitalocean { region: None }),
+            (Host::Domain(_), Some(ServerName { provider: Provider::Neon, region: Some(region), .. })) => Some(Self::Neon { organization: Some(declared), region }),
             (Host::Domain(_), Some(ServerName { provider: Provider::Google, account, .. })) => Some(google(account.as_deref().unwrap_or(declared))),
             _ => None,
         }
@@ -123,6 +162,7 @@ impl<'declared> Place<'declared> {
             Self::Hostinger { .. } => (Provider::Hostinger, Some(Hostinger::SETS)),
             Self::Incus { endpoint: provider::incus::Endpoint::Unix(_), .. } => (Provider::Incus, None),
             Self::Incus { endpoint: provider::incus::Endpoint::Https(_), .. } => (Provider::Incus, Some(Incus::SETS)),
+            Self::Neon { .. } => (Provider::Neon, Some(Neon::SETS)),
             Self::Netbird { .. } => (Provider::Netbird, Some(Netbird::SETS)),
             Self::Tailscale { .. } => (Provider::Tailscale, Some(Tailscale::SETS)),
         }
@@ -139,15 +179,7 @@ impl<'declared> From<&'declared HostedService> for Place<'declared> {
             HostedService::DigitaloceanPostgres(spec) => Self::Digitalocean { region: Some(&spec.region) },
             HostedService::DigitaloceanSpaces(spec) => Self::DigitaloceanSpaces { region: &spec.region },
             HostedService::GoogleCloudSql(spec) => Self::Google { project: &spec.project, region: Some(&spec.region), zone: None },
-        }
-    }
-}
-
-impl<'declared> From<&'declared network::Mesh> for Place<'declared> {
-    fn from(mesh: &'declared network::Mesh) -> Self {
-        match mesh {
-            network::Mesh::Netbird(network::Netbird { endpoint, .. }) => Self::Netbird { endpoint: endpoint.as_ref() },
-            network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => Self::Tailscale { tailnet },
+            HostedService::NeonPostgres(spec) => Self::Neon { organization: spec.organization.as_deref(), region: &spec.region },
         }
     }
 }
@@ -164,11 +196,15 @@ impl<'declared> From<&'declared network::Provider> for Place<'declared> {
     }
 }
 
+// --- [ZONES]
+
+pub(crate) type ServedRecords = Arc<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>>;
+
 // --- [CAPABILITIES]
 
-pub(crate) trait Databases: Catalog + servers::Access {}
+pub(crate) trait Databases: Catalog + Pooling {}
 
-impl<T: Catalog + servers::Access> Databases for T {}
+impl<T: Catalog + Pooling> Databases for T {}
 
 pub(crate) trait Capability {
     const NAME: &'static str;
@@ -194,8 +230,8 @@ capabilities! {
     buckets: dyn Supplier<Bucket> = "object storage",
     compute: dyn Compute = "machines",
     databases: dyn Databases = "managed databases",
+    filesystems: dyn Offers = "shared filesystems",
     networks: dyn Networks = "networks",
-    peers: dyn Supplier<Peer> = "mesh peers",
     zones: dyn ZoneProvider = "DNS zones",
 }
 
@@ -204,6 +240,19 @@ macro_rules! supplying {
         let account = Arc::new($account);
         Capabilities { $($capability: Some(account.clone()),)+ .. }
     }};
+}
+
+// --- [MESHES]
+
+#[derive(Debug, Clone)]
+pub(crate) struct MeshAccount {
+    pub mesh: Mesh,
+    pub access: Arc<dyn Policies>,
+    pub peers: Arc<dyn Supplier<Peer>>,
+}
+
+impl MeshAccount {
+    fn new(client: impl Policies + Clone + Into<Mesh> + Supplier<Peer> + 'static) -> Self { Self { mesh: client.clone().into(), access: Arc::new(client.clone()), peers: Arc::new(client) } }
 }
 
 // --- [COMPUTE]
@@ -265,14 +314,14 @@ impl Accounts {
         let text = |name: Option<&str>| name.map(str::to_owned);
         let location = |region, zone| Location { region: text(region), zone: text(zone) };
         Ok(match place {
-            Place::Aws { region, zone } => supplying!(self.aws(Some(region), target).await?.in_zone(zone) => compute, databases, networks, zones),
+            Place::Aws { region, zone } => supplying!(self.aws(Some(region), target).await?.in_zone(zone) => compute, databases, filesystems, networks, zones),
             Place::AwsBuckets { region } => {
                 let account = self.aws(Some(region), target).await?;
                 supplying!(ObjectStorage::aws(account.config(), account.location().clone()) => buckets)
             }
             Place::Azure { subscription, group, region, zone } => {
                 let client = self.client(Azure, target).await?;
-                supplying!(azure::Subscription { client, id: subscription.to_owned(), group: text(group), location: location(region, zone) } => compute, databases, networks, zones)
+                supplying!(azure::Subscription { client, id: subscription.to_owned(), group: text(group), location: location(region, zone) } => compute, databases, filesystems, networks, zones)
             }
             Place::Cloudflare { account } => supplying!(cloudflare::Account { client: self.client(Cloudflare, target).await?, id: text(account) } => zones),
             Place::CloudflareBuckets => {
@@ -283,12 +332,12 @@ impl Accounts {
             Place::DigitaloceanSpaces { region } => supplying!(ObjectStorage::digitalocean(region, self.login(Spaces, target)?) => buckets),
             Place::Google { project, region, zone } => {
                 let client = self.client(Google, target).await?;
-                supplying!(google::Project { client, id: project.to_owned(), location: location(region, zone) } => compute, databases, networks, zones)
+                supplying!(google::Project { client, id: project.to_owned(), location: location(region, zone) } => compute, databases, filesystems, networks, zones)
             }
             Place::Hostinger { data_center } => supplying!(hostinger::Account::new(self.client(Hostinger, target).await?, data_center) => compute),
             Place::Incus { endpoint, project, pool } => supplying!(incus::Project::new(self.incus(endpoint, project).await?, text(pool)) => compute),
-            Place::Netbird { endpoint } => supplying!(netbird::Client::connect(endpoint.clone(), self.login(Netbird, target)?)? => peers),
-            Place::Tailscale { tailnet } => supplying!(self.client(Tailscale, target).await?.tailnet(tailnet) => peers),
+            Place::Neon { organization, region } => supplying!(neon::Account::new(self.client(Neon, target).await?, text(organization), Some(region.to_owned())) => databases),
+            Place::Netbird { .. } | Place::Tailscale { .. } => Capabilities { .. },
         })
     }
 
@@ -327,7 +376,20 @@ impl Accounts {
         let Some(size) = offering.terms().size else { return Ok(None) };
         let tier = if let HostedService::AzurePostgres(spec) = offering { Some(spec.tier.as_ref()) } else { None };
         let catalog: Arc<dyn Catalog> = self.database_account(offering, offering).await?;
-        Ok(Some(catalog.offer(&Terms { engine: Engine::Postgres, size, tier, major, at }).await?))
+        let admits = offering.terms().admits.is_some();
+        Ok(Some(catalog.offer(&Terms { engine: Engine::Postgres, size: &size, tier, major, oldest_major: Some(OLDEST_MAJOR), admits, at }).await?))
+    }
+
+    // --- [FILESYSTEMS]
+
+    pub(crate) async fn filesystems<T: Capability + ?Sized>(&self, source: &Source, credential: Option<&VariableName>, target: impl fmt::Display) -> Result<Arc<T>, AccountError> {
+        let place = Place::of_filesystem(source).ok_or_else(|| AccountError::Unavailable { target: target.to_string(), missing: T::NAME })?;
+        self.scope(credential).open(place, target).await
+    }
+
+    pub(crate) async fn recorded_filesystems(&self, filesystem: &HostedFilesystem, target: impl fmt::Display) -> Result<Arc<dyn Offers>, AccountError> {
+        let place = Place::of_recorded_filesystem(filesystem).ok_or_else(|| AccountError::Unavailable { target: target.to_string(), missing: <dyn Offers>::NAME })?;
+        self.scope(filesystem.scope.credential.as_ref()).open(place, target).await
     }
 
     // --- [NETWORKS]
@@ -336,9 +398,18 @@ impl Accounts {
         self.scope(provider.credential_scope()).open(provider.into(), target).await
     }
 
-    pub(crate) async fn mesh_peers(&self, mesh: &network::Mesh) -> Result<Vec<Observation<Peer>>, AccountError> {
-        let peers: Arc<dyn Supplier<Peer>> = self.scope(mesh.credential_scope()).open(mesh.into(), mesh).await?;
-        Ok(peers.discover().try_collect().await?)
+    pub(crate) async fn mesh(&self, mesh: &network::Mesh) -> Result<MeshAccount, AccountError> {
+        let account = self.scope(mesh.credential_scope());
+        match mesh {
+            network::Mesh::Netbird(network::Netbird { endpoint, groups, .. }) => {
+                let beside_wireguard = network::Wireguard { .. }.port.saturating_add(1);
+                let client = netbird::Client::connect(endpoint.as_ref().clone(), account.login(Netbird, mesh)?)?;
+                Ok(MeshAccount::new(client.in_groups(groups.iter().map(ToString::to_string).collect()).listening_on(beside_wireguard)))
+            }
+            network::Mesh::Tailscale(network::Tailnet { tailnet, tags, .. }) =>
+                Ok(MeshAccount::new(account.client(Tailscale, mesh).await?.tailnet(tailnet).tagged(tags.iter().map(ToString::to_string).collect()))),
+            network::Mesh::Wireguard(_) => Err(AccountError::Unavailable { target: mesh.to_string(), missing: "control plane" }),
+        }
     }
 
     // --- [ZONES]
@@ -348,12 +419,22 @@ impl Accounts {
         OptionFuture::from(Place::of_zone(zone).map(|place| account.open(place, zone.id()))).await.transpose()
     }
 
-    pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> {
+    pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> { self.open_zone(zone, zone.managed().and_then(|(origin, _)| origin.id())).await }
+
+    pub(crate) async fn open_zone(&self, zone: &DnsZone, id: Option<&str>) -> Result<ZoneClient, AccountError> {
         let domain = zone.id().domain().as_ref();
-        Ok(match self.zone_provider(zone).await? {
-            Some(provider) => ZoneClient::open(provider, domain, zone.managed().and_then(|(origin, _)| origin.id())).await?,
-            None => ZoneClient::external(domain).await?,
-        })
+        let open = async || {
+            Ok(match self.zone_provider(zone).await? {
+                Some(provider) => ZoneClient::open(provider, domain, id).await?,
+                None => ZoneClient::external(domain, resolver()?).await?,
+            })
+        };
+        self.clients.get(&[json!(zone).to_string().as_str(), id.unwrap_or_default()].join("/"), open).await
+    }
+
+    pub(crate) async fn served_records(&self, zone: &ZoneClient, records: impl FnOnce() -> Vec<RecordSet>) -> Result<ServedRecords, AccountError> {
+        let Observation { identity, observed, .. } = zone.zone();
+        self.clients.get(&format!("{observed}/{}", identity.id), async || Ok(Arc::new(zone.record_sets(&records()).await?))).await
     }
 
     pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<Tunnels, DeploymentError> {

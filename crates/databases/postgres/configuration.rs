@@ -36,10 +36,14 @@ struct Reading {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn render(inherited: &str, settings: &BTreeMap<String, String>) -> Vec<u8> {
+pub(crate) fn lines<'setting>(settings: impl IntoIterator<Item = (&'setting str, &'setting str)>) -> String {
     let literal = |value: &str| value.replace('\\', "\\\\").replace('\'', "''").replace('\n', "\\n").replace('\r', "\\r");
-    let parameters = core::iter::once(("include_if_exists", inherited)).chain(settings.iter().map(|(name, value)| (name.as_str(), value.as_str())));
-    let body = parameters.map(|(name, value)| format!("{name} = '{}'\n", literal(value))).join("");
+    settings.into_iter().map(|(name, value)| format!("{name} = '{}'\n", literal(value))).join("")
+}
+
+pub(crate) fn render(inherited: &[&str], settings: &BTreeMap<String, String>) -> Vec<u8> {
+    let included = inherited.iter().map(|&file| ("include_if_exists", file));
+    let body = lines(included.chain(settings.iter().map(|(name, value)| (name.as_str(), value.as_str()))));
     let revision = hex::encode(Sha256::digest(&body));
     format!("{body}{REVISION} = '{revision}'\n").into_bytes()
 }

@@ -1,26 +1,34 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::{net::IpAddr, num::NonZero, time::Duration};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{mem::discriminant, net::IpAddr, num::NonZero, time::Duration};
 use std::path::Path;
 
 use async_trait::async_trait;
 use azure_core::base64;
 use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream, stream::BoxStream};
+use itertools::Itertools;
+use jiff::Timestamp;
 use reqwest::{Method, StatusCode, Url};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{
-    Company, Declaration, Kind, Location, Lookup, Natives, ObjectReference, Observation, Operation, Owner, Progress, Provider, ProviderError, Records, Resource, Scope, Submission, Supplier,
-    SyncStatus, azure, digitalocean, google, hostinger, http, incus,
+    Company, Declaration, Guarantees, Idempotency, Identity, Kind, Location, Lookup, Natives, ObjectReference, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Records,
+    Refusal, Resource, Scope, Submission, Supplier, SyncStatus, digitalocean, google, hostinger, http, incus,
 };
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, census, converges, google_key, keeps_the_contract, online, reply};
+use zirbana_accounts_tests::{Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, census, converges, google_key, keeps_the_contract, online, reply};
 use zirbana_compute::addresses::{self, Address, AddressFamily, Endpoint, SubnetRange};
-use zirbana_compute::disks::{self, Attachment, Disk, GuestDevice, Image, Placement, Snapshot};
+use zirbana_compute::attachments::{Attachment, GuestDevice, Placement};
+use zirbana_compute::disks::{self, Disk, Image, Snapshot, incus::VolumeMount};
+use zirbana_compute::fencing::{Ending, Evidence, FenceError, Halted, fence};
 use zirbana_compute::hardware::Hardware;
+use zirbana_compute::health::{EventKind, Health, Monitor};
 use zirbana_compute::inventory::{Compute, Suppliers};
 use zirbana_compute::machines::incus::{InstanceSnapshot, SnapshotRequest};
 use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Size};
+use zirbana_compute::orders::Orders;
+
+use crate::azure::subscription;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -82,21 +90,53 @@ where
 fn assert_configures_ssh_port(settings: Option<&str>) { assert!(settings.is_some_and(|settings| settings.contains("2222")), "the first boot reads the port of the order: {settings:?}") }
 
 #[derive(Debug)]
-struct Contested {
+struct Denying {
     shelf: Shelf,
-    place: &'static str,
-    rival: &'static str,
-    is_met: AtomicBool,
+    status: StatusCode = StatusCode::FORBIDDEN,
+    body: &'static str = "{}",
+    is_denied: fn(&Request<Bytes>) -> bool,
 }
 
 #[async_trait]
-impl Cloud for Contested {
+impl Cloud for Denying {
+    async fn answer(&self, request: Request<Bytes>) -> Reply { if (self.is_denied)(&request) { reply(self.status, self.body) } else { self.shelf.answer(request).await } }
+
+    async fn reset(&self) -> Outcome { self.shelf.reset().await }
+}
+
+#[derive(Debug)]
+struct Overtaken {
+    shelf: Shelf,
+    writes: AtomicUsize = AtomicUsize::new(0),
+}
+
+#[async_trait]
+impl Cloud for Overtaken {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let is_first = request.method() == Method::PUT && request.uri().path().trim_start_matches('/').eq_ignore_ascii_case(self.place) && !self.is_met.swap(true, Ordering::Relaxed);
-        if is_first {
-            let mut rival = Request::new(Bytes::from_static(self.rival.as_bytes()));
-            (*rival.method_mut(), *rival.uri_mut()) = (Method::PATCH, request.uri().clone());
-            self.shelf.answer(rival).await;
+        let is_first = request.method() == Method::PUT && self.writes.fetch_add(1, Ordering::Relaxed) == 0;
+        let edit = Request::builder().method(Method::PATCH).uri(request.uri().clone()).body(json!({ "description": "theirs" }).to_string().into());
+        OptionFuture::from(edit.ok().filter(|_| is_first).map(|edit| self.shelf.answer(edit))).await;
+        self.shelf.answer(request).await
+    }
+
+    async fn reset(&self) -> Outcome { self.shelf.reset().await }
+}
+
+#[derive(Debug)]
+struct Locked {
+    shelf: Shelf,
+    reads: AtomicUsize = AtomicUsize::new(0),
+    released_at: Option<usize>,
+}
+
+#[async_trait]
+impl Cloud for Locked {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let is_read = request.method() == Method::GET && request.uri().path().ends_with("/droplets/7");
+        if is_read && Some(self.reads.fetch_add(1, Ordering::Relaxed)) == self.released_at {
+            let mut released = Request::new(Bytes::from_static(br#"{ "locked": false }"#));
+            (*released.method_mut(), *released.uri_mut(), *released.headers_mut()) = (Method::PATCH, request.uri().clone(), request.headers().clone());
+            self.shelf.answer(released).await;
         }
         self.shelf.answer(request).await
     }
@@ -105,16 +145,41 @@ impl Cloud for Contested {
 }
 
 #[derive(Debug)]
-struct Denying {
+struct Acting(&'static str);
+
+#[async_trait]
+impl Cloud for Acting {
+    async fn answer(&self, _: Request<Bytes>) -> Reply { reply(StatusCode::OK, json!({ "id": 5, "state": self.0 }).to_string()) }
+}
+
+#[derive(Debug)]
+struct Unpaid {
     shelf: Shelf,
-    is_denied: fn(&Request<Bytes>) -> bool,
+    undelivered: AtomicUsize = AtomicUsize::new(0),
 }
 
 #[async_trait]
-impl Cloud for Denying {
-    async fn answer(&self, request: Request<Bytes>) -> Reply { if (self.is_denied)(&request) { reply(StatusCode::FORBIDDEN, "{}") } else { self.shelf.answer(request).await } }
+impl Cloud for Unpaid {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        match (request.method(), request.uri().path().ends_with("/virtual-machines")) {
+            (&Method::POST, true) => (),
+            (&Method::GET, true) if self.undelivered.try_update(Ordering::Relaxed, Ordering::Relaxed, |reads| reads.checked_sub(1)).is_ok() => return reply(StatusCode::OK, "[]"),
+            _ => return self.shelf.answer(request).await,
+        }
+        let (head, body) = request.into_parts();
+        let order = http::parse::<Value>(&body).unwrap_or_default();
+        let unnamed = json!({ "item_id": order.get("item_id"), "setup": { "hostname": "srv1.hstgr.cloud" } });
+        let delivered = self.shelf.answer(Request::from_parts(head, unnamed.to_string().into())).await;
+        let delivered = http::parse::<Value>(delivered.body()).unwrap_or_default();
+        reply(StatusCode::ACCEPTED, json!({ "id": 2_957_086, "subscription_id": delivered.pointer("/order/subscription_id"), "status": "payment_initiated" }).to_string())
+    }
 
     async fn reset(&self) -> Outcome { self.shelf.reset().await }
+}
+
+fn incus_project(internet: &Internet) -> Outcome<incus::Project> {
+    let client = incus::Client::new(reqwest::Client::new(), Url::parse(&internet.address)?, "default")?;
+    Ok(incus::Project::new(client, Some("default".to_owned())))
 }
 
 fn europe_west(key: &str) -> Outcome<google::Project> {
@@ -135,7 +200,7 @@ async fn reserved_range(project: &google::Project) -> Outcome<(Observation<Machi
     let machine = Supplier::<Machine>::find(project, Lookup::Id("web")).await?.ok_or("the machine is gone")?;
     let owner = Uuid::new_v4();
     let range = bought::<Address>(project, addresses::Request { family: AddressFamily::Ipv6(None), machine: Some(&machine) }, owner).await?;
-    Ok((machine, ObjectReference { identity: range.identity, owner: Some(owner), account: None, scope: None }))
+    Ok((machine, ObjectReference::new::<Address>(range.identity, Some(owner))))
 }
 
 const HARBOR: Provider = Provider::Other(&Company { name: "Harbor", ignores_case: true });
@@ -235,6 +300,7 @@ impl Kind<Harbor> for Machine {
     type Native = Moored;
 
     const ENDPOINT: &'static str = "machines";
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn observe(_: &Harbor, native: Moored) -> Result<Observation<Self>, ProviderError> {
         let (power, size) = (native.power.unwrap_or(PowerState::Unknown), native.size.clone());
@@ -262,6 +328,7 @@ impl Kind<Harbor> for Disk {
     type Native = Moored;
 
     const ENDPOINT: &'static str = "disks";
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn observe(_: &Harbor, native: Moored) -> Result<Observation<Self>, ProviderError> {
         let device = GuestDevice { links: vec![Path::new("/dev/disk/by-id").join(&native.name)], .. };
@@ -277,8 +344,8 @@ impl Kind<Harbor> for Disk {
     async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &disks::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let stated = match change {
             disks::Change::Grow(bytes) => json!({ "bytes": bytes }),
-            disks::Change::Attach(place) => json!({ "machine": place.machine.identity.id }),
-            disks::Change::Detach(_) => json!({ "machine": null }),
+            disks::Change::Attach(place) | disks::Change::ForceAttach(place) => json!({ "machine": place.machine.identity.id }),
+            disks::Change::Detach(_) | disks::Change::ForceDetach(_) => json!({ "machine": null }),
         };
         harbor.change("disks", &found.identity.id, stated).await
     }
@@ -289,7 +356,7 @@ impl Kind<Harbor> for Address {
     type Native = Moored;
 
     const ENDPOINT: &'static str = "addresses";
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn id(_: &Harbor, _: &addresses::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("harbor", owner))) }
 
@@ -348,7 +415,7 @@ fn an_object_has_one_owner_and_leaves_the_marks_of_all_others_alone() -> Outcome
         let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
         let disks: &dyn Supplier<Disk> = &team;
         let volume = async |id: &str| Outcome::Ok(disks.read(Lookup::Id(id)).await?.ok_or("the volume is gone")?);
-        let held = async |id: &str| Outcome::Ok(ObjectReference { identity: volume(id).await?.identity, owner: Some(NEXT), account: None, scope: None });
+        let held = async |id: &str| Outcome::Ok(ObjectReference::new::<Disk>(volume(id).await?.identity, Some(NEXT)));
         disks.adopt(&held("data").await?, Some(FORMER)).await?;
         disks.release(&held("archive").await?).await?;
         let owners = [volume("data").await?, volume("logs").await?, volume("archive").await?].map(|volume| volume.owning_request());
@@ -368,11 +435,11 @@ fn a_volume_copied_from_a_snapshot_gets_the_ordered_size_after_any_lost_reply() 
         let (disks, snapshots): (&dyn Supplier<Disk>, &dyn Supplier<Snapshot>) = (&team, &team);
         let stage = async || {
             let snapshot = snapshots.read(Lookup::Id("daily")).await?.ok_or("the snapshot is gone")?;
-            Outcome::Ok((ObjectReference { identity: snapshot.identity, owner: None, account: None, scope: None }, Uuid::new_v4()))
+            Outcome::Ok((ObjectReference::new::<Snapshot>(snapshot.identity, None), Uuid::new_v4()))
         };
         let run = async |(snapshot, owner): &(ObjectReference, Uuid)| {
             let request = disks::Request { bytes: ORDERED, snapshot: Some(snapshot), ..DISK };
-            let ordered = OptionFuture::from(disks.recover(&request, *owner).await?.is_none().then(|| disks.create(request, *owner))).await;
+            let ordered = OptionFuture::from(disks.recover(&request, *owner).await?.object(disks.provider())?.is_none().then(|| disks.create(request, *owner))).await;
             ordered.transpose()?;
             Outcome::Ok(())
         };
@@ -392,20 +459,18 @@ fn azure_keeps_the_contract_and_lists_a_disk_declared_in_another_case_once() -> 
             objects.stock(kind, &place.to_ascii_lowercase(), &other);
         }
     });
-    online(shelf, async |internet| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
-        let disks: &dyn Supplier<Disk> = &subscription;
+    subscription(shelf, async |internet, subscription| {
+        let disks: &dyn Supplier<Disk> = subscription;
         let declared = Declaration::new("/subscriptions/prod/resourcegroups/SHOP/providers/microsoft.compute/disks/OTHER", []);
         let survey = disks.survey(&Records::default(), &[declared]).await;
         assert_eq!((survey.resources.len(), survey.absent.len(), survey.failures.len()), (1, 0, 0), "{survey:?}");
         let image = machines::azure::Image::Marketplace { publisher: "Debian".to_owned(), offer: "debian-13".to_owned(), sku: "13-gen2".to_owned(), version: "latest".to_owned() };
         let launch = machines::azure::Launch { image, network_interface: None, private: false, security: None, user: "deploy".to_owned() };
-        let network = NetworkAttachment { provider: Provider::Azure, network: "shop".to_owned(), subnet: "web".to_owned(), ip_forwarding: false };
+        let network = NetworkAttachment { provider: Provider::Azure, network: "shop".to_owned(), subnet: "web".to_owned(), ip_forwarding: false, .. };
         let server = Server { network: Some(network), ..Server::new("Standard_DS3_v2", launch) };
-        let settings = ordered(&subscription, &server).await?.properties.and_then(|settings| Some(base64::decode(settings.pointer("/osProfile/customData")?.as_str()?))).transpose()?;
+        let settings = ordered(subscription, &server).await?.properties.and_then(|settings| Some(base64::decode(settings.pointer("/osProfile/customData")?.as_str()?))).transpose()?;
         assert_configures_ssh_port(settings.as_deref().map(str::from_utf8).transpose()?);
-        keep_the_contract(internet, &subscription, &server).await
+        keep_the_contract(internet, subscription, &server).await
     })
 }
 
@@ -452,14 +517,237 @@ fn incus_keeps_the_contract() -> Outcome {
         ["other", "debian"].into_iter().for_each(|image| objects.stock("images", &format!("images/{image}"), &json!({ "fingerprint": image })));
     });
     online(shelf, async |internet| {
-        let client = incus::Client::new(reqwest::Client::new(), Url::parse(&internet.address)?, "default")?;
-        let project = incus::Project::new(client, Some("default".to_owned()));
+        let project = incus_project(internet)?;
         let launch = machines::incus::Launch { image: "debian".to_owned(), remote: None, network: None, profiles: None, user: "deploy".to_owned() };
         let server = Server { size: Size::Limits { cpus: NonZero::new(2), memory_bytes: None }, ..Server::new("", launch) };
         assert_configures_ssh_port(ordered(&project, &server).await?.native.pointer("/config/cloud-init.user-data").and_then(Value::as_str));
         keep_the_contract(internet, &project, &server).await?;
         let machine = async || bought::<Machine>(&project, server.request(), Uuid::new_v4()).await;
         keeps_the_contract::<InstanceSnapshot, _>(internet, &project, machine, |machine| SnapshotRequest { machine, stateful: false, expires_at: None }).await
+    })
+}
+
+#[test]
+fn an_instance_that_its_cluster_moved_is_still_the_recorded_one() -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::incus(|objects| objects.stock("instances", "instances/web", &json!({ "name": "web", "location": "alpha", "config": { "user.owning-request": OWNER } })));
+    online(shelf, async |internet| {
+        let project = &incus::Project { member: Some("alpha".to_owned()), ..incus_project(internet)? };
+        let machines: &dyn Supplier<Machine> = project;
+        let web = machines.read(Lookup::Id("web")).await?.ok_or("the instance is gone")?;
+        let recorded = machines.record(&web, Some(OWNER)).await?;
+        project.client.submit(Method::PATCH, &["instances", "web"], None, Some(json!({ "location": "beta" }))).await?;
+        let moved = machines.require(&recorded).await?;
+        assert_eq!((moved.identity, moved.location.region.as_deref()), (web.identity, Some("beta")), "an evacuation moves an instance and makes no other of it");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_change_of_an_instance_keeps_what_somebody_edited_meanwhile() -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::incus(|objects| objects.stock("instances", "instances/web", &json!({ "name": "web", "config": { "user.owning-request": OWNER } })));
+    online(Overtaken { shelf, .. }, async |internet| {
+        let machines: &dyn Supplier<Machine> = &incus_project(internet)?;
+        let web = machines.read(Lookup::Id("web")).await?.ok_or("the instance is gone")?;
+        let (recorded, size) = (ObjectReference::new::<Machine>(web.identity, Some(OWNER)), Size::Limits { cpus: NonZero::new(2), memory_bytes: None });
+        let resize = async || machines.settle(&recorded, &Change::Resize(&size), Uuid::new_v4(), Duration::from_mins(5)).await;
+        let resized = match resize().await {
+            Err(_) => resize().await,
+            settled => settled,
+        }?;
+        assert_eq!((resized.observed.hardware.vcpus, resized.name.as_deref()), (Some(2), Some("theirs")), "a stale write takes the edit back");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::stopped(102, None, "Online", Some(Evidence::Off))]
+#[case::frozen_for_a_snapshot_or_by_its_guest(110, None, "Online", None)]
+#[case::whose_former_member_restarted(102, Some("alpha"), "Online", Some(Evidence::Off))]
+#[case::whose_former_member_ran_all_the_time(102, Some("beta"), "Online", None)]
+#[case::whose_former_member_is_silent(102, Some("gamma"), "Offline", None)]
+#[case::with_a_silent_member_it_can_have_been_on_since(102, Some("alpha"), "Offline", None)]
+#[case::on_its_way_from_its_member(102, Some("delta"), "Online", None)]
+fn an_instance_is_off_only_where_no_copy_of_it_can_go_on(#[case] status_code: u16, #[case] origin: Option<&'static str>, #[case] gamma: &'static str, #[case] want: Option<Evidence>) -> Outcome {
+    const CENTURY: i64 = 100 * 365 * 24 * 3_600;
+    let shelf = Shelf::incus(move |objects| {
+        let config = json!({ "volatile.evacuate.origin": origin.unwrap_or_default() });
+        let web = json!({ "name": "web", "status_code": status_code, "location": "delta", "last_used_at": "2026-12-01T00:00:00Z", "config": config });
+        objects.stock("instances", "instances/web", &web);
+        objects.publish("members", &json!({ "status": "Online", "message": "Fully operational" }));
+        for (member, status) in [("alpha", "Online"), ("beta", "Online"), ("gamma", gamma), ("delta", "Online")] {
+            objects.stock("members", &format!("cluster/members/{member}"), &json!({ "server_name": member, "status": status }));
+        }
+        for (member, uptime) in [("alpha", 60), ("beta", CENTURY), ("delta", CENTURY)] {
+            objects.stock("sysinfo", &format!("cluster/members/{member}/state"), &json!({ "sysinfo": { "uptime": uptime } }));
+        }
+    });
+    online(shelf, async |internet| {
+        let machines: &dyn Supplier<Machine> = &incus_project(internet)?;
+        let machine = machines.read(Lookup::Id("web")).await?.ok_or("the instance is gone")?;
+        assert_eq!(Halted::of(&machine, Timestamp::UNIX_EPOCH).map(|halted| halted.evidence()), want, "{machine:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_instance_that_restarts_is_not_off_between_its_stop_and_its_start() -> Outcome {
+    let shelf = Shelf::incus(|objects| {
+        objects.stock("instances", "instances/web", &json!({ "name": "web" }));
+        let restart = json!({ "id": "restart", "class": "task", "status_code": 103, "created_at": "2026-12-29T10:00:00Z", "resources": { "instances": ["/1.0/instances/web"] } });
+        objects.stock("operations", "operations/restart", &restart);
+    });
+    online(shelf, async |internet| {
+        let machines: &dyn Supplier<Machine> = &incus_project(internet)?;
+        let machine = machines.read(Lookup::Id("web")).await?.ok_or("the instance is gone")?;
+        assert_eq!((machine.observed.power, machine.is_pending()), (PowerState::Stopped, true), "Incus reports a stopped instance until its start has ended");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::frozen_until_its_next_snapshot_thaws_it(json!({ "status_code": 110 }), (Evidence::Off, 1))]
+#[case::stopped_with_its_memory_which_its_next_start_brings_back(json!({ "stateful": true }), (Evidence::Suspended, 0))]
+fn a_fence_tells_an_instance_that_is_off_from_one_that_goes_on_where_it_was(#[case] state: Value, #[case] want: (Evidence, usize)) -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::incus(move |objects| {
+        objects.publish("instances", &state);
+        objects.stock("instances", "instances/web", &json!({ "name": "web", "config": { "user.owning-request": OWNER } }));
+    });
+    online(shelf, async |internet| {
+        let machines: &dyn Supplier<Machine> = &incus_project(internet)?;
+        let web = machines.read(Lookup::Id("web")).await?.ok_or("the instance is gone")?;
+        let halted = fence(machines, &ObjectReference::new::<Machine>(web.identity, Some(OWNER)), Ending::Cut, Uuid::new_v4(), Duration::from_mins(5)).await?;
+        assert_eq!((halted.evidence(), internet.written()), want);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_instance_on_a_silent_member_is_neither_gone_nor_off() -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::incus(|objects| {
+        objects.stock("instances", "instances/web", &json!({ "name": "web", "location": "alpha", "status_code": 112, "config": null }));
+        objects.stock("members", "cluster/members/alpha", &json!({ "server_name": "alpha", "status": "Offline", "message": "No heartbeat for 3m0s" }));
+    });
+    let is_forwarded = |request: &Request<Bytes>| request.uri().path().contains("/instances/web");
+    online(Denying { shelf, status: StatusCode::INTERNAL_SERVER_ERROR, is_denied: is_forwarded, .. }, async |internet| {
+        let project = &incus_project(internet)?;
+        let identity = Identity { id: "web".to_owned(), immutable: "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da".to_owned() };
+        let recorded = ObjectReference::new::<Machine>(identity.clone(), Some(OWNER));
+        let fenced = fence(project, &recorded, Ending::Cut, Uuid::new_v4(), Duration::from_mins(1)).await;
+        assert!(matches!(&fenced, Err(FenceError::Unproven(reason)) if matches!(reason.refusal(), Some(Refusal::State(_)))), "the member can still run it: {fenced:?}");
+        let last = Observation::new(identity.id, identity.immutable, None, true, Machine { state: "Running".to_owned(), power: PowerState::Running, size: None, hardware: Hardware::default(), .. });
+        let report = project.health(&last).await?;
+        assert_eq!((report.host, report.guest), (Health::Impaired { since: None, reason: Some("No heartbeat for 3m0s".to_owned()) }, Health::Undetermined));
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::short_label("data", &["incus_data"])]
+#[case::label_past_both_limits("archive", &["incus_7x_Rafu3Hxs-T9", "incus_7x_Rafu3Hxs-T9Xe9q8kNW4Xqua9Ky"])]
+fn a_guest_finds_a_volume_by_the_serials_qemu_gets_for_its_device(#[case] volume: &str, #[case] serials: &[&str]) -> Outcome {
+    let shelf = Shelf::incus(|objects| {
+        let devices = [("data", "data"), ("volume-3f2504e04f8911d39a0c0305e82c3301", "archive")];
+        let expanded = devices.map(|(label, volume)| (label.to_owned(), json!({ "type": "disk", "pool": "default", "source": volume })));
+        objects.stock("instances", "instances/web", &json!({ "name": "web", "expanded_devices": serde_json::Map::from_iter(expanded) }));
+        devices.into_iter().for_each(|(_, volume)| objects.stock("custom", &format!("storage-pools/default/volumes/custom/{volume}"), &json!({ "name": volume, "used_by": ["/1.0/instances/web"] })));
+    });
+    online(shelf, async |internet| {
+        let disks: &dyn Supplier<Disk> = &incus_project(internet)?;
+        let disk = disks.read(Lookup::Id(&format!("default/{volume}"))).await?.ok_or("the volume is gone")?;
+        let attached = disk.observed.attached.into_iter().map(|attachment| (attachment.machine, attachment.device.map(|device| device.serials))).collect::<Vec<_>>();
+        let serials = serials.iter().map(|serial| (*serial).to_owned()).collect::<Vec<_>>();
+        assert_eq!(attached, [("web".to_owned(), Some(serials))]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_volume_keeps_its_snapshots_and_the_size_a_running_instance_uses() -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::incus(|objects| {
+        objects.stock("custom", "storage-pools/default/volumes/custom/data", &json!({ "name": "data", "config": { "size": "1GiB", "user.owning-request": OWNER } }));
+        objects.stock("snapshots", "storage-pools/default/volumes/custom/data/snapshots/snap0", &json!({ "name": "snap0" }));
+    });
+    let is_resized = |request: &Request<Bytes>| request.method() == Method::PUT;
+    let body = r#"{ "type": "error", "error": "In use", "error_code": 500 }"#;
+    online(Denying { shelf, status: StatusCode::INTERNAL_SERVER_ERROR, body, is_denied: is_resized }, async |internet| {
+        let disks: &dyn Supplier<Disk> = &incus_project(internet)?;
+        let identity = disks.read(Lookup::Id("default/data")).await?.ok_or("the volume is gone")?.identity;
+        let recorded = ObjectReference::new::<Disk>(identity, Some(OWNER));
+        let grown = disks.change(&recorded, &disks::Change::Grow(const { NonZero::new(2 << 30).unwrap() }), Uuid::new_v4()).await;
+        let sent = internet.written();
+        let removed = disks.remove(&recorded, Uuid::new_v4()).await;
+        let refusals = [grown, removed].map(|answer| answer.err().and_then(|error| error.refusal()));
+        assert!(matches!(refusals, [Some(Refusal::State(_)), Some(Refusal::State(_))]), "{refusals:?}");
+        assert_eq!((sent, internet.written()), (1, 0), "Incus alone knows that the volume is in use, and its removal would take the snapshots along");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::filesystem_at_a_path("shared", "/srv/data", true)]
+#[case::filesystem_over_the_root("shared", "/", false)]
+#[case::filesystem_at_a_relative_path("shared", "srv/data", false)]
+#[case::block_device("raw", "/srv/data", false)]
+fn a_guest_mounts_a_filesystem_volume_below_its_root(#[case] volume: &str, #[case] path: &str, #[case] is_mounted: bool) -> Outcome {
+    let shelf = Shelf::incus(|objects| {
+        objects.stock("instances", "instances/web", &json!({ "name": "web" }));
+        [("shared", "filesystem"), ("raw", "block")].into_iter().for_each(|(volume, content)| {
+            objects.stock("custom", &format!("storage-pools/default/volumes/custom/{volume}"), &json!({ "name": volume, "content_type": content }));
+        });
+    });
+    online(shelf, async |internet| {
+        let project = &incus_project(internet)?;
+        let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (project, project);
+        let machine = machines.read(Lookup::Id("web")).await?.ok_or("the instance is gone")?;
+        let disk = disks.read(Lookup::Id(&format!("default/{volume}"))).await?.ok_or("the volume is gone")?;
+        let mounted = disks::incus::mount(project, &disk, &machine, VolumeMount { device: "data", path, read_only: true }).await;
+        let device = project.client.find::<Value>(&["instances", "web"], &[]).await?.and_then(|instance| instance.pointer("/devices/data").cloned());
+        let want = is_mounted.then(|| json!({ "type": "disk", "pool": "default", "source": volume, "path": path, "readonly": "true" }));
+        assert_eq!((mounted.is_ok(), device), (is_mounted, want), "{mounted:?}");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::snapshot_that_ends(Some(3), Some(Evidence::Off))]
+#[case::snapshot_that_outlasts_the_fence(None, None)]
+fn a_fence_waits_for_the_action_that_locks_a_droplet(#[case] released_at: Option<usize>, #[case] evidence: Option<Evidence>) -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "locked": true, "tags": [digitalocean::owner_tag(OWNER)] }));
+        objects.stock("actions", "droplets/7/actions/1", &json!({ "id": 1, "status": "in-progress", "type": "snapshot" }));
+    });
+    online(Locked { shelf, released_at, .. }, async |_| {
+        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, None);
+        let recorded = ObjectReference::new::<Machine>(Identity { id: "7".to_owned(), immutable: "7".to_owned() }, Some(OWNER));
+        let fenced = fence(team, &recorded, Ending::Cut, Uuid::new_v4(), Duration::from_mins(5)).await;
+        let is_explained = matches!(&fenced, Err(FenceError::Unproven(reason)) if matches!(reason.refusal(), Some(Refusal::State(_))));
+        assert_eq!((fenced.as_ref().ok().map(zirbana_compute::fencing::Halted::evidence), is_explained), (evidence, evidence.is_none()), "{fenced:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_spot_droplet_announces_when_it_is_taken_back() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        ["7", "8"].into_iter().for_each(|id| objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id.parse::<u64>().unwrap_or_default() })));
+        objects.stock("reclaims", "reports/droplet_pending_reclaim", &json!([{ "droplet_id": 7, "estimated_reclaim_at": "2026-12-29T10:00:00Z" }]));
+    });
+    online(shelf, async |_| {
+        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, None);
+        let machines: &dyn Supplier<Machine> = team;
+        let announced = async |id: &str| {
+            let droplet = machines.read(Lookup::Id(id)).await?.ok_or("the Droplet is gone")?;
+            Outcome::Ok(team.health(&droplet).await?.events.map(|events| events.into_iter().map(|event| (event.kind, event.starts)).collect::<Vec<_>>()))
+        };
+        assert_eq!(announced("7").await?, Some(vec![(EventKind::Retirement, Some("2026-12-29T10:00:00Z".parse()?))]));
+        assert_eq!(announced("8").await?, None, "DigitalOcean announces nothing else here");
+        Ok(())
     })
 }
 
@@ -501,8 +789,9 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
         let (web, next) = (bought(machines, server.request(), owner).await?, bought(machines, server.request(), Uuid::new_v4()).await?);
         assert_eq!(machines.adoption(&web, owner, Some(owner)), SyncStatus::Synced, "recovering a lost record must not mark the same machine twice");
         let [at_web, at_next] = [&web, &next].map(|machine| Placement { machine, interface: None });
-        let ordered = [web.identity.clone(), bought(disks, DISK, owner).await?.identity, bought(addresses, ADDRESS, owner).await?.identity];
-        let [machine, disk, address] = ordered.map(|identity| ObjectReference { identity, owner: Some(owner), account: None, scope: None });
+        let machine = ObjectReference::new::<Machine>(web.identity.clone(), Some(owner));
+        let disk = ObjectReference::new::<Disk>(bought(disks, DISK, owner).await?.identity, Some(owner));
+        let address = ObjectReference::new::<Address>(bought(addresses, ADDRESS, owner).await?.identity, Some(owner));
         for change in [Change::Resize(&large), Change::Power(Power::On)] {
             machines.change(&machine, &change, owner).await?;
         }
@@ -522,19 +811,11 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
     })
 }
 
-#[test]
-fn pending_disk_retention_has_no_difference_when_no_disks_are_attached() {
-    let machine = Machine { state: "stopped".to_owned(), power: PowerState::Stopped, size: Some("small".to_owned()), hardware: Hardware::default(), .. };
-    let found = Observation::new("web", "1", None, false, machine);
-    let keep = machines::DiskRetention::Retain;
-    let change = Change::Retain(machines::DiskDisposition { boot: keep, data: keep });
-    let plan = Machine::compare(&found, &change, HARBOR, machines::Capabilities::default());
-    assert_eq!((plan.status(), plan.differences), (SyncStatus::Progressing, Vec::new()), "no disks are attached");
-}
-
-#[test]
-fn a_paid_machine_whose_setup_failed_waits_for_a_person_and_is_no_new_order() -> Outcome {
-    let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "error" })));
+#[rstest]
+#[case::whose_setup_failed("error")]
+#[case::that_the_abuse_team_suspended("suspended")]
+fn a_paid_vps_that_only_a_person_can_bring_up_is_neither_a_new_order_nor_off(#[case] state: &'static str) -> Outcome {
+    let shelf = Shelf::hostinger(move |objects| objects.publish("virtual-machines", &json!({ "state": state })));
     online(shelf, async |_| {
         let ((account, server), owner) = (&vps(NonZero::new(1))?, Uuid::new_v4());
         let machines: &dyn Supplier<Machine> = account;
@@ -542,28 +823,116 @@ fn a_paid_machine_whose_setup_failed_waits_for_a_person_and_is_no_new_order() ->
         let progress = machines.status(&operation).await?;
         assert!(matches!(progress, Progress::Awaiting(_)), "{progress:?}");
         let bought = machines.read(Lookup::Owner(owner)).await?.ok_or("the purchase left nothing")?;
-        assert_eq!((bought.failure.is_some(), Machine::removal(&bought)), (true, SyncStatus::OutOfSync));
+        assert_eq!((bought.failure.is_some(), Machine::removal(&bought), Halted::of(&bought, Timestamp::UNIX_EPOCH)), (true, SyncStatus::OutOfSync, None));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_vps_that_arrives_after_its_payment_is_set_up_by_its_order() -> Outcome {
+    let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "initial" })));
+    online(Unpaid { shelf, undelivered: AtomicUsize::new(2) }, async |internet| {
+        let ((account, server), owner) = (&vps(NonZero::new(1))?, Uuid::new_v4());
+        let machines: &dyn Supplier<Machine> = account;
+        let ordered = machines.create(server.request(), owner).await?;
+        let operation = ordered.operation.ok_or("the purchase names no order")?;
+        assert_eq!((ordered.id, machines.recover(&server.request(), owner).await?.object(machines.provider())?), (None, None), "nothing has the mark of the order while it is paid");
+        let unpaid = machines.status(&operation).await?;
+        assert!(matches!(unpaid, Progress::Awaiting(_)), "{unpaid:?}");
+        let progress = [machines.status(&operation).await?, machines.status(&operation).await?];
+        assert_eq!(progress, [Progress::Pending { after: None }, Progress::Finished]);
+        let delivered = machines.recover(&server.request(), owner).await?.object(machines.provider())?.ok_or("the VPS has no mark of its order")?;
+        assert_eq!((delivered.observed.power, internet.written()), (PowerState::Running, 2), "one purchase and one setup");
         Ok(())
     })
 }
 
 #[rstest]
-#[case::by_itself(Power::Off)]
-#[case::without_waiting_for_the_guest(Power::Cut)]
-fn an_azure_machine_that_is_turned_off_is_given_back_in_one_change(#[case] power: Power) -> Outcome {
-    const PLACE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/web";
-    let shelf = Shelf::azure(|objects| {
-        let owned = json!({ "id": format!("/{PLACE}"), "name": "web", "location": "westus", "tags": { "owning-request": Uuid::from_u128(7) }, "properties": { "vmId": "web" } });
-        objects.stock("virtualMachines", PLACE, &owned);
-    });
+#[case::created("created", Progress::Pending { after: None })]
+#[case::done("success", Progress::Finished)]
+#[case::ended_with_an_error("error", Progress::Failed { reason: String::new() })]
+#[case::unknown("paused", Progress::Awaiting(String::new()))]
+fn hostinger_maps_action_state_to_progress(#[case] state: &'static str, #[case] want: Progress) -> Outcome {
+    online(Acting(state), async |_| {
+        let account = &vps(None)?.0;
+        let machine = Observation::new("7", "7", None, true, Machine { state: "running".to_owned(), power: PowerState::Running, size: None, hardware: Hardware::default(), .. });
+        let followed = account.status(&account.restore_snapshot(&machine).await?).await?;
+        assert_eq!(discriminant(&followed), discriminant(&want), "{followed:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_rebuilt_vps_gets_the_mark_of_its_order_back() -> Outcome {
+    let shelf = Shelf::hostinger(|_| ());
     online(shelf, async |_| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
-        let machines: &dyn Supplier<Machine> = subscription;
-        let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let held = ObjectReference { identity: found.identity, owner: Some(Uuid::from_u128(7)), account: None, scope: None };
-        let settled = machines.settle(&held, &Change::Power(power), Uuid::new_v4(), Duration::from_mins(10)).await?;
-        assert_eq!((found.observed.power, settled.observed.power), (PowerState::Running, PowerState::Stopped));
+        let ((account, server), owner) = (&vps(NonZero::new(1))?, Uuid::new_v4());
+        let machines: &dyn Supplier<Machine> = account;
+        let bought = bought(machines, server.request(), owner).await?;
+        let rebuild = account.rebuild(&bought, const { NonZero::new(6523).unwrap() }, None, "ssh-ed25519 AAAA web").await?;
+        assert_eq!(machines.read(Lookup::Owner(owner)).await?, None, "Hostinger gives a rebuilt VPS its own host name");
+        let progress = [machines.status(&rebuild).await?, machines.status(&rebuild).await?];
+        assert_eq!(progress, [Progress::Pending { after: None }, Progress::Finished]);
+        assert_eq!(machines.read(Lookup::Owner(owner)).await?.map(|marked| marked.identity), Some(bought.identity));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_vps_that_another_order_took_keeps_the_mark_of_that_order() -> Outcome {
+    let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "initial" })));
+    online(Unpaid { shelf, .. }, async |internet| {
+        let ((account, server), [first, second]) = (&vps(NonZero::new(1))?, [Uuid::new_v4(), Uuid::new_v4()]);
+        let machines: &dyn Supplier<Machine> = account;
+        let paying = machines.create(server.request(), first).await?.operation.ok_or("the purchase names no order")?;
+        let delivered = census(machines).await?.pop().ok_or("the purchase left nothing")?;
+        account.complete(&delivered, &server.request(), second).await?;
+        internet.written();
+        let refused = machines.status(&paying).await.err().and_then(|error| error.refusal());
+        assert_eq!((refused, internet.written()), (Some(Refusal::Foreign), 0), "the first order must not rename it back");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_purchase_without_an_answer_is_set_up_or_cancelled_by_the_owner_of_the_account() -> Outcome {
+    const OTHER: Uuid = Uuid::from_u128(9);
+    let shelf = Shelf::hostinger(|objects| {
+        let purchases = [
+            ("lost", "KVM 2", "2026-12-29T10:00:03Z", Some((7002, "srv7002.hstgr.cloud".to_owned(), "initial"))),
+            ("other", "KVM 2", "2026-12-29T10:00:04Z", Some((7003, format!("{}.internal", Owner::name("vm", OTHER)), "running"))),
+            ("installed", "KVM 2", "2026-12-29T10:00:05Z", Some((7004, "shop.example.com".to_owned(), "running"))),
+            ("undelivered", "KVM 2", "2026-12-28T23:59:59Z", None),
+            ("website", "Business", "2026-12-29T10:00:06Z", None),
+        ];
+        for (id, plan, bought_at, server) in purchases {
+            objects.stock("subscriptions", &format!("api/billing/v1/subscriptions/{id}"), &json!({ "id": id, "name": plan, "created_at": bought_at }));
+            if let Some((number, hostname, state)) = server {
+                let machine = json!({ "id": number, "subscription_id": id, "hostname": hostname, "state": state, "data_center_id": null });
+                objects.stock("virtual-machines", &format!("api/vps/v1/virtual-machines/{number}"), &machine);
+            }
+        }
+    });
+    online(shelf, async |internet| {
+        let ((account, server), owner) = (&vps(NonZero::new(1))?, Uuid::new_v4());
+        let (machines, request): (&dyn Supplier<Machine>, _) = (account, server.request());
+        assert_eq!(machines.recover(&request, owner).await?.object(machines.provider())?, None, "no VPS has the mark of the order");
+        let orphans = account.orphans(&request).await?;
+        let purchases = orphans.iter().map(|orphan| (orphan.subscription.as_str(), orphan.object.as_ref().map(|server| server.identity.id.as_str()))).collect::<Vec<_>>();
+        assert_eq!(purchases, [("lost", Some("7002")), ("undelivered", None)], "purchases of its plan that nobody set up, whatever the clocks say, the last one first");
+        let [lost, undelivered] = orphans.as_array::<2>().ok_or("two purchases have no order")?;
+        let delivered = lost.object.as_ref().ok_or("the lost purchase has a VPS")?;
+        let setup = account.complete(delivered, &request, owner).await?.operation.ok_or("the setup names no operation")?;
+        assert_eq!(machines.status(&setup).await?, Progress::Finished);
+        let recovered = machines.recover(&request, owner).await?.object(machines.provider())?.ok_or("the VPS has no mark of its order")?;
+        assert_eq!((recovered.identity.id.as_str(), recovered.observed.power), ("7002", PowerState::Running));
+        internet.written();
+        account.complete(&recovered, &request, owner).await?;
+        assert_eq!(internet.written(), 0, "a repeated setup sends nothing");
+        let refused = account.complete(&recovered, &request, OTHER).await.err().and_then(|error| error.refusal());
+        assert_eq!((refused, internet.written()), (Some(Refusal::Foreign), 0), "the VPS belongs to its order");
+        account.cancel(undelivered).await?;
+        assert_eq!(account.orphans(&request).await?, Vec::new(), "one purchase has its order and the other no renewal");
         Ok(())
     })
 }
@@ -571,124 +940,15 @@ fn an_azure_machine_that_is_turned_off_is_given_back_in_one_change(#[case] power
 #[test]
 fn a_vps_is_listed_and_removed_while_the_catalog_of_its_supplier_does_not_answer() -> Outcome {
     let shelf = Shelf::hostinger(|objects| objects.stock("virtual-machines", "api/vps/v1/virtual-machines/7000", &json!({ "id": 7000 })));
-    online(Denying { shelf, is_denied: |request| request.uri().path().ends_with("/catalog") }, async |_| {
+    online(Denying { shelf, is_denied: |request| request.uri().path().ends_with("/catalog"), .. }, async |_| {
         let account = &vps(None)?.0;
-        let listed = <Machine as Kind<machines::hostinger::Account>>::discover(account, None).filter_map(async |row| row.ok()).map(|machine| machine.identity).collect::<Vec<_>>().await;
+        let rows = <Machine as Kind<machines::hostinger::Account>>::discover(account, None).collect::<Vec<_>>().await;
+        let (listed, unread): (Vec<_>, Vec<_>) = rows.into_iter().map(|row| row.map(|machine| machine.identity)).partition_result();
         let machines: &dyn Supplier<Machine> = account;
         let found = machines.read(Lookup::Id("7000")).await?.ok_or("the VPS is gone")?;
-        assert_eq!(listed, core::slice::from_ref(&found.identity), "the listing holds the VPS");
-        let ending = machines.remove(&ObjectReference { identity: found.identity, owner: Some(Uuid::new_v4()), account: None, scope: None }, Uuid::new_v4()).await?;
+        assert_eq!((listed.as_slice(), unread.len()), (core::slice::from_ref(&found.identity), 1), "the listing holds the VPS and names the unread catalog: {unread:?}");
+        let ending = machines.remove(&ObjectReference::new::<Machine>(found.identity, Some(Uuid::new_v4())), Uuid::new_v4()).await?;
         assert_eq!(machines.status(&ending.operation.ok_or("the removal names no subscription")?).await?, Progress::Finished);
-        Ok(())
-    })
-}
-
-#[test]
-fn a_hibernated_machine_is_suspended_and_resumes() -> Outcome {
-    const PLACE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/web";
-    let shelf = Shelf::azure(|objects| {
-        objects.publish("instanceView", &json!({ "statuses": [{ "code": "PowerState/deallocated" }, { "code": "HibernationState/Hibernated" }] }));
-        objects.stock("virtualMachines", PLACE, &json!({ "id": format!("/{PLACE}"), "name": "web", "location": "westus", "properties": { "vmId": "web", "storageProfile": { "osDisk": {} } } }));
-    });
-    online(shelf, async |_| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
-        let machines: &dyn Supplier<Machine> = subscription;
-        let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        assert_eq!((found.observed.power, machines.compare(&found, &Change::Power(Power::On)).status()), (PowerState::Suspended, SyncStatus::OutOfSync));
-        Ok(())
-    })
-}
-
-#[test]
-fn only_a_local_nvme_disk_of_azure_holds_data_that_a_stop_erases() -> Outcome {
-    const SIZES: [(&str, &str, &str, bool); 3] = [("plain", "0", "0", false), ("temporary", "102400", "0", false), ("nvme", "0", "1831420", true)];
-    let shelf = Shelf::azure(|objects| {
-        for (size, temporary, nvme, _) in SIZES {
-            let place = format!("subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/{size}");
-            let properties = json!({ "vmId": size, "hardwareProfile": { "vmSize": size }, "storageProfile": { "osDisk": {} } });
-            objects.stock("virtualMachines", &place, &json!({ "id": format!("/{place}"), "name": size, "location": "westus", "properties": properties }));
-            let capabilities = [("MaxResourceVolumeMB", temporary), ("NvmeDiskSizeInMiB", nvme)].map(|(name, value)| json!({ "name": name, "value": value }));
-            let sku = json!({ "name": size, "resourceType": "virtualMachines", "capabilities": capabilities });
-            objects.stock("skus", &format!("subscriptions/prod/providers/microsoft.compute/skus/{size}"), &sku);
-        }
-    });
-    online(shelf, async |_| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
-        let machines: &dyn Supplier<Machine> = subscription;
-        for (size, _, _, want) in SIZES {
-            let found = machines.read(Lookup::Id(size)).await?.ok_or("the machine is gone")?;
-            assert_eq!(found.observed.ephemeral_data, want, "{size}: {}", found.observed);
-        }
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::adds_a_tag(r#"{ "etag": "2", "tags": { "team": "billing" } }"#, true)]
-#[case::takes_it_over(r#"{ "etag": "2", "tags": { "owning-request": "00000000-0000-0000-0000-000000000008" } }"#, false)]
-fn an_address_is_assigned_unless_another_writer_takes_the_interface_over_meanwhile(#[case] rival: &'static str, #[case] is_ours: bool) -> Outcome {
-    const MACHINE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/web";
-    const INTERFACE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network/networkinterfaces/web";
-    const ADDRESS: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network/publicipaddresses/web";
-    const OWNER: Uuid = Uuid::from_u128(7);
-    let shelf = Shelf::azure(|objects| {
-        let named = |place: &str, properties| json!({ "id": format!("/{place}"), "name": "web", "location": "westus", "etag": "1", "tags": { "owning-request": OWNER }, "properties": properties });
-        let configuration = json!({ "id": format!("/{INTERFACE}/ipConfigurations/main"), "properties": { "primary": true, "privateIPAddressVersion": "IPv4", "privateIPAddress": "10.0.0.4" } });
-        objects.stock("virtualMachines", MACHINE, &named(MACHINE, json!({ "vmId": "web", "networkProfile": { "networkInterfaces": [{ "id": format!("/{INTERFACE}") }] } })));
-        objects.stock("networkInterfaces", INTERFACE, &named(INTERFACE, json!({ "virtualMachine": { "id": format!("/{MACHINE}") }, "ipConfigurations": [configuration] })));
-        objects.stock("publicIPAddresses", ADDRESS, &named(ADDRESS, json!({ "resourceGuid": "web", "ipAddress": "203.0.113.7" })));
-    });
-    online(Contested { shelf, place: INTERFACE, rival, is_met: AtomicBool::new(false) }, async |_| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
-        let (machines, addresses): (&dyn Supplier<Machine>, &dyn Supplier<Address>) = (subscription, subscription);
-        let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let held = addresses.read(Lookup::Id("web")).await?.ok_or("the address is gone")?;
-        let place = Placement { machine, interface: None };
-        let sent = addresses.change(&ObjectReference { identity: held.identity, owner: Some(OWNER), account: None, scope: None }, &addresses::Change::Assign(place), Uuid::new_v4()).await;
-        let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
-        let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
-        let want = is_ours.then(|| (format!("/{ADDRESS}"), "billing"));
-        assert_eq!(assigned.map(str::to_ascii_lowercase).zip(interface.tag("team")), want, "the address and what the other writer stated: {sent:?}");
-        assert_eq!(sent.err().is_some_and(|error| error.is_rejected()), !is_ours, "nothing was sent to an interface of another owner");
-        Ok(())
-    })
-}
-
-#[test]
-fn an_address_change_at_azure_removes_the_address_of_the_launch_after_any_lost_reply() -> Outcome {
-    const OWNER: Uuid = Uuid::from_u128(7);
-    let shelf = Shelf::azure(|objects| {
-        let place = |part: &str| format!("subscriptions/prod/resourcegroups/shop/providers/microsoft.{part}");
-        let [machine, card] = ["compute/virtualmachines/web", "network/networkinterfaces/web"].map(place);
-        let [launched, front] = ["network/publicipaddresses/launched", "network/publicipaddresses/front"].map(place);
-        let named = |place: &str, properties| {
-            let name = place.rsplit('/').next();
-            json!({ "id": format!("/{place}"), "name": name, "location": "westus", "etag": "1", "tags": { "owning-request": OWNER }, "properties": properties })
-        };
-        let joined = json!({ "primary": true, "privateIPAddressVersion": "IPv4", "privateIPAddress": "10.0.0.4", "publicIPAddress": { "id": format!("/{launched}") } });
-        let configuration = json!({ "id": format!("/{card}/ipConfigurations/main"), "properties": joined });
-        objects.stock("virtualMachines", &machine, &named(&machine, json!({ "vmId": "web", "networkProfile": { "networkInterfaces": [{ "id": format!("/{card}") }] } })));
-        objects.stock("networkInterfaces", &card, &named(&card, json!({ "virtualMachine": { "id": format!("/{machine}") }, "ipConfigurations": [configuration] })));
-        objects.stock("publicIPAddresses", &launched, &named(&launched, json!({ "resourceGuid": "launched", "ipAddress": "203.0.113.6", "deleteOption": "Delete" })));
-        objects.stock("publicIPAddresses", &front, &named(&front, json!({ "resourceGuid": "front", "ipAddress": "203.0.113.7" })));
-    });
-    online(shelf, async |internet| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
-        let (machines, addresses): (&dyn Supplier<Machine>, &dyn Supplier<Address>) = (subscription, subscription);
-        let assign = async |(): &()| {
-            let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-            let front = addresses.read(Lookup::Id("front")).await?.ok_or("the address is gone")?;
-            let held = ObjectReference { identity: front.identity, owner: Some(OWNER), account: None, scope: None };
-            addresses.change(&held, &addresses::Change::Assign(Placement { machine, interface: None }), Uuid::new_v4()).await?;
-            Outcome::Ok(())
-        };
-        let left = async |(): &()| Outcome::Ok(census(addresses).await?.into_iter().map(|found| (found.name, found.observed.assigned.len())).collect::<Vec<_>>());
-        converges(internet, async || Outcome::Ok(()), assign, left).await?;
-        assert_eq!(left(&()).await?, [(Some("front".to_owned()), 1)], "the address of the launch is gone and billed no longer");
         Ok(())
     })
 }
@@ -712,31 +972,13 @@ fn a_google_machine_takes_a_reserved_ipv6_range_for_its_ephemeral_one_and_gives_
 #[test]
 fn an_assignment_refused_after_the_former_address_went_leaves_an_unknown_outcome() -> Outcome {
     let assigns = |request: &Request<Bytes>| request.method() == Method::PATCH && str::from_utf8(request.body()).is_ok_and(|body| body.contains("IPV4_IPV6"));
-    online(Denying { shelf: addressed_instance(), is_denied: assigns }, async |_| {
+    online(Denying { shelf: addressed_instance(), is_denied: assigns, .. }, async |_| {
         let project = &europe_west(&google_key("shop")?)?;
         let addresses: &dyn Supplier<Address> = project;
         let (machine, recorded) = reserved_range(project).await?;
         let place = Placement { machine: &machine, interface: None };
         let refused = addresses.change(&recorded, &addresses::Change::Assign(place), Uuid::new_v4()).await;
         assert!(refused.as_ref().is_err_and(|error| !error.is_rejected()), "the machine has lost its former address: {refused:?}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_droplet_boots_with_the_login_its_launch_states() -> Outcome {
-    const BOOTED: Answers = Answers(|request| {
-        let order = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
-        let (_, settings) = order.get("user_data")?.as_str()?.split_once('\n')?;
-        let settings = settings.parse::<Value>().ok()?;
-        let boots = (settings.pointer("/users/0/name")?.as_str()?, settings.get("disable_root")?.as_bool()?);
-        (boots == ("deploy", true)).then(|| json!({ "droplet": { "id": 7 } }))
-    });
-    online(BOOTED, async |_| {
-        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
-        let server = Server::new("s-1vcpu-1gb", machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() });
-        let machines: &dyn Supplier<Machine> = team;
-        assert_eq!(machines.create(server.request(), Uuid::new_v4()).await?.id.as_deref(), Some("7"));
         Ok(())
     })
 }

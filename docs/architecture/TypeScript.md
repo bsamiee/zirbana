@@ -94,20 +94,29 @@ Secrets in a connection must stay out of every printer the platform has. Hold ea
 
 ### [05.3]-[TYPES_AND_PLAIN_JAVASCRIPT]
 
-One template serves TypeScript and JavaScript. Write its functions as plain JavaScript without an annotation inside. The renderer writes each binding, and decides there whether it has a type:
+Apps get TypeScript source, or plain JavaScript with its declarations. JavaScript for both would lose every TypeScript project that emits: the compiler resolves `./resources.js` to `resources.d.ts` and copies no JavaScript, so the output starts without its reader.
+
+What is equal for all apps stands in whole files of ours: types alone in one, and in the other a statement of plain JavaScript without an annotation inside. TypeScript output copies both and adds the type behind the statement:
 
 ```ts
 type Values = Readonly<Record<string, string | undefined>>;
-type Read = (app: string, values: Values, name: string) => string;
 
-const read: Read = (app, values, name) => {
-    const text = values[name];
-    if (text === undefined) throw new Error(`app ${app} lacks ${name}`);
-    return text;
-};
+interface Decoding {
+    readonly read: (app: string, values: Values, name: string) => string;
+}
+
+const decoding = {
+    read: (app, values, name) => {
+        const text = values[name];
+        if (text === undefined) throw new Error(`app ${app} lacks ${name}`);
+        return text;
+    },
+} as Decoding;
 ```
 
-`Read` types the parameters from outside. The JavaScript form is the same text without the types and `: Read`, so nobody has to find annotations in a body and cut them out. Every function that both forms share follows the same rule.
+`Decoding` types the parameters from outside. JavaScript gets the statement as it is, and its declaration file (`resources.d.ts`) the types, so nobody has to find annotations in a body and cut them out. Every runtime file that both forms share follows the same rule.
+
+What differs by app is a binding with a name, a type and a value. TypeScript writes the whole binding, JavaScript leaves out the type, and the declaration file the value. End a declaration file with `export {};`, as each of its declarations counts as exported otherwise.
 
 ### [05.4]-[COMPILER_AND_LINTER]
 
@@ -135,7 +144,7 @@ Generated files that import each other meet a choice no app setting solves for a
 
 | [INDEX] | [SMELL]                                               | [REBUILD]                                                    |
 | :-----: | :---------------------------------------------------- | :----------------------------------------------------------- |
-|  [01]   | Template cut at a text such as `": Decode = "`        | Annotation at the binding, written by the renderer           |
+|  [01]   | Template cut at a text such as `": Decode = "`        | Whole files, with the type behind the statement              |
 |  [02]   | `any` in a template, and lint rules turned off for it | `unknown` in the body, types at its binding and exports      |
 |  [03]   | Type exported so that `noUnusedLocals` stays quiet    | Type written only for a reader that needs it                 |
 |  [04]   | Connection types of an app invented to generate them  | Types printed from the declaration of the connection         |

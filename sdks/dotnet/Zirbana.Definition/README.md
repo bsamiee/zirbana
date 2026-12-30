@@ -29,9 +29,7 @@ var api = App("api", Dotnet("./Api/Api.csproj"),
     processes: new() { ["web"] = new() { Entry = ["./Api"], Port = 8080 } });
 var web = Machine("web", Ssh(host: "203.0.113.7"));
 
-return Backend("guestbook",
-    apps: [api],
-    environments: [Environment("production", machines: [web], routes: [Route(api.Processes["web"])])]).Write(args);
+return Backend("guestbook", [api, Environment("production", [web, Route(api.Processes["web"])])]).Write(args);
 ```
 
 Run the commands of the engine in that folder.
@@ -42,13 +40,21 @@ zirbana plan production
 ```
 
 - Builders take what they require first and the rest by name. Lists are collection expressions, maps are `new() { ["key"] = value }`
+- `Backend`, `Environment` and `Local` take their parts as one list, in any order, before their options
+- `Environment("production", [web, primary], label: "eu")` states its parts before the option `label`
 - Handles come back from builders. Pass them to other builders, or read their outputs, such as `db.PoolUrl`
 - Read the name of a bucket as `media.BucketValue`, as a member in C# cannot have the name of its type
 - Interpolated strings keep their outputs until the program runs. Plain values in them become text at once
+- `Setting`, `Base64` and `LocalValue` take text with a private part as `Private($"{db.User}:{db.Password}")`, and count as private then
+- `message` of a queue or stream takes its JSON Schema as a `JsonNode`, from `JsonNode.Parse` or as `JsonSchemaExporter` returns it
 - `api.Resource(db)` and `api.Setting(title)` take what one app has, when more than one app holds the same declaration
 - Options with more than one type accept each of them as it is, such as `Ready.Http("/")`, `ProcessRun.Manual` or `"./sql"`
 - Name the record where an option has more than one type, as in `new Structure { Folder = "./sql" }`. Elsewhere `new()` is enough
 - `Json` and `Toml` take data: `Json(new() { ["hosts"] = [db.Host, "localhost"], ["retries"] = 3 })`
+- Build arguments take data as `Json(new PublicTree { ["hosts"] = [db.Host] })`. Any other data counts as private, also a public value alone
+- `Output("route:api.example.com", Property.Host)` reads a field by the address of its object. Build arguments take what is public for every kind
+- `env` of a build takes no `Secret` and no credential such as `db.Password`, as everybody who has the image can read it. Pass them in `secrets`
+- `env` of a process, a container or a daemon also takes a `Dictionary<string, PublicExpression>`, so it can share one with a build
 - Suppliers such as `Aws` and `Cloudflare` have builders of their own, as in `Cloudflare.R2("state")`
 - Write `System.Environment.GetEnvironmentVariable`, as `Environment` alone is the builder here
 

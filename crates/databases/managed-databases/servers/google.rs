@@ -1,4 +1,4 @@
-use core::{iter, ops::RangeInclusive, time::Duration};
+use core::{iter, num::NonZero, ops::RangeInclusive, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -11,25 +11,37 @@ use google_cloud_sql_v1::model::settings::{Edition, SqlActivationPolicy};
 use google_cloud_sql_v1::model::{
     AclEntry, BackupConfiguration, CloneContext, DatabaseInstance, FinalBackupConfig, InstancesCloneRequest, InstancesRestoreBackupRequest, IpConfiguration, LocationPreference, Settings,
     SqlAvailabilityType, SqlInstanceType, SqlInstancesCloneRequest, SqlInstancesDeleteRequest, SqlInstancesInsertRequest, SqlInstancesPatchRequest, SqlInstancesRestoreBackupRequest,
-    SqlInstancesUpdateRequest, SqlIpAddressType, SqlUsersUpdateRequest, User,
+    SqlInstancesUpdateRequest, SqlIpAddressType, SqlUsersUpdateRequest, User, connect_settings, ip_configuration,
 };
 use google_cloud_sql_v1::{model::backup::SqlBackupState, model::database_instance::SqlInstanceState, model::database_instance::sql_out_of_disk_report::SqlOutOfDiskState};
 use ipnet::IpNet;
 use jiff::Timestamp;
-use secrecy::ExposeSecret;
+use reqwest::StatusCode;
+use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zirbana_accounts::google::{Mutation, Project, items, optional};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Guarantees, Idempotency, Location, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier, present};
 
+use super::connections::{UNRECORDED, find_endpoint};
+use super::encoding::{EXPIRY, POSTGRES_PORT, access_rules, expiry, parse_host};
+use super::orders::Missing;
+use super::tags::marks;
 use super::{
-    Access, Backup, Capacity, Change, EXPIRY, Endpoint, Engine, Login, Origin, Point, Principal, Request, Role, Server, Software, Source, State, Trust, access_rules, expiry, find_endpoint, marks,
+    Access, AdministratorLogin, AdministratorSource, Backup, Billing, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Login, Network, Origin, Point, Principal, Request, Role, Server,
+    Software, Source, State, Trust,
 };
-use crate::endpoints::ServerName;
+use crate::{endpoints::ServerName, pools::Pooling};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ADMINISTRATOR: &str = "postgres";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Supplier<Server> for Project {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, Server> {
         let rows = async move {
             let client = self.client.open(SqlInstancesService::builder()).await?;
@@ -52,28 +64,25 @@ impl Supplier<Server> for Project {
     }
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        request.require_postgres(Provider::Google)?;
+        (self as &dyn Access).supports(&request)?;
         let name = match request.origin {
             Origin::Restored { point: Point::Latest | Point::Time(_), .. } if named_owner(request.name) != Some(Owner::Request(owner)) => Owner::name(request.name, owner),
             Origin::Empty { .. } | Origin::Restored { .. } => request.name.to_owned(),
         };
         let request = Request { name: &name, ..request };
         let operation = match request.origin {
-            Origin::Empty { version: None, .. } => Err(Provider::Google.refuse(request.name, "Cloud SQL creates MySQL unless the request states a PostgreSQL version")),
-            Origin::Empty { administrator: Some(Login { user, .. }), .. } if user != "postgres" =>
-                Err(Provider::Google.refuse(user, Refusal::Unsupported("Cloud SQL sets the password of postgres alone"))),
-            Origin::Empty { version: Some(version), administrator } => {
+            Origin::Empty { version, administrator, .. } => {
                 let access = IpConfiguration::new().set_ipv4_enabled(true).set_ssl_mode(SslMode::EncryptedOnly);
                 let body = DatabaseInstance::new()
                     .set_name(request.name)
                     .set_region(self.region()?)
                     .set_settings(create_settings(self, &request, owner, access)?)
-                    .set_database_version(format!("POSTGRES_{version}").as_str())
+                    .set_database_version(database_version(request.name, version)?.as_str())
                     .set_root_password(administrator.map_or_default(|login| login.password.expose_secret().to_owned()));
                 SqlInstancesInsertRequest::new().set_body(body).submit(self).await.map(Some)
             }
-            Origin::Restored { .. } if let Some(held) = Supplier::<Server>::find(self, Lookup::Id(request.name)).await? =>
-                held.is_owned_by(owner).then_some(None).ok_or_else(|| Provider::Google.refuse(request.name, Refusal::State("it exists, and a restore would replace its data"))),
+            Origin::Restored { .. } if let Some(server) = Supplier::<Server>::find(self, Lookup::Id(request.name)).await? =>
+                server.is_owned_by(owner).then_some(None).ok_or_else(|| Provider::Google.refuse(request.name, Refusal::State("it exists, and a restore would replace its data"))),
             Origin::Restored { server, point: Point::Backup(backup) } => Box::pin(restore(self, &request, owner, server, backup)).await.map(Some),
             Origin::Restored { server, point: Point::Latest } => Box::pin(clone_instance(self, &request, server, None)).await.map(Some),
             Origin::Restored { server, point: Point::Time(at) } => Box::pin(clone_instance(self, &request, server, Some(*at))).await.map(Some),
@@ -81,13 +90,12 @@ impl Supplier<Server> for Project {
         Ok(Submission::new(&name, operation?))
     }
 
-    async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        patch(self, &found.identity.id, Settings::new().set_user_labels(labels(&found.identity.id, owner, None))).await.map(Some)
+    async fn mark(&self, server: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        patch(self, &server.identity.id, Settings::new().set_user_labels(labels(&server.identity.id, owner, None))).await.map(Some)
     }
 
     async fn apply(&self, server: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (id, Change { capacity, sources, expires_at, managed_administrator }) = (&server.identity.id, change.missing(&server.observed));
-        (!managed_administrator).ok_or_else(|| Provider::Google.refuse(id, Refusal::Unsupported("managed administrator credentials")))?;
+        let (id, Missing { capacity, sources, expires_at, .. }) = (&server.identity.id, change.missing(Some(&server.observed)));
         let native = current_instance(self, server).await?.ok_or_else(|| Provider::Google.refuse(id, Refusal::Absent))?;
         let settings = native.settings.unwrap_or_default();
         let settings = match capacity {
@@ -101,7 +109,7 @@ impl Supplier<Server> for Project {
         };
         let settings = match sources {
             Some(sources) => {
-                let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(sources)?);
+                let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(&sources)?);
                 settings.set_ip_configuration(access)
             }
             None => settings,
@@ -114,16 +122,19 @@ impl Supplier<Server> for Project {
             None => settings,
         };
         let body = DatabaseInstance::new().set_database_version(native.database_version).set_settings(settings);
-        SqlInstancesUpdateRequest::new().set_instance(id).set_body(body).submit(self).await.map(Some)
+        SqlInstancesUpdateRequest::new().set_instance(id).set_body(body).submit(self).await.map(Some).map_err(|refusal| match refusal.status() {
+            Some(StatusCode::PRECONDITION_FAILED) => refusal.unconfirmed(),
+            _ => refusal,
+        })
     }
 
-    async fn delete(&self, found: &Observation<Server>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = &found.identity.id;
-        let Some(held) = current_instance(self, found).await? else { return Ok(None) };
-        let is_configured = held.settings.and_then(|settings| settings.final_backup_config?.enabled) == Some(true);
-        let copy = match found.observed.expires_at {
+    async fn delete(&self, server: &Observation<Server>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &server.identity.id;
+        let Some(native) = current_instance(self, server).await? else { return Ok(None) };
+        let is_configured = native.settings.and_then(|settings| settings.final_backup_config?.enabled) == Some(true);
+        let copy = match server.observed.expires_at {
             Some(_) => Some(false),
-            None => (found.observed.role != Role::Replica && !is_configured).then_some(true),
+            None => (server.observed.role != Role::Replica && !is_configured).then_some(true),
         };
         present(SqlInstancesDeleteRequest::new().set_instance(id).set_or_clear_enable_final_backup(copy).submit(self).await)
     }
@@ -131,16 +142,28 @@ impl Supplier<Server> for Project {
 
 #[async_trait]
 impl Access for Project {
-    async fn reset_administrator(&self, server: &Observation<Server>, login: &Login, _: Uuid, within: Duration) -> Result<(), ProviderError> {
-        let user = User::new().set_password(login.password.expose_secret());
-        let operation = SqlUsersUpdateRequest::new().set_instance(&server.identity.id).set_name(&login.user).set_body(user).submit(self).await?;
+    fn encodes(&self, request: &Request<'_>) -> Result<(), ProviderError> {
+        match request.origin {
+            Origin::Empty { administrator: Some(Login { user, .. }), .. } if user != ADMINISTRATOR =>
+                Err(Provider::Google.refuse(user, Refusal::Unsupported("Cloud SQL sets the password of postgres alone"))),
+            Origin::Empty { version, .. } => database_version(request.name, version).map(drop),
+            Origin::Restored { .. } => Ok(()),
+        }?;
+        request.sources.map(networks).transpose()?;
+        size_settings(request.capacity, None).map(drop)
+    }
+
+    async fn reset_administrator(&self, server: &Observation<Server>, user: &str, password: Option<&SecretString>, _: Uuid, within: Duration) -> Result<(), ProviderError> {
+        let password = password.ok_or_else(|| Provider::Google.refuse(&server.identity.id, Refusal::State(UNRECORDED)))?;
+        let body = User::new().set_password(password.expose_secret());
+        let operation = SqlUsersUpdateRequest::new().set_instance(&server.identity.id).set_name(user).set_body(body).submit(self).await?;
         self.finish(Some(&operation), "set the password of the database administrator", within).await
     }
 
     async fn find_host(&self, name: &str) -> Result<Option<Observation<Server>>, ProviderError> {
         match ServerName::parse(name) {
-            Some(ServerName { account: Some(project), id: Some(id), .. }) if project == self.id =>
-                Ok(read_instance(self, &id).await?.map(observe_instance).transpose()?.filter(|server| server.observed.connection_name.as_deref() == Some(name))),
+            Some(ServerName { account: Some(project), region, id: Some(id), .. }) if project == self.id =>
+                Ok(read_instance(self, &id).await?.map(observe_instance).transpose()?.filter(|server| server.location.region == region)),
             Some(ServerName { account: Some(_), .. }) => Ok(None),
             Some(ServerName { account: None, .. }) | None => find_endpoint(Supplier::<Server>::list(self), name).await,
         }
@@ -151,6 +174,15 @@ impl Access for Project {
             Principal::Administrator => Ok(None),
             Principal::Identity(user) => Ok(Some(Login { user: user.strip_suffix(".gserviceaccount.com").unwrap_or(user).to_owned(), password: self.client.token().await?.into() })),
         }
+    }
+
+    fn copying(&self, server: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError> {
+        (server.observed.role == Role::Primary).ok_or_else(|| Provider::Google.refuse(&server.identity.id, Refusal::Unsupported("Cloud SQL clones no replica. Copy its primary")))?;
+        let method = match point {
+            Point::Latest if clone_zone(self, &server.observed).is_none() => CopyMethod::Clone,
+            Point::Latest | Point::Time(_) | Point::Backup(_) => CopyMethod::Restore,
+        };
+        Ok(Copying { method, billing: Billing { .. }, .. })
     }
 
     async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
@@ -165,7 +197,11 @@ impl Access for Project {
         let client = self.client.open(SqlConnectService::builder()).await?;
         let answer = client.get_connect_settings().set_project(&self.id).set_instance(&server.identity.id).send().await;
         let settings = answer.map_err(ProviderError::sdk(Provider::Google, "read the certificate authorities of the Cloud SQL instance"))?;
-        Ok(settings.server_ca_cert.map_or(Trust::Unknown, |authority| Trust::Authority(authority.cert)))
+        Ok(match (settings.server_ca_cert, settings.server_ca_mode) {
+            (None, _) => Trust::Unknown,
+            (Some(authority), connect_settings::CaMode::Unspecified | connect_settings::CaMode::GoogleManagedInternalCa) => Trust::Server(authority.cert),
+            (Some(authority), _) => Trust::Authority(authority.cert),
+        })
     }
 
     async fn latest(&self, _: &Observation<Server>) -> Result<(Point, Timestamp), ProviderError> { Ok((Point::Latest, Timestamp::now())) }
@@ -183,6 +219,8 @@ impl Access for Project {
     }
 }
 
+impl Pooling for Project {}
+
 async fn patch(project: &Project, id: &str, settings: Settings) -> Result<Operation, ProviderError> {
     SqlInstancesPatchRequest::new().set_instance(id).set_body(DatabaseInstance::new().set_settings(settings)).submit(project).await
 }
@@ -192,12 +230,12 @@ async fn read_instance(project: &Project, id: &str) -> Result<Option<DatabaseIns
     optional(client.get().set_project(&project.id).set_instance(id).send().await, "read the Cloud SQL instance")
 }
 
-async fn current_instance(project: &Project, found: &Observation<Server>) -> Result<Option<DatabaseInstance>, ProviderError> {
-    let id = &found.identity.id;
+async fn current_instance(project: &Project, server: &Observation<Server>) -> Result<Option<DatabaseInstance>, ProviderError> {
+    let id = &server.identity.id;
     let Some(native) = read_instance(project, id).await? else { return Ok(None) };
     let (immutable, owner) = ownership(&native);
-    (native.name == *id && immutable == found.identity.immutable).ok_or_else(|| Provider::Google.refuse(id, Refusal::Replaced))?;
-    (owner == found.owner).ok_or_else(|| Provider::Google.refuse(id, Refusal::Foreign))?;
+    (native.name == *id && immutable == server.identity.immutable).ok_or_else(|| Provider::Google.refuse(id, Refusal::Replaced))?;
+    (owner == server.owner).ok_or_else(|| Provider::Google.refuse(id, Refusal::Foreign))?;
     Ok(Some(native))
 }
 
@@ -213,15 +251,11 @@ async fn restore(project: &Project, request: &Request<'_>, owner: Uuid, server: 
 }
 
 async fn clone_instance(project: &Project, request: &Request<'_>, server: &str, at: Option<Timestamp>) -> Result<Operation, ProviderError> {
-    request.sources.map(networks).transpose()?;
-    size_settings(request.capacity, None)?;
     let source = Supplier::<Server>::find(project, Lookup::Id(server)).await?.ok_or_else(|| Provider::Google.refuse(server, Refusal::Absent))?;
-    let Server { engine, network, zone, .. } = &source.observed;
-    let matches_source = *engine == Software::Known(request.engine)
-        && source.location.region.as_deref() == Some(project.region()?)
-        && request.network.is_none_or(|wanted| network.as_deref() == Some(wanted.id.as_str()));
-    matches_source.ok_or_else(|| Provider::Google.refuse(request.name, Refusal::Unsupported("a clone keeps the engine, region and network of its source")))?;
-    let zone = project.location.zone.as_ref().filter(|selected| at.is_some() || zone.as_ref() != Some(*selected));
+    let is_at_source =
+        source.location.region.as_deref() == Some(project.region()?) && request.network.is_none_or(|desired| source.observed.network.as_ref().is_some_and(|current| current.id == desired.id));
+    is_at_source.ok_or_else(|| Provider::Google.refuse(request.name, Refusal::Unsupported("a clone keeps the region and network of its source")))?;
+    let zone = at.map_or_else(|| clone_zone(project, &source.observed), |_| project.location.zone.as_ref());
     if let Some(at) = at {
         let is_logged = project.window(&source).await?.contains(&at);
         is_logged.ok_or_else(|| Provider::Google.refuse(format_args!("{server} at {at}"), Refusal::State("the server keeps no log that reaches that time")))?;
@@ -232,6 +266,8 @@ async fn clone_instance(project: &Project, request: &Request<'_>, server: &str, 
         .set_or_clear_preferred_zone(zone.cloned());
     SqlInstancesCloneRequest::new().set_instance(server).set_body(InstancesCloneRequest::new().set_clone_context(copy)).submit(project).await
 }
+
+fn clone_zone<'project>(project: &'project Project, source: &Server) -> Option<&'project String> { project.location.zone.as_ref().filter(|selected| source.zone.as_ref() != Some(*selected)) }
 
 fn create_settings(project: &Project, request: &Request<'_>, owner: Uuid, access: IpConfiguration) -> Result<Settings, ProviderError> {
     let access = match request.network {
@@ -259,6 +295,10 @@ fn size_settings(capacity: &Capacity, current: Option<&Capacity>) -> Result<(Str
     Ok((capacity.size.clone(), edition, availability, storage))
 }
 
+fn database_version(name: &str, version: Option<&str>) -> Result<String, ProviderError> {
+    version.map(|version| format!("POSTGRES_{version}")).ok_or_else(|| Provider::Google.refuse(name, "Cloud SQL creates MySQL unless the request states a PostgreSQL version"))
+}
+
 fn disposable(settings: Settings) -> Settings {
     let backups = BackupConfiguration::new().set_enabled(false).set_point_in_time_recovery_enabled(false);
     let settings = settings.set_backup_configuration(backups).set_final_backup_config(FinalBackupConfig::new().set_enabled(false));
@@ -283,9 +323,9 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
     let nonempty = |text: String| (!text.is_empty()).then_some(text);
     let (family, version) = native.database_version.name().and_then(|name| name.split_once('_')).ok_or_else(|| ProviderError::incomplete(Provider::Google, &native.name))?;
     let (engine, port) = match family {
-        "POSTGRES" => (Engine::Postgres.into(), 5432),
-        "MYSQL" => (Software::Other("mysql".to_owned()), 3306),
-        family => (Software::Other(family.to_ascii_lowercase()), 1433),
+        "POSTGRES" => (Engine::Postgres.into(), POSTGRES_PORT),
+        "MYSQL" => (Software::Other("mysql".to_owned()), const { NonZero::new(3306).unwrap() }),
+        family => (Software::Other(family.to_ascii_lowercase()), const { NonZero::new(1433).unwrap() }),
     };
     let (immutable, owner) = ownership(&native);
     let role = match native.instance_type {
@@ -293,6 +333,8 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
         SqlInstanceType::CloudSqlInstance => Role::Primary,
         _ => Role::Unknown,
     };
+    let settings = native.settings.unwrap_or_default();
+    let access = settings.ip_configuration.unwrap_or_default();
     let addresses = native.ip_addresses.into_iter().filter_map(|mapping| match mapping.r#type {
         SqlIpAddressType::Primary => Some((mapping.ip_address, false)),
         SqlIpAddressType::Private => Some((mapping.ip_address, true)),
@@ -303,9 +345,13 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
         (DnsScope::Instance, ConnectionType::PrivateServicesAccess | ConnectionType::PrivateServiceConnect) => Some((mapping.name, true)),
         _ => None,
     });
-    let database = (engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
-    let endpoints = addresses.chain(names).map(|(host, private)| Endpoint { host, port, role, private: Some(private), database: database.clone(), .. }).collect();
-    let settings = native.settings.unwrap_or_default();
+    let (addresses, names) = (addresses.collect::<Vec<_>>(), names.collect::<Vec<_>>());
+    let hosts = match access.server_ca_mode {
+        None | Some(ip_configuration::CaMode::Unspecified | ip_configuration::CaMode::GoogleManagedInternalCa) => [addresses, names],
+        Some(_) => [names, addresses],
+    };
+    let endpoints =
+        hosts.into_iter().flatten().filter_map(|(host, private)| Some((parse_host(&host)?, private))).map(|(host, private)| Endpoint { host, port, role, private: Some(private), .. }).collect();
     let is_full = native.out_of_disk_report.and_then(|report| report.sql_out_of_disk_state) == Some(SqlOutOfDiskState::SoftShutdown);
     let failure = match native.state {
         _ if is_full => Some("out of storage"),
@@ -314,7 +360,9 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
         _ => None,
     };
     let state = native.state.name().map(|name| if native.state == SqlInstanceState::PendingDelete { State::Deleting } else { State::Native(name.to_owned()) });
-    let access = settings.ip_configuration.unwrap_or_default();
+    let is_public = access.ipv4_enabled == Some(true);
+    let administrator =
+        (engine == Software::Known(Engine::Postgres)).then(|| AdministratorLogin { user: ADMINISTRATOR.to_owned(), database: "postgres".to_owned(), password: AdministratorSource::Caller });
     let observed = Server {
         engine,
         version: Some(version.to_owned()),
@@ -322,11 +370,10 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
         state,
         role,
         zone: nonempty(native.gce_zone),
-        network: nonempty(access.private_network),
+        network: nonempty(access.private_network).map(|id| Network { id, dns_zone: None, public: is_public }),
         sources: Some(access.authorized_networks.into_iter().map(|entry| Source::parse_network(entry.value)).collect()),
         endpoints,
-        connection_name: nonempty(native.connection_name),
-        administrator: database.as_ref().map(|_| "postgres".to_owned()),
+        administrator,
         created_at: native.create_time.and_then(timestamp),
         expires_at: settings.user_labels.get(&label(EXPIRY, &native.name)).and_then(|at| expiry(at)),
         ..

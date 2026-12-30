@@ -1,20 +1,24 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use heck::{ToLowerCamelCase, ToUpperCamelCase};
+use heck::{ToLowerCamelCase, ToSnakeCase, ToUpperCamelCase};
 use itertools::Itertools;
 use serde_json::Value;
 
-use super::{Catalog, Declaration, Field, Presence, Shape, quoted, unique};
+use crate::csharp::{Spelling, members, summary};
+use crate::declarations::{Body, Case, Catalog, Declaration, Field, Form, Presence, Type, Usage, quoted};
+use crate::schema::{Width, Word};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const RESERVED: &[&str] = &[
     "AlternativeClassifier",
+    "CaseClassifier",
     "Engine",
     "Guid",
     "IReadOnlyDictionary",
     "IReadOnlyList",
+    "IWord",
     "JsonDocument",
     "JsonElement",
     "JsonException",
@@ -29,265 +33,234 @@ pub(super) const RESERVED: &[&str] = &[
     "Type",
     "Utf8JsonReader",
     "Utf8JsonWriter",
+    "WordConverter",
 ];
+
+const OPTIONS: &str = "AllowOutOfOrderMetadataProperties = true, GenerationMode = JsonSourceGenerationMode.Metadata, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, \
+    RespectNullableAnnotations = true, MaxDepth = int.MaxValue";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Syntax<'catalog> {
-    catalog: &'catalog Catalog<'catalog>,
-    variants: BTreeMap<&'catalog str, (&'catalog str, &'catalog str, &'catalog str)>,
+#[derive(Clone, Copy)]
+struct Renderer<'catalog, 'schema> {
+    spelling: Spelling<'catalog, 'schema>,
+    is_snake_case: bool,
 }
 
-impl<'catalog> Syntax<'catalog> {
-    fn new(catalog: &'catalog Catalog<'catalog>) -> Self {
-        let variants = catalog
-            .declarations
+impl<'catalog, 'schema> Renderer<'catalog, 'schema> {
+    fn new(catalog: &'catalog Catalog<'schema>) -> Self {
+        let mut names = catalog.declarations.values().filter_map(|own| own.body.fields()).flatten().map(|field| field.name);
+        Self { spelling: Spelling { catalog, usage: Usage::Report }, is_snake_case: names.any(|name| name.contains('_')) }
+    }
+
+    fn declare(&self, access: &str, name: &str, Declaration { description, body, .. }: &Declaration<'_>) -> Option<String> {
+        let catalog = self.spelling.catalog;
+        let target = self.spelling.annotation(&Type(Form::Declared(name.to_owned())));
+        let declared = match (body, catalog.tag(name)) {
+            _ if catalog.alias(name).is_some() => return None,
+            (Body::Words(words), _) if catalog.is_reported(name) => open_words(access, name, words),
+            (Body::Words(words), _) => {
+                let rows = iter::zip(words, members(name, words.iter().map(|word| word.text.as_str())));
+                let rows = rows.map(|(word, (text, member))| format!("{}    [JsonStringEnumMemberName({})] {member},", summary("    ", word.description), quoted(text))).join("\n");
+                format!("[JsonConverter(typeof(JsonStringEnumConverter<{name}>))]\n{access} enum {name}\n{{\n{rows}\n}}")
+            }
+            (Body::Union(_), Some((key, tags))) => self.tagged(access, name, &target, key, &tags),
+            (Body::Union(cases), None) => self.union(access, name, &target, cases),
+            (Body::Record(fields), _) => self.record(access, name, &target, fields),
+            (Body::Alias(_) | Body::Expression(_) | Body::Tree(_), _) => return None,
+        };
+        Some(format!("{}{declared}", summary("", *description)))
+    }
+
+    // --- [CASES]
+
+    fn tagged(&self, access: &str, name: &str, target: &str, key: &str, tags: &BTreeMap<&str, &str>) -> String {
+        let is_generic = self.spelling.catalog.is_parameterized(name);
+        let generic = if is_generic { "<>" } else { "" };
+        let attributes = tags.iter().map(|(case, tag)| format!("[JsonDerivedType(typeof({case}{generic}), {})]\n", quoted(tag))).join("");
+        let key = quoted(key);
+        if is_generic || !self.spelling.catalog.is_reported(name) {
+            return format!("[JsonPolymorphic(TypeDiscriminatorPropertyName = {key})]\n{attributes}{access} closed record {target};");
+        }
+        format!(
+            "[JsonPolymorphic(TypeDiscriminatorPropertyName = {key}, TypeClassifier = typeof(CaseClassifier<{name}>))]\n{attributes}[JsonDerivedType(typeof({name}Unrecognized))]\
+                \n{access} closed record {target};\n\n{access} sealed record {name}Unrecognized : {name}\n{{\
+                \n    [JsonExtensionData] public IDictionary<string, JsonElement> Fields {{ get; set; }} = new Dictionary<string, JsonElement>();\n}}"
+        )
+    }
+
+    fn union(&self, access: &str, name: &str, target: &str, cases: &[Case<'_>]) -> String {
+        let is_generic = self.spelling.catalog.is_parameterized(name);
+        let is_open = self.spelling.catalog.is_reported(name) && !is_generic && !cases.iter().any(|case| matches!(case.value.0, Form::Json));
+        let types = cases.iter().map(|case| self.spelling.annotation(&case.value)).chain(is_open.then(|| "JsonElement".to_owned())).unique().join(", ");
+        let declared = format!("{access} union {target}({types});");
+        let tokens = cases.iter().map(|case| self.token(&case.value)).collect::<Option<Vec<_>>>();
+        if is_generic || !is_open && tokens.is_some_and(|tokens| tokens.into_iter().all_unique()) {
+            return declared;
+        }
+        let keys = |case: &Case<'_>| {
+            let fields = case.value.declared().and_then(|name| self.spelling.catalog.body(name)).and_then(Body::fields)?;
+            Some(fields.iter().filter(|field| field.is_required()).map(|field| field.name).collect::<BTreeSet<_>>())
+        };
+        let has_equal_keys = !cases.iter().filter_map(keys).all_unique();
+        let has_text = cases.iter().any(|case| self.spelling.catalog.is_text(&case.value));
+        let arms = cases
             .iter()
-            .flat_map(|(name, body)| {
-                let discriminator = match body {
-                    Declaration::Union(options) => tagged(catalog, options),
-                    _ => None,
-                };
-                discriminator.into_iter().flat_map(move |(field, cases)| cases.into_iter().map(move |(variant, tag)| (variant, (name.as_str(), field, tag))))
-            })
-            .collect();
-        Self { catalog, variants }
+            .sorted_by_key(|case| matches!(case.value.0, Form::Map(_) | Form::Json))
+            .map(|case| format!("        _ when {} => typeof({}),\n", self.accepts(&case.value, is_open && !has_text, has_equal_keys), self.spelling.type_name(&case.value)));
+        let otherwise = if is_open { "typeof(JsonElement)" } else { "null" };
+        format!(
+            "[JsonUnion(TypeClassifier = typeof({name}Classifier))]\n{declared}\n\n{access} sealed class {name}Classifier : AlternativeClassifier<{name}>\
+                \n{{\n    protected override Type? Select(JsonElement value) => value switch\n    {{\n{}        _ => {otherwise},\n    }};\n}}",
+            arms.collect::<String>()
+        )
     }
 
-    fn sole(&self, name: &str) -> Option<&'catalog Shape> {
-        match self.catalog.declarations.get(name)? {
-            Declaration::Union(options) => {
-                let is_plain = options.iter().flat_map(Shape::nested).all(|shape| !matches!(shape, Shape::Reference(_) | Shape::Applied(..) | Shape::Parameter));
-                options.first().filter(|_| is_plain && options.iter().map(|option| self.type_name(option)).all_equal())
+    fn token(&self, value: &Type) -> Option<&'static str> {
+        match &self.spelling.catalog.resolved(value).0 {
+            Form::Null | Form::Literal(Value::Null) => Some("Null"),
+            Form::Boolean | Form::Literal(Value::Bool(_)) => Some("True"),
+            Form::Number | Form::Integer(_) | Form::Literal(Value::Number(_)) => Some("Number"),
+            Form::Text | Form::Uuid | Form::Microseconds | Form::Literal(_) => Some("String"),
+            Form::List { .. } | Form::Tuple(_) => Some("Array"),
+            Form::Map(_) => Some("Object"),
+            Form::Declared(name) | Form::Applied { name, .. } => self.spelling.catalog.body(name)?.fields().map(|_| "Object"),
+            _ => None,
+        }
+    }
+
+    fn accepts(&self, value: &Type, admits_any_word: bool, compares_kinds: bool) -> String {
+        let token = |token: &str| format!("value.ValueKind == JsonValueKind.{token}");
+        let value = self.spelling.catalog.resolved(value);
+        let body = value.declared().and_then(|name| self.spelling.catalog.body(name));
+        match (&value.0, body) {
+            (_, Some(Body::Record(fields))) => {
+                let properties = fields.iter().filter(|field| field.is_required()).map(|field| match &field.value.0 {
+                    Form::Literal(word) => format!("HasMember(value, {}, {})", quoted(field.name), quoted(&word.to_string())),
+                    _ if compares_kinds && let Some(kind) = self.token(&field.value) => format!("HasKind(value, {}, JsonValueKind.{kind})", quoted(field.name)),
+                    _ => format!("value.TryGetProperty({}, out _)", quoted(field.name)),
+                });
+                iter::once(token("Object")).chain(properties).join(" && ")
             }
-            Declaration::Record(_) | Declaration::Words(_) => None,
+            (_, Some(Body::Words(_))) if admits_any_word => token("String"),
+            (_, Some(Body::Words(words))) => format!("{} && ({})", token("String"), words.iter().map(|word| format!("value.ValueEquals({})", quoted(&word.text))).join(" || ")),
+            (_, Some(Body::Union(cases))) => format!("({})", cases.iter().map(|case| self.accepts(&case.value, admits_any_word, compares_kinds)).join(" || ")),
+            (Form::Boolean, _) => "value.ValueKind is JsonValueKind.True or JsonValueKind.False".to_owned(),
+            (Form::Integer(Width { unsigned, wide }), _) => format!("{} && value.TryGet{}Int{}(out _)", token("Number"), if *unsigned { "U" } else { "" }, if *wide { 64 } else { 32 }),
+            (Form::Uuid, _) if !self.spelling.catalog.is_closed() => format!("{} && value.TryGetGuid(out _)", token("String")),
+            (Form::Literal(Value::String(word)), _) => format!("{} && value.ValueEquals({})", token("String"), quoted(word)),
+            (Form::Literal(word), _) => format!("value.GetRawText() == {}", quoted(&word.to_string())),
+            (Form::Nullable(item), _) => format!("({} || {})", token("Null"), self.accepts(item, admits_any_word, compares_kinds)),
+            _ => self.token(value).map_or_else(|| "value.ValueKind != JsonValueKind.Undefined".to_owned(), token),
         }
     }
 
-    fn annotation(&self, shape: &Shape) -> String { self.shape(shape, "?") }
+    // --- [RECORDS]
 
-    fn type_name(&self, shape: &Shape) -> String { self.shape(shape, "") }
-
-    fn shape(&self, shape: &Shape, nullable_reference: &str) -> String {
-        let nested = |item: &Shape| self.shape(item, nullable_reference);
-        match shape {
-            Shape::Json => "JsonElement".to_owned(),
-            Shape::Null => "JsonElement?".to_owned(),
-            Shape::Boolean | Shape::Literal(Value::Bool(_)) => "bool".to_owned(),
-            Shape::Integer { unsigned, wide } => format!("{}{}", if *unsigned { "u" } else { "" }, if *wide { "long" } else { "int" }),
-            Shape::Number | Shape::Literal(Value::Number(_)) => "double".to_owned(),
-            Shape::String | Shape::Literal(_) => "string".to_owned(),
-            Shape::Guid => "Guid".to_owned(),
-            Shape::Parameter => "T".to_owned(),
-            Shape::Reference(name) => self.sole(name).map_or_else(|| self.catalog.named(name, "<T>"), nested),
-            Shape::Applied(name, item) => format!("{name}<{}>", nested(item)),
-            Shape::Nullable(item) => format!("{}{}", nested(item), if self.is_value_type(item) { "?" } else { nullable_reference }),
-            Shape::List(item) => format!("IReadOnlyList<{}>", nested(item)),
-            Shape::Map(item) => format!("IReadOnlyDictionary<string, {}>", nested(item)),
-            Shape::Tuple(items) => format!("Tuple{}<{}>", items.len(), items.iter().map(nested).join(", ")),
-        }
+    fn record(&self, access: &str, name: &str, target: &str, fields: &[Field<'_>]) -> String {
+        let catalog = self.spelling.catalog;
+        let parent = catalog.declarations.keys().find_map(|parent| catalog.tag(parent).filter(|(_, tags)| tags.contains_key(name)).map(|(key, _)| (parent, key)));
+        let base = parent.map_or_else(String::new, |(parent, _)| format!(" : {}", self.spelling.annotation(&Type(Form::Declared(parent.clone())))));
+        let written = fields.iter().filter(|field| parent.is_none_or(|(_, key)| field.name != key)).collect::<Vec<_>>();
+        let properties = iter::zip(&written, members(name, written.iter().map(|field| field.name))).map(|(field, (_, member))| {
+            let shape = self.spelling.annotation(&field.value);
+            let is_spelled_alike =
+                if self.is_snake_case { member.to_snake_case() == field.name && !field.name.contains(|digit: char| digit.is_ascii_digit()) } else { member.to_lower_camel_case() == field.name };
+            let rename = if is_spelled_alike { String::new() } else { format!("[JsonPropertyName({})] ", quoted(field.name)) };
+            let (attributes, modifier, shape) = match (&field.value.0, field.presence) {
+                (Form::Literal(_), _) | (Form::Nullable(_) | Form::Null, Presence::Optional) => ("", "", shape),
+                (_, Presence::ExplicitNull) => ("[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ", "", format!("Optional<{shape}>")),
+                (Form::Nullable(_) | Form::Null, Presence::Required) => ("[JsonIgnore(Condition = JsonIgnoreCondition.Never)] ", "required ", shape),
+                (_, Presence::Required) => ("", "required ", shape),
+                (_, Presence::Optional) => ("", "", format!("{shape}?")),
+            };
+            let accessor = if let Form::Literal(value) = &field.value.0 { format!("=> {value};") } else { "{ get; init; }".to_owned() };
+            format!("{}    {rename}{attributes}public {modifier}{shape} {member} {accessor}", summary("    ", field.description))
+        });
+        let properties = properties.collect::<Vec<_>>().join("\n");
+        let body = if properties.is_empty() { ";".to_owned() } else { format!("\n{{\n{properties}\n}}") };
+        format!("{access} sealed record {target}{base}{body}")
     }
 
-    fn is_value_type(&self, shape: &Shape) -> bool {
-        match shape {
-            Shape::Reference(name) if let Some(sole) = self.sole(name) => self.is_value_type(sole),
-            Shape::Reference(name) => matches!(self.catalog.declarations.get(name), Some(Declaration::Words(_) | Declaration::Union(_))) && !self.variants.values().any(|(parent, ..)| *parent == name),
-            Shape::Json | Shape::Null | Shape::Boolean | Shape::Integer { .. } | Shape::Number | Shape::Guid | Shape::Literal(Value::Bool(_) | Value::Number(_)) => true,
-            Shape::String | Shape::Literal(_) | Shape::Parameter | Shape::Nullable(_) | Shape::List(_) | Shape::Tuple(_) | Shape::Map(_) | Shape::Applied(..) => false,
-        }
-    }
+    // --- [CONTEXT]
 
-    fn declare(&self, name: &str, body: &Declaration) -> String {
-        let target = self.catalog.named(name, "<T>");
-        match body {
-            Declaration::Words(words) => {
-                let mut names = BTreeSet::from([name.to_owned()]);
-                let fields = words.iter().map(|value| format!("    [JsonStringEnumMemberName({})] {},", quoted(value), unique(&mut names, value))).format("\n");
-                format!("[JsonConverter(typeof(JsonStringEnumConverter<{name}>))]\npublic enum {name}\n{{\n{fields}\n}}")
-            }
-            Declaration::Union(options) => {
-                let cases = self.variants.iter().filter(|(_, (parent, ..))| *parent == name).collect_vec();
-                match cases.first() {
-                    Some((_, (_, key, _))) => {
-                        let generic = self.catalog.parameterized.get(name).map_or("", |_| "<>");
-                        let attributes = cases.iter().map(|(variant, (_, _, tag))| format!("[JsonDerivedType(typeof({variant}{generic}), {})]", quoted(tag))).format("\n");
-                        format!("[JsonPolymorphic(TypeDiscriminatorPropertyName = {})]\n{attributes}\npublic closed record {target};", quoted(key))
-                    }
-                    None => self.union(name, &target, options),
-                }
-            }
-            Declaration::Record(fields) => self.record(name, &target, fields),
-        }
-    }
-
-    fn union(&self, name: &str, target: &str, cases: &[Shape]) -> String {
-        let types = cases.iter().map(|option| self.annotation(option)).unique().format(", ");
-        let declared = format!("public union {target}({types});");
-        if target != name || cases.iter().map(|shape| self.token(shape)).collect::<Option<Vec<_>>>().is_some_and(|tokens| tokens.into_iter().all_unique()) {
-            declared
-        } else {
-            let classifier = format!("{name}Classifier");
-            let arms = cases
-                .iter()
-                .sorted_by_key(|shape| matches!(shape, Shape::Map(_) | Shape::Json))
-                .map(|shape| format!("        _ when {} => typeof({}),", self.accepts(shape), self.type_name(shape)))
-                .format("\n");
-            format!(
-                "[JsonUnion(TypeClassifier = typeof({classifier}))]\n{declared}\n\npublic sealed class {classifier} : AlternativeClassifier<{name}>\
-                    \n{{\n    protected override Type? Select(JsonElement value) => value switch\n    {{\n{arms}\n        _ => null,\n    }};\n}}"
-            )
-        }
-    }
-
-    fn token(&self, shape: &Shape) -> Option<&'static str> {
-        match shape {
-            Shape::Json | Shape::Parameter | Shape::Nullable(_) => None,
-            Shape::Null | Shape::Literal(Value::Null) => Some("Null"),
-            Shape::Boolean | Shape::Literal(Value::Bool(_)) => Some("Boolean"),
-            Shape::Number | Shape::Integer { .. } | Shape::Literal(Value::Number(_)) => Some("Number"),
-            Shape::String | Shape::Guid | Shape::Literal(_) => Some("String"),
-            Shape::List(_) | Shape::Tuple(_) => Some("Array"),
-            Shape::Map(_) => Some("Object"),
-            Shape::Reference(name) if let Some(sole) = self.sole(name) => self.token(sole),
-            Shape::Reference(name) | Shape::Applied(name, _) => match self.catalog.declarations.get(name)? {
-                Declaration::Record(_) if !self.variants.contains_key(name.as_str()) => Some("Object"),
-                Declaration::Words(_) | Declaration::Record(_) | Declaration::Union(_) => None,
-            },
-        }
-    }
-
-    fn accepts(&self, shape: &Shape) -> String {
-        let token = |token| format!("value.ValueKind == JsonValueKind.{token}");
-        match shape {
-            Shape::Reference(name) | Shape::Applied(name, _) => match &self.catalog.declarations[name] {
-                Declaration::Record(fields) => {
-                    let properties = fields.iter().filter(|field| field.presence == Presence::Required).map(|field| match &field.shape {
-                        Shape::Literal(value) => format!("HasMember(value, {}, {})", quoted(&field.name), quoted(&value.to_string())),
-                        _ => format!("value.TryGetProperty({}, out _)", quoted(&field.name)),
-                    });
-                    iter::once(token("Object")).chain(properties).join(" && ")
-                }
-                Declaration::Words(words) => format!("({} && ({}))", token("String"), words.iter().map(|word| format!("value.ValueEquals({})", quoted(word))).join(" || ")),
-                Declaration::Union(cases) => format!("({})", cases.iter().map(|case| self.accepts(case)).join(" || ")),
-            },
-            Shape::Boolean => "(value.ValueKind is JsonValueKind.True or JsonValueKind.False)".to_owned(),
-            Shape::Integer { unsigned, wide } => format!("{} && value.TryGet{}Int{}(out _)", token("Number"), if *unsigned { "U" } else { "" }, if *wide { 64 } else { 32 }),
-            Shape::Guid => format!("{} && value.TryGetGuid(out _)", token("String")),
-            Shape::Literal(Value::String(word)) => format!("{} && value.ValueEquals({})", token("String"), quoted(word)),
-            Shape::Literal(value) => format!("value.GetRawText() == {}", quoted(&value.to_string())),
-            Shape::Nullable(item) => format!("({} || {})", token("Null"), self.accepts(item)),
-            _ => self.token(shape).map_or_else(|| "value.ValueKind != JsonValueKind.Undefined".to_owned(), token),
-        }
-    }
-
-    fn record(&self, name: &str, target: &str, fields: &[Field]) -> String {
-        let variant = self.variants.get(name);
-        let parent = variant.map_or_else(String::new, |(parent, ..)| format!(" : {}", self.catalog.named(parent, "<T>")));
-        let mut names = [name, "Clone", "Deconstruct", "EqualityContract", "Equals", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        let properties = fields
-            .iter()
-            .filter(|field| variant.is_none_or(|(_, key, _)| field.name != *key))
-            .map(|field| {
-                let member = unique(&mut names, &field.name);
-                let shape = self.annotation(&field.shape);
-                let rename = if member.to_lower_camel_case() == field.name { String::new() } else { format!("[JsonPropertyName({})] ", quoted(&field.name)) };
-                let (attributes, modifier, shape) = match (&field.shape, field.presence) {
-                    (Shape::Literal(_), _) | (Shape::Nullable(_) | Shape::Null, Presence::Optional) => ("", "", shape),
-                    (_, Presence::ExplicitNull) => ("[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ", "", format!("Optional<{shape}>")),
-                    (Shape::Nullable(_) | Shape::Null, Presence::Required) => ("[JsonIgnore(Condition = JsonIgnoreCondition.Never)] ", "required ", shape),
-                    (_, Presence::Required) => ("", "required ", shape),
-                    (_, Presence::Optional) => ("", "", format!("{shape}?")),
-                };
-                let accessor = match &field.shape {
-                    Shape::Literal(value) => format!("=> {value};"),
-                    _ => "{ get; init; }".to_owned(),
-                };
-                format!("    {rename}{attributes}public {modifier}{shape} {member} {accessor}")
-            })
-            .join("\n");
-        match properties.as_str() {
-            "" => format!("public sealed record {target}{parent};"),
-            body => format!("public sealed record {target}{parent}\n{{\n{body}\n}}"),
-        }
+    fn context(&self, name: &str, serialized: &BTreeSet<String>, constants: &str) -> String {
+        let policy = if self.is_snake_case { "SnakeCaseLower" } else { "CamelCase" };
+        let has_durations = self.spelling.catalog.declarations.values().flat_map(|own| own.body.types()).flat_map(Type::nested).any(|value| matches!(value.0, Form::Microseconds));
+        let converters = if has_durations { ", Converters = [typeof(MicrosecondsConverter)]" } else { "" };
+        let types = serialized.iter().map(|own| format!("[JsonSerializable(typeof({own}))]\n")).join("");
+        let options = format!("[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.{policy}, {OPTIONS}{converters})]");
+        format!("{options}\n{types}internal sealed partial class {name} : JsonSerializerContext{constants}")
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(catalog: &Catalog<'_>) -> String {
-    let syntax = Syntax::new(catalog);
-    let declarations = catalog.declarations.iter().filter(|(name, _)| syntax.sole(name).is_none()).map(|(name, body)| syntax.declare(name, body)).format("\n\n");
-    let operations = catalog
-        .operations
-        .iter()
-        .map(|(name, (input, output))| {
-            format!("    public static Operation<{}, {}> {} {{ get; }} = new({});", syntax.annotation(input), syntax.annotation(output), name.to_upper_camel_case(), quoted(name))
-        })
-        .format("\n");
-    let roots = catalog.operations.values().flat_map(|(input, output)| [input, output]).flat_map(Shape::nested);
-    let tuples = catalog
-        .declarations
-        .values()
-        .flat_map(Declaration::shapes)
-        .chain(roots)
-        .filter_map(|shape| match shape {
-            Shape::Tuple(parts) => Some(parts),
-            _ => None,
-        })
-        .collect_vec();
-    let tuple_types = tuples.iter().map(|parts| parts.len()).unique().sorted().map(tuple).format("\n\n");
-    let metadata = catalog.operations.values().flat_map(|(input, output)| [syntax.type_name(input), format!("OperationResult<{}>", syntax.type_name(output))]);
-    let explicit = catalog.declarations.values().filter_map(Declaration::fields).flatten().filter(|field| field.presence == Presence::ExplicitNull).map(|field| &field.shape);
-    let adapted = tuples.iter().flat_map(|parts| parts.iter()).chain(explicit).map(|shape| syntax.type_name(shape));
-    let serializers = metadata.chain(adapted).chain(["Progress".to_owned()]).sorted().dedup().map(|name| format!("[JsonSerializable(typeof({name}))]")).format("\n");
-    let prefix = quoted(catalog.progress_prefix);
+pub(super) fn operations(catalog: &Catalog<'_>, operations: &BTreeMap<&str, (Type, Type)>, progress_prefix: &str) -> String {
+    let renderer = Renderer::new(catalog);
+    let spelling = renderer.spelling;
+    let declarations = catalog.declarations.iter().filter_map(|(name, own)| renderer.declare("public", name, own));
+    let requests = operations.iter().map(|(name, (input, output))| {
+        format!("    public static Operation<{}, {}> {} {{ get; }} = new({});", spelling.annotation(input), spelling.annotation(output), name.to_upper_camel_case(), quoted(name))
+    });
+    let requests = format!("public static class Requests\n{{\n{}\n}}", requests.format("\n"));
+    let stated = operations.values().flat_map(|(input, output)| [input, output]).chain(catalog.declarations.values().flat_map(|own| own.body.types()));
+    let tuples = stated.flat_map(Type::nested).filter_map(|value| if let Form::Tuple(items) = &value.0 { Some(items) } else { None }).collect::<Vec<_>>();
+    let converters = tuples.iter().map(|items| items.len()).unique().sorted().map(tuple);
+    let suggested = "OperationResult<JsonElement>".to_owned();
+    let roots = operations.values().flat_map(|(input, output)| [spelling.type_name(input), format!("OperationResult<{}>", spelling.type_name(output))]);
+    let explicit = catalog.declarations.values().filter_map(|own| own.body.fields()).flatten().filter(|field| field.presence == Presence::ExplicitNull).map(|field| &field.value);
+    let adapted = tuples.iter().flat_map(|items| items.iter().map(|item| &**item)).chain(explicit).map(|value| spelling.type_name(value));
+    let serialized = roots.chain(adapted).chain(["Progress".to_owned(), suggested]).collect::<BTreeSet<_>>();
+    let context = renderer.context("OperationJson", &serialized, &format!("\n{{\n    internal const string ProgressPrefix = {};\n}}", quoted(progress_prefix)));
+    let written = declarations.chain(converters).chain([requests, context]).join("\n\n");
     format!(
         "// <auto-generated/>\n// Inputs, results and progress of engine operations, written by `cargo xtask generate` from their Rust types.\n#nullable enable\
-            \n\nusing System.Text.Json;\nusing System.Text.Json.Serialization;\n\nnamespace Zirbana.Operations;\
-            \n\n{declarations}\n\n{tuple_types}\n\npublic static class Requests\n{{\n{operations}\n}}\
-            \n\n[JsonSourceGenerationOptions(AllowOutOfOrderMetadataProperties = true, GenerationMode = JsonSourceGenerationMode.Metadata, \
-            PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, RespectNullableAnnotations = true)]\
-            \n{serializers}\ninternal sealed partial class OperationJson : JsonSerializerContext\n{{\n    internal const string ProgressPrefix = {prefix};\n}}\n"
+            \n\nusing System.Text.Json;\nusing System.Text.Json.Serialization;\n\nnamespace Zirbana.Operations;\n\n{written}\n"
     )
 }
 
-fn tagged<'catalog>(catalog: &'catalog Catalog<'_>, options: &'catalog [Shape]) -> Option<(&'catalog str, BTreeMap<&'catalog str, &'catalog str>)> {
-    fn tag(field: &Field) -> Option<(&str, &str)> {
-        match (&field.shape, field.presence) {
-            (Shape::Literal(Value::String(value)), Presence::Required) => Some((&field.name, value)),
-            _ => None,
-        }
-    }
-    let records = options
-        .iter()
-        .map(|alternative| match alternative {
-            Shape::Reference(name) => catalog.declarations.get(name)?.fields().map(|fields| (name.as_str(), fields)),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    records.first()?.1.iter().filter_map(tag).find_map(|(key, _)| {
-        let cases = records.iter().map(|&(name, fields)| fields.iter().filter_map(tag).find(|&(field, _)| field == key).map(|(_, value)| (name, value))).collect::<Option<BTreeMap<_, _>>>()?;
-        cases.values().all_unique().then_some((key, cases))
-    })
+pub(super) fn protocol(catalog: &Catalog<'_>, roots: &[Type], published: &[&str], header: &str, identity: &str) -> String {
+    let renderer = Renderer::new(catalog);
+    let (outer, inner): (Vec<_>, Vec<_>) = catalog.declarations.iter().partition(|(name, _)| published.contains(&name.as_str()));
+    let outer = outer.into_iter().filter_map(|(name, own)| renderer.declare("public", name, own));
+    let inner = inner.into_iter().filter_map(|(name, own)| renderer.declare("internal", name, own));
+    let context = renderer.context("Json", &roots.iter().map(|root| renderer.spelling.type_name(root)).collect(), ";");
+    let spoken = format!("internal const string Spoken = {};", quoted(identity));
+    let nested = iter::once(spoken).chain(inner).chain([context]).join("\n\n");
+    let nested = nested.lines().map(|line| if line.is_empty() { String::new() } else { format!("    {line}") }).join("\n");
+    let written = outer.chain([format!("internal static partial class Protocol\n{{\n{nested}\n}}")]).join("\n\n");
+    format!("// <auto-generated/>\n// {header}\n#nullable enable\n\nusing System.Text.Json;\nusing System.Text.Json.Serialization;\nusing Zirbana.Operations;\n\nnamespace Zirbana;\n\n{written}\n")
+}
+
+fn open_words(access: &str, name: &str, words: &[Word<'_>]) -> String {
+    let texts = ["parse", "unrecognized", "word"].into_iter().chain(words.iter().map(|word| word.text.as_str()));
+    let named = members(name, texts).into_iter().skip(3).collect::<Vec<_>>();
+    let arms = named.iter().map(|(text, member)| format!("        {} => new {member}(),\n", quoted(text))).join("");
+    let cases = iter::zip(words, &named).map(|(word, (text, member))| format!("{}    public sealed record {member}() : {name}({});\n\n", summary("    ", word.description), quoted(text)));
+    format!(
+        "[JsonConverter(typeof(WordConverter<{name}>))]\n{access} closed record {name} : IWord<{name}>\n{{\n    private {name}(string word) => Word = word;\n\n    public string Word {{ get; }}\
+            \n\n    public static {name} Parse(string word) => word switch\n    {{\n{arms}        _ => new Unrecognized(word),\n    }};\
+            \n\n    public sealed override string ToString() => Word;\n\n{}    public sealed record Unrecognized(string Word) : {name}(Word);\n}}",
+        cases.collect::<String>()
+    )
 }
 
 fn tuple(arity: usize) -> String {
-    let types = (1..=arity).map(|index| format!("T{index}")).join(", ");
-    let parameters = (1..=arity).map(|index| format!("T{index} Item{index}")).join(", ");
-    let generic = iter::repeat_n(",", arity.saturating_sub(1)).join("");
-    let tuple = format!("Tuple{arity}<{types}>");
-    let converter = format!("Tuple{arity}Converter<{types}>");
-    let read = (1..=arity).map(|index| format!("        reader.Read();\n        T{index} item{index} = JsonSerializer.Deserialize(ref reader, options.GetTypeInfo<T{index}>())!;")).format("\n");
-    let items = (1..=arity).map(|index| format!("item{index}")).format(", ");
-    let write = (1..=arity).map(|index| format!("        JsonSerializer.Serialize(writer, value.Item{index}, options.GetTypeInfo<T{index}>());")).format("\n");
+    let listed = |item: &dyn Fn(usize) -> String, separator: &str| (1..=arity).map(item).join(separator);
+    let types = listed(&|index| format!("T{index}"), ", ");
+    let parameters = listed(&|index| format!("T{index} Item{index}"), ", ");
+    let items = listed(&|index| format!("item{index}"), ", ");
+    let read = listed(&|index| format!("        reader.Read();\n        T{index} item{index} = JsonSerializer.Deserialize(ref reader, options.GetTypeInfo<T{index}>())!;\n"), "");
+    let write = listed(&|index| format!("        JsonSerializer.Serialize(writer, value.Item{index}, options.GetTypeInfo<T{index}>());\n"), "");
+    let (generic, declared) = (",".repeat(arity.saturating_sub(1)), format!("Tuple{arity}<{types}>"));
     format!(
-        "[JsonConverter(typeof(Tuple{arity}Converter<{generic}>))]\npublic sealed record {tuple}({parameters});\
-            \n\npublic sealed class {converter} : JsonConverter<{tuple}>\n{{\n    public override {tuple} Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)\
-            \n    {{\n{read}\n        reader.Read();\n        return new({items});\n    }}\
-            \n\n    public override void Write(Utf8JsonWriter writer, {tuple} value, JsonSerializerOptions options)\
-            \n    {{\n        writer.WriteStartArray();\n{write}\n        writer.WriteEndArray();\n    }}\n}}"
+        "[JsonConverter(typeof(Tuple{arity}Converter<{generic}>))]\npublic sealed record {declared}({parameters});\
+            \n\npublic sealed class Tuple{arity}Converter<{types}> : JsonConverter<{declared}>\n{{\
+            \n    public override {declared} Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)\
+            \n    {{\n        if (reader.TokenType != JsonTokenType.StartArray) throw new JsonException();\n{read}        reader.Read();\
+            \n        return reader.TokenType == JsonTokenType.EndArray ? new({items}) : throw new JsonException();\n    }}\
+            \n\n    public override void Write(Utf8JsonWriter writer, {declared} value, JsonSerializerOptions options)\
+            \n    {{\n        writer.WriteStartArray();\n{write}        writer.WriteEndArray();\n    }}\n}}"
     )
 }

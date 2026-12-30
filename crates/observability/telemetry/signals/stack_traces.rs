@@ -31,16 +31,16 @@ impl<'text> StackTrace<'text> {
         let frames = || lines.iter().map(|line| line.trim()).filter(|line| line.starts_with(PYTHON_FRAME));
         let frame = frames().rfind(|frame| is_own(frame)).or_else(|| frames().next_back())?;
         let start = lines.iter().rposition(|line| line.ends_with(TRACEBACK)).map_or(0, |header| header + 1);
-        let mut raised = lines.iter().skip(start).skip_while(|line| line.is_empty() || is_indented(line)).take_while(|line| !line.is_empty() && !line.trim_start().starts_with('+'));
-        let (kind, said) = raised.next().map_or((None, ""), |line| line.split_once(": ").map_or((Some(*line), ""), |(kind, said)| (Some(kind), said)));
-        Some(Self { kind, message: joined(said, raised), frame: Some(frame) })
+        let mut report = lines.iter().skip(start).skip_while(|line| line.is_empty() || is_indented(line)).take_while(|line| !line.is_empty() && !line.trim_start().starts_with('+'));
+        let (kind, message) = report.next().map_or((None, ""), |line| line.split_once(": ").map_or((Some(*line), ""), |(kind, message)| (Some(kind), message)));
+        Some(Self { kind, message: joined(message, report), frame: Some(frame) })
     }
 
     fn of_panic(lines: &[&'text str]) -> Option<Self> {
         let (start, place) = lines.iter().enumerate().find_map(|(index, line)| Some((index, line.split_once(PANICKED)?.1.strip_suffix(':')?)))?;
-        let mut said = lines.iter().skip(start + 1).take_while(|line| !line.is_empty() && !ADDED.iter().any(|added| line.starts_with(added)));
+        let mut message = lines.iter().skip(start + 1).take_while(|line| !line.is_empty() && !ADDED.iter().any(|added| line.starts_with(added)));
         let frame = lines.iter().filter(|line| is_frame(line)).map(|line| line.trim()).find(|frame| is_own(frame)).unwrap_or(place);
-        Some(Self { kind: Some("panic"), message: joined(said.next().copied().unwrap_or_default(), said), frame: Some(frame) })
+        Some(Self { kind: Some("panic"), message: joined(message.next().copied().unwrap_or_default(), message), frame: Some(frame) })
     }
 
     fn of_error(lines: &[&'text str]) -> Option<Self> {
@@ -48,10 +48,10 @@ impl<'text> StackTrace<'text> {
         let frames = || traced.iter().filter(|line| is_frame(line)).map(|line| line.trim());
         let frame = frames().find(|frame| is_own(frame)).or_else(|| frames().next());
         let above = above.rsplit(|line| is_marker(line)).next().unwrap_or_default();
-        let named = |read: fn(&str) -> Option<(&str, &str)>| above.iter().enumerate().find_map(|(index, line)| read(line).map(|(kind, said)| (index, Some(kind), said)));
-        let unnamed = || above.iter().enumerate().find(|(_, line)| !line.trim().is_empty()).map(|(index, line)| (index, None, *line));
-        let (index, kind, said) = named(suffixed).or_else(|| named(prefixed)).or_else(unnamed).unwrap_or_default();
-        Some(Self { kind, message: joined(said, above.iter().skip(index + 1)), frame })
+        let heading = |read: fn(&str) -> Option<(&str, &str)>| above.iter().enumerate().find_map(|(index, line)| read(line).map(|(kind, message)| (index, Some(kind), message)));
+        let first_line = || above.iter().enumerate().find(|(_, line)| !line.trim().is_empty()).map(|(index, line)| (index, None, *line));
+        let (index, kind, message) = heading(suffixed).or_else(|| heading(prefixed)).or_else(first_line).unwrap_or_default();
+        Some(Self { kind, message: joined(message, above.iter().skip(index + 1)), frame })
     }
 }
 
@@ -83,14 +83,14 @@ fn is_own(frame: &str) -> bool { !LIBRARIES.iter().any(|library| frame.contains(
 
 fn suffixed(line: &str) -> Option<(&str, &str)> {
     let ends = ["Error", "Exception"].into_iter().flat_map(|name| line.match_indices(name).map(|(at, name)| at + name.len()));
-    let named =
+    let names =
         ends.filter_map(|end| line.split_at_checked(end)).filter(|(_, rest)| rest.is_empty() || [":", " [", " ("].iter().any(|next| rest.starts_with(next))).min_by_key(|(before, _)| before.len());
-    named.map(|(before, rest)| (before.rsplit(char::is_whitespace).next().unwrap_or(before), rest.split_once(": ").map_or("", |(_, said)| said)))
+    names.map(|(before, rest)| (before.rsplit(char::is_whitespace).next().unwrap_or(before), rest.split_once(": ").map_or("", |(_, message)| message)))
 }
 
 fn prefixed(line: &str) -> Option<(&str, &str)> { line.split_once(": ").filter(|(kind, _)| !kind.contains(char::is_whitespace) && kind.parse::<Severity>().is_err()) }
 
 fn joined<'lines, 'text: 'lines>(first: &'text str, rest: impl Iterator<Item = &'lines &'text str>) -> Option<String> {
-    let said = iter::once(first).chain(rest.copied()).collect::<Vec<_>>().join("\n").trim().to_owned();
-    (!said.is_empty()).then_some(said)
+    let message = iter::once(first).chain(rest.copied()).collect::<Vec<_>>().join("\n").trim().to_owned();
+    (!message.is_empty()).then_some(message)
 }

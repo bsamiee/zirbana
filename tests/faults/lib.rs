@@ -1,10 +1,12 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod execution;
-mod injection;
+mod failpoint;
+mod runtime;
+mod schedule;
 pub mod wire;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use execution::{abandoned, interleaved, order, overtaken, paused, ran, unflushed};
-pub use injection::{Broken, Fault, Line, sweep};
+pub use failpoint::{Failpoint, Fault, Pause, Paused, SweepError, Unreached, sweep};
+pub use runtime::{block_on, block_on_paused};
+pub use schedule::{Schedule, cancel_after, preempt_after};

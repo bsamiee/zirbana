@@ -4,29 +4,26 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-import zirbana
-
-lazy from typing import NotRequired
+lazy import zirbana
 lazy from zirbana._lists import ListOf
+lazy from typing import NotRequired, TypedDict
 
 __all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Launch", "Machine", "machine"]
-
 
 
 type Endpoint = EndpointUnix | EndpointHttps
 
 
-class EndpointHttps(TypedDict):
+class EndpointHttps(TypedDict, closed=True):
     https: str
 
 
-class EndpointUnix(TypedDict):
+class EndpointUnix(TypedDict, closed=True):
     unix: str
 
 
-class Launch(TypedDict):
+class Launch(TypedDict, closed=True):
     """Image and network of an Incus VM to create."""
 
     image: str

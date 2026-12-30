@@ -27,10 +27,14 @@ macro_rules! report {
                 print(app, "printed", stringify!($entry), &format!("{found:?}"));
             }
             Err(unset) => print(app, "alone refused", stringify!($entry), &unset.to_string()),
-        }
-        if let Some(request) = $app::$constant.request() {
-            print(app, "fixture", request.key, &format!("[{:?},{},{}]", request.key, request.declaration, request.local.unwrap_or("null")));
         })*
+    })*};
+}
+
+macro_rules! requests {
+    ($($app:ident $constant:ident;)*) => {$({
+        let request = $app::$constant.request;
+        print(stringify!($app), "fixture", request.key, &format!("[{:?},{},{}]", request.key, request.declaration, request.local.unwrap_or("null")));
     })*};
 }
 

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Peers, enrollment keys and routes of Tailscale and NetBird networks"
+description = "Membership of machines in WireGuard, Tailscale and NetBird networks, with access rules, routes and removal"
 keywords = ["wireguard", "tailscale", "netbird", "vpn", "mesh"]
 categories = ["api-bindings", "network-programming"]
 
@@ -15,31 +15,62 @@ doctest = false
 bench = false
 
 [[test]]
-name = "suppliers"
-path = "../../../tests/crates/networking/mesh-networks/suppliers.rs"
-required-features = ["netbird", "tailscale"]
+name = "mesh-networks"
+path = "../../../tests/crates/networking/mesh-networks/main.rs"
+required-features = ["netbird", "tailscale", "wireguard"]
 
 [features]
-netbird = ["dep:reqwest", "dep:serde_json"]
-tailscale = ["dep:reqwest", "dep:serde_json", "dep:serde_with", "reqwest/form"]
+netbird = ["dep:futures", "dep:hex-literal", "dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:serde_with", "dep:tokio", "dep:zirbana-filesystem"]
+tailscale = [
+    "dep:futures",
+    "dep:hex-literal",
+    "dep:jsonc-parser",
+    "dep:reqwest",
+    "dep:secrecy",
+    "dep:serde_json",
+    "dep:serde_with",
+    "dep:zirbana-filesystem",
+    "reqwest/form",
+]
+wireguard = ["dep:base64", "dep:futures", "dep:serde_json", "dep:serde_with", "dep:zirbana-reachability", "dep:zirbana-service-manager"]
 
 [dependencies]
-async-trait.workspace = true
-futures = { workspace = true, features = ["alloc"] }
-ipnet = { workspace = true, features = ["serde"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+base64 = { workspace = true, optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
+hex-literal = { workspace = true, optional = true }
+jsonc-parser = { workspace = true, features = ["cst", "serde_json"], optional = true }
 reqwest = { workspace = true, optional = true }
-schemars = { workspace = true, features = ["derive", "std"] }
-secrecy = { workspace = true, features = ["serde"] }
-serde.workspace = true
+secrecy = { workspace = true, features = ["serde"], optional = true }
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync"], optional = true }
+zirbana-filesystem = { workspace = true, optional = true }
+zirbana-reachability = { workspace = true, optional = true }
+zirbana-service-manager = { workspace = true, features = ["manager"], optional = true }
+
+async-trait.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+schemars = { workspace = true, features = ["derive", "std"] }
+serde.workspace = true
+thiserror.workspace = true
 uuid.workspace = true
 zirbana-accounts.workspace = true
+zirbana-firewall.workspace = true
+zirbana-machine.workspace = true
 
 [dev-dependencies]
+rstest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+uuid = { workspace = true, features = ["v4"] }
 zirbana-accounts-tests.workspace = true
+zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
+zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-ssh-tests.workspace = true
 
 [lints]
 workspace = true

@@ -1,16 +1,17 @@
 use core::future::ready;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use jiff::Timestamp;
+use itertools::Itertools;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde_json::Value;
 use zirbana_accounts::aws::{Account, products};
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Cache, ProviderError};
 
-use super::{Measure, Price, PriceList, Product, Query};
+use super::{Measure, Price, PriceList, Product, Query, Tier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,11 +19,13 @@ use super::{Measure, Price, PriceList, Product, Query};
 struct Entry {
     product: Description,
     #[serde(default)]
-    terms: Terms,
+    terms: Value,
 }
 
 #[derive(Deserialize)]
 struct Description {
+    #[serde(default)]
+    sku: String,
     #[serde(default)]
     attributes: BTreeMap<String, String>,
 }
@@ -30,11 +33,11 @@ struct Description {
 #[derive(Default, Deserialize)]
 struct Terms {
     #[serde(rename = "OnDemand", default)]
-    on_demand: BTreeMap<String, Term>,
+    on_demand: BTreeMap<String, OnDemand>,
 }
 
 #[derive(Deserialize)]
-struct Term {
+struct OnDemand {
     #[serde(rename = "priceDimensions")]
     dimensions: BTreeMap<String, Dimension>,
 }
@@ -44,8 +47,7 @@ struct Term {
 struct Dimension {
     description: String,
     unit: String,
-    begin_range: String,
-    end_range: String,
+    begin_range: Decimal,
     price_per_unit: BTreeMap<String, Decimal>,
 }
 
@@ -53,24 +55,23 @@ struct Dimension {
 
 #[async_trait]
 impl PriceList for Account {
-    async fn products(&self, query: Query<'_>, _: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
-        let read = async || {
-            let terms = query.terms.iter().copied().chain(query.region.map(|region| ("regionCode", region)));
-            let entries = products::<Entry>(self.config(), query.service, terms).map_ok(product);
-            let on_demand = entries.try_filter(|product| ready(product.attribute("marketoption").is_none_or(|market| market == "OnDemand")));
-            on_demand.try_collect::<Vec<_>>().await.map(Arc::from)
-        };
-        self.cache.get(&format!("{query:?}"), read).await
+    fn cache(&self) -> &Cache { &self.cache }
+
+    async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
+        let terms = query.terms.iter().copied().chain(query.region.map(|region| ("regionCode", region)));
+        let listed = products::<Entry>(self.config(), query.service, terms).map_ok(Product::from);
+        listed.try_filter(|product| ready(product.attribute("marketoption").is_none_or(|market| market == "OnDemand"))).try_collect().await
     }
 }
 
-fn product(Entry { product: Description { attributes }, terms }: Entry) -> Product {
-    let dimensions = terms.on_demand.into_values().flat_map(|term| term.dimensions);
-    let rates = dimensions.flat_map(|(code, Dimension { description, unit, begin_range, end_range, price_per_unit })| {
-        let product = format!("{description} ({code})");
-        let limits = if (&*begin_range, &*end_range) == ("0", "Inf") { String::new() } else { format!(" from {begin_range} to {end_range}") };
-        price_per_unit.into_iter().map(move |(currency, amount)| Price::from_rate(Provider::Aws, Measure::Gibibyte, product.clone(), (amount, currency), &unit, &limits))
-    });
-    let regions = attributes.get("regionCode").map(|region| [region.clone()].into());
-    Product { attributes, regions, rates: rates.collect() }
+impl From<Entry> for Product {
+    fn from(Entry { product: Description { sku, attributes }, terms }: Entry) -> Self {
+        let dimensions = Terms::deserialize(terms).unwrap_or_default().on_demand.into_values().flat_map(|term| term.dimensions).collect_vec();
+        let name = dimensions.first().map_or(sku, |(code, dimension)| format!("{} ({code})", dimension.description));
+        let tiers = dimensions.into_iter().flat_map(|(_, Dimension { unit, begin_range: from, price_per_unit, .. })| {
+            price_per_unit.into_iter().map(move |(currency, amount)| Tier { from, amount, currency, unit: unit.clone(), monthly_cap: None })
+        });
+        let regions = attributes.get("regionCode").map(|region| [region.clone()].into());
+        Self { attributes, regions, price: Price::listed(name, Measure::Gibibyte, tiers) }
+    }
 }

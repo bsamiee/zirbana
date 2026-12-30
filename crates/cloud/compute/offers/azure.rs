@@ -1,66 +1,65 @@
-use core::future::ready;
+use core::iter;
 use core::num::NonZero;
-use core::{iter, str::FromStr};
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytesize::{GIB, MIB};
-use futures::{TryStreamExt, future};
+use bytesize::GIB;
+use futures::future::{self, OptionFuture, join_all};
 use jiff::Timestamp;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_accounts::azure::Subscription;
+use zirbana_accounts::azure::{Resource, ResourceType, Subscription, VIRTUAL_MACHINES, location_name};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, beside_capacity, boot_order};
+use super::{Availability, BootVolume, Catalog, Location, LocationKind, Offer, Storage, boot_volume, listed, unpriced};
 use crate::addresses::AddressFamily;
-use crate::disks::DiskKind;
-use crate::hardware::{Hardware, architecture};
-use crate::machines::azure::PROVIDER;
-use crate::machines::{BootDisk, Size};
-use crate::quotas::Order;
+use crate::disks::azure::STANDARD_DISK;
+use crate::hardware::DiskKind;
+use crate::hardware::azure::{ResourceKind, ResourceSku, Restriction, sku, skus};
+use crate::machines::Size;
+use crate::machines::azure::{Image, Launch, PROVIDER};
+use crate::quotas::azure::{SNAPSHOTS, snapshot_redundancy};
+use crate::quotas::{DiskOrder, MachineOrder, Order};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const STANDARD_DISK: &str = "Standard_LRS";
+const IMAGES: ResourceType = ResourceType { name: "images", ..VIRTUAL_MACHINES };
+const IMAGE_VERSIONS: ResourceType = ResourceType { name: "galleries/images/versions", version: "2025-12-03", ..VIRTUAL_MACHINES };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct ResourceSku {
-    name: String,
-    resource_type: ResourceKind,
-    tier: String,
-    size: String,
-    pub family: Option<String>,
-    location_info: Vec<Zones>,
-    restrictions: Vec<Restriction>,
-    capabilities: Vec<Capability>,
+#[derive(Debug, Clone, Default)]
+struct BootImage {
+    bytes: Option<NonZero<u64>>,
+    kind: Option<String>,
+    is_sold: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageProperties {
+    storage_profile: Option<ImageStorage>,
+}
+
+#[derive(Deserialize)]
+struct ImageStorage {
+    #[serde(rename = "osDisk", alias = "osDiskImage")]
+    disk: Option<ImageDisk>,
+}
+
+#[derive(Default, Deserialize)]
+struct ImageDisk {
+    #[serde(rename = "diskSizeGB", alias = "sizeInGB")]
+    gibibytes: Option<u64>,
+    #[serde(rename = "storageAccountType")]
+    kind: Option<String>,
 }
 
 impl ResourceSku {
-    pub(crate) fn cores(&self) -> Option<u32> { self.capability("vCPUs").map(NonZero::get) }
-
-    pub(crate) fn hardware(&self) -> Hardware {
-        let memory = self.capability::<Decimal>("MemoryGB").and_then(|gibibytes| gibibytes.checked_mul(GIB.into())?.to_u64());
-        Hardware {
-            vcpus: self.capability("vCPUsAvailable").map(NonZero::get).or_else(|| self.cores()),
-            memory_bytes: memory.filter(|&bytes| bytes > 0),
-            gpus: self.optional("GPUs"),
-            architectures: self.value("CpuArchitectureType").map(architecture).into_iter().collect(),
-            ..Hardware::default()
-        }
+    fn storage(&self) -> Option<Storage> {
+        let nvme = self.nvme_disks()?;
+        self.temporary_disk().or((nvme > 0).then_some(0))?.checked_add(nvme).map(Storage::Local)
     }
-
-    pub(crate) fn temporary_disk(&self) -> Option<u64> { self.capability::<u64>("MaxResourceVolumeMB")?.checked_mul(MIB) }
-
-    pub(crate) fn nvme_disks(&self) -> Option<u64> { self.optional::<u64>("NvmeDiskSizeInMiB")?.checked_mul(MIB) }
-
-    pub(crate) fn storage(&self) -> Option<Storage> { self.temporary_disk()?.checked_add(self.nvme_disks()?).map(Storage::Local) }
 
     fn locations(&self, region: &str, selected: Option<&String>) -> BTreeSet<Location> {
         let restricted = self.restrictions.iter().filter_map(|rule| if let Restriction::Zone { scope } = rule { Some(&scope.zones) } else { None }).flatten().collect::<BTreeSet<_>>();
@@ -74,55 +73,12 @@ impl ResourceSku {
         }
     }
 
-    fn holds(&self, gibibytes: u64) -> bool {
+    fn is_sold(&self, region: &str, zone: Option<&String>) -> bool { self.locations(region, zone).iter().any(|location| location.availability == Availability::Offered) }
+
+    fn fits(&self, gibibytes: u64) -> bool {
         let [least, most] = ["MinSizeGiB", "MaxSizeGiB"].map(|limit| self.capability::<u64>(limit));
         least.zip(most).is_some_and(|(least, most)| (least..=most).contains(&gibibytes))
     }
-
-    fn capacity_meter(&self) -> Option<String> {
-        let (_, redundancy) = self.name.split_once('_')?;
-        let is_tiered = self.size.ends_with(|letter: char| letter.is_ascii_digit());
-        Some(if is_tiered { format!("{} {redundancy} Disk", self.size) } else { format!("{} {redundancy} Provisioned Capacity", self.tier) })
-    }
-
-    fn value(&self, name: &str) -> Option<&str> { self.capabilities.iter().find(|capability| capability.name == name)?.value.as_deref() }
-
-    fn capability<T: FromStr>(&self, name: &str) -> Option<T> { self.value(name)?.parse().ok() }
-
-    fn optional<T: FromStr + Default>(&self, name: &str) -> Option<T> { self.value(name).map_or_else(|| Some(T::default()), |value| value.parse().ok()) }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum ResourceKind {
-    VirtualMachines,
-    Disks,
-    #[default]
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct Zones {
-    zones: Vec<String>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(tag = "type")]
-enum Restriction {
-    Zone {
-        #[serde(rename = "restrictionInfo")]
-        scope: Zones,
-    },
-    #[serde(other)]
-    Location,
-}
-
-#[derive(Clone, Deserialize)]
-struct Capability {
-    name: String,
-    value: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -143,34 +99,81 @@ impl Catalog for Subscription {
         Ok(offers.collect())
     }
 
-    fn boot_disk<'order>(&self, boot: BootDisk<'order>) -> Option<Result<Order<'order>, &'static str>> {
-        let kind = boot.kind.ok_or("Azure picks the kind of the boot disk, so its price is known once the order states one");
-        Some(boot_order(boot).and_then(|order| kind.map(|_| order)))
+    async fn offer(&self, machine: &MachineOrder<'_>, at: Timestamp) -> Result<Offer, ProviderError> {
+        const LICENSED: &str = "Azure bills the license of a commercial system in the image, such as Red Hat or SUSE Linux, beside this price";
+        const SOLD: &str = "the publisher of the image bills its software beside the machine, at a price the list leaves out";
+        let offer = listed(self, machine.size, at);
+        let Some(Launch { image, .. }) = machine.launch() else { return offer.await };
+        let (offer, image) = future::join(offer, boot_image(self, image)).await;
+        let offer = offer?;
+        Ok(match image {
+            Ok(BootImage { is_sold: true, .. }) => Offer { estimate: offer.estimate.omit([SOLD.to_owned()]), ..offer },
+            _ => Offer { notes: offer.notes.into_iter().chain([LICENSED.to_owned()]).collect(), ..offer },
+        })
+    }
+
+    async fn boot_disk(&self, machine: &MachineOrder<'_>) -> Result<Option<BootVolume>, ProviderError> {
+        const UNDECIDED: Refusal = Refusal::Unsupported("Azure picks its kind for a size without premium storage. Give it one to know its price");
+        let is_stated = machine.boot.bytes.is_some() && machine.boot.kind.is_some();
+        let image = machine.launch::<Launch>().filter(|_| !is_stated).map(|launch| boot_image(self, &launch.image));
+        let image = OptionFuture::from(image).await.transpose()?.unwrap_or_default();
+        let kind = match (machine.boot.kind, image.kind) {
+            (Some(kind), _) => kind.clone(),
+            (None, Some(name)) => DiskKind { name, .. },
+            (None, None) => {
+                let has_premium_storage = sku(self, self.region()?, machine.size.name(PROVIDER)?).await?.has_premium_storage();
+                has_premium_storage.then(|| DiskKind { name: "Premium_LRS".to_owned(), .. }).ok_or_else(|| PROVIDER.refuse("the boot disk", UNDECIDED))?
+            }
+        };
+        boot_volume(PROVIDER, machine.boot.bytes.or(image.bytes), Some(kind))
+    }
+
+    async fn has_public_address(&self, machine: &MachineOrder<'_>) -> Result<bool, ProviderError> {
+        Ok(machine.launch::<Launch>().is_some_and(|launch| !launch.private && launch.network_interface.is_none()))
     }
 
     async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
         let region = location_name(self.region()?);
-        let estimate = async |service: &str, meter: &str, families: &[&str]| {
+        let metered = async |service: &str, meter: &str, families: &[&str]| {
             let products = self.client.products(Query { service, region: Some(&region), terms: &[("meterName", meter)] }, at).await;
             Estimate::new(meter, &products, |product| product.attribute("productName").is_some_and(|name| families.iter().any(|family| name.ends_with(family))))
         };
         Ok(match order {
-            Order::Machine(size) => self.offer(size, at).await?.estimate,
+            Order::Server(machine) => self.offer(machine, at).await?.estimate,
             Order::Disk(disk) => {
-                let (name, gibibytes) = (disk.kind.map_or(STANDARD_DISK, |kind| kind.name.as_str()), PROVIDER.gibibytes(disk.bytes)?);
-                let unsold = || PROVIDER.refuse(name, Refusal::Unsupported("the region sells no disk of this kind and size"));
-                let skus = skus(self, &region).await?;
-                let kinds = skus.iter().filter(|sku| sku.resource_type == ResourceKind::Disks && sku.name.eq_ignore_ascii_case(name) && sku.holds(gibibytes));
-                let sold = kinds.filter(|sku| sku.locations(&region, self.location().zone.as_ref()).iter().any(|location| location.availability == Availability::Offered));
-                let size = sold.min_by_key(|sku| sku.capability::<u64>("MaxSizeGiB")).ok_or_else(unsold)?;
-                let capacity = estimate("Storage", &size.capacity_meter().ok_or_else(unsold)?, &["Managed Disks", "Premium SSD v2", "Ultra Disks"]).await;
-                capacity.of_bytes(disk.bytes).warn(beside_capacity(size.tier == "Ultra" || disk.kind.is_some_and(DiskKind::has_rates)))
+                let parts = join_all(disk_meters(self, &region, &disk).await?.into_iter().filter(|(_, count)| *count != Some(0)).map(async |(meter, count)| match count {
+                    Some(count) => metered("Storage", &meter, &["Managed Disks", "Premium SSD v2", "Ultra Disks"]).await.of_bytes(disk.bytes).times(count.into()),
+                    None => Estimate { omissions: vec![format!("the order leaves out how much it takes of {meter}, which is billed too")], .. },
+                }));
+                parts.await.into_iter().sum()
             }
-            Order::Snapshot => estimate("Storage", "LRS Snapshots", &["Standard HDD Managed Disks"]).await,
-            Order::Address(AddressFamily::Ipv4) => estimate("Virtual Network", "Standard IPv4 Static Public IP", &["IP Addresses"]).await,
-            Order::Image | Order::Address(AddressFamily::Ipv6(_)) => Estimate::default(),
+            Order::Snapshot => metered("Storage", &format!("{} Snapshots", snapshot_redundancy(self, &region, at).await?), &[SNAPSHOTS]).await,
+            Order::Image => unpriced(PROVIDER, order, "the price list names no meter for a managed image"),
+            Order::PublicAddress | Order::Address(AddressFamily::Ipv4) => metered("Virtual Network", "Standard IPv4 Static Public IP", &["IP Addresses"]).await,
+            Order::Address(AddressFamily::Ipv6(_)) => Estimate::free(&order.to_string()),
         })
     }
+}
+
+// --- [PRICES]
+
+async fn disk_meters(subscription: &Subscription, region: &str, disk: &DiskOrder<'_>) -> Result<Vec<(String, Option<u64>)>, ProviderError> {
+    let (name, gibibytes) = (disk.kind.map_or(STANDARD_DISK, |kind| kind.name.as_str()), PROVIDER.gibibytes::<u64>(disk.bytes)?);
+    let unsold = || PROVIDER.refuse(name, Refusal::Unsupported("the region sells no disk of this kind and size"));
+    let skus = skus(subscription, region).await?;
+    let kinds = skus.iter().filter(|sku| sku.resource_type == ResourceKind::Disks && sku.name.eq_ignore_ascii_case(name) && sku.fits(gibibytes));
+    let sold = kinds.filter(|sku| sku.is_sold(region, subscription.location().zone.as_ref()));
+    let ResourceSku { name, size, tier, .. } = sold.min_by_key(|sku| sku.capability::<u64>("MaxSizeGiB")).ok_or_else(unsold)?;
+    let (_, redundancy) = name.split_once('_').ok_or_else(unsold)?;
+    if size.ends_with(|letter: char| letter.is_ascii_digit()) {
+        return Ok(vec![(format!("{size} {redundancy} Disk"), Some(1))]);
+    }
+    let billed = |rate: fn(&DiskKind) -> Option<NonZero<u32>>, included: u64| {
+        let stated = disk.kind.and_then(rate).map(|rate| NonZero::<u64>::from(rate).get());
+        if tier == "Ultra" { stated } else { Some(stated.unwrap_or(included).saturating_sub(included)) }
+    };
+    let parts = [("Capacity", Some(1)), ("IOPS", billed(|kind| kind.iops, 3_000)), ("Throughput (MBps)", billed(|kind| kind.throughput, 125))];
+    Ok(parts.map(|(part, count)| (format!("{tier} {redundancy} Provisioned {part}"), count)).into())
 }
 
 fn is_linux_on_demand(product: &Product) -> bool {
@@ -178,20 +181,20 @@ fn is_linux_on_demand(product: &Product) -> bool {
     !names("productName", [" Win", "Cloud"]) && !names("skuName", [" Spot", " Low Priority"])
 }
 
-pub(crate) fn location_name(region: &str) -> String { region.replace(' ', "").to_ascii_lowercase() }
+// --- [IMAGES]
 
-async fn skus(subscription: &Subscription, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
-    let region = location_name(region);
+async fn boot_image(subscription: &Subscription, image: &Image) -> Result<BootImage, ProviderError> {
     let read = async || {
-        let mut url = subscription.resource_url(["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
-        url.query_pairs_mut().append_pair("$filter", &format!("location eq '{region}'"));
-        let skus = subscription.client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type != ResourceKind::Other));
-        skus.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
+        let source = image.source(subscription).await?;
+        let is_sold = source.as_ref().is_some_and(|source| source.plan.is_some());
+        let Image::Id(id) = image else {
+            let bytes = source.and_then(|source| source.os_disk_image?.size_in_bytes);
+            return Ok(BootImage { bytes: bytes.and_then(|bytes| NonZero::new(bytes / GIB * GIB)), kind: None, is_sold });
+        };
+        let owner = id.split('/').nth(2).map_or_else(|| subscription.clone(), |owner| Subscription { id: owner.to_owned(), ..subscription.clone() });
+        let Some(url) = [IMAGES, IMAGE_VERSIONS].into_iter().find_map(|kind| owner.url(kind, id).ok()) else { return Ok(BootImage { is_sold, ..BootImage::default() }) };
+        let disk = subscription.client.find::<Resource<ImageProperties>>(&url).await?.and_then(|image| image.properties?.storage_profile?.disk).unwrap_or_default();
+        Ok(BootImage { bytes: disk.gibibytes.and_then(|gibibytes| NonZero::new(gibibytes.checked_mul(GIB)?)), kind: disk.kind, is_sold })
     };
-    subscription.client.cache.get(&format!("{}/{region}", subscription.id.to_ascii_lowercase()), read).await
-}
-
-pub(crate) async fn sku(subscription: &Subscription, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
-    let skus = skus(subscription, region).await?;
-    skus.iter().find(|sku| sku.name.eq_ignore_ascii_case(size)).cloned().ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such VM size")))
+    subscription.client.cache.get(&format!("{image:?}"), read).await
 }

@@ -9,7 +9,7 @@ use opentelemetry_semantic_conventions::attribute::{CODE_FILE_PATH, CODE_FUNCTIO
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Page, Query, QueryKind, Request, joined, named, quoted, severity_name};
+use super::{Filter, Page, Query, QueryKind, Scope, field, list, literal, severity_name};
 use crate::ServiceIdentity;
 use crate::signals::attributes::{attribute, text};
 use crate::signals::stack_traces::StackTrace;
@@ -64,16 +64,16 @@ impl fmt::Display for ErrorGroup {
             self.last.to_string(),
             kind.to_owned(),
             self.name.clone().unwrap_or_default(),
-            quoted(self.exception.message.as_deref()),
+            literal(self.exception.message.as_deref()),
             self.exception.place(),
             occurrences,
             self.baseline.map_or_default(|earlier| if earlier == 0 { "new".to_owned() } else { format!("{earlier} in the baseline") }),
             self.service.to_string(),
-            named("first", first),
-            named("deployment", self.first_deployment.as_ref().filter(|_| first.is_some())),
-            named("trace", self.latest_trace.as_ref()),
+            field("first", first),
+            field("deployment", self.first_deployment.as_ref().filter(|_| first.is_some())),
+            field("trace", self.latest_trace.as_ref()),
         ];
-        out.write_str(&joined(" · ", parts))
+        out.write_str(&list(" · ", parts))
     }
 }
 
@@ -91,7 +91,29 @@ pub struct Exception {
 pub(in crate::storage) struct ErrorRow {
     at: UnixNanos,
     name: Option<String>,
-    exception: Exception,
+    message: Option<String>,
+    identity: Option<String>,
+    deployment: Option<String>,
+}
+
+impl ErrorRow {
+    fn new(resource: &[KeyValue], at: Timestamp, name: Option<String>, exception: Exception) -> Self {
+        #[derive(Serialize)]
+        struct Identity {
+            namespace: Option<String>,
+            environment: Option<String>,
+            checkout: Option<String>,
+            service: Option<String>,
+            process: Option<String>,
+            exception: Exception,
+        }
+
+        let ServiceIdentity { namespace, environment, checkout, name: service, process, deployment, .. } = ServiceIdentity::read(resource);
+        let (message, exception) = (exception.message.clone(), Exception { message: None, ..exception });
+        let is_thrown = exception.kind.is_some();
+        let identity = is_thrown.then(|| serde_json::to_string(&Identity { namespace, environment, checkout, service, process, exception }).ok()).flatten();
+        Self { at: at.into(), name, message, identity, deployment }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -99,16 +121,16 @@ pub(in crate::storage) struct ErrorRow {
 // --- [RECORDS]
 
 impl ErrorRow {
-    pub(in crate::storage) fn from_log(log: &LogRecord, body: Option<&str>, at: Timestamp) -> Option<Self> {
+    pub(in crate::storage) fn from_log(resource: &[KeyValue], log: &LogRecord, body: Option<&str>, at: Timestamp) -> Option<Self> {
         let thrown = Exception::read(&log.attributes, &[], body);
         (thrown.is_some() || log.severity_number >= SeverityNumber::Error.into()).then(|| {
             let exception = thrown.unwrap_or_default();
-            Self { at: at.into(), name: nonempty(&log.event_name), exception: Exception { message: exception.message.or_else(|| body.and_then(nonempty)), ..exception } }
+            Self::new(resource, at, nonempty(&log.event_name), Exception { message: exception.message.or_else(|| body.and_then(nonempty)), ..exception })
         })
     }
 
-    pub(in crate::storage) fn from_span(span: &Span, ended: Timestamp) -> Vec<Self> {
-        let failure = |at: Timestamp, exception| Self { at: at.into(), name: nonempty(&span.name), exception };
+    pub(in crate::storage) fn from_span(resource: &[KeyValue], span: &Span, ended: Timestamp) -> Vec<Self> {
+        let failure = |at, exception| Self::new(resource, at, nonempty(&span.name), exception);
         let exceptions = span.events.iter().filter(|event| event.name == "exception");
         let mut failures =
             exceptions.filter_map(|event| Some(failure(timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes, None)?))).collect::<Vec<_>>();
@@ -131,7 +153,7 @@ impl Exception {
         is_thrown.then(|| Self { kind, function: code(CODE_FUNCTION_NAME), file: code(CODE_FILE_PATH), frame: printed.frame.map(str::to_owned), message })
     }
 
-    pub(super) fn place(&self) -> String { joined(" ", [&self.function, &self.file, &self.frame].into_iter().flatten().cloned()) }
+    pub(super) fn place(&self) -> String { list(" ", [&self.function, &self.file, &self.frame].into_iter().flatten().cloned()) }
 }
 
 pub(in crate::storage) fn exception_text(attributes: &[KeyValue]) -> impl Iterator<Item = &str> {
@@ -146,16 +168,15 @@ pub(in crate::storage) fn is_failed(span: &Span) -> bool {
 
 // --- [QUERIES]
 
-impl Request for Query<ErrorFilter> {
-    type Response = Page<ErrorGroup>;
+impl Filter for ErrorFilter {
+    type Record = ErrorGroup;
 
     const KIND: QueryKind = QueryKind::Errors;
 
-    async fn answer(&self, store: &TelemetryStore, now: Timestamp) -> Result<Page<ErrorGroup>, StoreError> {
-        let ErrorFilter { trace, severity, baseline, .. } = &self.filter;
-        let mut scope = store.scope(self, now, *trace, baseline.as_deref()).await?;
-        let groups = sqlx::query(include_str!("errors.sql")).bind(scope.selection.parameters(&self.filter)?).bind(severity.map(|least| least as i32));
-        let rows = groups.fetch_all(&mut *scope.snapshot).await?;
-        scope.page_of_rows(&rows)
+    async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<ErrorGroup>, StoreError> {
+        let Self { trace, severity, baseline, .. } = &query.filter;
+        let (mut snapshot, selection) = store.select(query, now, Scope { after: query.after, trace: *trace, baseline: baseline.as_deref(), .. }).await?;
+        let groups = sqlx::query(include_str!("errors.sql")).bind(selection.parameters(&query.filter)?).bind(severity.map(|least| least as i32));
+        selection.page_of_rows(&groups.fetch_all(&mut *snapshot).await?)
     }
 }

@@ -1,6 +1,6 @@
 use core::{assert_matches, num::NonZero};
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::{io, sync::Arc};
 
 use bollard::body_full;
 use bollard::query_parameters::{ImportImageOptions, RemoveImageOptions};
@@ -10,9 +10,9 @@ use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{ConfigBuilder, Platform};
 use uuid::Uuid;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, containers::temporary::IMAGES};
+use zirbana_docker::{ContainerSpec, Docker, DockerError};
 use zirbana_docker_tests::{Object, Service, own};
-use zirbana_registry::layout::{Kind, Layer};
+use zirbana_registry::layout::Layer;
 use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, RegistryError, platforms};
 
 use super::{Outcome, echoing, engine, project, shown};
@@ -35,7 +35,7 @@ async fn packed(repository: &str, platform: Platform, volumes: &[&str]) -> Outco
         header.set_mode(0o644);
         files.append_data(&mut header, "repository", content.as_slice())
     };
-    Ok(Layout::pack([(Kind::Image(platform, Box::new(config)), write)]).await?)
+    Ok(Layout::pack([(platform, config, write)]).await?)
 }
 
 pub(super) async fn imported(engine: &Docker, repository: &str, volumes: &[&str]) -> Outcome<(Platform, PinnedImage)> {
@@ -43,7 +43,7 @@ pub(super) async fn imported(engine: &Docker, repository: &str, volumes: &[&str]
     let image = engine.import_image(&packed(repository, platform.clone(), volumes).await?, &platform).await?;
     let name = Reference::with_tag("docker.io".to_owned(), repository.to_owned(), "first".to_owned());
     engine.tag_image(image.id.as_ref(), &name.whole()).await?;
-    Ok((platform, PinnedImage::new(&name, image.id, None)))
+    Ok((platform, PinnedImage::new(&name, image.id)))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -69,7 +69,7 @@ async fn pruning_preserves_every_tag_of_an_image_in_use() -> Outcome<()> {
     let (_, image) = imported(&engine, &repository, &[]).await?;
     engine.tag_image(image.digest.as_ref(), &format!("docker.io/{repository}:second")).await?;
     let container = engine.create(&ContainerSpec { image: image.clone(), ..echoing(&project, "web") }).await?;
-    let prune = async || engine.prune_images(None, |held, _| held.label(&repository).is_none(), NonZero::<usize>::MIN).await.map_err(shown);
+    let prune = async || engine.prune_images(|held, _| held.label(&repository).is_none(), NonZero::<usize>::MIN).await.map_err(shown);
     assert_eq!(prune().await?, Vec::<String>::new(), "names removed while {container} exists");
     let names = engine.image(image.digest.as_ref(), None).await?.ok_or("the engine lost the image")?.names;
     assert_eq!(names.len(), 2, "{names:?} are the names left");
@@ -87,18 +87,9 @@ async fn publishing_and_pulling_private_images_require_registry_credentials() ->
     let refused = Client::new(AuthConfig::default()).publish(&layout, &target).await;
     assert_matches!(refused, Err(RegistryError::Unauthorized { host: named, .. }) if named.to_string() == host);
     let signed = Client::new(AuthConfig { hosts: BTreeMap::from([(host.parse()?, Credential::Password("ann".to_owned(), "sesame".into()))]), ..AuthConfig::default() });
-    let anonymous = PinnedImage { credential: None, ..signed.publish(&layout, &target).await? };
-    assert_matches!(engine.acquire(&anonymous, None).await, Err(DockerError::Operation { operation: "pull", .. }));
-    let held = signed.find(&target).await?.ok_or("the image that was published")?;
-    assert_eq!(&engine.acquire(&held, None).await?.id, layout.digest());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_pulled_image_that_lacks_the_planned_digest_is_refused() -> Outcome<()> {
-    let image = PinnedImage { digest: format!("sha256:{}", "0".repeat(64)).parse()?, ..IMAGES.curl.clone() };
-    let refused = engine()?.acquire(&image, None).await;
-    assert_matches!(refused, Err(DockerError::ImageChanged { image: reference, digest }) if (&reference, &digest) == (&image.reference.whole(), &image.digest));
+    let image = signed.publish(&layout, &target).await?;
+    assert_matches!(engine.acquire(&image, None).await, Err(DockerError::Operation { operation: "pull", .. }));
+    assert_eq!(&engine.with_registry(Arc::new(signed)).acquire(&image, None).await?.id, layout.digest());
     Ok(())
 }
 

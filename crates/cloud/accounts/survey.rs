@@ -11,9 +11,10 @@ use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::comparison::SyncStatus;
-use crate::errors::{ProviderError, Refusal};
-use crate::resource::{Lookup, ObjectReference, Observation, Owner, is_same};
-use crate::supplier::{CONCURRENT_READS, Resource, Supplier};
+use crate::errors::ProviderError;
+use crate::provider::is_same;
+use crate::resource::{Holder, Lookup, ObjectReference, Observation, Ownership, Resource};
+use crate::supplier::Supplier;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,42 +32,6 @@ pub struct Declaration<'input, C> {
 
 impl<'input, C: Copy + Into<&'static str>> Declaration<'input, C> {
     pub fn new(id: &'input str, changes: impl IntoIterator<Item = C>) -> Self { Self { id, changes: changes.into_iter().map(|change| (change.into(), change)).collect() } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Holder {
-    #[display("this project")]
-    Project,
-    #[display("another project through request {_0}")]
-    Another(Uuid),
-    #[display("{_0:?}")]
-    Other(String),
-    #[display("nobody")]
-    Nobody,
-    #[display("an owner the provider does not record")]
-    Unrecorded,
-}
-
-impl Holder {
-    pub(crate) fn of(owner: Option<&Owner>, marks: bool, recorded: impl FnOnce(Option<Uuid>) -> bool) -> Self {
-        match owner {
-            Some(Owner::Other(mark)) => Self::Other(mark.clone()),
-            None if marks => Self::Nobody,
-            _ if recorded(owner.and_then(Owner::request)) => Self::Project,
-            Some(Owner::Request(request)) => Self::Another(*request),
-            None => Self::Unrecorded,
-        }
-    }
-
-    #[must_use]
-    pub const fn adoption(&self) -> SyncStatus {
-        match self {
-            Self::Project | Self::Unrecorded => SyncStatus::Synced,
-            Self::Nobody => SyncStatus::OutOfSync,
-            Self::Another(_) | Self::Other(_) => SyncStatus::Refused(Refusal::Foreign),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -110,17 +75,15 @@ struct Observations<T> {
     account: Option<String>,
 }
 
-impl<T> Survey<T> {
-    #[must_use]
-    pub fn lines(&self, kind: &str) -> impl fmt::Display {
-        fmt::from_fn(move |line| {
-            if !self.managed.is_empty() {
-                writeln!(line, "{kind} fields an owner manages: {}", self.managed.iter().format(", "))?;
-            }
-            self.resources.iter().try_for_each(|held| writeln!(line, "{kind} {held}"))?;
-            self.absent.iter().try_for_each(|id| writeln!(line, "{kind} {id} is absent"))?;
-            self.failures.iter().try_for_each(|failure| writeln!(line, "{kind} unread: {}", Report::new(failure)))
-        })
+impl<T: Resource> fmt::Display for Survey<T> {
+    fn fmt(&self, lines: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { managed, resources, absent, failures } = self;
+        if !managed.is_empty() {
+            writeln!(lines, "{} fields an owner manages: {}", T::KIND, managed.iter().format(", "))?;
+        }
+        resources.iter().try_for_each(|held| writeln!(lines, "{} {held}", T::KIND))?;
+        absent.iter().try_for_each(|id| writeln!(lines, "{} {id} is absent", T::KIND))?;
+        failures.iter().try_for_each(|failure| writeln!(lines, "{} unread: {}", T::KIND, Report::new(failure)))
     }
 }
 
@@ -130,8 +93,8 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn holder(&self, found: &Observation<T>, records: &Records, account: Option<&str>) -> Holder {
         let matches = |held: &ObjectReference| held.scope.as_ref().is_none_or(|scope| scope.contains(self.provider(), self.location())) && held.matches(self.provider(), account, found);
-        Holder::of(found.owner.as_ref(), self.marks(), |owner| {
-            let mut candidates = records.objects.iter().filter(|held| owner.is_none() || held.owner == owner).peekable();
+        Holder::of(found.owner.as_ref(), self.guarantees().ownership, |owner| {
+            let mut candidates = records.objects.iter().filter(|held| held.is_of::<T>() && (owner.is_none() || held.owner == owner)).peekable();
             match candidates.peek() {
                 None => owner.is_some_and(|request| records.requests.contains(&request)),
                 Some(_) => candidates.any(matches),
@@ -171,13 +134,13 @@ impl<T: Resource> dyn Supplier<T> + '_ {
                 (id, position.and_then(|index| discovered.try_remove(index)))
             })
             .collect::<Vec<_>>();
-        let reads = stream::iter(requests).map(|(id, known)| self.read_requested(id, known)).buffered(CONCURRENT_READS).collect::<Vec<_>>().await;
+        let reads = stream::iter(requests).map(|(id, known)| self.read_requested(id, known)).buffered(self.limits().concurrency.get()).collect::<Vec<_>>().await;
         let (reads, read_failures): (Vec<_>, Vec<_>) = reads.into_iter().enumerate().map(|(index, found)| found.map(|(id, found)| (index, id, found))).partition_result();
         let (matched, absent): (Vec<_>, Vec<_>) = reads.into_iter().partition_map(|(index, id, found)| match found {
             Some(found) => Either::Left((index, id, found)),
             None => Either::Right(id),
         });
-        let needs_account = |found: &Observation<T>| found.observed.native_account().is_none() && (found.owning_request().is_some() || !self.marks());
+        let needs_account = |found: &Observation<T>| found.observed.native_account().is_none() && (found.owning_request().is_some() || self.guarantees().ownership != Ownership::Writable);
         let read_account = (identify_account && discovered.iter().chain(matched.iter().map(|(_, _, found)| found)).any(needs_account)).then(|| self.account());
         let (account, unread) = match OptionFuture::from(read_account).await.transpose() {
             Ok(account) => (account.flatten(), None),

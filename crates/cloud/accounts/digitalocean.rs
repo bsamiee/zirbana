@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use async_trait::async_trait;
-use derive_more::Deref;
+use derive_more::{Deref, From};
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use reqwest::{Method, StatusCode};
@@ -12,9 +12,12 @@ use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal, present};
 use crate::http::{self, omit_nulls};
-use crate::provider::{MutationBatch, Operation, OperationReceipt, Progress, Provider, Submission};
+use crate::natives::{Kind, Natives};
+use crate::operations::{MutationBatch, Operation, OperationReceipt, Progress};
+use crate::orders::Submission;
+use crate::provider::Provider;
 use crate::resource::{Location, Lookup, Observation, Owner};
-use crate::supplier::{Cache, Kind, Natives, Scope};
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,19 +27,11 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [CLIENTS]
 
-#[derive(Debug, Clone, Deref)]
-pub struct Client {
-    #[deref]
-    api: http::Client,
-    pub cache: Cache,
-}
-
-impl From<http::Client> for Client {
-    fn from(api: http::Client) -> Self { Self { api, cache: Cache::default() } }
-}
+#[derive(Debug, Clone, Deref, From)]
+pub struct Client(http::Client);
 
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self::from) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self) }
 
     pub fn rows<'client, 'path, 'query, Item>(
         &'client self,
@@ -121,7 +116,17 @@ struct Pages {
 #[derive(Debug, Deserialize)]
 struct Action {
     id: NonZero<u64>,
-    status: Option<String>,
+    status: Option<ActionStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ActionStatus {
+    Completed,
+    Errored,
+    InProgress,
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl From<Action> for Operation {
@@ -164,14 +169,16 @@ impl Scope for Team {
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.team().await }
 
     async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
+        const READ: &str = "read the action";
         let id = receipt.decode::<NonZero<u64>>(PROVIDER)?;
         let Some(found) = self.client.find::<Answer<Action>>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
-        (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", found.item.id)))?;
-        match found.item.status.as_deref() {
-            Some("in-progress") => Ok(Progress::Pending { after: None }),
-            Some("completed") => Ok(Progress::Finished),
-            Some("errored") => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
-            status => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("the status of {id} is {status:?}"))),
+        (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, READ)(format!("requested action {id}, received {}", found.item.id)))?;
+        match found.item.status {
+            Some(ActionStatus::InProgress) => Ok(Progress::Pending { after: None }),
+            Some(ActionStatus::Completed) => Ok(Progress::Finished),
+            Some(ActionStatus::Errored) => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
+            Some(ActionStatus::Other(status)) => Ok(Progress::unrecognized(PROVIDER, format_args!("action {id}"), status)),
+            None => Err(ProviderError::sdk(PROVIDER, READ)(format!("action {id} has no status"))),
         }
     }
 }

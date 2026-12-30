@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::{Schema, transform::Transform};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,11 @@ pub enum Annotation<'text> {
     Key(&'text str),
     Named(&'text str),
     Copied(&'text str),
+    Recorded {
+        module: &'text str,
+        bound: BTreeSet<String>,
+        kinds: BTreeMap<String, Outputs>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,18 +55,36 @@ impl Transform for Annotation<'_> {
     fn transform(&mut self, schema: &mut Schema) { schema.insert(EXTENSION.to_owned(), serde_json::to_value(&*self).expect("an annotation JSON writes")); }
 }
 
+pub(crate) trait Declared<const FIELD: usize> {
+    type Value;
+
+    fn default() -> Self::Value;
+}
+
 macro_rules! record {
     attr(Default $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis struct $($shape:tt)* } => {
         $crate::schema::record! { @derive (Default $(, $derive)*) $(#[$attr])* #[serde(default)] $vis struct $($shape)* }
     };
-    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)? } } => {
-        $crate::schema::record! { @derive ($($derive),*) $(#[$attr])* $vis struct $name { $($(#[$rule])* $(#[serde(default)] ${ignore($default)})? $seen $field: $type $(= $default)?),* } }
+    attr($($derive:path),*) { #[serde(default)] $($shape:tt)* } => { $crate::schema::record! { @derive ($($derive),*) #[serde(default)] $($shape)* } };
+    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident $(<$($param:ident $(= $argument:ty)?),+ $(,)?>)? {
+        $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)?
+    } } => {
+        ::pastey::paste! {
+            $crate::schema::record! { @derive ($($derive),*) $(#[$attr])* $vis struct $name $(<$($param $(= $argument)?),+>)? {
+                $($(#[$rule])* $(#[serde(default = "<" $name " as crate::schema::Declared<" ${index(1)} ">>::default")] ${ignore($default)})? $seen $field: $type $(= $default)?),*
+            } }
+        }
+        $($(impl $crate::schema::Declared<{ ${index(1)} }> for $name {
+            type Value = $type;
+
+            fn default() -> $type { $default }
+        })?)*
     };
     attr($($derive:path),*) { $($shape:tt)* } => { $crate::schema::record! { @derive ($($derive),*) $($shape)* } };
     (@derive ($($derive:path),*) $($shape:tt)*) => {
         #[serde_with::skip_serializing_none]
         #[serde_with::serde_as]
-        #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema $(, $derive)*)]
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, $crate::Rewrite $(, $derive)*)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         $($shape)*
     };
@@ -69,7 +92,7 @@ macro_rules! record {
 
 macro_rules! words {
     attr($($derive:path),*) { $($shape:tt)* } => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, schemars::JsonSchema, derive_more::Display $(, $derive)*)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, schemars::JsonSchema, derive_more::Display, $crate::Rewrite $(, $derive)*)]
         #[serde(rename_all = "kebab-case")]
         #[display(rename_all = "kebab-case")]
         $($shape)*

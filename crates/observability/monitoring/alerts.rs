@@ -1,13 +1,36 @@
+use core::fmt;
 use core::str::FromStr;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
+use jiff::fmt::{StdFmtWrite, friendly::SpanPrinter};
+use jiff::{Span, SpanRelativeTo, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::InvalidSetting;
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+cfg_select! {
+    feature = "storage" => {
+        mod deliveries;
+        mod dispatch;
+        mod occurrences;
+        mod peers;
+        mod receivers;
+
+        pub use deliveries::{Delivery, DeliveryState, Recipient};
+        pub use dispatch::{DeliveryFailure, DeliveryReport, Resend};
+        pub use occurrences::{History, Occurrence, Silence};
+        pub use peers::Peers;
+        pub use receivers::{DeliveryError, Notice, Notification, Receiver, Route};
+    }
+    _ => {}
+}
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString, strum::VariantArray)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -70,8 +93,9 @@ impl<Condition: FromStr<Err = InvalidSetting>> FromStr for Rule<Condition> {
 
 // --- [ALERTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[display("{rule} · {definition}{}", labels(subject))]
 pub struct AlertIdentity {
     pub definition: String,
     pub rule: String,
@@ -85,6 +109,8 @@ pub struct Alert<Evidence> {
     pub subject: BTreeMap<String, String>,
     pub state: AlertState,
     pub severity: Severity,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub since: Option<Timestamp>,
     pub evidence: Evidence,
 }
 
@@ -104,3 +130,24 @@ pub enum Coverage {
 impl Default for Coverage {
     fn default() -> Self { Self::Except(BTreeSet::new()) }
 }
+
+impl Coverage {
+    #[must_use]
+    pub fn is_unread(&self, subject: &BTreeMap<String, String>) -> bool {
+        let covers = |source: &BTreeMap<String, String>| source.iter().all(|(label, value)| subject.get(label).is_some_and(|stated| lies_within(stated, value)));
+        match self {
+            Self::Except(unread) => unread.iter().any(covers),
+            Self::Continued => false,
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn labels(subject: &BTreeMap<String, String>) -> impl fmt::Display { fmt::from_fn(move |out| subject.iter().try_for_each(|(name, value)| write!(out, " · {name}={value}"))) }
+
+pub(crate) fn lies_within(path: &str, parent: &str) -> bool { path.strip_prefix(parent).is_some_and(|rest| parent.is_empty() || rest.is_empty() || rest.starts_with('/')) }
+
+pub(crate) fn parse_duration(text: &str) -> Option<Duration> { text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).ok() }
+
+pub(crate) fn format_duration(length: Duration) -> impl fmt::Display { fmt::from_fn(move |out| SpanPrinter::new().print_unsigned_duration(&length, StdFmtWrite(out)).map_err(|_| fmt::Error)) }

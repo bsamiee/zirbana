@@ -28,8 +28,13 @@ impl Revision {
         Self { digest, archive, update: None }
     }
 
+    pub(super) fn at(&self, digest: Digest) -> Self {
+        let archive = self.archive.with_file_name(digest.digest()).with_added_extension("tar");
+        Self { digest, archive, update: None }
+    }
+
     pub async fn since(&self, current: &Digest) -> io::Result<Option<FileUpdate>> {
-        let (from, to) = (self.archive.with_file_name(current.digest()).with_added_extension("tar"), self.archive.clone());
+        let (from, to) = (self.at(current.clone()).archive, self.archive.clone());
         task::spawn_blocking(move || difference(&from, &to)).await?
     }
 
@@ -71,7 +76,7 @@ fn difference(from: &Path, to: &Path) -> io::Result<Option<FileUpdate>> {
         Ok(Some(Upload { path: absolute(&path)?, mode: entry.header().mode()?, bytes: bytes.into(), .. }))
     };
     let uploads = open(to)?.entries()?.map(upload).filter_map(Result::transpose).collect::<io::Result<_>>()?;
-    Ok(Some(FileUpdate { uploads, removed: removed.map(|(path, _)| absolute(path)).collect::<Result<_, _>>()? }))
+    Ok(Some(FileUpdate { uploads, removed: removed.map(|(path, _)| absolute(path)).collect::<Result<_, _>>()?, replaces_folders: true }))
 }
 
 fn open(archive: &Path) -> io::Result<Archive<BufReader<fs_err::File>>> { Ok(Archive::new(BufReader::new(fs_err::File::open(archive)?))) }

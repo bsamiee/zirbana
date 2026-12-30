@@ -1,7 +1,9 @@
-use crate::hosting::Admission;
-use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
+use core::num::NonZero;
+
 use crate::names::{VariableName, text};
-use crate::provider::ProviderName;
+use crate::provider::{Admission, AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::quantities::Size;
+use crate::reference::Origin;
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -12,6 +14,8 @@ text! {
         r"(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+"
     );
 }
+
+crate::Rewrite! { BillingExport }
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.")]
@@ -59,7 +63,7 @@ pub struct Launch {
 #[record(PartialOrd, Ord)]
 #[schemars(
     rename = "google.CloudSql",
-    description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams."
+    description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."
 )]
 pub struct CloudSql {
     #[schemars(description = "The Google Cloud project ID.")]
@@ -72,6 +76,44 @@ pub struct CloudSql {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub admits: Vec<Admission> = Vec::new(),
     pub credential: Option<VariableName> = None,
+}
+
+#[record]
+#[schemars(rename = "google.Filestore", description = "Filestore instance in a Google Cloud project.")]
+pub struct Filestore {
+    #[schemars(description = "The Google Cloud project ID.")]
+    pub project: ProviderName,
+    #[schemars(description = "Region or zone that keeps the files.")]
+    pub location: Location,
+    #[schemars(description = "Capacity. Required for a new instance. A larger size grows it.")]
+    pub size: Option<Size> = None,
+    #[schemars(description = "Service tier as Google names it, such as `ENTERPRISE`. Omit for the regional tier in a region and the zonal one in a zone.")]
+    pub tier: Option<ProviderName> = None,
+    #[schemars(description = "Provisioned IOPS, for a tier and size that take them. Omit to let the size decide.")]
+    pub iops: Option<NonZero<u32>> = None,
+    #[schemars(description = "An existing network resource path to mount the instance from. Leave it out when a declared network holds the machines that mount it.")]
+    pub network: Option<ProviderName> = None,
+    #[schemars(description = "Name of an allocated address range for private services access. Omit to peer the instance with the network directly.")]
+    pub reserved_range: Option<ProviderName> = None,
+    #[schemars(description = "Credential variable prefix for Google Cloud.")]
+    pub credential: Option<VariableName> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+}
+
+impl Filestore {
+    pub(crate) fn scope(&self) -> ProviderScope<'_> {
+        ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, zone: self.location.try_as_zone_ref().map(|zone| &**zone) } }
+    }
+}
+
+#[record(strum::EnumTryAs)]
+#[schemars(rename = "google.Location", description = "Region or zone that keeps the files of a Filestore instance.")]
+pub enum Location {
+    #[schemars(description = "Keep the files in several zones of a region, such as `europe-west3`.")]
+    Region(ProviderName),
+    #[schemars(description = "Keep the files in one zone, such as `europe-west3-a`.")]
+    Zone(ProviderName),
 }
 
 #[record(PartialOrd, Ord)]

@@ -1,569 +1,492 @@
 use core::assert_matches;
 use core::error::Error;
+use core::future::ready;
+use core::iter;
 use core::pin::pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::{BTreeSet, HashMap};
-use std::process::Stdio;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use bollard::models::ExecConfig;
 use bollard::query_parameters::{EventsOptions, LogsOptions};
-use futures::{StreamExt, TryStreamExt};
-use hyper::Method;
-use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, tz::TimeZone};
-use rstest::rstest;
+use futures::{Stream, StreamExt, TryStreamExt};
+use hyper::{Method, Uri};
+use jiff::Timestamp;
 use rustix::process::Signal;
-use secrecy::ExposeSecret;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
-use tokio::process::Command;
+use sqlx::Connection;
+use sysexits::ExitCode;
 use tokio::sync::Semaphore;
-use tokio::time::{interval, timeout};
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use zirbana::app::process::Trigger;
-use zirbana::decoding::read;
 use zirbana::reference::Address;
-use zirbana::schedule::{Overlap, Schedule};
-use zirbana::{literal, quantities};
-use zirbana_deployment::accounts::credentials::ROOT_KEY;
-use zirbana_deployment::requests::workloads::{Skip, Status, WorkloadHistory, WorkloadReceipt, WorkloadRun};
-use zirbana_deployment::rotation::{Phase, Rotated};
-use zirbana_deployment::state::ClaimStore;
-use zirbana_docker::Label;
-use zirbana_faults::{Fault, Line};
-use zirbana_jobs::MissedTimes;
-use zirbana_placement::catalog::{Generated, ServiceEngine};
-use zirbana_postgres::installation::PORT;
-use zirbana_postgres_tests::{PASSWORD, SharedServer, login};
-use zirbana_state::{Postgres, Scope, StateKey};
-use zirbana_state_tests::holder;
+use zirbana_deployment::host::ownership::Component;
+use zirbana_deployment::inspection::Settlement;
+use zirbana_deployment::requests::workloads::{Status, WorkloadHistory, WorkloadReceipt, WorkloadRun};
+use zirbana_deployment::rotation::Rotated;
+use zirbana_deployment::state::work::Disclosed;
+use zirbana_deployment::state::work::rotation::Phase;
+use zirbana_faults::{Failpoint, Fault, Pause};
+use zirbana_placement::catalog::ServiceEngine;
+use zirbana_provisioning::record::Record;
 
-use crate::support::machine::{Machine, WITHIN, answering, app, internet};
-use crate::support::services::{recorded_port, secret};
-use crate::support::{Report, interrupt_worker, succeeded};
+use crate::support::checkout::with;
+use crate::support::deployment::{Deployment, WITHIN, answering, app, internet};
+use crate::support::machines::{Machine, creates_a_component, starts_a_container};
+use crate::support::{Report, interrupt_worker, succeeded, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const EXPORT: &str = "app:web/process:export";
-const HISTORY: [&str; 5] = ["workload", "runs", EXPORT, "production", "--json"];
+
+pub(super) const UNTIL_FINISHED: &str = "mkfifo /gate && read _ < /gate";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Inspection {
+    state: Recorded,
+}
+
+#[derive(Deserialize)]
+struct Recorded {
+    records: BTreeMap<Address, Record<Disclosed>>,
+}
+
+#[derive(Deserialize)]
+struct Decided {
+    settlement: Settlement,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn last_run(machine: &Machine, task: &str) -> Result<Value, Box<dyn Error>> { Ok(read(succeeded(machine.engine(&["repeat", task, "production", "--json"]).output().await?)?.as_bytes())?) }
+fn calls_container(uri: &Uri, operation: &str) -> bool { matches!(uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice(), [last, _, "containers", _] if *last == operation) }
 
-fn until_started(machine: &Machine) -> Result<Arc<Line>, Box<dyn Error>> {
-    let line = Arc::new(Line::new(Fault::Dropped, 0));
-    machine.through(&line, |method, uri| matches!((method, uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice()), (&Method::POST, ["start", _, "containers", _])))?;
-    Ok(line)
+pub(super) async fn finish(machine: &Machine, container: &str) -> Result<(), Box<dyn Error>> {
+    const OPEN: &str = "until test -p /gate; do sleep 0.05; done; (sleep 0.2; echo > /gate) >/dev/null 2>&1 &";
+    let command = ["sh", "-c", OPEN].map(str::to_owned);
+    Ok(machine.docker.output(container, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await.map(drop)?)
 }
 
-fn until_awaited(machine: &Machine) -> Result<Arc<Line>, Box<dyn Error>> {
-    let line = Arc::new(Line::new(Fault::Dropped, 0));
-    machine.through(&line, |_, uri| uri.path().ends_with("/wait"))?;
-    Ok(line)
+async fn printed(machine: &Machine, container: &str) -> Result<String, Box<dyn Error>> {
+    let logs = machine.docker.api().logs(container, Some(LogsOptions { stdout: true, follow: true, ..LogsOptions::default() }));
+    let line = timeout(WITHIN, pin!(logs).try_next()).await.map_err(|elapsed| format!("{container} printed nothing: {elapsed}"))??.ok_or("the command ended without a line")?;
+    Ok(core::str::from_utf8(line.as_ref())?.trim_end().to_owned())
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn exports(run: &Trigger, limit: Option<quantities::Duration>, code: u32) -> Value {
-    let script = format!(
-        r#"psql "$ZIRBANA_DB_URL" -XqAt -v ON_ERROR_STOP=1 -c 'set client_min_messages=warning' \
-    -c 'create table if not exists exports (position bigint generated always as identity, receipt uuid default gen_random_uuid())' \
-    -c 'insert into exports default values returning receipt' &&
-psql "$ZIRBANA_DB_URL" -XqAt -c 'select pg_advisory_lock(1)' >/dev/null && exit {code}"#
-    );
-    let export = json!({ "run": run, "timeout": limit, "entry": ["sh", "-c", script] });
-    let source = json!({ "image": { "reference": ServiceEngine::Postgres.image().to_string() } });
-    json!([{ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": { "export": export } }])
+fn events(machine: &Machine, action: &str, since: Timestamp, until: Option<Timestamp>) -> impl Stream<Item = Result<String, bollard::errors::Error>> {
+    let filters = HashMap::from([("type", "container"), ("event", action)].map(|(name, value)| (name.to_owned(), vec![value.to_owned()])));
+    let time = |at: Timestamp| format!("{}.{:09}", at.as_second(), at.subsec_nanosecond());
+    let received = machine.docker.api().events(Some(EventsOptions { since: Some(time(since)), until: until.map(time), filters: Some(filters) }));
+    received.try_filter_map(|event| ready(Ok(event.actor.and_then(|actor| Component::read(actor.attributes.as_ref())).map(|component| component.to_string()))))
 }
 
-fn invocations(machine: &Machine, action: &str, since: Timestamp) -> EventsOptions {
-    let project = &machine.project;
-    let filters = HashMap::from([
-        ("type".to_owned(), vec!["container".to_owned()]),
-        ("event".to_owned(), vec![action.to_owned()]),
-        ("label".to_owned(), vec![format!("{}={project}", project.namespace.key(Label::Project)), project.namespace.key(Label::Invocation)]),
-    ]);
-    EventsOptions { since: Some(since.as_second().to_string()), until: None, filters: Some(filters) }
+async fn started_since(machine: &Machine, since: Timestamp) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut components = events(machine, "start", since, Some(Timestamp::now())).try_collect::<Vec<_>>().await?;
+    components.sort_unstable();
+    Ok(components)
 }
 
-async fn exported(machine: &Machine, since: Timestamp) -> Result<(String, Uuid), Box<dyn Error>> {
-    let events = machine.docker.api().events(Some(invocations(machine, "start", since)));
-    let event = timeout(WITHIN, pin!(events).try_next()).await.map_err(|_| format!("no export started for {} since {since}", machine.project))??;
-    let container = event.and_then(|event| event.actor?.id).ok_or("missing export container")?;
-    let logs = machine.docker.api().logs(&container, Some(LogsOptions { stdout: true, follow: true, ..LogsOptions::default() }));
-    let printed = timeout(WITHIN, pin!(logs).try_next()).await.map_err(|_| format!("{container} did not print its export receipt"))??.ok_or("missing export receipt")?;
-    Ok((container, receipt(core::str::from_utf8(printed.as_ref())?)?))
+async fn last_run(shop: &Deployment, task: &str) -> Result<Value, Box<dyn Error>> {
+    let mut command = shop.engine(&["repeat", task, "production", "--json"]);
+    variant(succeeded(timeout(WITHIN, command.envs(internet()).output()).await??)?.as_bytes())
 }
 
-fn receipt(line: &str) -> Result<Uuid, Box<dyn Error>> { Ok(line.strip_suffix('\n').ok_or_else(|| format!("lost the line ending of {line:?}"))?.parse()?) }
+// --- [RUNS]
 
-async fn history(command: &mut Command) -> Result<Vec<WorkloadRun>, Box<dyn Error>> {
-    let WorkloadHistory { runs, .. } = read(succeeded(command.output().await?)?.as_bytes())?;
-    Ok(runs)
-}
+pub(super) const fn is_pending(run: &WorkloadRun) -> bool { !matches!(run.status, Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. }) }
 
-async fn exports_until(command: &mut Command, reached: impl Fn(&[WorkloadRun]) -> bool) -> Result<Vec<WorkloadRun>, Box<dyn Error>> {
-    let mut runs = Vec::new();
-    let waiting = async {
-        let mut reads = interval(Duration::from_secs(1));
-        while runs.is_empty() || !reached(&runs) {
-            reads.tick().await;
-            runs = history(command).await?;
-            reads.reset();
-        }
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(WITHIN, waiting).await.map_err(|_| format!("export history after {WITHIN:?}: {runs:?}"))??;
-    Ok(runs)
-}
-
-const fn pending(run: &WorkloadRun) -> bool { matches!(run.status, Status::Queued | Status::Starting { .. } | Status::Running { .. }) }
-
-fn outcome(run: &WorkloadRun) -> Result<(u32, bool, Uuid), Box<dyn Error>> {
+pub(super) fn outcome(run: &WorkloadRun) -> Result<(u32, bool, &str), String> {
     match &run.status {
-        Status::Exited { code: Some(code), timed_out, output: Some(line), .. } => Ok((*code, *timed_out, receipt(line)?)),
-        _ => Err(format!("missing export outcome for {run:?}").into()),
+        Status::Exited { code: Some(code), timed_out, output: Some(output), .. } => Ok((*code, *timed_out, output.trim_end())),
+        _ => Err(format!("no outcome of {run:?}")),
     }
 }
 
-pub(super) async fn register(store: &ClaimStore, at: Timestamp) -> Result<(), Box<dyn Error>> {
-    let release = "app:web/release".parse::<Address>()?;
-    let claim = store.open(&literal!(Name, "production"), Scope::write([&release]), &holder("scheduler")).await?;
-    let changed = claim
-        .update(|state| {
-            let stored = state.records.get_mut(&release).and_then(|record| record.outputs_mut()?.secrets.get_mut("workloads")).ok_or("no registered app workloads")?;
-            let mut registrations: Value = read(stored.expose_secret().as_bytes())?;
-            registrations.as_object_mut().into_iter().flat_map(|processes| processes.values_mut()).for_each(|process| process["registered"] = json!(at));
-            *stored = registrations.to_string().into();
-            Ok::<_, Box<dyn Error>>(())
-        })
-        .await;
-    changed.and(claim.release().await.map_err(Into::into))
+pub(super) async fn history<const MACHINES: usize>(shop: &Deployment<MACHINES>, workload: &str) -> Result<Vec<WorkloadRun>, Box<dyn Error>> {
+    let WorkloadHistory { runs, .. } = shop.answer(&["workload", "runs", workload, "production", "--limit", "200"]).await?;
+    Ok(runs)
 }
 
-struct Calendar<'host> {
-    machine: &'host Machine,
-    container: String,
-    first: Timestamp,
-    printed: Uuid,
-    gate: PgConnection,
-    all: Command,
-    latest: Command,
-}
-
-impl Calendar<'_> {
-    async fn reboot(&mut self, runs: &[WorkloadRun]) -> Result<(Vec<WorkloadRun>, Vec<Uuid>), Box<dyn Error>> {
-        let count = runs.iter().filter(|run| pending(run)).count();
-        let events = self.machine.docker.api().events(Some(invocations(self.machine, "destroy", Timestamp::now())));
-        let retired = events.try_filter_map(async |event| Ok(event.actor.and_then(|actor| actor.id))).take(count).try_collect::<BTreeSet<_>>();
-        let resume = async {
-            self.machine.docker.restart(&self.machine.container).await?;
-            sqlx::query("select pg_advisory_unlock(1)").execute(&mut self.gate).await?;
-            Ok::<_, Box<dyn Error>>(())
-        };
-        let within = WITHIN * 2;
-        let (removed, resumed) = tokio::join!(biased; timeout(within, retired), timeout(within, resume));
-        resumed.map_err(|_| format!("restarting the export host for {}", self.first))??;
-        let removed = removed.map_err(|_| format!("waiting for cleanup of {count} exports from {}", self.first))??;
-        assert_eq!((removed.len(), removed.contains(&self.container)), (count, true), "recovered export containers: {removed:?}");
-        let committed = sqlx::query_scalar::<_, Uuid>("select receipt from exports order by position").fetch_all(&mut self.gate).await?;
-        Ok((history(&mut self.all).await?, committed))
-    }
-}
-
-async fn missed_exports(pattern: &str, slots: i64, overlap: Overlap, resume: impl AsyncFnOnce(Calendar<'_>) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("calendar").await?;
-    let month = TimeZone::UTC.to_datetime(Timestamp::now()).date().checked_sub(1.months())?;
-    let zone = "Europe/Vienna";
-    let first = format!("{}-{:02}-01T02:00[{zone}]", month.year(), month.month()).parse::<ZonedDateTime>()?.timestamp();
-    let cron = format!("{pattern} {} * [{zone}]", month.month()).parse()?;
-    let schedule = Schedule { cron, missed: MissedTimes::All, overlap };
-    let apps = exports(&Trigger::Schedule(schedule), None, 0);
-    let state = SharedServer::of_this_run()?;
-    state
-        .with_database("calendar", async |database| {
-            let key = StateKey::generate();
-            let credentials = "relay/controller.env";
-            let variables = format!("PGPASSWORD={PASSWORD}\n{ROOT_KEY}={}\nZIRBANA_MACHINE_WEB_KEY='{}'\n", key.expose_secret(), machine.key);
-            fs_err::write(machine.path(credentials), variables)?;
-            let document = json!({
-                "schema": env!("CARGO_PKG_VERSION"), "backend": machine.backend, "apps": apps,
-                "state": { "postgresStore": { "url": format!("postgresql://postgres@127.0.0.1:{}/{database}", state.port) } },
-                "environments": [{ "id": "environment:production", "machines": [machine.named("machine:web")] }]
-            });
-            fs_err::write(machine.author.path().join("backend.ts"), format!("export default {document};\n"))?;
-            let command = |arguments: &[&str]| {
-                let mut command = machine.engine(arguments);
-                command.env("PGPASSWORD", PASSWORD).env(ROOT_KEY, key.expose_secret());
-                command
-            };
-            succeeded(command(&["apply", "production"]).envs(internet()).output().await?)?;
-            succeeded(command(&["controller", "install", "production", "machine:web", "--credentials", &format!("/srv/{credentials}")]).output().await?)?;
-            machine.docker.stop(&machine.container).await?;
-            let store = ClaimStore::new(Postgres::open(state.login(database)).await?, &machine.backend, Some(key.expose_secret().parse()?));
-            register(&store, first - SignedDuration::from_mins(1)).await?;
-            let snapshot = store.read(&literal!(Name, "production")).await?;
-            let server = snapshot.services.instances.values().find(|held| held.ports.contains_key(&PORT)).ok_or("no PostgreSQL server for the export")?;
-            let mut gate = login(recorded_port(server, PORT)?, "postgres", secret(server, Generated::Password)?, "web_db").await?;
-            sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
-
-            let since = Timestamp::now();
-            machine.docker.launch(&machine.container).await?;
-            let (container, printed) = exported(&machine, since).await?;
-            let mut all = command(&HISTORY);
-            all.arg("--limit").arg((slots + 1).to_string());
-            resume(Calendar { machine: &machine, container, first, printed, gate, all, latest: command(&HISTORY) }).await?;
-            succeeded(command(&["controller", "remove", "production", "machine:web"]).output().await?)?;
-            Ok::<_, Box<dyn Error>>(())
-        })
-        .await
+pub(super) async fn history_until<const MACHINES: usize>(shop: &Deployment<MACHINES>, workload: &str, is_reached: impl Fn(&[WorkloadRun]) -> bool) -> Result<Vec<WorkloadRun>, Box<dyn Error>> {
+    let mut last = Vec::new();
+    let reaching = async {
+        loop {
+            let runs = history(shop, workload).await?;
+            if is_reached(&runs) {
+                break Ok::<_, Box<dyn Error>>(runs);
+            }
+            last = runs;
+            sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let reached = timeout(WITHIN, reaching).await;
+    reached.unwrap_or_else(|elapsed| Err(format!("runs of {workload}: {elapsed}, {last:?}\n{}", shop.controller_journals()).into()))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_rotation_waits_for_a_run_with_a_former_login_and_holds_no_claim_meanwhile() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("rotate-run").await?;
-    machine.define(&exports(&Trigger::Manual, None, 0), &json!({}))?;
-    machine.converge().await?;
-    let mut gate = machine.postgres("web_db").await?;
-    sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
-    let since = Timestamp::now();
-    let mut export = machine.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
-    let (_, receipt) = exported(&machine, since).await?;
+// --- [REQUESTED_COMMANDS]
 
-    let rotation = machine.engine(&["rotate", "production", "app:web/database:db", "--apply", "--json"]).envs(internet()).stdout(Stdio::piped()).spawn()?;
-    let waiting = async {
-        let mut reads = interval(Duration::from_millis(500));
-        loop {
-            reads.tick().await;
-            let state: Value = read(succeeded(machine.engine(&["state", "inspect", "production", "--json"]).output().await?)?.as_bytes())?;
-            if (state.pointer("/state/rotation/phase"), state.get("holders")) == (Some(&json!("moving")), Some(&json!([]))) {
-                return Ok::<_, Box<dyn Error>>(());
-            }
-        }
+#[tokio::test]
+async fn a_requested_command_runs_once_and_keeps_its_outcome_when_its_caller_and_its_container_are_gone() -> Result<(), Box<dyn Error>> {
+    const SETTLE: &str = "app:web/process:settle";
+    let shop = Deployment::start("requested").await?;
+    let [web] = &shop.machines;
+    let export = json!({ "entry": ["sh", "-c", format!("cat /proc/sys/kernel/random/uuid; {UNTIL_FINISHED}; exit 37")], "run": "manual" });
+    let schedule = json!({ "schedule": { "cron": "0 2 * * * [Europe/Vienna]" } });
+    let settle = json!({ "entry": ["sh", "-c", "cat /proc/sys/kernel/random/uuid; exec sleep infinity"], "run": schedule, "timeout": "5s" });
+    shop.define(&json!([app("web", &json!({}), &json!({ "export": export, "settle": settle }))]), &json!({}))?;
+    shop.converge().await?;
+
+    let [exporting, settling] = [EXPORT, SETTLE].map(|workload| (workload, Uuid::new_v4().to_string()));
+    let abandoned = async |(workload, id): &(&str, String)| -> Result<(String, String), Box<dyn Error>> {
+        let mut caller = shop.engine(&["workload", "run", workload, "production", "--id", id]).spawn()?;
+        let container = tokio::select! {
+            ended = caller.wait() => return Err(format!("the caller of {workload} ended before its command started: {}", ended?).into()),
+            started = shop.started(web, workload, Timestamp::UNIX_EPOCH) => started?,
+        };
+        let receipt = printed(web, &container).await?;
+        caller.kill().await?;
+        Ok((container, receipt))
     };
-    timeout(WITHIN, waiting).await??;
-    gate.close().await?;
-    let finished: Rotated = read(succeeded(timeout(WITHIN, rotation.wait_with_output()).await??)?.as_bytes())?;
-    timeout(WITHIN, export.wait()).await??;
-    let runs = history(&mut machine.engine(&HISTORY)).await?;
-    let outcomes = runs.iter().map(outcome).collect::<Result<Vec<_>, _>>()?;
-    assert_eq!((finished.phase, outcomes), (Phase::Complete, vec![(0, false, receipt)]), "the run ends with the login it started with");
-    Ok(())
-}
-
-#[rstest]
-#[case::manual(None, None)]
-#[case::scheduled(Some("0 2 * * * [Europe/Vienna]"), Some(Duration::from_secs(10)))]
-#[tokio::test]
-async fn retry_after_client_loss_and_container_removal_recovers_the_original_export(#[case] cron: Option<&str>, #[case] limit: Option<Duration>) -> Result<(), Box<dyn Error>> {
-    let trigger = cron.map(str::parse).transpose()?.map_or(Trigger::Manual, |cron| Trigger::Schedule(Schedule { cron, .. }));
-    let machine = Machine::with_engine("export").await?;
-    let code = 37;
-    machine.define(&exports(&trigger, limit.map(quantities::Duration::try_from).transpose()?, code), &json!({}))?;
-    machine.converge().await?;
-    let mut gate = machine.postgres("web_db").await?;
-    sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
-    let id = Uuid::new_v4();
-    let arguments = ["workload", "run", EXPORT, "production", "--id", &id.to_string(), "--json"];
-    let since = Timestamp::now();
-    let mut client = machine.engine(&arguments).spawn()?;
-    let (container, receipt) = tokio::select! {
-        status = client.wait() => return Err(format!("workload client exited before the export committed: {}", status?).into()),
-        result = exported(&machine, since) => result?,
-    };
-    client.kill().await?;
-    let held = limit.map(|_| gate);
-    let exit = timeout(WITHIN, machine.docker.wait_exit(&container, None)).await.map_err(|_| format!("the export worker did not stop {container} for {id}"))??;
-    machine.docker.remove(&container).await?;
-    drop(held);
-
-    let runs = exports_until(&mut machine.elsewhere(&HISTORY), |runs| !runs.iter().any(pending)).await?;
-    let [saved] = runs.as_array().ok_or_else(|| format!("expected one export before retry, found {runs:?}"))?;
-    let expected = (id, None, (limit.map_or(code, |_| exit.status), limit.is_some(), receipt));
-    assert_eq!((saved.id, saved.due, outcome(saved)?), expected, "read-only history for {id}");
-    let retry = timeout(WITHIN, machine.elsewhere(&arguments).output()).await.map_err(|_| format!("retry of {id} did not finish"))??;
-    let WorkloadReceipt { run, .. } = read(succeeded(retry)?.as_bytes())?;
-    assert_eq!((run.id, run.due, outcome(&run)?), expected, "retry of {id}");
-    let receipts = sqlx::query_scalar::<_, Uuid>("select receipt from exports").fetch_all(&mut machine.postgres("web_db").await?).await?;
-    assert_eq!(receipts, [receipt], "committed exports for {id}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_removal_waits_for_a_command_that_docker_has_yet_to_start() -> Result<(), Box<dyn Error>> {
-    const LOOKS: u32 = 10;
-    let machine = Machine::with_engine("starting").await?;
-    let export = json!({ "entry": ["sleep", "infinity"], "run": "manual", "keep": { "stop": { "signal": "KILL" } } });
-    machine.define(&json!([app("web", &json!({}), &json!({ "export": export }))]), &json!({}))?;
-    machine.converge().await?;
-    let (line, looks) = (Arc::new(Line::new(Fault::Held, 0)), Arc::new(Semaphore::new(0)));
-    let inspections = Arc::clone(&looks);
-    machine.through(&line, move |method, uri| match (method, uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice()) {
-        (&Method::GET, ["json", _, "containers", _]) => {
-            inspections.add_permits(1);
-            false
-        }
-        (&Method::POST, ["start", _, "containers", _]) => true,
-        _ => false,
-    })?;
-    let mut client = machine.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
-    tokio::select! {
-        status = client.wait() => return Err(format!("workload client exited before Docker was asked to start its command: {}", status?).into()),
-        () = line.intercepted_request() => (),
+    let (exported, settled) = tokio::join!(abandoned(&exporting), abandoned(&settling));
+    let ((export, exported), (settle, settled)) = (exported?, settled?);
+    finish(web, &export).await?;
+    let ended = async |container: &str| timeout(WITHIN, web.docker.wait_exit(container, None)).await.map_err(|elapsed| format!("{container} goes on: {elapsed}"));
+    let (exit, killed) = (ended(&export).await??, ended(&settle).await??);
+    for container in [&export, &settle] {
+        web.docker.remove(container).await?;
     }
-    client.kill().await?;
+
+    let expected = [(37, false, exported.as_str()), (killed.status, true, settled.as_str())];
+    assert_eq!(exit.status, 37);
+    for ((workload, id), expected) in [&exporting, &settling].into_iter().zip(expected) {
+        let runs = history_until(&shop, workload, |runs| !runs.is_empty() && !runs.iter().any(is_pending)).await?;
+        assert_matches!(runs.as_slice(), [run] if run.id.to_string() == *id && run.due.is_none() && outcome(run)? == expected, "{runs:?}");
+        let since = Timestamp::now();
+        let WorkloadReceipt { run, .. } = shop.answer(&["workload", "run", workload, "production", "--id", id]).await?;
+        assert_eq!((outcome(&run)?, started_since(web, since).await?), (expected, Vec::new()), "the same request again: {run:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_app_is_deployed_while_its_command_runs() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("running").await?;
+    let [web] = &shop.machines;
+    let export = json!({ "entry": ["sh", "-c", UNTIL_FINISHED], "run": "manual" });
+    let define = |processes: &Value| shop.define(&json!([app("web", &json!({}), processes)]), &json!({}));
+    define(&json!({ "export": export }))?;
+    shop.converge().await?;
+    let mut caller = shop.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
+    let command = shop.started(web, EXPORT, Timestamp::UNIX_EPOCH).await?;
+
+    define(&json!({ "export": export, "serve": answering("web") }))?;
+    shop.converge().await?;
+    finish(web, &command).await?;
+    timeout(WITHIN, caller.wait()).await??;
+    let runs = history(&shop, EXPORT).await?;
+    let outcomes = runs.iter().map(outcome).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(outcomes, [(0, false, "")], "the command goes on through the release and ends by itself");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removal_waits_for_a_command_that_docker_has_yet_to_start_and_stops_it() -> Result<(), Box<dyn Error>> {
+    const LOOKS: u32 = 3;
+    let shop = Deployment::start("starting").await?;
+    let [web] = &shop.machines;
+    let export = json!({ "entry": ["sleep", "infinity"], "run": "manual", "keep": { "stop": { "signal": "KILL" } } });
+    shop.define(&json!([app("web", &json!({}), &json!({ "export": export }))]), &json!({}))?;
+    shop.converge().await?;
+    let (starting, looks) = (Pause::before(0), Arc::new(Semaphore::new(0)));
+    let inspections = Arc::clone(&looks);
+    let _wire = web.intercept(&starting.point, move |method, uri| {
+        inspections.add_permits(usize::from(*method == Method::GET && calls_container(uri, "json")));
+        starts_a_container(method, uri)
+    })?;
+    let mut caller = shop.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
+    let starting = timeout(WITHIN, starting.during(caller.wait())).await??;
+    caller.kill().await?;
     looks.forget_permits(Semaphore::MAX_PERMITS);
 
-    let mut removal = machine.engine(&["destroy", "production", "--workloads", "--apply"]);
+    let mut removal = shop.engine(&["destroy", "production", "--workloads", "--apply"]);
     let mut removing = pin!(removal.envs(internet()).output());
     tokio::select! {
         ended = &mut removing => return Err(format!("the removal ended before Docker started the command: {:?}", ended?).into()),
-        reached = timeout(WITHIN, looks.acquire_many(LOOKS)) => reached.map_err(|_| format!("the removal looked at the command fewer than {LOOKS} times"))??.forget(),
+        looked = timeout(WITHIN, looks.acquire_many(LOOKS)) => looked.map_err(|elapsed| format!("the removal looked at the command fewer than {LOOKS} times: {elapsed}"))??.forget(),
     }
-    line.release();
+    starting.resume();
     succeeded(timeout(WITHIN, removing).await??)?;
-    let runs = history(&mut machine.engine(&HISTORY)).await?;
-    assert_matches!(runs.as_slice(), [WorkloadRun { status: Status::Exited { .. }, .. }], "the command that the removal stopped");
+    let runs = history(&shop, EXPORT).await?;
+    let outcomes = runs.iter().map(outcome).collect::<Result<Vec<_>, _>>()?;
+    assert_matches!(outcomes.as_slice(), [(1.., false, "")], "the removal stopped the command: {runs:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_reboot_during_the_first_missed_vienna_export_preserves_the_queue_and_the_last_ten_outputs() -> Result<(), Box<dyn Error>> {
-    let days = 11;
-    missed_exports(&format!("0 2 1-{days}"), days, Overlap::Queue, async |mut calendar| {
-        let first = calendar.first;
-        let due = (0..days).rev().map(|day| Some(first + SignedDuration::from_hours(24 * day))).collect::<Vec<_>>();
-        let queued = history(&mut calendar.all).await?;
-        assert_eq!(queued.iter().map(|run| run.due).collect::<Vec<_>>(), due, "daily exports from {first} after the controller caught up");
-
-        let (running, waiting) = queued.split_last().ok_or("missing queued exports")?;
-        assert_matches!(running.status, Status::Starting { .. } | Status::Running { .. }, "first export at {first}");
-        assert_matches!(waiting.iter().find(|run| !matches!(run.status, Status::Queued)), None, "only the first export may start before reboot");
-        let (completed, committed) = calendar.reboot(&queued).await?;
-        assert_eq!((committed.len(), committed.first()), (due.len(), Some(&calendar.printed)), "committed exports after reboot from {first}");
-        let outcomes = |runs: &[WorkloadRun]| runs.iter().map(|run| Ok((run.due, run.id, outcome(run)?))).collect::<Result<Vec<_>, Box<dyn Error>>>();
-        let expected = queued.iter().zip(committed.into_iter().rev()).map(|(run, receipt)| (run.due, run.id, (0, false, receipt))).collect::<Vec<_>>();
-        assert_eq!(outcomes(&completed)?, expected, "each queued invocation from {first} resumes once in due order");
-        let latest = history(&mut calendar.latest).await?;
-        assert_eq!(outcomes(&latest)?, *expected.first_chunk::<10>().ok_or("fewer than ten exports")?, "default history from {first}");
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_long_export_keeps_its_receipt_after_later_overlaps_fill_history() -> Result<(), Box<dyn Error>> {
-    let minutes = 3 * 60;
-    missed_exports("* 2-4 1", minutes, Overlap::Skip, async |mut calendar| {
-        let due = |minute| Some(calendar.first + SignedDuration::from_mins(minute));
-        let last = due(minutes - 1);
-        let active = exports_until(&mut calendar.all, |runs| runs.first().and_then(|run| run.due) == last).await?;
-        let (running, overlaps) = active.split_last().ok_or("missing active export")?;
-        assert_matches!(running.status, Status::Starting { .. } | Status::Running { .. }, "first export at {:?}", running.due);
-        assert_eq!(running.due, Some(calendar.first), "oldest active export");
-        let skipped = |runs: &[WorkloadRun]| {
-            runs.iter()
-                .map(|run| match run.status {
-                    Status::Skipped { reason: Skip::Overlap } => Ok((run.due, run.id)),
-                    _ => Err(format!("expected an overlapping export, found {run:?}")),
-                })
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let retained = skipped(overlaps)?;
-        let expected = (1..minutes).rev().take(128).map(due).collect::<Vec<_>>();
-        assert_eq!(retained.iter().map(|&(at, _)| at).collect::<Vec<_>>(), expected, "most recent overlaps through {last:?}");
-
-        let (saved, committed) = calendar.reboot(&active).await?;
-        assert_eq!(committed, [calendar.printed], "the missed slots overlap the first export");
-        let (completed, recent) = saved.split_last().ok_or("missing export history after cleanup")?;
-        assert_eq!((completed.due, completed.id, outcome(completed)?), (running.due, running.id, (0, false, calendar.printed)), "delayed outcome after cleanup");
-        assert_eq!(skipped(recent)?, retained, "completion preserves the most recent overlapping slots");
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn an_app_can_be_deployed_while_its_command_runs() -> Result<(), Box<dyn Error>> {
-    const LOOK: usize = 6;
-    let machine = Machine::with_engine("running").await?;
+async fn a_removal_stops_every_started_command_without_waiting_for_another() -> Result<(), Box<dyn Error>> {
+    const COMMANDS: usize = 2;
+    let shop = Deployment::start("together").await?;
+    let [web] = &shop.machines;
     let export = json!({ "entry": ["sleep", "infinity"], "run": "manual", "keep": { "stop": { "signal": "KILL" } } });
-    machine.define(&json!([app("web", &json!({}), &json!({ "export": export }))]), &json!({}))?;
-    machine.converge().await?;
-    let (line, started) = (Arc::new(Line::new(Fault::Held, LOOK)), Arc::new(AtomicBool::new(false)));
-    machine.through(&line, move |method, uri| match (method, uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice()) {
-        (&Method::GET, ["json", _, "containers", _]) => started.load(Ordering::Relaxed),
-        (&Method::POST, ["start", _, "containers", _]) => {
-            started.store(true, Ordering::Relaxed);
-            false
-        }
-        _ => false,
-    })?;
-    let mut client = machine.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
-    tokio::select! {
-        status = client.wait() => return Err(format!("workload client exited while its command ran: {}", status?).into()),
-        looked = timeout(WITHIN, line.intercepted_request()) => looked.map_err(|_| format!("the client looked at its running command fewer than {LOOK} times"))?,
+    shop.define(&json!([app("web", &json!({}), &json!({ "export": export }))]), &json!({}))?;
+    shop.converge().await?;
+    let mut callers = iter::repeat_with(|| shop.engine(&["workload", "run", EXPORT, "production"]).spawn()).take(COMMANDS).collect::<Result<Vec<_>, _>>()?;
+    let commands = timeout(WITHIN, events(web, "start", Timestamp::UNIX_EPOCH, None).try_filter(|component| ready(component == EXPORT)).take(COMMANDS).try_collect::<Vec<_>>()).await;
+    commands.map_err(|elapsed| format!("the commands did not start: {elapsed}"))??;
+    for caller in &mut callers {
+        caller.kill().await?;
     }
-    machine.converge().await?;
-    line.release();
-    client.kill().await?;
+
+    let (stopping, since) = (Pause::before(0), Timestamp::now());
+    let _wire = web.intercept(&stopping.point, |method, uri| *method == Method::POST && calls_container(uri, "stop"))?;
+    let mut removal = shop.engine(&["destroy", "production", "--workloads", "--apply"]);
+    let mut removing = pin!(removal.envs(internet()).output());
+    let stopping = timeout(WITHIN, stopping.during(&mut removing)).await??;
+    let ended = timeout(WITHIN, pin!(events(web, "die", since, None)).try_next()).await;
+    assert_eq!(ended.map_err(|elapsed| format!("no command ended while the stop of another one was held: {elapsed}"))??.as_deref(), Some(EXPORT));
+    stopping.resume();
+    succeeded(timeout(WITHIN, removing).await??)?;
+    let runs = history(&shop, EXPORT).await?;
+    let outcomes = runs.iter().map(outcome).collect::<Result<Vec<_>, _>>()?;
+    assert_matches!(outcomes.as_slice(), [(1.., false, ""), (1.., false, "")], "the removal stopped both commands: {runs:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_also_when_the_controller_is_killed() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("tasks").await?;
+async fn a_rotation_leaves_a_running_command_its_former_login_and_holds_no_claim_while_it_waits() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation").await?;
+    let [web] = &shop.machines;
+    let export = json!({ "entry": ["sh", "-c", format!(r#"{UNTIL_FINISHED} && psql "$ZIRBANA_DB_URL" -XqAt -c 'select 1'"#)], "run": "manual" });
+    let source = json!({ "image": { "reference": ServiceEngine::Postgres.image().to_string() } });
+    shop.define(&json!([{ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": { "export": export } }]), &json!({}))?;
+    shop.converge().await?;
+    let mut caller = shop.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
+    let command = shop.started(web, EXPORT, Timestamp::UNIX_EPOCH).await?;
+
+    let mut rotation = shop.engine(&["rotate", "production", "app:web/database:db", "--apply", "--json"]);
+    let mut rotating = pin!(rotation.envs(internet()).output());
+    let waiting = async {
+        loop {
+            let inspection: Value = shop.answer(&["state", "inspect", "production"]).await?;
+            if (inspection.pointer("/state/rotation/phase"), inspection.get("holders")) == (Some(&json!("moving")), Some(&json!([]))) {
+                break Ok::<_, Box<dyn Error>>(());
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        ended = &mut rotating => return Err(format!("the rotation ended while a command had its former login: {:?}", ended?).into()),
+        waited = timeout(WITHIN, waiting) => waited.map_err(|elapsed| format!("the rotation holds a claim while it waits: {elapsed}"))??,
+    }
+    finish(web, &command).await?;
+    timeout(WITHIN, caller.wait()).await??;
+    let rotated: Rotated = variant(succeeded(timeout(WITHIN, rotating).await??)?.as_bytes())?;
+    let runs = history(&shop, EXPORT).await?;
+    let outcomes = runs.iter().map(outcome).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((rotated.phase, outcomes), (Phase::Complete, vec![(0, false, "1")]), "the command still connects with the login it started with");
+    Ok(())
+}
+
+// --- [RELEASE_TASKS]
+
+#[tokio::test]
+async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_whenever_the_worker_is_killed() -> Result<(), Box<dyn Error>> {
+    const SEED: &str = "app:web/process:fill";
+    const MIGRATE: &str = "app:web/process:migrate";
+    const SERVER_CONTAINERS: usize = 2;
+    let shop = Deployment::start("migration").await?;
+    let [web] = &shop.machines;
     let release = |version: &str| {
         let inserting = |word: &str| {
             let statements = ["create table if not exists ran (word text)", &format!("insert into ran values ('{word}')"), "select pg_advisory_lock(1)"];
             json!(["sh", "-c", format!(r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "{}""#, statements.join(r#"" -c ""#))])
         };
         let processes = json!({
-            "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } },
+            "fill": { "entry": inserting("seed"), "run": { "seed": "db" } },
             "migrate": { "entry": inserting(version), "run": "release" },
-            "fill": { "entry": inserting("seed"), "run": { "seed": "db" } }
+            "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } }
         });
-        let image = ServiceEngine::Postgres.image().to_string();
-        machine.define(&json!([{ "id": "app:web", "source": { "image": { "reference": image } }, "resources": { "db": { "postgres": {} } }, "processes": processes }]), &json!({}))
+        let source = json!({ "image": { "reference": ServiceEngine::Postgres.image().to_string() } });
+        shop.define(&json!([{ "id": "app:web", "source": source, "resources": { "db": { "postgres": {} } }, "processes": processes }]), &json!({}))
     };
-    release("first")?;
-    machine.converge().await?;
+    let killed = async |version: &str, point: Arc<Failpoint>, is_moment: fn(&Method, &Uri) -> bool| -> Result<(), Box<dyn Error>> {
+        release(version)?;
+        let _wire = web.intercept(&point, is_moment)?;
+        let is_killed = interrupt_worker(&point, &mut shop.engine(&["apply", "production"]), Signal::KILL).await?;
+        is_killed.ok_or_else(|| format!("the release of {version} ended before {point}").into())
+    };
 
-    let mut gate = machine.postgres("web_db").await?;
-    for (killed, next, expected) in [("second", "second", &["die"][..]), ("third", "fourth", &["die", "start", "die"][..])] {
+    killed("first", Fault::CrashBefore.at(SERVER_CONTAINERS), creates_a_component).await?;
+    let mut gate = shop.postgres(web, "web_db").await?;
+    let mut cut_off = async |version: &str, (task, word): (&str, &str), next: &str| -> Result<(), Box<dyn Error>> {
         sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
-        release(killed)?;
-        assert!(interrupt_worker(until_started(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration of {killed}");
+        killed(version, Fault::Cancellation.at(0), starts_a_container).await?;
+        let running = web.components().await?;
+        assert!(running.contains_key(&task.parse::<Address>()?), "{task} of {version} goes on without its worker: {running:?}");
 
         release(next)?;
-        let line = until_awaited(&machine)?;
-        let resumed = async {
-            let mut applying = pin!(machine.converge());
-            let early = line.until_killed(&mut applying).await;
-            assert!(early.is_none(), "the apply of {next} waits for the migration of {killed}: {early:?}");
-            sqlx::query("select pg_advisory_unlock(1)").execute(&mut gate).await?;
-            applying.await
-        };
-        let ((), changes) = machine.changes(resumed).await?;
-        let ran = changes.iter().filter(|change| change.contains(".app.web.migrate.")).filter_map(|change| change.split(' ').next()).filter(|action| ["start", "die"].contains(action));
-        assert_eq!(ran.collect::<Vec<_>>(), expected, "{killed} ends before {next} migrates");
-    }
+        let waiting = Pause::before(0);
+        let _wire = web.intercept(&waiting.point, |_, uri| calls_container(uri, "wait"))?;
+        let mut applying = pin!(shop.converge());
+        let waiting = timeout(WITHIN, waiting.during(&mut applying)).await??;
+        let last: Option<String> = sqlx::query_scalar("select word from ran order by ctid desc limit 1").fetch_optional(&mut gate).await?;
+        assert_eq!(last.as_deref(), Some(word), "the release of {next} waits for {task} of {version}");
+        sqlx::query("select pg_advisory_unlock(1)").execute(&mut gate).await?;
+        waiting.resume();
+        applying.await
+    };
+    cut_off("first", (SEED, "seed"), "first").await?;
+    killed("second", Fault::CrashBefore.at(0), starts_a_container).await?;
+    cut_off("third", (MIGRATE, "third"), "third").await?;
+    cut_off("fourth", (MIGRATE, "fourth"), "fifth").await?;
+
     let ran: Vec<String> = sqlx::query_scalar("select word from ran order by ctid").fetch_all(&mut gate).await?;
-    assert_eq!(ran, ["seed", "first", "second", "third", "fourth"]);
-    Ok(())
+    assert_eq!(ran, ["seed", "first", "third", "fourth", "fifth"], "a task that started ends once, and one that never did leaves with its release");
+    let containers = web.docker.project_containers(&shop.project).await?;
+    let is_task = |component: &Component| [SEED, MIGRATE].contains(&component.to_string().as_str());
+    let left = containers.iter().filter(|container| Component::read(container.labels.as_ref()).as_ref().is_some_and(is_task)).collect::<Vec<_>>();
+    assert!(left.is_empty(), "a container of a task stays behind: {left:?}");
+    Ok(gate.close().await?)
 }
 
 #[tokio::test]
-async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_version_keeps_serving() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("refused").await?;
-    let release = |word: &str, migration: &str, limit: &str| {
-        let processes = json!({ "serve": answering(word), "migrate": { "entry": ["sh", "-c", migration], "run": "release", "timeout": limit } });
-        machine.define(&json!([app("web", &json!({}), &processes)]), &machine.routed("app:web/process:serve"))
+async fn a_lost_migration_holds_back_its_version_until_it_is_given_up_and_never_runs_again_by_itself() -> Result<(), Box<dyn Error>> {
+    const MIGRATE: &str = "app:web/process:migrate";
+    let shop = Deployment::start("lost").await?;
+    let [web] = &shop.machines;
+    let migrate = MIGRATE.parse::<Address>()?;
+    let release = |word: &str, migration: &str| {
+        let processes = json!({ "serve": answering(word), "migrate": { "entry": ["sh", "-c", migration], "run": "release" } });
+        shop.define(&json!([app("web", &json!({}), &processes)]), &shop.routed("app:web/process:serve"))
     };
-    release("released", "true", "5m")?;
-    machine.converge().await?;
-    let released = machine.running().await?;
-    let repeats = async |case: &str| -> Result<Vec<String>, Box<dyn Error>> {
-        let [first, next] = [machine.apply().await?, machine.apply().await?];
-        assert!(first.failures.iter().any(|failure| failure.contains("app:web/process:migrate")), "{case}: {first:?}");
-        assert_eq!((&next.failures, next.withheld), (&first.failures, first.withheld), "{case}: the next apply repeats the result");
-        assert_eq!((machine.served("example.org").await?.as_str(), machine.running().await?), ("released", released.clone()), "{case}");
-        Ok(next.failures)
+    release("released", "true")?;
+    shop.converge().await?;
+    let released = web.components().await?;
+
+    release("lost", UNTIL_FINISHED)?;
+    let started = Fault::Cancellation.at(0);
+    let wire = web.intercept(&started, starts_a_container)?;
+    assert!(interrupt_worker(&started, &mut shop.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during the migration");
+    drop(wire);
+    let migration = web.components().await?.remove(&migrate).ok_or("no migration runs")?;
+    let open = async || -> Result<Option<Uuid>, Box<dyn Error>> {
+        let Inspection { state: Recorded { records } } = shop.answer(&["state", "inspect", "production"]).await?;
+        Ok(records.get(&migrate).and_then(Record::open).map(|request| request.id))
     };
-
-    release("failed", "cat /proc/sys/kernel/random/uuid; exit 3", "5m")?;
-    repeats("a migration that exits 3").await?;
-
-    release("hanging", "sleep 600", "2s")?;
-    let overdue = repeats("a migration that takes longer than it may").await?;
-    assert!(overdue.iter().any(|failure| failure.contains("it passed its `timeout`")), "{overdue:?}");
-
-    release("lost", "mkfifo /gate && read _ < /gate", "5m")?;
-    assert!(interrupt_worker(until_started(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration");
-    let migration = machine.running().await?.into_values().find(|id| released.values().all(|held| held != id)).ok_or("no migration runs")?;
-    let task = "app:web/process:migrate".parse::<Address>()?;
-    let open = async || Ok::<_, Box<dyn Error>>(machine.state().await?.record(&task).and_then(|record| record.open()).map(|request| request.id));
     let request = open().await?.ok_or("the migration has no open request")?;
-    let giving_up = async || machine.engine(&["state", "settle", "production", &request.to_string(), "--absent"]).output().await;
-    let early = giving_up().await?;
-    assert_eq!((early.status.success(), open().await?), (false, Some(request)), "a migration that still runs is not given up: {early:?}");
-    machine.docker.remove(&migration).await?;
-    repeats("a migration whose container was removed before its exit was read").await?;
-    let lost = last_run(&machine, "app:web/process:migrate").await?;
-    assert_eq!((lost.pointer("/last/container"), lost.pointer("/last/exit"), lost.get("output")), (Some(&json!(migration)), Some(&Value::Null), None), "{lost}");
-    succeeded(giving_up().await?)?;
-    assert_eq!(open().await?, None, "a lost migration can be given up");
+    let give_up = async || -> Result<(Option<ExitCode>, Settlement), Box<dyn Error>> {
+        let output = timeout(WITHIN, shop.engine(&["state", "settle", "production", &request.to_string(), "--absent", "--json"]).output()).await??;
+        let Decided { settlement } = zirbana::decoding::read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        Ok((ExitCode::try_from(output.status).ok(), settlement))
+    };
+    assert_matches!(give_up().await?, (Some(ExitCode::Unavailable), Settlement::Open { .. }), "a migration that still runs is not given up");
+    assert_eq!(open().await?, Some(request));
+
+    web.docker.remove(&migration).await?;
+    let since = Timestamp::now();
+    let refused = shop.apply().await?;
+    assert!(refused.released.is_empty() && refused.failures.iter().any(|failure| failure.contains(MIGRATE)), "{refused:?}");
+    assert_eq!(started_since(web, since).await?, Vec::<String>::new(), "nobody knows what the lost migration did, so it is not run again");
+    assert_eq!((web.served("example.org").await?.as_str(), web.components().await?), ("released", released), "the released version goes on: {refused:?}");
+    let lost = last_run(&shop, MIGRATE).await?;
+    assert_eq!((lost.pointer("/last/id"), lost.pointer("/last/exit"), lost.get("output")), (Some(&json!(migration)), Some(&Value::Null), None), "{lost}");
+
+    assert_matches!(give_up().await?, (Some(ExitCode::Ok), Settlement::Closed { .. }), "nothing shows that it goes on");
+    release("next", "true")?;
+    shop.converge().await?;
+    assert_eq!((open().await?, web.served("example.org").await?.as_str()), (None, "next"), "the release after a migration that was given up");
     Ok(())
 }
 
-#[rstest]
-#[case::seed(json!({ "seed": "db" }))]
-#[case::release(json!("release"))]
 #[tokio::test]
-async fn a_failed_task_holds_its_app_back_until_it_is_repeated(#[case] run: Value) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("repeated").await?;
-    let define = |script: &str| machine.define(&json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "work": { "entry": ["sh", "-c", script], "run": run } }))]), &json!({}));
-    let ran = async |arguments: &[&str], expected: (bool, usize, bool), case: &str| -> Result<(), Box<dyn Error>> {
-        let (report, changes) = machine.changes(async { Report::read(&machine.engine(arguments).arg("--json").envs(internet()).output().await?) }).await?;
-        let started = changes.iter().filter(|change| change.starts_with("start ") && change.contains(".app.web.work.")).count();
-        let found = (report.released.contains("web"), started, report.failures.iter().any(|failure| failure.contains("refused")));
-        assert_eq!(found, expected, "{case}: {report:?}");
-        Ok(())
+async fn a_task_that_fails_or_hangs_holds_back_its_app_alone_until_it_is_corrected() -> Result<(), Box<dyn Error>> {
+    const SEED: &str = "app:seeded/process:fill";
+    const INDEX: &str = "app:migrated/process:index";
+    const MIGRATE: &str = "app:migrated/process:migrate";
+    const HANG: &str = "app:hanging/process:migrate";
+    let shop = Deployment::start("repeated").await?;
+    let [web] = &shop.machines;
+    let define = |script: &str, (hanging, limit): (&str, &str), needed: &Value| {
+        let task = |script: &str, run: Value| json!({ "entry": ["sh", "-c", script], "run": run });
+        let apps = [
+            app("seeded", &json!({ "db": { "postgres": {} } }), &json!({ "fill": task(script, json!({ "seed": "db" })) })),
+            app("migrated", &json!({}), &json!({ "index": task("true", json!("release")), "migrate": task(script, json!("release")) })),
+            app("hanging", needed, &json!({ "migrate": with(task(hanging, json!("release")), &json!({ "timeout": limit })) })),
+        ];
+        shop.define(&json!(apps), &json!({}))
     };
-    let work = "app:web/process:work";
-    let (apply, repeat) = (["apply", "production"], ["repeat", work, "production"]);
-    let again = [repeat.as_slice(), &["--apply"]].concat();
-    let plan = machine.path("plan.json").display().to_string();
-    define("echo refused; exit 3")?;
-    ran(&apply, (false, 1, true), "the task fails").await?;
-    ran(&apply, (false, 0, true), "its failure is reported again, and it does not run again").await?;
-    let failed = last_run(&machine, work).await?;
-    assert_eq!((failed.pointer("/last/exit"), failed.get("output")), (Some(&json!(3)), Some(&json!("refused"))), "{failed}");
-    ran(&again, (false, 1, true), "once repeated, it runs from its beginning").await?;
-    define("true")?;
-    machine.saved(&repeat).await?;
+    let ran = async |arguments: &[&str]| -> Result<[Vec<String>; 3], Box<dyn Error>> {
+        let since = Timestamp::now();
+        let Report { released, failures, .. } = Report::read(&timeout(WITHIN, shop.engine(arguments).arg("--json").envs(internet()).output()).await??)?;
+        let tasks = [HANG, INDEX, MIGRATE, SEED];
+        let started = started_since(web, since).await?.into_iter().filter(|component| tasks.contains(&component.as_str())).collect();
+        let failing = tasks.into_iter().filter(|task| failures.iter().any(|failure| failure.contains(task))).map(str::to_owned).collect();
+        Ok([released.into_iter().collect(), started, failing])
+    };
+    let expected = |released: &[&str], started: &[&str], failing: &[&str]| [released, started, failing].map(|names| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>());
+    let (apply, repeat) = (["apply", "production"], ["repeat", SEED, "production"]);
+    let [again, migrating] = [SEED, MIGRATE].map(|task| ["repeat", task, "production", "--apply"]);
+
+    define("printf 're%s\\n' fused; exit 3", ("sleep 600", "3s"), &json!({}))?;
+    assert_eq!(ran(&apply).await?, expected(&[], &[HANG, INDEX, MIGRATE, SEED], &[HANG, MIGRATE, SEED]), "an app needs all of its tasks");
+    assert_eq!(ran(&apply).await?, expected(&[], &[], &[HANG, MIGRATE, SEED]), "none runs again by itself, and each is still reported");
+    let failed = last_run(&shop, SEED).await?;
+    assert_eq!((failed.pointer("/last/exit/status"), failed.get("output")), (Some(&json!(3)), Some(&json!("refused"))), "{failed}");
+    assert_eq!(ran(&again).await?, expected(&[], &[SEED], &[SEED]), "the seed runs again on request, and fails again");
+    assert_eq!(ran(&migrating).await?, expected(&[], &[MIGRATE], &[MIGRATE]), "so does a migration, without the one of its app that ended");
+
+    define("true", ("true", "5m"), &json!({ "db": { "postgres": {} } }))?;
+    assert_eq!(ran(&migrating).await?, expected(&["migrated"], &[INDEX, MIGRATE], &[]), "a corrected migration releases its app once it is repeated");
+    let planned = shop.plan().await?;
+    let changes = planned.pointer("/changes").and_then(Value::as_array).into_iter().flatten().filter(|change| change.get("action") != Some(&json!("check")));
+    let repeated = changes.filter(|change| change.get("address") == Some(&json!("app:migrated/release"))).collect::<Vec<_>>();
+    assert_eq!(repeated, Vec::<&Value>::new(), "nothing about the app that was released a moment ago has changed");
+    assert_eq!(ran(&apply).await?, expected(&["hanging"], &[HANG], &[SEED]), "the next release runs its own migration, also with a database the failed one had not, and the seed waits to be repeated");
+    shop.saved(&repeat).await?;
+    let plan = shop.path("plan.json");
     assert!(!fs_err::read_to_string(&plan)?.contains("refused"), "the saved file holds nothing the task printed");
-    ran(&["apply", "--plan", plan.as_str()], (true, 1, false), "the corrected task runs, and its app is released").await?;
-    ran(&apply, (false, 0, false), "nothing is left to do, and it does not run again").await?;
-    let finished = machine.engine(&again).output().await?;
-    assert_eq!(finished.status.code(), Some(65), "a task that ended with success is not repeated: {finished:?}");
+    assert_eq!(ran(&["apply", "--plan", plan.to_str().ok_or("the path of the plan is no text")?]).await?, expected(&["seeded"], &[SEED], &[]), "the corrected seed releases its app");
+    assert_eq!(ran(&apply).await?, expected(&[], &[], &[]), "nothing is left to do");
+    let finished = shop.engine(&again).output().await?;
+    assert_eq!(ExitCode::try_from(finished.status), Ok(ExitCode::DataErr), "a task that succeeded is not repeated: {finished:?}");
     Ok(())
 }
 
-#[rstest]
-#[case::failed("exit 3")]
-#[case::running("sleep 8")]
 #[tokio::test]
-async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_release_runs_its_own(#[case] script: &str) -> Result<(), Box<dyn Error>> {
-    let (web, edge) = tokio::join!(Machine::with_engine("leaving"), Machine::with_engine("entering"));
-    let (web, edge) = (web?, edge?);
-    edge.boot_apart()?;
-    let define = |command: &str, on: &str| {
-        let environment = json!({ "machines": [web.named("machine:web"), edge.named("machine:edge")], "place": [{ "workload": "app:web/process:work", "on": on }] });
-        web.define(&json!([app("web", &json!({}), &json!({ "work": { "entry": ["sh", "-c", command], "run": "release" } }))]), &environment)
+async fn tasks_of_an_app_that_moved_end_where_they_started_before_the_next_release_runs_its_own() -> Result<(), Box<dyn Error>> {
+    const APPS: [&str; 2] = ["failing", "running"];
+    let shop = Deployment::on("moving", ["edge", "web"]).await?;
+    let [entering, leaving] = &shop.machines;
+    let tasks = APPS.map(|name| format!("app:{name}/process:migrate"));
+    let define = |scripts: [&str; 2], machine: &str| {
+        let apps = APPS.into_iter().zip(scripts).map(|(name, script)| app(name, &json!({}), &json!({ "migrate": { "entry": ["sh", "-c", script], "run": "release" } }))).collect::<Vec<_>>();
+        let place = tasks.each_ref().map(|task| json!({ "workload": task, "on": machine }));
+        shop.define(&json!(apps), &json!({ "place": place }))
     };
-    let applying = || {
-        let mut command = web.engine(&["apply", "--json", "production"]);
-        command.env("ZIRBANA_MACHINE_EDGE_KEY", &edge.key);
-        command
-    };
-    define(script, "machine:web")?;
-    assert!(interrupt_worker(until_started(&web)?.as_ref(), &mut applying(), Signal::KILL).await?, "the worker is killed during the task");
-    web.reconnect()?;
+    define(["exit 3", UNTIL_FINISHED], "machine:web")?;
+    let started = Fault::Cancellation.at(1);
+    let wire = leaving.intercept(&started, starts_a_container)?;
+    assert!(interrupt_worker(&started, &mut shop.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed once both tasks have started");
+    drop(wire);
 
-    let entered = Arc::new(Line::intact());
-    edge.through(&entered, |method, uri| {
-        let is_removal = uri.query().is_some_and(|query| query.contains("condition=removed"));
-        *method == Method::POST && !is_removal && ["/containers/create", "/wait"].iter().any(|call| uri.path().ends_with(call))
-    })?;
-    define("true", "machine:edge")?;
-    let (report, changes) = web.changes(async { Report::read(&applying().output().await?) }).await?;
-    assert_eq!((report.released.contains("web"), report.failures), (true, Vec::new()));
-    assert_eq!(entered.met(), 2, "the machine it moved to creates and awaits its own task alone: {changes:?}");
-    let left = web.docker.project_containers(&web.project).await?.into_iter().filter_map(|held| held.names).collect::<Vec<_>>();
+    define(["true"; 2], "machine:edge")?;
+    let command = leaving.components().await?.remove(&tasks[1].parse::<Address>()?).ok_or("the task does not run")?;
+    let waiting = Pause::before(0);
+    let _wire = leaving.intercept(&waiting.point, move |_, uri| calls_container(uri, "wait") && uri.path().contains(&command))?;
+    let mut applying = pin!(shop.apply());
+    let waiting = timeout(WITHIN, waiting.during(&mut applying)).await??;
+    let early = started_since(entering, Timestamp::UNIX_EPOCH).await?;
+    assert!(!early.contains(&tasks[1]), "the task runs on both machines at once: {early:?}");
+    finish(leaving, &shop.started(leaving, &tasks[1], Timestamp::UNIX_EPOCH).await?).await?;
+    waiting.resume();
+    let report = applying.await?;
+    assert_eq!((report.released.into_iter().collect::<Vec<_>>(), report.failures), (APPS.map(str::to_owned).to_vec(), Vec::new()));
+    assert_eq!(started_since(entering, Timestamp::UNIX_EPOCH).await?, tasks, "each task runs once where its app moved");
+    let left = leaving.docker.project_containers(&shop.project).await?.into_iter().filter_map(|container| container.names).collect::<Vec<_>>();
     assert_eq!(left, Vec::<Vec<String>>::new(), "nothing of either task is left");
     Ok(())
 }

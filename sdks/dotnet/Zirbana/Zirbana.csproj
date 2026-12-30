@@ -1,11 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <Description>Typed connections a .NET app reads from its Zirbana environment, and jobs, signals and stream records it sends in its own transactions</Description>
-    <PackageTags>configuration;connection;postgresql;queue;outbox</PackageTags>
+    <Description>Typed connections a .NET app reads from its Zirbana environment, jobs and signals it sends in its own transactions, streams it follows live and reads that see its last write</Description>
+    <PackageTags>configuration;connection;postgresql;queue;outbox;stream</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />
+    <None Include="Zirbana.targets" Pack="true" PackagePath="buildTransitive" />
     <Compile Include="../../../crates/definition/configuration/csharp/Reading.cs" />
+    <InternalsVisibleTo Include="Zirbana.Engine" />
+    <PackageReference Include="Corvus.Text.Json" Version="5.8.19" PrivateAssets="compile;contentfiles;analyzers;build" />
+    <PackageReference Include="Npgsql" Version="10.0.4" />
   </ItemGroup>
 </Project>

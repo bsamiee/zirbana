@@ -7,23 +7,28 @@ use backon::{ConstantBuilder, Retryable};
 use futures::future::{OptionFuture, join};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
 use sqlx::{Acquire, Connection, PgConnection, PgPool};
-use tokio::sync::{SetOnce, watch};
+use tokio::sync::{OnceCell, SetOnce, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 
-use self::{queue::Consumer, schema::Schema};
-use crate::worker::{Worker, WorkerConfig};
-use crate::{errors::JobsError, job::InitialPosition};
+use self::{consumer::Consumer, schema::Schema};
+use crate::configuration::WorkerConfig;
+use crate::{errors::JobsError, job::InitialPosition, worker::Worker};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod administration;
+mod consumer;
+pub mod homes;
 #[cfg(feature = "opentelemetry")]
 mod metrics;
+pub mod moves;
 mod queue;
 mod relay;
 pub mod restoration;
+mod retention;
 pub mod schema;
+mod statistics;
+mod streams;
 mod transactions;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -91,6 +96,11 @@ impl Postgres {
     pub fn stream(&self, name: String, group: String, from: InitialPosition, config: WorkerConfig) -> Worker { self.worker(name, Some((group, from)), config) }
 
     fn worker(&self, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Worker {
+        let heard = self.subscribe(&name);
+        Worker::spawn(Consumer { postgres: self.clone(), name, group, heard: heard.clone(), presence: OnceCell::new() }, heard, config)
+    }
+
+    fn subscribe(&self, queue: &str) -> watch::Receiver<bool> {
         self.0.upkeep.get_or_init(|| {
             let (pool, leases, schema, subscriptions) = (self.0.pool.clone(), self.0.leases.clone(), self.0.schema.clone(), Arc::clone(&self.0.subscriptions));
             AbortOnDropHandle::new(tokio::spawn(async move {
@@ -100,8 +110,7 @@ impl Postgres {
                 closing.await;
             }))
         });
-        let heard = self.0.subscriptions.subscribe(&name);
-        Worker::spawn(Consumer { postgres: self.clone(), name, group, heard: heard.clone() }, heard, config)
+        self.0.subscriptions.subscribe(queue)
     }
 
     fn leases(&self) -> &PgPool {
@@ -212,5 +221,7 @@ async fn receive_notification(listener: &mut PgListener) -> Result<PgNotificatio
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::administration::{ConflictResolution, ConflictingMessage, DeadLetterEvent, DrainingWorker, GroupStatistics, OutboxStatistics, QueueStatistics, Statistics, StreamStatistics};
-pub use self::relay::{OutboxRelay, RunningRelay};
+pub use self::queue::{ConflictResolution, ConflictingMessage, ConsumerGroup, DeadLetterEvent, Queue, Stream};
+pub use self::relay::{Clocks, OutboxRelay, Reconnection, RunningRelay, Wait};
+pub use self::statistics::{Backlog, GroupStatistics, OpenWork, OutboxStatistics, QueueStatistics, Statistics, StreamStatistics, WorkerDrain, WorkerStatistics};
+pub use self::streams::{Changes, Cursor, StreamPage, StreamRecord};

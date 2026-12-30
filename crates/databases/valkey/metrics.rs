@@ -35,9 +35,10 @@ const READINGS: &[(&str, &str, Instrument, &str)] = &[
 
 impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
-        let started = self.reading("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub_unsigned(uptime)?).ok());
+        let reading = |field: &str| self.info.get(field)?.number();
+        let started = reading("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub_unsigned(uptime)?).ok());
         let series = |name, unit, instrument| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit, instrument };
-        let server = READINGS.iter().filter_map(|&(name, unit, instrument, field)| Some(series(name, unit, instrument).point(number(self.reading(field)?), [])));
+        let server = READINGS.iter().filter_map(|&(name, unit, instrument, field)| Some(series(name, unit, instrument).point(number(reading(field)?), [])));
         let keys = series("redis.db.keys", "{key}", Gauge);
         let databases = self.databases.iter().map(|(id, database)| keys.point(number(database.keys), [KeyValue::new(DB_NAMESPACE, id.to_string())]));
         metrics(server.chain(databases)).into_iter()

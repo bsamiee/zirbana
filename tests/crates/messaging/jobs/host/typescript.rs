@@ -3,19 +3,23 @@ use core::error::Error;
 use rstest::rstest;
 use sqlx::ConnectOptions;
 use tokio::process::Command;
-use zirbana_jobs_tests::postgres::{installed, local, remote};
+use zirbana_jobs::postgres::schema::StreamStorage;
+use zirbana_jobs_tests::postgres::{installed, local, remote, stream};
+use zirbana_postgres::replication;
 use zirbana_postgres_tests::SharedServer;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOCAL: (&str, &str) = ("uploads", "jobs.job");
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
+const STREAM: (&str, &str) = ("rendered", "jobs.stream_buffer");
 
 async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn Error>> {
     let app = [
         "import assert from 'node:assert/strict';
         import postgres from 'postgres';
-        import { send } from 'zirbana/jobs';
+        import { records, send, streamCursor } from 'zirbana/jobs';
+        import { currentPosition, readAfter } from 'zirbana/replication';
 
         const [url, name, table] = process.argv.slice(1);
         const queue = { store: 'postgres', role: 'sender', name, url };
@@ -29,7 +33,8 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn
     ]
     .concat();
     let server = SharedServer::of_this_run()?;
-    let pool = installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0)]).await?;
+    let pool = installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0), stream(STREAM.0, StreamStorage::default())]).await?;
+    replication::install(&mut *pool.acquire().await?).await?;
     let mut url = pool.connect_options().to_url_lossy();
     url.set_query(None);
     let mut node = Command::new("node");
@@ -78,13 +83,15 @@ async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_complet
               await tx`INSERT INTO orders (id) VALUES (29) ON CONFLICT DO NOTHING`;
               return send(tx, queue, { orderId: 29, tenantId }, { key: 'order-29', headers: { tenantId }, ...options });
           });
-          const first = await submit('acme');
+          const first = await submit('acme', { deadline: '2 hours' });
           assert.deepEqual(await submit('other', { delay: '1 hour' }), first);
           assert.deepEqual(await orders(), [{ id: 29 }]);
           assert.deepEqual(await messages(), [{ id: first.id, queue: name, message: { orderId: 29, tenantId: 'acme' }, headers: { tenantId: 'acme' } }]);
-          const lease = () => observer`SELECT id, delivery FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, 2)), 5, '1 minute', NULL)`;
+          const lease = () => observer`
+              SELECT id, delivery, deadline - enqueued BETWEEN '119 minutes' AND '121 minutes' AS is_limited
+              FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, 2)), 5, '1 minute', NULL)`;
           const [job] = await lease();
-          assert.equal(job?.id, first.id);
+          assert.deepEqual([job?.id, job?.is_limited], [first.id, true]);
           await observer`SELECT jobs.complete(${first.id}, ${job.delivery})`;
           const next = await submit('other', { keyRetention: '1 hour' });
           assert.notEqual(next.id, first.id);
@@ -185,6 +192,62 @@ async fn what_a_queue_cannot_keep_aborts_the_order() -> Result<(), Box<dyn Error
           const receipt = await submit(29, note);
           assert.deepEqual(await orders(), [{ id: 29 }]);
           assert.deepEqual(await messages(), [{ id: receipt.id, queue: name, message: { id: 29, note }, headers: {} }]);",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_server_follows_a_stream_through_a_lost_session_and_a_client_goes_on_behind_its_cursor() -> Result<(), Box<dyn Error>> {
+    publish(
+        STREAM,
+        "const events = { store: 'postgres', name, url, poolUrl: url, app: 'media', tls: false };
+          const submit = (payload, options) => sql.begin(tx => send(tx, events, payload, options));
+          const next = async reader => (await reader.next()).value;
+          const before = await streamCursor(sql, events);
+          const live = records(sql, events);
+          assert.deepEqual(await next(live), { kind: 'keepalive', cursor: before });
+          const arriving = next(live);
+          const first = await submit({ total: 9007199254740993n }, { key: 'cat', headers: { tenant: 'acme' } });
+          const { cursor, sent, ...record } = await arriving;
+          assert.ok(sent instanceof Date);
+          assert.deepEqual(record, { kind: 'record', position: 0, id: first.id, key: 'cat', headers: { tenant: 'acme' }, payload: { total: 9007199254740993n } });
+          const behind = next(live);
+          const [{ cut }] = await observer`SELECT count(pg_terminate_backend(pid))::int AS cut FROM pg_stat_activity WHERE query ILIKE 'listen%' AND datname = current_database()`;
+          assert.equal(cut, 1);
+          const second = await submit('b');
+          assert.equal((await behind).id, second.id);
+          await live.return();
+          for (const [options, expected] of [[{ after: cursor }, [second.id]], [{ from: 'start' }, [first.id, second.id]], [{ from: 1 }, [second.id]]]) {
+              const reader = records(sql, events, options);
+              assert.deepEqual(await Array.fromAsync(expected, async () => (await next(reader)).id), expected);
+              await reader.return();
+          }
+          await assert.rejects(records(sql, events, { after: 'yesterday' }).next(), { code: 'JB003' });",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_read_after_a_write_waits_where_the_write_is_and_cannot_write_itself() -> Result<(), Box<dyn Error>> {
+    publish(
+        LOCAL,
+        "const database = { poolUrl: url, readUrl: `${url}?application_name=reader` };
+          await using reader = postgres(database.readUrl);
+          const asked = [];
+          const connect = address => {
+              asked.push(address);
+              return (address === url ? sql : reader).begin;
+          };
+          await sql`INSERT INTO orders (id) VALUES (29)`;
+          const position = await currentPosition(sql, database);
+          const list = tx => tx`SELECT id, current_setting('transaction_isolation') AS isolation FROM orders`;
+          const read = (at, effect = list) => readAfter(connect, database, at, { timeout: 200 }, effect);
+          assert.deepEqual([...await read(position)], [{ id: 29, isolation: 'repeatable read' }]);
+          const later = position.replace(/[^/]+$/, 'FFFFFFFF');
+          assert.deepEqual([...await read(later)], [{ id: 29, isolation: 'repeatable read' }]);
+          assert.deepEqual(asked, [database.readUrl, database.readUrl, url]);
+          await assert.rejects(read(position, tx => tx`INSERT INTO orders (id) VALUES (30)`), { code: '25006' });
+          assert.deepEqual(await orders(), [{ id: 29 }]);",
     )
     .await
 }

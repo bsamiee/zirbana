@@ -1,8 +1,8 @@
-use core::{fmt, net::IpAddr, str::FromStr};
+use core::{fmt, net::IpAddr, num::NonZero, str::FromStr};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use schemars::JsonSchema;
 use serde::de::{Deserialize, Deserializer, IntoDeserializer};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
@@ -11,24 +11,25 @@ use url::Url;
 use crate::app::App;
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::{Key, text};
-use crate::program::{Assignment, Destination};
 use crate::provider::ProviderName;
 use crate::reference::EnvironmentAddress;
 use crate::resource::connection::{Encoding, Interface, Property};
 use crate::schema::{record, words};
-use crate::values::{Content, Evaluation, Expression, Source};
+use crate::values::{Content, Expression, Source};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record]
 #[schemars(description = "Endpoint of a database, cache, key-value store, bucket or program that runs elsewhere.")]
 pub struct ExternalEndpoint {
-    #[schemars(description = "Fields of the connection by name. A `url` also supplies the host, port, login, database and TLS it states, and stands in for `poolUrl` and `readUrl`.")]
+    #[schemars(description = "Fields of the connection by name. A `url` also supplies the host, port, login, database and TLS it states, and stands in for `poolUrl` and `readUrl`. State \
+        `authority` as one or more certificates in PEM. Each program that connects gets them in a file.")]
     #[serde(deserialize_with = "fields")]
     pub fields: BTreeMap<Property, Expression>,
     #[schemars(description = "Who owns the data there.")]
     pub owner: DataOwner,
-    #[schemars(description = "What the engine may change in the database. The default `read` changes nothing there, and `reconcile` is refused so far.")]
+    #[schemars(description = "What the engine may change in the database. The default `read` changes nothing there. `reconcile` brings the declared structure, extensions and settings to it with \
+        the login of this endpoint.")]
     pub schema: SchemaAuthority = SchemaAuthority::Read,
     #[schemars(description = "Supplier account the endpoint is expected in. `up` refuses a database server it finds in another one.")]
     pub account: Option<ProviderName> = None,
@@ -39,34 +40,19 @@ impl ExternalEndpoint {
         let field = |held: Property| self.fields.get(&held).map(|value| (held, value));
         field(property).or_else(|| field(source(interface, property)?))
     }
-
-    pub(super) fn check<'document>(&'document self, evaluation: &Evaluation<'document>, at: &Site, (app, key): (&'document App, &'document Key), interface: Interface) -> Vec<Refusal> {
-        let root = at.keys(&["endpoint", "fields"]);
-        let unfit = self.fields.iter().flat_map(|(property, value)| {
-            let field = root.key(&property.member());
-            let content = evaluation.content(Assignment { at: field.clone(), destination: Destination::Connection(app, key, *property), value }, &[(app.id.name(), key)]).ok();
-            match (interface.properties().contains(property), content) {
-                (false, _) => vec![field.refuse(format!("`{key}` has no such field"))],
-                (true, Err(refusals)) => refusals.into_iter().collect(),
-                (true, Ok(content)) => content.fits(interface.encoding(*property)).err().map(|reason| field.refuse(reason)).into_iter().collect(),
-            }
-        });
-        let missing = interface.properties().iter().filter(|property| self.supply(interface, **property).is_none()).map(|property| format!("`{}`", property.member())).collect_vec();
-        let missing = (!missing.is_empty()).then(|| root.clone().refuse(format!("leaves out {} of `{key}`", missing.iter().join(", "))));
-        unfit.chain(missing).collect()
-    }
 }
 
-#[words(Default)]
+#[words]
 pub enum SchemaAuthority {
-    #[default]
     #[schemars(description = "Leave the database as it is. Neither the app's declared structure nor its release and seed tasks run against it.")]
     Read,
-    #[schemars(description = "Apply the app's declared structure, extensions and settings, and run its release tasks. Refused so far.")]
+    #[schemars(
+        description = "Apply the app's declared structure, extensions and settings with the login of the endpoint, and run its release tasks. Seeds do not run, and what nobody declared stays."
+    )]
     Reconcile,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, crate::Rewrite)]
 #[schemars(with = "String", description = "Owner of data elsewhere: an environment as `<backend>/<environment>`, or a team by its name, such as `billing`.")]
 pub enum DataOwner {
     Environment(EnvironmentAddress),
@@ -86,7 +72,7 @@ text! {
     );
 }
 
-// --- [FIELDS]
+crate::Rewrite! { TeamName }
 
 #[derive(Debug, Clone)]
 pub struct EndpointField<'document> {
@@ -95,6 +81,22 @@ pub struct EndpointField<'document> {
     pub(crate) from: Property,
     pub(crate) value: Box<Content<'document>>,
     pub(crate) computer: Option<Source<'document>>,
+    pub(crate) authority: Option<Box<EndpointAuthority<'document>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointAuthority<'document> {
+    pub app: &'document App,
+    pub key: &'document Key,
+    pub certificate: Content<'document>,
+}
+
+impl<'document> EndpointAuthority<'document> {
+    pub fn text<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
+        let text = self.certificate.text(read)?;
+        let refused = text.as_deref().and_then(uncertified).map(|reason| self.certificate.at.clone().refuse(reason));
+        refused.map_or(Ok(text), |refusal| Err(refusal.into()))
+    }
 }
 
 impl<'document> EndpointField<'document> {
@@ -104,8 +106,26 @@ impl<'document> EndpointField<'document> {
     #[must_use]
     pub const fn encoding(&self) -> Encoding { self.interface.encoding(self.property) }
 
+    #[must_use]
+    pub fn authority(&self) -> Option<&EndpointAuthority<'document>> { self.authority.as_deref() }
+
+    pub(crate) fn is_public(&self) -> bool { self.value.is_public() && self.authority.as_ref().is_none_or(|authority| authority.certificate.is_public()) }
+
     pub fn text<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
-        let Self { interface, property, from, value, computer } = self;
+        let trusted = self.authority().map(|authority| match authority.text(read)? {
+            Some(_) => read(&authority.certificate.at, &Source::Authority(authority.app, authority.key)),
+            None => Ok(None),
+        });
+        match (self.property, trusted.transpose()?.flatten()) {
+            (Property::Authority, Some(file)) => Ok(Some(file)),
+            (Property::Tls, Some(_)) => Ok(Some(true.to_string())),
+            (_, Some(file)) => Ok(self.supplied(read)?.map(|url| trusting(&url, &file))),
+            (_, None) => self.supplied(read),
+        }
+    }
+
+    fn supplied<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
+        let Self { interface, property, from, value, computer, .. } = self;
         let Some(supplied) = value.text(read)? else { return Ok(None) };
         let text = if property == from || matches!(property, Property::PoolUrl | Property::ReadUrl) {
             Some(supplied)
@@ -157,9 +177,6 @@ fn source(interface: Interface, property: Property) -> Option<Property> {
 
 fn derived(interface: Interface, property: Property, address: &str) -> Result<Option<String>, String> {
     let first = (interface == Interface::RelationalDatabase).then(|| first_server(address)).flatten();
-    if first.is_some() && matches!(property, Property::Host | Property::Port) {
-        return Err("names more than one server".to_owned());
-    }
     let url = Url::parse(first.as_deref().unwrap_or(address)).map_err(|reason| format!("is no URL of one server ({reason})"))?;
     let parameters = url.query().filter(|_| interface == Interface::RelationalDatabase).into_iter().flat_map(|query| query.split('&')).filter_map(|pair| pair.split_once('='));
     let parameters = parameters.collect::<BTreeMap<_, _>>();
@@ -168,6 +185,9 @@ fn derived(interface: Interface, property: Property, address: &str) -> Result<Op
         let decoded = percent_decode_str(text).decode_utf8().map_err(|_| format!("holds a `{}` that is not UTF-8", property.member()))?;
         Ok::<_, String>((!decoded.is_empty()).then(|| decoded.into_owned()))
     };
+    if matches!(property, Property::Host | Property::Port) && (first.is_some() || read("host", "")?.is_some_and(|hosts| hosts.contains(','))) {
+        return Err("names more than one server".to_owned());
+    }
     let (port, user) = match interface {
         Interface::RelationalDatabase => (Some(zirbana_postgres::installation::PORT.get()), None),
         Interface::Cache | Interface::KeyValue => (Some(zirbana_valkey::PORT.get()), Some("default")),
@@ -185,7 +205,11 @@ fn derived(interface: Interface, property: Property, address: &str) -> Result<Op
     let login = || Ok::<_, String>(read("user", url.username())?.or_else(|| user.map(str::to_owned)));
     let text = match property {
         Property::Host => read("host", url.host_str().unwrap_or_default().trim_matches(['[', ']']))?,
-        Property::Port => read("port", &url.port_or_known_default().or(port).map_or_default(|port| port.to_string()))?,
+        Property::Port => {
+            let stated = read("port", &url.port_or_known_default().or(port).map_or_default(|port| port.to_string()))?;
+            let port = stated.map(|port| port.parse::<NonZero<u16>>().map_err(|_| format!("holds a `port` outside 1 to {}", u16::MAX))).transpose()?;
+            port.map(|port| port.to_string())
+        }
         Property::User => login()?,
         Property::Password => read("password", url.password().unwrap_or_default())?.or_else(|| Some(String::new())),
         Property::Database => read("dbname", url.path().trim_start_matches('/'))?.map_or_else(login, |database| Ok(Some(database)))?,
@@ -229,6 +253,19 @@ fn first_server(address: &str) -> Option<String> {
     let (login, hosts) = authority.rsplit_once('@').map_or((None, authority), |(login, hosts)| (Some(login), hosts));
     let (first, _) = hosts.split_once(',')?;
     Some(format!("{scheme}://{}{first}{path}", login.map_or_default(|login| format!("{login}@"))))
+}
+
+pub(crate) fn uncertified(text: &str) -> Option<&'static str> {
+    (!text.contains("-----BEGIN CERTIFICATE-----")).then_some("holds no certificate in PEM. State the text of the certificate, such as with `secret()`")
+}
+
+fn trusting(url: &str, file: &str) -> String {
+    const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'/').remove(b'_').remove(b'~');
+    let (address, query) = url.split_once('?').unwrap_or((url, ""));
+    let (tls, stated): (Vec<_>, Vec<_>) = query.split('&').filter(|pair| !pair.is_empty()).partition(|pair| ["sslmode=", "sslrootcert="].iter().any(|name| pair.starts_with(name)));
+    let mode = tls.into_iter().find(|pair| *pair == "sslmode=verify-ca").unwrap_or("sslmode=verify-full");
+    let file = format!("sslrootcert={}", utf8_percent_encode(file, RESERVED));
+    format!("{address}?{}", stated.into_iter().chain([mode, &file]).format("&"))
 }
 
 fn is_loopback(host: &str) -> bool {

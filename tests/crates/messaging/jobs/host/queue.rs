@@ -3,11 +3,8 @@ use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
-use jiff::Timestamp;
-use proptest::prelude::{ProptestConfig, Strategy, TestCaseError, any};
-use proptest::sample::Index;
+use proptest::prelude::{ProptestConfig, Strategy, TestCaseError};
 use proptest::test_runner::TestRunner;
-use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{PgConnection, PgPool};
 use tokio::runtime::Builder;
@@ -15,9 +12,9 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_jobs::postgres::schema::{Schema, StreamStorage};
 use zirbana_jobs::postgres::{GroupStatistics, OutboxRelay, RunningRelay};
-use zirbana_jobs::{DeadLetter, GroupChange, InitialPosition, JobStatus, JobsError, Lease, NewJob, Operation, Postgres, Replay, Worker, WorkerConfig};
-use zirbana_jobs_tests::postgres::{destination, installed, local, remote, stream};
-use zirbana_jobs_tests::{Command, Counts, Leased, Store, commands, follows};
+use zirbana_jobs::{DeadLetter, GroupChange, InitialPosition, JobStatus, JobsError, Lease, NewJob, Occurrence, Postgres, Replay, Worker, WorkerConfig};
+use zirbana_jobs_tests::postgres::{installed, local, receiver, remote, stream};
+use zirbana_jobs_tests::{Command, Counts, Store, commands, follows};
 use zirbana_postgres_tests::{SharedServer, until};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -44,13 +41,16 @@ impl Held {
 impl Store for Held {
     fn worker(&self, config: WorkerConfig) -> Worker { self.jobs.queue(self.name.clone(), config) }
 
-    async fn send<M: Clone>(&self, job: &NewJob<M>) -> Result<Uuid, JobsError> { self.twice(async |connection| self.jobs.schema().send(connection, &self.name, job).await).await }
+    async fn send<M: Clone>(&self, job: &NewJob<M>) -> Result<Uuid, JobsError> { self.twice(async |connection| self.jobs.schema().queue(&self.name).typed().send(connection, job).await).await }
 
-    async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.twice(async |connection| self.jobs.schema().signal(connection, &self.name, name, &payload).await).await }
+    async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.twice(async |connection| self.jobs.schema().queue(&self.name).signal(connection, name, &payload).await).await }
 
-    async fn replay(&self, id: Uuid, finished: Timestamp) -> Result<Replay, JobsError> { self.twice(async |connection| self.jobs.schema().replay(connection, &self.name, id, finished).await).await }
+    async fn replay(&self, occurrence: Occurrence) -> Result<Replay, JobsError> { self.twice(async |connection| self.jobs.schema().queue(&self.name).replay(connection, occurrence).await).await }
 
-    async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.jobs.schema().dead_letters(&self.pool, &self.name, NonZero::<u16>::MAX).await }
+    async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> {
+        sqlx::query("SELECT jobs.end_expired(ARRAY[$1], 1000)").bind(&self.name).execute(&self.pool).await?;
+        self.jobs.schema().queue(&self.name).dead_letters(&self.pool, NonZero::<u16>::MAX.into()).await
+    }
 
     async fn pass(&self, time: Duration) -> Result<(), JobsError> {
         if time >= Duration::from_secs(1) {
@@ -72,14 +72,14 @@ impl Store for Held {
         Ok(alone.commit().await?)
     }
 
-    async fn cancel(&self, id: Uuid) -> Result<Option<bool>, JobsError> { self.twice(async |connection| self.jobs.schema().cancel(connection, &self.name, id).await).await.map(Some) }
+    async fn cancel(&self, id: Uuid) -> Result<Option<bool>, JobsError> { self.twice(async |connection| self.jobs.schema().queue(&self.name).cancel(connection, id).await).await.map(Some) }
 
     async fn complete(&self, lease: &Lease) -> Option<Result<bool, JobsError>> { Some(self.twice(async |connection| self.jobs.schema().complete(connection, lease).await).await) }
 
-    async fn status(&self, id: Uuid) -> Result<Option<JobStatus>, JobsError> { self.jobs.schema().status(&self.pool, &self.name, id).await }
+    async fn status(&self, id: Uuid) -> Result<Option<JobStatus>, JobsError> { self.jobs.schema().queue(&self.name).status(&self.pool, id).await }
 
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
-        let held = self.jobs.schema().statistics_for(&self.pool, &self.name).await?.queues.into_iter().next();
+        let held = self.jobs.schema().queue(&self.name).statistics(&self.pool).await?.queues.into_iter().next();
         let count = |number| usize::try_from(number).unwrap_or(usize::MAX);
         Ok(held.map(|held| Counts {
             ready: count(held.ready),
@@ -109,7 +109,7 @@ impl Store for Streamed {
 
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.0.signal(name, payload).await }
 
-    async fn replay(&self, id: Uuid, finished: Timestamp) -> Result<Replay, JobsError> { self.0.replay(id, finished).await }
+    async fn replay(&self, occurrence: Occurrence) -> Result<Replay, JobsError> { self.0.replay(occurrence).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.0.dead_letters().await }
 
@@ -132,14 +132,14 @@ impl Store for Streamed {
         });
         self.0
             .twice(async |connection| match target {
-                Some(target) => schema.seek(connection, stream, GROUP, target).await,
-                None => schema.delete_group(connection, stream, GROUP).await,
+                Some(target) => schema.stream(stream).group(GROUP).seek(connection, target).await,
+                None => schema.stream(stream).group(GROUP).delete(connection).await,
             })
             .await
     }
 
     async fn counts(&self) -> Result<Option<Counts>, JobsError> {
-        let held = self.0.jobs.schema().statistics_for(&self.0.pool, &self.0.name).await?.consumer_groups.into_iter().next();
+        let held = self.0.jobs.schema().queue(&self.0.name).statistics(&self.0.pool).await?.consumer_groups.into_iter().next();
         let count = |number| usize::try_from(number).unwrap_or(usize::MAX);
         Ok(Some(held.map_or_else(Counts::default, |held| Counts {
             finished_through: usize::try_from(held.oldest_unfinished.unwrap_or(held.position)).unwrap_or(usize::MAX),
@@ -153,7 +153,6 @@ impl Store for Streamed {
 struct Relayed {
     source: PgPool,
     target: Held,
-    _relaying: RunningRelay,
 }
 
 impl Relayed {
@@ -168,11 +167,11 @@ impl Store for Relayed {
 
     fn worker(&self, config: WorkerConfig) -> Worker { self.target.worker(config) }
 
-    async fn send<M: Clone>(&self, job: &NewJob<M>) -> Result<Uuid, JobsError> { self.delivered(Schema::default().send(&self.source, &self.target.name, job).await).await }
+    async fn send<M: Clone>(&self, job: &NewJob<M>) -> Result<Uuid, JobsError> { self.delivered(Schema::default().queue(&self.target.name).typed().send(&self.source, job).await).await }
 
-    async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.delivered(Schema::default().signal(&self.source, &self.target.name, name, &payload).await).await }
+    async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.delivered(Schema::default().queue(&self.target.name).signal(&self.source, name, &payload).await).await }
 
-    async fn replay(&self, id: Uuid, finished: Timestamp) -> Result<Replay, JobsError> { self.target.replay(id, finished).await }
+    async fn replay(&self, occurrence: Occurrence) -> Result<Replay, JobsError> { self.target.replay(occurrence).await }
 
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.target.dead_letters().await }
 
@@ -193,7 +192,7 @@ fn modelled<S: Store>(cases: u32, commands: &impl Strategy<Value = Vec<Command>>
         Ok::<_, Box<dyn Error>>((server, Postgres::new(pool.clone(), Schema::default()), pool))
     });
     let ((server, jobs, pool), queues) = (opening?, AtomicUsize::new(0));
-    TestRunner::new(ProptestConfig { max_shrink_iters: 128, ..ProptestConfig::with_cases(cases) }).run(commands, |commands| {
+    TestRunner::new(ProptestConfig { max_shrink_iters: 128, max_shrink_time: 20_000, ..ProptestConfig::with_cases(cases) }).run(commands, |commands| {
         let held = Held { pool: pool.clone(), jobs: jobs.clone(), name: format!("orders-{}", queues.fetch_add(1, Ordering::Relaxed)) };
         runtime.block_on(async {
             let store = open(&server, held).await.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
@@ -215,22 +214,6 @@ fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {
     })
 }
 
-#[rstest]
-#[case::step(|| Operation::Step { name: "paid".to_owned() })]
-#[case::sleep(|| Operation::Sleep { duration: Duration::from_mins(2) })]
-#[case::wait(|| Operation::Wait { name: "paid".to_owned(), timeout: Duration::from_mins(2) })]
-fn a_worker_whose_job_ended_elsewhere_follows_the_model(#[case] operation: fn() -> Operation) -> Result<(), Box<dyn Error>> {
-    let ended = any::<Index>().prop_map(|only| {
-        let lease = Leased::InHand(only);
-        let asked = Command::Operate { lease, operation: operation(), is_replaying: false, has_result: false };
-        vec![Command::Send { key: None, delay: 0 }, Command::Take { worker: 0 }, Command::Complete { lease }, asked]
-    });
-    modelled(1, &ended, &async |_, held| {
-        Schema::default().define(&held.pool, &local(&held.name)).await?;
-        Ok(held)
-    })
-}
-
 #[test]
 fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), Box<dyn Error>> {
     modelled(24, &commands(), &async |_, held| {
@@ -245,12 +228,16 @@ fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
     let sending = OnceCell::new();
     modelled(24, &commands(), &async |server, held| {
         let schema = Schema::default();
-        let source = sending.get_or_try_init(async || installed(server, "source", &[]).await).await?.clone();
+        let opening = async || {
+            let source = installed(server, "source", &[]).await?;
+            let [from, to] = [&source, &held.pool].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
+            let relaying = OutboxRelay::new(from, Schema::default()).with_destination("mail".to_owned(), to, Schema::default()).spawn();
+            Ok::<_, Box<dyn Error>>((source, relaying))
+        };
+        let (source, _relaying): &(PgPool, RunningRelay) = sending.get_or_try_init(opening).await?;
         schema.define(&held.pool, &local(&held.name)).await?;
-        schema.define(&source, &remote(&held.name)).await?;
-        let [from, to] = [&source, &held.pool].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
-        let relaying = OutboxRelay::new(from, Schema::default()).with_destination("mail".to_owned(), to, Schema::default()).spawn();
-        Ok(Relayed { source, target: held, _relaying: relaying })
+        schema.define(source, &remote(&held.name)).await?;
+        Ok(Relayed { source: source.clone(), target: held })
     })
 }
 
@@ -258,7 +245,7 @@ fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
 async fn a_batch_settles_only_the_current_attempt_of_the_same_job() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
     let pool = installed(&server, "attempts", &[local("orders")]).await?;
-    let id = schema.send(&pool, "orders", &NewJob::new(&1)?).await?;
+    let id = schema.queue("orders").typed().send(&pool, &NewJob::new(&1)?).await?;
     let lease = || sqlx::query_scalar::<_, Uuid>("SELECT delivery FROM jobs.lease('orders', ARRAY[uuidv7()], 5, '1 min', NULL)").fetch_one(&pool);
     let expired = lease().await?;
     sqlx::query("UPDATE jobs.installation SET clock_offset = clock_offset + interval '1 minute'").execute(&pool).await?;
@@ -276,20 +263,33 @@ async fn a_batch_settles_only_the_current_attempt_of_the_same_job() -> Result<()
     Ok(server.drop_database(&pool).await?)
 }
 
+// --- [CLOCK]
+
+#[tokio::test]
+async fn a_store_whose_server_lost_months_counts_on_in_hours_that_every_time_zone_adds_alike() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
+    let pool = installed(&server, "clock", &[]).await?;
+    sqlx::query("UPDATE jobs.installation SET clock_read_at = clock_timestamp() + interval '200 days'").execute(&pool).await?;
+    schema.maintain(&pool).await?;
+    let ahead = "SELECT clock_offset > interval '199 days', extract(day FROM clock_offset)::int FROM jobs.installation";
+    assert_eq!(sqlx::query_as::<_, (bool, i32)>(ahead).fetch_one(&pool).await?, (true, 0), "how far the store is ahead, and the calendar days in it");
+    Ok(server.drop_database(&pool).await?)
+}
+
 // --- [RETENTION]
 
 #[tokio::test]
 async fn forgetting_a_destination_clears_its_last_acknowledgement() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
     let source = installed(&server, "sender", &[remote("orders")]).await?;
-    let receiver = installed(&server, "receiver", &[local("orders")]).await?;
-    schema.send(&source, "orders", &NewJob::new(&1)?).await?;
-    let route = destination(&source, &receiver, "orders").await?;
+    let target = installed(&server, "receiver", &[local("orders")]).await?;
+    schema.queue("orders").typed().send(&source, &NewJob::new(&1)?).await?;
+    let route = receiver(&source, &target, "mail").await?;
     let batch = sqlx::query_scalar::<_, String>("SELECT batch::text FROM jobs.next_batch($1::json, NULL)").bind(&route).fetch_one(&source).await?;
-    let reply = sqlx::query_scalar::<_, String>("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(&receiver).await?;
+    let reply = sqlx::query_scalar::<_, String>("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(&target).await?;
     let mut relay = source.begin().await?;
     let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() FROM jobs.next_batch($1::json, $2::json)").bind(route).bind(reply).fetch_one(&mut *relay).await?;
-    let mut forgetting = core::pin::pin!(schema.forget_destination(&source, "orders"));
+    let mut forgetting = core::pin::pin!(schema.queue("orders").forget_destination(&source));
     tokio::select! {
         early = &mut forgetting => return Err(format!("destination changed with its acknowledgement still pending: {early:?}").into()),
         waiting = until(&source, format!("EXISTS (SELECT FROM pg_stat_activity WHERE {pid} = ANY(pg_blocking_pids(pid)))")) => waiting?,
@@ -298,8 +298,8 @@ async fn forgetting_a_destination_clears_its_last_acknowledgement() -> Result<()
     forgetting.await?;
     let replacement = local("orders");
     schema.define(&source, &replacement).await?;
-    assert_eq!(schema.queue(&source, &replacement.name).await?.map(|queue| queue.definition), Some(replacement));
-    server.drop_database(&receiver).await?;
+    assert_eq!(schema.queue(&replacement.name).find(&source).await?.map(|queue| queue.definition()), Some(replacement));
+    server.drop_database(&target).await?;
     Ok(server.drop_database(&source).await?)
 }
 
@@ -316,7 +316,7 @@ async fn an_unfinished_record_holds_the_reader_across_a_retention_gap() -> Resul
         Ok(group)
     };
     let job = NewJob::new(&1)?;
-    schema.send(&pool, "events", &job).await?;
+    schema.queue("events").typed().send(&pool, &job).await?;
     let (first, position) = lease().fetch_one(&pool).await?;
     schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 4)).await?;
     schema.maintain(&pool).await?;
@@ -325,7 +325,7 @@ async fn an_unfinished_record_holds_the_reader_across_a_retention_gap() -> Resul
     let stalled = reader().await?;
     let limit = position + i64::from(storage.partition_size.get());
     assert_eq!((early, stalled.position, stalled.dropped, stalled.blocked, stalled.lag), (None, limit, 1, true, 4), "loss beyond the stalled reader's window is still unread");
-    schema.cancel(&pool, "events", first).await?;
+    schema.queue("events").cancel(&pool, first).await?;
     let resumed = lease().fetch_optional(&pool).await?;
     let group = reader().await?;
     assert_eq!((resumed.map(|(_, at)| at), group.dropped, group.lag), (Some(position + 4), 3, 1), "the reader resumes at the surviving record and counts each loss once");

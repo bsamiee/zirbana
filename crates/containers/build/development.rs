@@ -1,70 +1,70 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod archives;
 mod synchronization;
 
 use core::iter;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::io::{self, BufReader, BufWriter, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::OptionFuture;
 use gix::object::tree::EntryKind;
-use gix::traverse::tree::recorder::Entry;
-use gix::{ObjectId, Repository};
-use oci_spec::image::Digest;
-use tar::{Archive, Builder, EntryType, Header};
-use tempfile::NamedTempFile;
+use oci_spec::image::{Digest, Platform};
 use zirbana_docker::containers::Revision;
+use zirbana_filesystem::locks::Lock;
+use zirbana_registry::platforms;
 
+use self::archives::{pack, reader};
 use self::synchronization::Synchronization;
-use crate::buildkit::Files;
-use crate::capture::{Build, Capture};
-use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, Inputs, in_repository, join_within};
+use crate::buildkit::Build;
+use crate::capture::Capture;
+use crate::definition::{BuildDefinition, Variables, generated_files};
+use crate::dockerfile::{Files, identity};
+use crate::ecosystems::recipe::{DEPENDENCIES, INSTALLATION, PUBLIC, Program, Purpose, Reaction, Recipe, SOURCES, file_server};
+use crate::ecosystems::{Application, EcosystemError, Evaluation, in_repository, join_within};
 use crate::errors::BuildError;
-use crate::image::recipe::{DEPENDENCIES, PUBLIC, Program, Purpose, SOURCES, file_server};
-use crate::image::{Content, DevelopmentStage, Dockerfile, Image, ImageDefinition, identity};
-use crate::source::{Snapshot, SourceError, WorkingTree, entries, permissions};
+use crate::image::{Content, DevelopmentStage, Dockerfile, Image};
+use crate::source::{File, Snapshot, SourceError, WorkingTree, edit_tree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Reaction {
-    Restart,
-    Reload,
-}
 
 #[derive(Debug, Clone)]
 pub struct Development {
     digest: Digest,
+    platform: Platform,
     image: Capture,
+    installation: Option<Installation>,
     contents: Contents,
     reading: Option<Reading>,
 }
 
 #[derive(Debug, Clone)]
 enum Contents {
-    Sources { source: Snapshot, places: BTreeMap<String, String>, installation: Option<Box<Installation>> },
-    Built { capture: Box<Capture>, files: Files<'static> },
+    Packed { files: Snapshot, places: BTreeMap<String, String> },
+    Built(Export),
 }
 
 #[derive(Debug, Clone)]
 struct Installation {
     digest: Digest,
-    capture: Capture,
+    export: Export,
 }
 
-impl Installation {
-    async fn archive(&self, archives: &Path, build: &Build<'_>) -> Result<PathBuf, BuildError> {
-        let Revision { archive, .. } = Revision::new(archives, self.digest.clone());
-        if !fs_err::tokio::try_exists(&archive).await? {
-            self.capture.files(Files::Difference { from: "sources", to: "installation" }, build, &archive).await?;
-        }
-        Ok(archive)
+#[derive(Debug, Clone)]
+struct Export {
+    capture: Box<Capture>,
+    files: Files<'static>,
+}
+
+impl Export {
+    async fn write(&self, platform: &Platform, installation: Option<Arc<Lock>>, build: &Build<'_>, archive: fs::File) -> Result<(), BuildError> {
+        let installing = self.capture.context().derive(move |repository, tree| {
+            let installed = installation.iter().map(|installed| Ok((INSTALLATION, Some(File { kind: EntryKind::Blob, id: repository.write_blob_stream(reader(installed)?)?.detach() }))));
+            edit_tree(repository, tree, installed.collect::<Result<Vec<_>, SourceError>>()?)
+        });
+        let capture = Capture::clone(&self.capture).with_context(installing.await?);
+        capture.files(platform, self.files, build, tokio::fs::File::from_std(archive)).await
     }
 }
 
@@ -73,17 +73,17 @@ struct Reading {
     application: Application,
     purpose: Purpose,
     manifests: Arc<BTreeMap<String, Vec<u8>>>,
-    inputs: Arc<BuildInputs>,
+    recipe: Arc<Recipe>,
 }
 
 impl Development {
-    fn new(image: Capture, contents: Contents, reading: Option<Reading>) -> Self {
-        let image_digest = image.definition().digest();
+    fn new(platform: Platform, image: Capture, installation: Option<Installation>, contents: Contents, reading: Option<Reading>) -> Self {
+        let installed = installation.as_ref().map(|installation| &installation.digest);
         let digest = match &contents {
-            Contents::Sources { source, places, installation } => identity(&(image_digest, source.tree().to_string(), places, installation.as_ref().map(|installation| &installation.digest))),
-            Contents::Built { capture, .. } => identity(&(image_digest, capture.definition().digest())),
+            Contents::Packed { files, places } => identity(&(&platform, image.digest(), files.tree().to_string(), places, installed)),
+            Contents::Built(export) => identity(&(&platform, image.digest(), export.capture.digest(), installed)),
         };
-        Self { digest, image, contents, reading }
+        Self { digest, platform, image, installation, contents, reading }
     }
 
     #[must_use]
@@ -92,187 +92,126 @@ impl Development {
     #[must_use]
     pub const fn image(&self) -> &Capture { &self.image }
 
-    pub fn archives(&self) -> impl Iterator<Item = &Digest> {
-        let installation = match &self.contents {
-            Contents::Sources { installation, .. } => installation.as_deref(),
-            Contents::Built { .. } => None,
+    pub fn archives(&self) -> impl Iterator<Item = &Digest> { iter::once(&self.digest).chain(self.installation.as_ref().map(|installation| &installation.digest)) }
+
+    pub async fn revision(&self, archives: &Archives, build: &Build<'_>) -> Result<LockedRevision, BuildError> {
+        let archive = archives.find(&self.digest).await?;
+        let installation = match (&self.installation, &archive) {
+            (None, _) => None,
+            (Some(Installation { digest, .. }), Some(_)) => archives.find(digest).await?,
+            (Some(Installation { digest, export }), None) => Some(archives.find_or_write(digest, |archive| export.write(&self.platform, None, build, archive)).await?),
         };
-        iter::once(&self.digest).chain(installation.map(|installation| &installation.digest))
+        let installation = installation.map(Arc::new);
+        let archive = match archive {
+            Some(archive) => archive,
+            None => archives.find_or_write(&self.digest, |archive| self.write(installation.clone(), build, archive)).await?,
+        };
+        Ok(LockedRevision { revision: archives.revision(&self.digest), _locks: (archive, installation) })
     }
 
-    pub async fn revision(&self, archives: &Path, build: &Build<'_>) -> Result<Revision, BuildError> {
-        let revision = Revision::new(archives, self.digest.clone());
-        if !fs_err::tokio::try_exists(&revision.archive).await? {
-            match &self.contents {
-                Contents::Sources { source, places, installation } => {
-                    let installed = OptionFuture::from(installation.as_ref().map(|installation| installation.archive(archives, build))).await.transpose()?;
-                    pack(source, places.clone(), installed, revision.archive.clone()).await?;
-                }
-                Contents::Built { capture, files } => capture.files(*files, build, &revision.archive).await?,
-            }
+    async fn write(&self, installation: Option<Arc<Lock>>, build: &Build<'_>, archive: fs::File) -> Result<(), BuildError> {
+        match &self.contents {
+            Contents::Packed { files, places } => Ok(pack(files, places.clone(), installation, archive).await?),
+            Contents::Built(export) => export.write(&self.platform, installation, build, archive).await,
         }
-        Ok(revision)
     }
+}
+
+#[derive(Debug)]
+pub struct LockedRevision {
+    pub revision: Revision,
+    _locks: (Lock, Option<Arc<Lock>>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl WorkingTree {
-    pub async fn develop<E>(&self, image: &Image, reaction: Reaction, earlier: Option<&Development>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Development, E>
-    where E: From<EcosystemError> + From<SourceError> {
-        let (application, folder) = match &image.content {
-            Content::Application(application) => (application, None),
-            Content::Files { folder, from: Some(application) } => (application, Some(folder.as_path())),
-            Content::Files { folder, from: None } => {
-                let folder = join_within("", folder)?;
-                let source = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(image.generated_files()?).await?;
-                let server = Capture::new(ImageDefinition { dockerfile: file_server(None), cross: true, ..image.definition()? }, self.compose(Vec::new()).await?);
-                return Ok(Development::new(server, Contents::Sources { source, places: BTreeMap::from([(folder, PUBLIC.to_owned())]), installation: None }, None));
-            }
-            Content::Dockerfile(dockerfile) => return self.develop_dockerfile(image, dockerfile).await,
-        };
-        let definition = image.definition()?;
-        let purpose = Purpose::Development(folder.map_or(reaction, |_| Reaction::Restart));
-        let reading = self.reading(application, purpose, earlier, run).await?;
-        let inputs = BuildInputs::clone(&reading.inputs).serving(application, folder)?;
-        let [dependencies, sources] = self.contexts(application, &inputs, image.generated_files()?).await?;
-
-        let project = application.ecosystem.place()?;
-        let definition = ImageDefinition { cross: inputs.recipe.native, ..definition };
-        let base = ImageDefinition { arguments: BTreeMap::new(), ..definition.clone() };
-        let whole = self.compose(vec![(DEPENDENCIES, dependencies.clone()), (SOURCES, sources.clone())]).await?;
-        let installation = self.installation(&inputs, &definition, &dependencies, &whole).await?;
-        let built = |dockerfile, files| Contents::Built { capture: Box::new(Capture::new(ImageDefinition { dockerfile, ..definition }, whole)), files };
-        let (image, contents) = match inputs.recipe.program {
-            Program::Workspace => {
-                let contents = if inputs.recipe.build.is_empty() {
-                    Contents::Sources { source: sources, places: BTreeMap::from([(String::new(), in_repository(""))]), installation }
-                } else {
-                    built(inputs.difference(), Files::Difference { from: "workspace", to: "build" })
-                };
-                (Capture::new(ImageDefinition { dockerfile: inputs.development(&project), ..base }, self.compose(vec![(DEPENDENCIES, dependencies)]).await?), contents)
-            }
-            Program::Output | Program::Served => {
-                let runtime = ImageDefinition { dockerfile: inputs.base(&project), secrets: BTreeSet::new(), ..base };
-                (Capture::new(runtime, self.compose(Vec::new()).await?), built(inputs.output(), Files::Stage))
-            }
-        };
-        Ok(Development::new(image, contents, Some(reading)))
-    }
-
-    async fn installation(&self, inputs: &BuildInputs, definition: &ImageDefinition, dependencies: &Snapshot, whole: &Snapshot) -> Result<Option<Box<Installation>>, SourceError> {
-        if inputs.recipe.installation.is_empty() {
-            return Ok(None);
-        }
-        let Inputs { paths, texts } = &inputs.installation;
-        let read = self.scope(paths.iter().map(PathBuf::from).collect()).await?.with_files(texts.clone()).await?;
-        let state = self.compose(vec![(DEPENDENCIES, dependencies.clone()), (SOURCES, read)]).await?;
-        let definition = ImageDefinition { dockerfile: inputs.installation(), ..definition.clone() };
-        let digest = Capture::new(definition.clone(), state).definition().digest();
-        Ok(Some(Box::new(Installation { digest, capture: Capture::new(definition, whole.clone()) })))
-    }
-
-    async fn develop_dockerfile<E: From<EcosystemError> + From<SourceError>>(&self, image: &Image, dockerfile: &Dockerfile) -> Result<Development, E> {
-        let DevelopmentStage { target, sync } = dockerfile.develop.clone().unwrap_or_default();
-        let staged = Dockerfile { target: target.or_else(|| dockerfile.target.clone()), ..dockerfile.clone() };
-        let (definition, context) = self.dockerfile_context::<E>(&staged, image.definition()?, image.generated_files()?).await?;
-        let (built, source, places) = match &definition.frontend {
-            Some(frontend) if !sync.is_empty() => Synchronization::new(&definition.dockerfile, frontend, &sync)?.divide(&context).await?,
-            Some(_) | None => (context, self.compose(Vec::new()).await?, BTreeMap::new()),
-        };
-        Ok(Development::new(Capture::new(definition, built), Contents::Sources { source, places, installation: None }, None))
-    }
-
-    async fn reading<E: From<EcosystemError> + From<SourceError>>(
+    pub async fn develop<E>(
         &self,
-        application: &Application,
-        purpose: Purpose,
+        image: &Image,
+        platform: &Platform,
+        reaction: Reaction,
         earlier: Option<&Development>,
         run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
-    ) -> Result<Reading, E> {
-        let manifests = self.manifests().await?;
-        let known = earlier.and_then(|earlier| earlier.reading.as_ref()).filter(|reading| (&reading.application, reading.purpose, &reading.manifests) == (application, purpose, manifests));
-        match known {
-            Some(reading) => Ok(reading.clone()),
-            None => {
-                let inputs = Arc::new(application.inputs(purpose, manifests, run).await?);
-                Ok(Reading { application: application.clone(), purpose, manifests: Arc::clone(manifests), inputs })
+    ) -> Result<Development, E>
+    where
+        E: From<EcosystemError> + From<SourceError>,
+    {
+        let platform = platforms::normalized(platform.clone());
+        match &image.content {
+            Content::Application(application) => self.develop_application((image, platform), (application, None), reaction, earlier, run).await,
+            Content::Files { folder, from: Some(application) } => self.develop_application((image, platform), (application, Some(folder.as_path())), Reaction::Restart, earlier, run).await,
+            Content::Files { folder, from: None } => {
+                let folder = join_within("", folder)?;
+                let files = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(generated_files(&image.generated)?).await?;
+                let server = BuildDefinition::generated(file_server(None), true, Variables::default(), self.compose(Vec::new()).await?);
+                Ok(Development::new(platform, Capture::new(image, server), None, Contents::Packed { files, places: BTreeMap::from([(folder, PUBLIC.to_owned())]) }, None))
             }
+            Content::Dockerfile(dockerfile) => self.develop_dockerfile((image, platform), dockerfile, &run).await,
         }
+    }
+
+    async fn develop_application<E>(
+        &self,
+        (image, platform): (&Image, Platform),
+        (application, folder): (&Application, Option<&Path>),
+        reaction: Reaction,
+        earlier: Option<&Development>,
+        run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
+    ) -> Result<Development, E>
+    where
+        E: From<EcosystemError> + From<SourceError>,
+    {
+        let (purpose, manifests) = (Purpose::Development(reaction), self.manifests().await?);
+        let earlier = earlier.filter(|earlier| earlier.platform == platform).and_then(|earlier| earlier.reading.as_ref());
+        let recipe = match earlier.filter(|earlier| (&earlier.application, earlier.purpose, &earlier.manifests) == (application, purpose, manifests)) {
+            Some(earlier) => Arc::clone(&earlier.recipe),
+            None => Arc::new(application.recipe(purpose, manifests, run).await?),
+        };
+        let reading = Reading { application: application.clone(), purpose, manifests: Arc::clone(manifests), recipe };
+
+        let variables = Variables::of(&image.content).map_err(EcosystemError::from)?;
+        let recipe = Recipe::clone(&reading.recipe).serving(application, folder)?;
+        let [dependencies, sources] = self.contexts(&recipe, generated_files(&image.generated)?).await?;
+
+        let (read, public) = match recipe.program {
+            Program::Workspace { .. } => (vec![(DEPENDENCIES, dependencies.clone())], Variables { arguments: BTreeMap::new(), ..variables.clone() }),
+            Program::Runtime { .. } => (Vec::new(), Variables::default()),
+        };
+        let environment = Capture::new(image, BuildDefinition::generated(recipe.environment(), recipe.native, public, self.compose(read).await?));
+
+        let whole = self.compose(vec![(DEPENDENCIES, dependencies.clone()), (SOURCES, sources.clone())]).await?;
+        let capture = |dockerfile, files| Box::new(Capture::new(image, BuildDefinition::generated(dockerfile, recipe.native, variables.clone(), files)));
+        let installation = match recipe.installation() {
+            None => None,
+            Some((dockerfile, files)) => {
+                let read = self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, self.select(&recipe.installation.inputs).await?)]).await?;
+                Some(Installation { digest: identity(&(&platform, capture(dockerfile.clone(), read).digest())), export: Export { capture: capture(dockerfile, whole.clone()), files } })
+            }
+        };
+        let contents = match recipe.revision() {
+            None => Contents::Packed { files: sources, places: BTreeMap::from([(String::new(), in_repository(""))]) },
+            Some((dockerfile, files)) => Contents::Built(Export { capture: capture(dockerfile, whole), files }),
+        };
+        Ok(Development::new(platform, environment, installation, contents, Some(reading)))
+    }
+
+    async fn develop_dockerfile<E>(&self, (image, platform): (&Image, Platform), dockerfile: &Dockerfile, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Development, E>
+    where E: From<EcosystemError> + From<SourceError> {
+        let DevelopmentStage { target, sync } = dockerfile.develop.clone().unwrap_or_default();
+        let staged = Content::Dockerfile(Dockerfile { target: target.or_else(|| dockerfile.target.clone()), ..dockerfile.clone() });
+        let capture = Capture::new(image, self.define(&staged, &image.generated, run).await?);
+        let (capture, contents) = match capture.definition().declared() {
+            Some(declared) if !sync.is_empty() => {
+                let (built, contents) = Synchronization::new(capture.definition(), declared, &sync)?.divide(capture.context()).await?;
+                (capture.with_context(built), contents)
+            }
+            Some(_) | None => (capture, Contents::Packed { files: self.compose(Vec::new()).await?, places: BTreeMap::new() }),
+        };
+        Ok(Development::new(platform, capture, None, contents, None))
     }
 }
 
-// --- [ARCHIVES]
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-async fn pack(source: &Snapshot, places: BTreeMap<String, String>, installed: Option<PathBuf>, archive: PathBuf) -> Result<(), SourceError> {
-    source
-        .open(move |repository, tree| {
-            let mut packed = NamedTempFile::new_in(archive.parent().unwrap_or(&archive))?;
-            let mut files = Builder::new(BufWriter::new(&mut packed));
-            let entries = entries(&repository, tree)?;
-            let placed = entries.iter().filter_map(|entry| Some((place(entry, &places)?, entry))).collect::<BTreeMap<_, _>>();
-            placed.iter().try_for_each(|(path, entry)| write(&repository, path, entry, &mut files))?;
-            installed.iter().try_for_each(|installed| append(installed, |path| !placed.contains_key(path), &mut files))?;
-            files.into_inner()?.flush()?;
-            packed.persist(archive).map(drop).map_err(|refused| refused.error.into())
-        })
-        .await
-}
-
-fn place(entry: &Entry, places: &BTreeMap<String, String>) -> Option<PathBuf> {
-    let source = Path::new(OsStr::from_bytes(&entry.filepath));
-    places.iter().rev().find_map(|(from, to)| {
-        let below = source.strip_prefix(from).ok()?;
-        Some(Path::new(to.trim_start_matches('/')).components().chain(below.components()).collect())
-    })
-}
-
-fn write(repository: &Repository, path: &Path, Entry { mode, oid, .. }: &Entry, files: &mut Builder<impl Write>) -> Result<(), SourceError> {
-    let mut header = Header::new_gnu();
-    header.set_mtime(modified(*oid));
-    header.set_size(0);
-    match mode.kind() {
-        EntryKind::Tree | EntryKind::Commit => {
-            header.set_entry_type(EntryType::Directory);
-            header.set_mode(0o755);
-            files.append_data(&mut header, path, io::empty())?;
-        }
-        EntryKind::Link => {
-            header.set_entry_type(EntryType::Symlink);
-            header.set_mode(0o777);
-            files.append_link(&mut header, path, OsStr::from_bytes(&repository.find_blob(*oid)?.data))?;
-        }
-        kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
-            let blob = repository.find_blob(*oid)?;
-            header.set_mode(permissions(kind));
-            header.set_size(u64::try_from(blob.data.len()).map_err(io::Error::other)?);
-            files.append_data(&mut header, path, blob.data.as_slice())?;
-        }
-    }
-    Ok(())
-}
-
-fn append(archive: &Path, is_read: impl Fn(&Path) -> bool, files: &mut Builder<impl Write>) -> io::Result<()> {
-    Archive::new(BufReader::new(fs_err::File::open(archive)?)).entries()?.try_for_each(|entry| {
-        let entry = entry?;
-        let path = entry.path()?.into_owned();
-        if !is_read(&path) {
-            return Ok(());
-        }
-        let mut header = Header::new_gnu();
-        header.set_entry_type(entry.header().entry_type());
-        header.set_mode(entry.header().mode()?);
-        header.set_mtime(entry.header().mtime()?);
-        header.set_size(entry.size());
-        let target = entry.link_name()?.map(Cow::into_owned);
-        match target {
-            Some(target) => files.append_link(&mut header, path, target),
-            None => files.append_data(&mut header, path, entry),
-        }
-    })
-}
-
-fn modified(content: ObjectId) -> u64 {
-    const RECENT: u64 = 1 << 29;
-    content.as_slice().first_chunk().map_or(RECENT, |bytes| u64::from(u32::from_be_bytes(*bytes) >> 4) | RECENT)
-}
+pub use self::archives::Archives;

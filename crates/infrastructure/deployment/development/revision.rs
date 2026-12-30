@@ -8,7 +8,7 @@ use secrecy::ExposeSecret;
 use tokio::task::spawn_blocking;
 use walkdir::{DirEntry, WalkDir};
 use zirbana::errors::{Site, Subject};
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana::secrets;
 use zirbana::values::View;
@@ -16,7 +16,7 @@ use zirbana_build::{SourceError, WorkingTree};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Intent;
 
-use super::builds::{Prepared, Source};
+use super::builds::{Artifact, Prepared, Source};
 use super::checkouts::Stack;
 use super::environment::{Inputs, Lease, LocalEnvironment, Registries, Scope};
 use super::settings::Settings;
@@ -137,6 +137,12 @@ impl Declared {
         }
     }
 
+    pub(super) fn artifact(&self, process: &Address) -> Option<Artifact> {
+        let ProcessReference { app, process } = ProcessReference::try_from(process).ok()?;
+        let app = self.definition.document().app(app.name())?;
+        Some(Artifact::new(app, app.process(&process)?, true))
+    }
+
     pub(super) fn declares(&self, address: &Address) -> bool {
         match address.segments() {
             [Segment::Machine(_), ..] => true,
@@ -155,7 +161,7 @@ pub(super) struct Revision {
     pub(super) capture: Capture,
     pub(super) declared: Arc<Declared>,
     pub(super) lease: Option<Lease>,
-    pub(super) sources: BTreeMap<Address, Result<Source, Arc<DeploymentError>>>,
+    pub(super) sources: BTreeMap<Artifact, Result<Source, Arc<DeploymentError>>>,
     schemas: SchemaInputs,
     unread: Vec<(Address, Arc<DeploymentError>)>,
 }
@@ -163,16 +169,17 @@ pub(super) struct Revision {
 impl Revision {
     pub(super) async fn read(run: &Run, host: &Host, scope: &Scope, capture: Capture, earlier: Option<Arc<Self>>) -> Result<Arc<Self>, DeploymentError> {
         let began = Timestamp::now();
-        let edited = match &earlier {
-            Some(earlier) => Some((earlier, capture.tree.changes(&earlier.capture.tree).await.map_err(unreadable)?)),
-            None => None,
-        };
+        let edited = earlier.as_ref().map(|earlier| (earlier, capture.tree.changes(&earlier.capture.tree)));
         let kept = edited
             .filter(|(earlier, edits)| earlier.declared.definition.is_affected_by(edits).is_none() && !capture.moved(&earlier.capture, &earlier.declared.names.reads))
             .map(|(earlier, _)| earlier);
         let definition = match kept {
             Some(earlier) => Arc::clone(&earlier.declared.definition),
-            None => Arc::new(Definition::load(run, host).await?),
+            None => {
+                let loaded = Definition::load(run, host).await?;
+                let bound = run.bounded(async || loaded.bound(host).await).await?;
+                Arc::new(bound.unwrap_or(loaded))
+            }
         };
         let backend = &definition.document().backend;
         let former = earlier.as_ref().map(|earlier| &earlier.declared.definition.document().backend).filter(|former| *former != backend);
@@ -202,15 +209,15 @@ impl Revision {
         Ok(Arc::new(Self { capture: Capture { named, ..capture }, declared, lease, sources, schemas, unread }))
     }
 
-    pub(super) fn source(&self, artifact: &Address) -> Option<&Source> { self.sources.get(artifact)?.as_ref().ok() }
+    pub(super) fn source(&self, artifact: &Artifact) -> Option<&Source> { self.sources.get(artifact)?.as_ref().ok() }
 
     pub(super) fn redeclares(&self, earlier: &Self) -> bool {
         !(Arc::ptr_eq(&self.declared, &earlier.declared) || self.declared == earlier.declared) || self.schemas.folders() != earlier.schemas.folders()
     }
 
-    pub(super) fn inputs(&self, prepared: BTreeMap<Address, Arc<Prepared>>) -> Inputs {
+    pub(super) fn inputs(&self, prepared: BTreeMap<Artifact, Arc<Prepared>>, unbuilt_tasks: BTreeSet<Address>) -> Inputs {
         let tasks = prepared.keys().filter_map(|artifact| self.source(artifact)).flat_map(|source| source.tasks.clone()).collect();
-        Inputs { revision: Some(name(&self.capture.tree)), schemas: self.schemas.clone(), unread: self.unread.clone(), prepared, tasks }
+        Inputs { revision: Some(name(&self.capture.tree)), schemas: self.schemas.clone(), unread: self.unread.clone(), prepared, tasks, unbuilt_tasks }
     }
 }
 
@@ -224,8 +231,8 @@ fn names(host: &Host, definition: &Definition, tree: &WorkingTree, settings: Opt
     let document = definition.document();
     let tracked = tree.paths().collect::<BTreeSet<_>>();
     let is_tracked = |read: &&Path| tracked.range::<&Path, _>(*read..).next().is_some_and(|next| next.starts_with(read));
-    let requests = document.apps.iter().flat_map(|app| app.resources.values());
-    let schemas = requests.filter_map(|request| if let Request::Postgres(database) = request { Some(host.root.join(&*database.structure.as_ref()?.folder)) } else { None });
+    let databases = document.apps.iter().flat_map(|app| app.resources.values().filter_map(Request::try_as_postgres_ref).map(move |database| (app, database)));
+    let schemas = databases.filter_map(|(app, database)| Some(host.root.join(&*app.structure(database)?.folder)));
     let sealed = match document.secret_sources(None).application {
         secrets::Source::Sealed { file, .. } => Some(host.workspace().join(&**file)),
         _ => None,

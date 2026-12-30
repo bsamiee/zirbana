@@ -1,10 +1,10 @@
 use core::error::Error;
 
 use futures::{StreamExt, TryStreamExt};
+use http::header::{CONTENT_TYPE, HeaderMap};
 use http_body_util::BodyExt;
 use prost::Message;
 use prost::bytes::{Buf, BufMut, Bytes};
-use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use strum::VariantArray;

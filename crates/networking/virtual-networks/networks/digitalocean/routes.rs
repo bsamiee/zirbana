@@ -9,10 +9,12 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission, Supplier, SyncStatus, present};
+use zirbana_accounts::{
+    Discovery, Guarantees, Idempotency, MutationBatch, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier, SyncStatus, present,
+};
 
 use super::{PROVIDER, next_hop_from_urn};
-use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteTable, RouteTableRequest, Subnet};
+use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteChange, RouteTable, RouteTableRequest, Subnet};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,12 +30,14 @@ struct RouteResponse {
 
 #[async_trait]
 impl Supplier<RouteTable> for Team {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, RouteTable> {
         let tables = Supplier::<Subnet>::list(self).map_ok(async |subnet| {
             let found = table(self, &subnet.observed.network, &subnet.identity.id, None).await;
             found.map(|found| Observation { location: subnet.location, ..found })
         });
-        tables.try_buffered(CONCURRENT_READS).boxed()
+        tables.try_buffered(self.limits().concurrency.get()).boxed()
     }
 
     async fn find_order(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
@@ -46,27 +50,21 @@ impl Supplier<RouteTable> for Team {
         Supplier::<RouteTable>::apply(self, &found, &wanted, owner).await.map(|operation| Submission::new(wanted.subnet, operation))
     }
 
-    fn marks(&self) -> bool { false }
-
-    async fn apply(&self, found: &Observation<RouteTable>, wanted: &RouteTableRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let table = &found.observed;
-        let path = ["vpcs", wanted.network, "subnets", wanted.subnet, "routes"];
-        let writes = wanted.routes.iter().map(async |(destination, hop)| {
-            let target = match hop {
-                Some(NextHop::Machine(id)) => Some(format!("do:droplet:{id}")),
-                Some(NextHop::NatGateway(id)) => Some(format!("do:nat_gateway:{id}")),
-                Some(_) => return Err(PROVIDER.refuse(wanted.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
-                None => None,
+    async fn apply(&self, found: &Observation<RouteTable>, request: &RouteTableRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let path = ["vpcs", request.network, "subnets", request.subnet, "routes"];
+        let target = |next_hop: &NextHop| match next_hop {
+            NextHop::Machine(id) => Ok([format!("do:droplet:{id}")]),
+            NextHop::NatGateway(id) => Ok([format!("do:nat_gateway:{id}")]),
+            NextHop::Address(_) | NextHop::Interface(_) | NextHop::InternetGateway(_) | NextHop::Peering(_) =>
+                Err(PROVIDER.refuse(request.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
+        };
+        let writes = found.observed.changes(request).map(async |change| {
+            let sent = match change {
+                RouteChange::Create { destination, next_hop } => self.client.submit(Method::POST, path, Some(&json!({ "destination_cidr": destination, "target_urns": target(next_hop)? }))).await,
+                RouteChange::Replace { route, next_hop } => self.client.submit(Method::PATCH, path.into_iter().chain([route.id.as_str()]), Some(&json!({ "target_urns": target(next_hop)? }))).await,
+                RouteChange::Delete(route) => self.client.delete(path.into_iter().chain([route.id.as_str()])).await,
             };
-            let leads = |route: &Route| route.destination == *destination && route.next_hop == *hop;
-            match (table.at(*destination), target) {
-                (route, Some(_)) if route.map_or_else(|| table.inherited.iter().any(leads), leads) => Ok(()),
-                (Some(route), Some(target)) => self.client.submit(Method::PATCH, path.into_iter().chain([route.id.as_str()]), Some(&json!({ "target_urns": [target] }))).await,
-                (None, Some(target)) => self.client.submit(Method::POST, path, Some(&json!({ "destination_cidr": destination, "target_urns": [target] }))).await,
-                (Some(route), None) => self.client.delete(path.into_iter().chain([route.id.as_str()])).await,
-                (None, None) => Ok(()),
-            }
-            .map(|()| None)
+            sent.map(|()| None)
         });
         MutationBatch::default().then(writes).await.map(|sent| sent.operation)
     }
@@ -93,11 +91,13 @@ async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &R
 
 #[async_trait]
 impl Supplier<IpForwarding> for Team {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, IpForwarding> { stream::empty().boxed() }
 
     async fn find_order(&self, IpForwardingRequest { network, machine, .. }: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
         let id = &machine.identity.id;
-        let forwarding = IpForwarding { network: (*network).to_owned(), enabled: true, next_hops: BTreeSet::from([NextHop::Machine(id.clone())]) };
+        let forwarding = IpForwarding { network: (*network).to_owned(), enabled: true, marked: false, next_hops: BTreeSet::from([NextHop::Machine(id.clone())]) };
         Ok(Some(Observation::new(id, &machine.identity.immutable, None, true, forwarding)))
     }
 }

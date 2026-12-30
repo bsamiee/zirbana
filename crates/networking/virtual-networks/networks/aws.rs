@@ -3,19 +3,25 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::types::{
-    self, AttributeBooleanValue, Filter, ResourceType, SubnetCidrBlockStateCode, SubnetState, VpcCidrBlockStateCode, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode, VpcState,
+    self, AttributeBooleanValue, AvailabilityZoneState, Filter, ResourceType, SubnetCidrBlockStateCode, SubnetState, VpcCidrBlockStateCode, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode,
+    VpcState,
 };
 use aws_sdk_ec2::{Client, error::ProvideErrorMetadata};
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, write_error};
-use zirbana_accounts::ec2::{self, Native, Regional, filter, made, owner_tags};
-use zirbana_accounts::{Identity, Kind, Location, Lookup, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::aws::ec2::{self, Native, Regional, filter, made, owner_tags};
+use zirbana_accounts::aws::{Account, AvailabilityZone, read_error, write_error};
+use zirbana_accounts::{
+    Guarantees, Idempotency, Identity, Kind, Location, Lookup, MutationBatch, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier,
+};
 
 use super::{Claim, Networks};
-use crate::resources::{INTERNET, Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Reach, RouteTarget, State, Subnet, SubnetRequest, TimeoutSeconds, overlap};
+use crate::resources::{
+    ExplicitRoutes, Ipv6Access, Ipv6Assignment, Ipv6Ranges, Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Reach, State, Subnet, SubnetCapabilities, SubnetRequest, TimeoutSeconds,
+    overlap,
+};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -33,7 +39,6 @@ const PROVIDER: Provider = Provider::Aws;
 #[async_trait]
 impl Networks for Account {
     fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
-        let leads_out = |uplink: &IpNet| spec.subnets.get(uplink).is_some_and(|held| held.nat.is_none() && !matches!(held.routes.get(&INTERNET[0]), Some(Some(_))));
         Some(match claim {
             Claim::Network(ranges) if ranges.is_empty() || ranges.iter().any(|range| range.addr().is_ipv6()) => Refusal::Unsupported("a VPC is made of IPv4 ranges alone"),
             Claim::Network(ranges) if !ranges.iter().all(is_block) => Refusal::Invalid("a VPC range is a /16 to a /28 and starts at its first address"),
@@ -41,7 +46,6 @@ impl Networks for Account {
             Claim::Subnet(range, _) if !is_block(&range) => Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four"),
             Claim::NatGateway(_, nat) if nat.size.is_some() || nat.timeouts != TimeoutSeconds::default() =>
                 Refusal::Unsupported("the provider scales a NAT gateway and ends its idle connections by its own rules"),
-            Claim::NatGateway(_, nat) if !nat.uplink.as_ref().is_some_and(leads_out) => Refusal::Invalid("a NAT gateway needs another subnet as its uplink, which leads to the internet by itself"),
             Claim::NatGateway(..) if spec.source == Source::Create && spec.ingress.is_none() =>
                 Refusal::Invalid("a NAT gateway needs an internet gateway, which a new network gets with any `ingress`"),
             _ => return None,
@@ -61,6 +65,18 @@ impl Networks for Account {
             })
         });
         occupants.try_collect().await
+    }
+
+    async fn check_gateway_zone(&self, zone: Option<&str>) -> Result<(), ProviderError> {
+        let AvailabilityZone { id, name } = self.zone_reference(zone.or(self.location().zone.as_deref()));
+        let answer = Client::new(self.config()).describe_availability_zones().send().await.map_err(read_error("read the Availability Zones"))?;
+        let zones = |state: AvailabilityZoneState| answer.availability_zones().iter().filter(move |zone| zone.state() == Some(&state));
+        let is_wanted = |zone: &&types::AvailabilityZone| id.is_some() && zone.zone_id() == id.as_deref() || name.is_some() && zone.zone_name() == name.as_deref();
+        let refused = zones(AvailabilityZoneState::Constrained).find(is_wanted).and_then(types::AvailabilityZone::zone_name).map(|zone| {
+            let open = zones(AvailabilityZoneState::Available).filter_map(types::AvailabilityZone::zone_name).sorted().join(", ");
+            PROVIDER.refuse(format_args!("a NAT gateway in {zone} (zones that have one: {open})"), Refusal::Unsupported("the zone is constrained. Name a subnet in another one as its uplink"))
+        });
+        refused.map_or(Ok(()), Err)
     }
 }
 
@@ -96,9 +112,9 @@ impl Kind<Account> for Network {
     type Native = Regional<types::Vpc>;
 
     const ENDPOINT: &'static str = "vpc-id";
-    const REPLAY: Replay = Replay::Mark;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
-    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { routes: &[RouteTarget::Gateway, RouteTarget::Peer], assigns_ipv6: true, admits: Reach::Network, internet_gateway: true, .. } }
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ipv6: Some(Ipv6Ranges::External), explicit_routes: ExplicitRoutes::All, admits: Reach::Network, .. } }
 
     async fn observe(_: &Account, native: Regional<types::Vpc>) -> Result<Observation<Self>, ProviderError> {
         let ipv4 = native.cidr_block_association_set().iter().map(|held| (held.cidr_block(), held.cidr_block_state()));
@@ -136,19 +152,21 @@ impl Kind<Account> for Subnet {
     type Native = Regional<types::Subnet>;
 
     const ENDPOINT: &'static str = "subnet-id";
-    const REPLAY: Replay = Replay::Mark;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
+
+    fn capabilities() -> SubnetCapabilities { SubnetCapabilities { withdraws_ipv6: true } }
 
     async fn observe(account: &Account, native: Regional<types::Subnet>) -> Result<Observation<Self>, ProviderError> {
         let mut associations = native.ipv6_cidr_block_association_set().iter().filter_map(|held| held.ipv6_cidr_block_state()?.state());
         let is_ready = native.state() == Some(&SubnetState::Available) && !associations.any(|code| *code == SubnetCidrBlockStateCode::Associating);
         let failure = native.state().filter(|state| matches!(state, SubnetState::Failed | SubnetState::FailedInsufficientCapacity)).map(|state| state.as_str().to_owned());
-        let zones = [native.availability_zone_id(), native.availability_zone()];
-        let zone = account.zone(zones);
+        let (id, name) = (native.availability_zone_id(), native.availability_zone());
+        let zone = account.zone(AvailabilityZone { id, name });
         let subnet = Self {
             network: native.vpc_id().ok_or_else(|| missing(native.subnet_id().unwrap_or("a subnet")))?.to_owned(),
             prefixes: held_ranges(&native).collect(),
-            assigns_ipv6: native.cidr_block().is_none() || native.assign_ipv6_address_on_creation() == Some(true),
-            location: zones.into_iter().flatten().find(|name| zone.as_deref() != Some(*name)).map(str::to_owned),
+            ipv6: (native.cidr_block().is_none() || native.assign_ipv6_address_on_creation() == Some(true)).then_some(Ipv6Access::External),
+            location: [id, name].into_iter().flatten().find(|name| zone.as_deref() != Some(*name)).map(str::to_owned),
             default: false,
         };
         Ok(Observation { location: Location { region: Some(native.region.clone()), zone }, failure, ..native.observation(is_ready, subnet)? })
@@ -156,8 +174,7 @@ impl Kind<Account> for Subnet {
 
     async fn create(account: &Account, SubnetRequest { network, prefix, location, .. }: SubnetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let region = account.region()?;
-        let zone = location.or(account.location().zone.as_deref()).filter(|zone| *zone != region).map(str::to_owned);
-        let (name, id) = if zone.as_deref().is_some_and(|zone| zone.starts_with(region)) { (zone, None) } else { (None, zone) };
+        let AvailabilityZone { id, name } = account.zone_reference(location.or(account.location().zone.as_deref()).filter(|zone| *zone != region));
         let creation = account.writer(account.location()).create_subnet().vpc_id(network).set_availability_zone(name).set_availability_zone_id(id);
         let creation = match prefix {
             IpNet::V4(range) => creation.cidr_block(range.to_string()),
@@ -169,10 +186,11 @@ impl Kind<Account> for Subnet {
 
     async fn apply(account: &Account, found: &Observation<Self>, wanted: &SubnetRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (id, client) = (&found.identity.id, account.writer(&found.location));
-        if found.observed.prefixes.iter().any(|range| range.addr().is_ipv6()) {
-            let assigned = AttributeBooleanValue::builder().value(true).build();
+        let is_numbered = matches!(wanted.ipv6, Ipv6Assignment::Access(_));
+        if !is_numbered || found.observed.prefixes.iter().any(|range| range.addr().is_ipv6()) {
+            let assigned = AttributeBooleanValue::builder().value(is_numbered).build();
             let assignment = client.modify_subnet_attribute().subnet_id(id).assign_ipv6_address_on_creation(assigned);
-            return assignment.send().await.map(|_| None).map_err(write_error("assign IPv6 addresses in the subnet"));
+            return assignment.send().await.map(|_| None).map_err(write_error("set whether the subnet assigns IPv6 addresses"));
         }
         let beside = types::Subnet::list(&Client::new(&account.at(&found.location)), Some(vec![filter("vpc-id", wanted.network)])).try_collect::<Vec<_>>().await?;
         let network = Supplier::<Network>::find(account, Lookup::Id(wanted.network)).await?.ok_or_else(|| missing(wanted.network))?;
@@ -204,7 +222,7 @@ impl Kind<Account> for Peering {
     type Native = Regional<VpcPeeringConnection>;
 
     const ENDPOINT: &'static str = "vpc-peering-connection-id";
-    const REPLAY: Replay = Replay::Mark;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
     fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Regional<VpcPeeringConnection>, ProviderError>> {
         let peerings = Natives::<Regional<VpcPeeringConnection>>::rows(account, <Self as Kind<Account>>::ENDPOINT, lookup);

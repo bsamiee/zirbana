@@ -20,6 +20,25 @@ pub struct Snapshot {
     pub system: u64,
     pub image: String,
     pub settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded: BTreeSet<ExcludedExtension>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ExcludedExtension {
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tables: BTreeSet<String>,
+}
+
+impl fmt::Display for ExcludedExtension {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, version, tables } = self;
+        write!(out, "extension {name} {version}")?;
+        tables.first().map_or(Ok(()), |_| write!(out, " and its rows in {}", tables.iter().format(", ")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,9 +47,7 @@ pub struct Inventory {
     pub locale: BTreeMap<String, Option<String>>,
     pub sequences: BTreeMap<String, (i64, bool)>,
     #[serde(default)]
-    pub relations: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub contents: BTreeMap<String, String>,
+    pub relations: BTreeMap<String, (u64, String)>,
     #[serde(default)]
     pub supplied: BTreeSet<String>,
     pub extensions: BTreeMap<String, BTreeMap<String, Option<String>>>,
@@ -40,77 +57,102 @@ pub struct Inventory {
 
 impl Inventory {
     pub fn changes<'inventory>(&'inventory self, restored: &'inventory Self) -> impl Iterator<Item = InventoryDifference> + 'inventory {
+        let relations = paired(&self.relations, &restored.relations).filter_map(move |(table, relations)| {
+            let is_supplied = self.supplied.contains(table) || restored.supplied.contains(table);
+            let [counted, compared]: [fn(String) -> Object; 2] = if is_supplied { [Object::ExtensionTable, Object::ExtensionTable] } else { [Object::Table, Object::Contents] };
+            let [(expected_rows, expected_contents), (rows, contents)] = relations.map(|relation| relation.map(|(rows, contents)| (rows, contents)).unzip());
+            InventoryDifference::between(counted(table.clone()), expected_rows, rows).or_else(|| InventoryDifference::between(compared(table.clone()), expected_contents, contents))
+        });
         chain!(
-            differences("large object", &self.large_objects.entries(), &restored.large_objects.entries()).collect::<Vec<_>>().into_iter(),
-            differences("database setting", &self.locale, &restored.locale),
-            differences("position of sequence", &self.sequences, &restored.sequences),
-            differences("rows of", &self.relations, &restored.relations),
-            differences("contents of", &self.contents, &restored.contents),
-            differences("extension", &self.extensions, &restored.extensions),
-            differences("materialized view", &self.views, &restored.views),
-            differences("subscription", &self.subscriptions, &restored.subscriptions),
+            InventoryDifference::between(Object::LargeObjects, Some(&self.large_objects), Some(&restored.large_objects)),
+            differences(&self.locale, &restored.locale, Object::Locale),
+            differences(&self.sequences, &restored.sequences, Object::Sequence),
+            relations,
+            differences(&self.extensions, &restored.extensions, Object::Extension),
+            differences(&self.views, &restored.views, Object::MaterializedView),
+            differences(&self.subscriptions, &restored.subscriptions, Object::Subscription),
         )
     }
 
     pub fn verify(&self, restored: &Self) -> Result<VerifiedRestore, PostgresError> {
-        let sequences = restored.sequences.iter().map(|(name, &position)| (name.clone(), self.sequences.get(name).map_or(position, |&expected| expected.min(position)))).collect();
-        let [expected_objects, objects] = [self, restored].map(|inventory| inventory.large_objects.entries());
-        let [(expected_supplied, expected), (supplied, rows)] =
-            [self, restored].map(|inventory| inventory.relations.iter().partition::<BTreeMap<_, _>, _>(|(name, _)| inventory.supplied.contains(*name)));
-        let [(expected_extension_contents, expected_contents), (extension_contents, contents)] =
-            [self, restored].map(|inventory| inventory.contents.iter().partition::<BTreeMap<_, _>, _>(|(name, _)| inventory.supplied.contains(*name)));
-        let lost = chain!(
-            differences("large object", &expected_objects, &objects),
-            differences("database setting", &self.locale, &restored.locale),
-            differences("position of sequence", &self.sequences, &sequences),
-            differences("rows of", &expected, &rows),
-            differences("contents of", &expected_contents, &contents),
-        );
-        NEVec::try_from_vec(lost.collect()).map_or(Ok(()), |differences| Err(PostgresError::Restore(differences)))?;
+        let has_advanced = |name: &String| self.sequences.get(name).zip(restored.sequences.get(name)).is_some_and(|(captured, position)| position > captured);
+        let is_ahead = |object: &Object| matches!(object, Object::Sequence(name) if has_advanced(name));
+        let (lost, changed) = self.changes(restored).filter(|difference| !is_ahead(&difference.object)).partition::<Vec<_>, _>(|difference| difference.object.is_data());
+        NEVec::try_from_vec(lost).map_or(Ok(()), |lost| Err(PostgresError::Restore(lost)))?;
         Ok(VerifiedRestore {
             relations: restored.relations.len() + restored.views.len(),
-            rows: restored.relations.values().copied().map(u128::from).sum(),
+            rows: restored.relations.values().map(|&(rows, _)| u128::from(rows)).sum(),
             large_objects: restored.large_objects.count,
-            changed: chain!(
-                differences("extension", &self.extensions, &restored.extensions),
-                differences("extension rows of", &expected_supplied, &supplied),
-                differences("extension contents of", &expected_extension_contents, &extension_contents),
-                differences("materialized view", &self.views, &restored.views),
-                differences("subscription", &self.subscriptions, &restored.subscriptions),
-            )
-            .collect(),
+            changed,
+            excluded: BTreeSet::new(),
         })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LargeObjects {
     pub count: u64,
     pub bytes: u64,
+    pub contents: String,
 }
 
-impl LargeObjects {
-    fn entries(self) -> BTreeMap<&'static str, u64> { BTreeMap::from([("bytes", self.bytes), ("count", self.count)]) }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "InventoryObject"))]
+#[serde(tag = "kind", content = "name", rename_all = "kebab-case")]
+pub enum Object {
+    #[display("large objects")]
+    LargeObjects,
+    #[display("database setting {_0}")]
+    Locale(String),
+    #[display("position of sequence {_0}")]
+    Sequence(String),
+    #[display("rows of {_0}")]
+    Table(String),
+    #[display("contents of {_0}")]
+    Contents(String),
+    #[display("extension rows of {_0}")]
+    ExtensionTable(String),
+    #[display("extension {_0}")]
+    Extension(String),
+    #[display("materialized view {_0}")]
+    MaterializedView(String),
+    #[display("subscription {_0}")]
+    Subscription(String),
+}
+
+impl Object {
+    const fn is_data(&self) -> bool {
+        match self {
+            Self::LargeObjects | Self::Locale(_) | Self::Sequence(_) | Self::Table(_) | Self::Contents(_) => true,
+            Self::ExtensionTable(_) | Self::Extension(_) | Self::MaterializedView(_) | Self::Subscription(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InventoryDifference {
-    pub object: String,
+    pub object: Object,
     pub expected: Value,
     pub actual: Value,
+}
+
+impl InventoryDifference {
+    fn between<T: PartialEq + Serialize>(object: Object, expected: Option<&T>, actual: Option<&T>) -> Option<Self> {
+        (expected != actual).then(|| Self { object, expected: json!(expected), actual: json!(actual) })
+    }
 }
 
 impl fmt::Display for InventoryDifference {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { object, expected, actual } = self;
-        let [expected, actual] = [expected, actual].map(|held| {
-            fmt::from_fn(move |text| match held {
+        let [expected, actual] = [expected, actual].map(|value| {
+            fmt::from_fn(move |text| match value {
                 Value::Null => text.write_str("nothing"),
-                _ => write!(text, "{held}"),
+                _ => write!(text, "{value}"),
             })
         });
-        write!(out, "restored {object} holds {actual}, and its source {expected}")
+        write!(out, "{object}: {actual} after the restore, {expected} in the source")
     }
 }
 
@@ -121,23 +163,24 @@ pub struct VerifiedRestore {
     pub rows: u128,
     pub large_objects: u64,
     pub changed: Vec<InventoryDifference>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded: BTreeSet<ExcludedExtension>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn differences<'inventory, K: Ord + fmt::Display, T: PartialEq + Serialize>(
-    kind: &'inventory str,
-    source: &'inventory BTreeMap<K, T>,
-    restored: &'inventory BTreeMap<K, T>,
+fn differences<'entry, T: PartialEq + Serialize>(
+    source: &'entry BTreeMap<String, T>,
+    restored: &'entry BTreeMap<String, T>,
+    object: impl Fn(String) -> Object,
 ) -> impl Iterator<Item = InventoryDifference> {
-    let entries = source.iter().merge_join_by(restored, |(left, _), (right, _)| left.cmp(right)).map(|entry| match entry {
-        EitherOrBoth::Left((name, expected)) => (name, Some(expected), None),
-        EitherOrBoth::Right((name, actual)) => (name, None, Some(actual)),
-        EitherOrBoth::Both((name, expected), (_, actual)) => (name, Some(expected), Some(actual)),
-    });
-    entries.filter(|(_, expected, actual)| expected != actual).map(move |(name, expected, actual)| InventoryDifference {
-        object: format!("{kind} {name}"),
-        expected: json!(expected),
-        actual: json!(actual),
+    paired(source, restored).filter_map(move |(name, [expected, actual])| InventoryDifference::between(object(name.clone()), expected, actual))
+}
+
+fn paired<'entry, T>(source: &'entry BTreeMap<String, T>, restored: &'entry BTreeMap<String, T>) -> impl Iterator<Item = (&'entry String, [Option<&'entry T>; 2])> {
+    source.iter().merge_join_by(restored, |(name, _), (other, _)| name.cmp(other)).map(|entry| match entry {
+        EitherOrBoth::Left((name, expected)) => (name, [Some(expected), None]),
+        EitherOrBoth::Right((name, actual)) => (name, [None, Some(actual)]),
+        EitherOrBoth::Both((name, expected), (_, actual)) => (name, [Some(expected), Some(actual)]),
     })
 }

@@ -7,11 +7,12 @@ use google_cloud_compute_v1::model::firewalls::UpdateRequest;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Discovery, Guarantees, Idempotency, MutationBatch, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Supplier};
 
+use super::policies::{EffectiveFirewall, effective};
 use super::{PROVIDER, discover_by_network, insert, list_in_network, mark, remove};
 use crate::networks::part_name;
-use crate::resources::{Firewall, FirewallRequest, INTERNET, IngressRule, NativeRule, Protocol};
+use crate::resources::{Firewall, FirewallRequest, INTERNET, IngressRule, NativeRule, Protocol, Verdict};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,27 +22,33 @@ const DEFAULT_PRIORITY: i32 = 1_000;
 
 #[async_trait]
 impl Supplier<Firewall> for Project {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, Firewall> {
-        discover_by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None, const { &BTreeSet::new() })])
+        discover_by_network(
+            self,
+            |native: &model::Firewall| native.network.as_deref(),
+            |network, natives| vec![firewall(network, &[EffectiveFirewall { rules: natives.to_vec(), policies: Vec::new() }], None, const { &BTreeSet::new() })],
+        )
     }
 
     async fn find_order(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        Ok(Some(firewall(wanted.network, &list_in_network::<model::Firewall>(self, wanted.network).await?, Some(owner), &wanted.ingress)))
+        Ok(Some(firewall(wanted.network, &effective(self, wanted).await?, Some(owner), &wanted.ingress)))
     }
-
-    fn marks(&self) -> bool { false }
 
     async fn apply(&self, _: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        write(self, wanted.network, wanted.owner, Some(wanted)).await
+        let effective = effective(self, wanted).await?;
+        let managed = firewall(wanted.network, &effective, Some(wanted.owner), const { &BTreeSet::new() }).observed.managed(wanted);
+        let natives = effective.first().map_or_default(|effective| effective.rules.as_slice());
+        write(self, natives, parts(wanted.network, wanted.owner, managed), wanted.owner, wanted.closes).await
     }
 
-    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> { write(self, &found.identity.id, PROVIDER.owner(found)?, None).await }
+    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        write(self, &list_in_network(self, &found.identity.id).await?, BTreeMap::new(), PROVIDER.owner(found)?, true).await
+    }
 }
 
-async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&FirewallRequest<'_>>) -> Result<Option<Operation>, ProviderError> {
-    let natives = list_in_network::<model::Firewall>(project, network).await?;
-    let held = firewall(network, &natives, Some(owner), const { &BTreeSet::new() }).observed;
-    let stated = parts(network, owner, wanted.map_or_default(|wanted| held.managed(wanted)));
+async fn write(project: &Project, natives: &[model::Firewall], stated: BTreeMap<String, model::Firewall>, owner: Uuid, closes: bool) -> Result<Option<Operation>, ProviderError> {
     let own = natives
         .iter()
         .filter_map(|native| {
@@ -55,7 +62,7 @@ async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&Fi
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let changed = stated.iter().filter(|(name, native)| own.get(name.as_str()).map(|(_, rules)| rules) != Some(&admitted(native))).collect_vec();
     let sent = if changed.is_empty() {
-        let dropped = own.keys().filter(|name| wanted.is_none_or(|wanted| wanted.closes) && !stated.contains_key(**name));
+        let dropped = own.keys().filter(|name| closes && !stated.contains_key(**name));
         MutationBatch::default().then(dropped.map(|name| remove::<model::Firewall>(project, name))).await
     } else {
         let written = changed.into_iter().map(async |(name, native)| {
@@ -91,7 +98,8 @@ fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<S
     described.collect()
 }
 
-fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>, wanted: &BTreeSet<IngressRule>) -> Observation<Firewall> {
+fn firewall(network: &str, effective: &[EffectiveFirewall], asked: Option<Uuid>, wanted: &BTreeSet<IngressRule>) -> Observation<Firewall> {
+    let natives = effective.first().map_or_default(|effective| effective.rules.as_slice());
     let owner = natives.iter().filter_map(ingress_owner).find(|owner| asked.is_none_or(|asked| asked == *owner));
     let priorities =
         natives.iter().filter(|native| owner.is_some() && ingress_owner(native) == owner).filter_map(|native| Some((native.name.as_deref()?, native.priority?))).collect::<BTreeMap<_, _>>();
@@ -103,12 +111,13 @@ fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>, wan
     let rules = enforced.map(|native| NativeRule {
         mark: mark(native.description.as_deref()),
         precedence: native.priority.unwrap_or(DEFAULT_PRIORITY),
-        denies: !native.denied.is_empty(),
+        verdict: if native.denied.is_empty() { Verdict::Allow } else { Verdict::Deny },
         traffic: traffic(native),
         text: summary(native),
         ..
     });
-    let firewall = Firewall::new(owner, None, rules, wanted, precedence);
+    let rules = rules.collect_vec();
+    let firewall = Firewall::across(effective.iter().map(|effective| Firewall::read(owner, rules.iter().chain(&effective.policies).cloned(), wanted, precedence)));
     Observation { failure: firewall.obstacle(wanted), ..Observation::new(network, network, owner.map(Owner::Request), true, firewall) }
 }
 

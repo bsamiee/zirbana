@@ -1,20 +1,20 @@
-use core::{cmp::Reverse, error::Error, fmt};
+use core::{cmp::Reverse, error::Error, fmt, str::FromStr};
 use std::io::{self, Read};
-use std::{error::Report, path::Path, sync::Arc};
+use std::{collections::HashMap, error::Report, path::Path, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::Compression;
 use flate2::read::{DeflateDecoder, DeflateEncoder};
+use http::StatusCode;
 use itertools::Itertools;
 use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use serde_with::{hex::Hex, serde_as};
+use serde_with::{DeserializeFromStr, SerializeDisplay, hex::Hex, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, http::parse};
 
-use crate::journal::Revision;
 use crate::repository::RepositoryError;
 use crate::stores::{Hold, Object};
 
@@ -25,6 +25,8 @@ const DESCRIPTION: &str = "description";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [ARCHIVES]
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Subject {
     pub service: String,
@@ -32,15 +34,11 @@ pub struct Subject {
 }
 
 impl Subject {
-    pub(crate) fn object_prefix(&self) -> String {
-        const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
-        format!("{}/{}/", utf8_percent_encode(&self.service, ESCAPED), utf8_percent_encode(&self.name, ESCAPED)).replace('%', "=")
-    }
+    pub(crate) fn object_prefix(&self) -> String { format!("{}/{}/", escape(&self.service), escape(&self.name)) }
 
     pub(crate) fn from_key(key: &str) -> Option<(Self, Uuid)> {
         let [service, name, id] = key.split('/').collect_array()?;
-        let decode = |part: &str| String::from_utf8(percent_decode_str(&part.replace('=', "%")).collect()).ok();
-        let (subject, id) = (Self { service: decode(service)?, name: decode(name)? }, id.parse::<Uuid>().ok()?);
+        let (subject, id) = (Self { service: unescape(service)?, name: unescape(name)? }, id.parse::<Uuid>().ok()?);
         (format!("{}{id}", subject.object_prefix()) == key).then_some((subject, id))
     }
 }
@@ -101,8 +99,6 @@ struct Record {
 impl Archive {
     pub(crate) const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
 
-    pub(crate) fn revision(&self) -> Revision { Revision::new(self.id, self.version.as_deref()) }
-
     #[must_use]
     pub fn same_capture(&self, other: &Self) -> bool { *self == Self { version: self.version.clone(), hold: self.hold, ..other.clone() } }
 
@@ -110,10 +106,10 @@ impl Archive {
         serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<[(&'static str, String); 2]> {
+    pub(crate) fn metadata(&self) -> io::Result<HashMap<String, String>> {
         let record = Record { captured: self.captured, expiry: self.expiry, sha256: self.sha256 };
         let description = contents(DeflateEncoder::new(&*serde_json::to_vec(&self.description)?, Compression::best()))?;
-        Ok([(RECORD, serde_json::to_string(&record)?), (DESCRIPTION, STANDARD.encode(description))])
+        Ok(HashMap::from([(RECORD.to_owned(), serde_json::to_string(&record)?), (DESCRIPTION.to_owned(), STANDARD.encode(description))]))
     }
 
     pub(crate) fn from_object(subject: Subject, id: Uuid, Object { version, bytes, metadata, hold }: Object) -> Result<Self, RepositoryError> {
@@ -129,6 +125,82 @@ impl Archive {
         }
     }
 }
+
+// --- [SELECTION]
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
+#[schemars(with = "String", description = "Archive UUID or UUID@VERSION")]
+pub struct ArchiveId {
+    pub id: Uuid,
+    pub version: Option<String>,
+}
+
+impl ArchiveId {
+    #[must_use]
+    pub fn selects(&self, archive: &Archive) -> bool { self.overlaps(&archive.into()) }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool { self.id == other.id && self.version.as_ref().zip(other.version.as_ref()).is_none_or(|(version, other)| version == other) }
+}
+
+impl From<Uuid> for ArchiveId {
+    fn from(id: Uuid) -> Self { Self { id, version: None } }
+}
+
+impl From<&Archive> for ArchiveId {
+    fn from(Archive { id, version, .. }: &Archive) -> Self { Self { id: *id, version: version.clone() } }
+}
+
+impl fmt::Display for ArchiveId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.id)?;
+        self.version.iter().try_for_each(|version| write!(formatter, "@{version}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` names no archive. Expected UUID or UUID@VERSION")]
+pub struct InvalidArchiveId(String);
+
+impl FromStr for ArchiveId {
+    type Err = InvalidArchiveId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (id, version) = text.split_once('@').map_or((text, None), |(id, version)| (id, Some(version.to_owned())));
+        let id = id.parse().ok().filter(|_| version.as_deref() != Some(""));
+        id.map(|id| Self { id, version }).ok_or_else(|| InvalidArchiveId(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, DeserializeFromStr, schemars::JsonSchema)]
+#[schemars(with = "String", description = "Archive UUID, UUID@VERSION or latest")]
+pub enum Selection {
+    #[default]
+    Latest,
+    Exact(ArchiveId),
+}
+
+impl Selection {
+    #[must_use]
+    pub fn selects(&self, archive: &Archive) -> bool {
+        match self {
+            Self::Latest => true,
+            Self::Exact(selected) => selected.selects(archive),
+        }
+    }
+}
+
+impl FromStr for Selection {
+    type Err = InvalidArchiveId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "latest" => Ok(Self::Latest),
+            exact => exact.parse().map(Self::Exact),
+        }
+    }
+}
+
+// --- [LISTINGS]
 
 #[derive(Debug)]
 pub struct Listing {
@@ -181,7 +253,22 @@ pub enum Defect {
     },
 }
 
+impl Defect {
+    pub(crate) fn undescribed(refusal: ProviderError) -> Result<Self, ProviderError> {
+        let is_transient = |status: StatusCode| matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS);
+        let is_refused = refusal.status().is_some_and(|status| status.is_client_error() && !is_transient(status));
+        if is_refused || matches!(refusal, ProviderError::Unusable { .. }) { Ok(Self::Undescribed { refusal: Arc::new(refusal) }) } else { Err(refusal) }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn escape(text: &str) -> String {
+    const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+    utf8_percent_encode(text, ESCAPED).to_string().replace('%', "=")
+}
+
+pub(crate) fn unescape(text: &str) -> Option<String> { String::from_utf8(percent_decode_str(&text.replace('=', "%")).collect()).ok() }
 
 fn contents(mut reader: impl Read) -> io::Result<Vec<u8>> {
     let mut contents = Vec::new();

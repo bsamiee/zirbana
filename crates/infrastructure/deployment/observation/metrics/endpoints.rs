@@ -29,7 +29,7 @@ impl Sampling {
             match scraper.scrape(scrape.endpoint.as_ref(), within, scrape.maximum.map_or(LIMIT, |size| size.0), resource).await {
                 Ok(read) => {
                     let exposed = read.attributed(subject.resource().chain([KeyValue::new("collection.source", "prometheus")]));
-                    Reading { failure: failures(&exposed.refused), ..subject.measured("prometheus", exposed.batch) }
+                    Reading { failure: failures(&exposed.errors), ..subject.measured("prometheus", exposed.batch) }
                 }
                 Err(error) => {
                     let operation = format!("scrape {}", Withheld::from(scrape.endpoint.clone()));

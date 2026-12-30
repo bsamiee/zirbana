@@ -18,6 +18,6 @@ public static class Backblaze
     /// <summary>Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials.</summary>
     /// <param name="bucket">Provider-assigned bucket name.</param>
     /// <param name="credential">Credential variable prefix for the bucket's account.</param>
-    public static BackblazeB2 B2(string @bucket, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Backblaze.B2", new(sourceFilePath, sourceLineNumber)) { Tag = "backblaze.b2", Fields = [("bucket", @bucket), ("credential", @credential)] });
+    public static BackblazeB2 B2(string bucket, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Backblaze.B2", new(sourceFilePath, sourceLineNumber)) { Tag = "backblaze.b2", Fields = [("bucket", bucket), ("credential", credential)] });
 }

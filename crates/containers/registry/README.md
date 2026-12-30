@@ -1,8 +1,8 @@
 # [OCI_REGISTRIES_AND_LAYOUTS]
 
-`zirbana-registry` finds container images by platform and moves them by digest between registries, OCI layouts and files. No Docker Engine takes part.
+`zirbana-registry` finds container images by platform and moves them by digest between registries, OCI layouts and files. It also removes what nobody needs from a repository. No Docker Engine takes part.
 
-## [01]-[COPY_AN_IMAGE]
+## [01]-[PROMOTE_AN_IMAGE]
 
 ```toml
 [dependencies]
@@ -10,53 +10,79 @@ oci-spec = "0.10"
 zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
-`promote` copies an image to the release repository when the image includes a variant compatible with `linux/arm64`. Use the Rust nightly in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+`promote` copies a tested image to the release repository, with its attestations and signatures, when it runs on ARM servers. Use the Rust nightly in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 ```rust
 use std::error::Error;
 use std::path::Path;
 
-use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Os};
-use zirbana_registry::{AuthConfig, Client, platforms};
+use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
 
-async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
+async fn promote(home: &Path) -> Result<PinnedImage, Box<dyn Error>> {
     let client = Client::new(AuthConfig::user(home));
-    let (tested, offered) = client.resolve(&"ghcr.io/acme/staging:1.4.0".parse::<Reference>()?).await?;
-    let server = platforms::new(Os::Linux, Arch::ARM64, None);
-    offered.iter().find(|image| platforms::runs(&server, image)).ok_or("no image for ARM servers")?;
-    let released = client.copy(&tested, &"ghcr.io/acme/shop:1.4.0".parse::<Reference>()?).await?;
-    Ok(released.reference.whole())
+    let tested = client.resolve(&"ghcr.io/acme/staging:1.4.0".parse()?).await?;
+    tested.variant(&platforms::new(Os::Linux, Arch::ARM64, None))?;
+    Ok(client.copy(&tested.image, &"registry.acme.test/shop:1.4.0".parse()?).await?)
 }
 ```
 
-`resolve` answers with a `PinnedImage`: the reference with its digest, and the login that read it if the registry wanted one. A client reads what a digest names once. It asks again only which image a tag names now.
+`resolve` answers with a `ResolvedImage`: the image by its digest, the manifest of each platform and the annotations. `variant` picks the best one for a machine, and its error lists what the image offers. `architectures` lists those it has for Linux. A machine with `linux/amd64/v3` runs images of `v2` and `v1`, and never of `v4`.
 
-Copies have the digest of the original, with all its platforms and attestations. `platforms::runs` knows that `linux/amd64/v3` runs images of `v2` and `v1`, and never of `v4`.
+`PinnedImage` is a reference with a digest, such as `ghcr.io/acme/shop:1.4.0@sha256:…`. It parses from that text and serializes to it. Copies have the digest of the original.
+
+`Client::configuration` reads what an image says about running it, such as its user and health check, into a type of yours.
 
 ## [02]-[WRITE]
 
 - `copy` writes an image under another tag or into another repository
 - `publish` writes a layout, which you packed from files or read from an archive
-- `join` makes one image of those for single platforms, which differ in architecture, variant or `os.version`. `copy` then gives it a tag
+- `join` makes one image of those for single platforms, which differ in architecture, variant or `os.version`
 - `claim` returns the image a tag names, or makes one if the tag is free
 - `attach` adds an artifact, such as a signature, to an image
 
-`copy` and `publish` move an existing tag without a question. The image it named before stays reachable by digest until the registry cleans up. To keep a tag as it is, use a repository with immutable tags. This library deletes nothing from a registry.
+`join` takes the annotations of the new image and gives it no tag, so name it with `copy` or `claim`. `copy` and `publish` move an existing tag without a question. When the target has no tag, they take the 64 digits of the digest, as many registries delete images without one within hours. To keep a tag as it is, use a repository with immutable tags.
 
-Tags are written last, so they never name an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived. It asks for each layer again, and sends those a registry lost.
+Each manifest is written once, after what it consists of and after the manifest it names as its subject. The tag comes last, so it never names an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived.
 
-Registries offer no condition on a write, so `claim` only works between callers that all use it. These can still get different images when the registry delays a write by more than 2 seconds. Immutable tags rule that out.
+Registries offer no condition on a write. `claim` therefore waits 2 seconds after its own write and then returns what the tag names. That only works between callers that all use it, and only while the registry shows a write within that time. Immutable tags rule the rest out.
 
-Some registries have no referrers API. Writers that `attach` to one image there at the same time can lose an entry, so attach in turn.
+Where a registry has no referrers API, the library keeps the list of artifacts under the tag `sha256-<digest>`, as the distribution specification says. Writers that `attach` to one image there at the same time can lose an entry, so attach in turn.
 
 ## [03]-[SIGN_IN]
 
-`AuthConfig::user` looks for the registry in `DOCKER_AUTH_CONFIG` before it opens the file that `docker login` writes. Both use Docker's `config.json` format. Entries in `AuthConfig::hosts` take precedence over both documents.
+`AuthConfig::user` reads `DOCKER_AUTH_CONFIG` and the file that `docker login` writes. Registries on `localhost` or a loopback address are reached over HTTP, and all others over HTTPS. State one that differs by the host its images name:
 
-Within each document, the client prefers a registry's `credHelpers` entry over a login in `auths` and uses the general `credsStore` if neither applies. For Docker Hub, it looks under `https://index.docker.io/v1/` first, where Docker keeps the login, and then under `docker.io`. A login in `auths` under `index.docker.io` or `registry-1.docker.io` counts as one for `docker.io`. When the document or its helper reports no login, lookup continues in the next document. Unreadable logins and other helper errors stop the lookup.
+```rust
+use std::collections::BTreeMap;
+use std::path::Path;
 
-Reads start anonymously unless the image already carries a credential. The client looks up a login after a refusal or rate limit (401, 403 and 429) and before writing. When the registry refuses that login, it looks again and repeats the request that was refused, so a transfer can outlast a login that ends. Without another login, it waits for its turn after a rate limit. Reading needs the right to pull, writing to push and pull.
+use zirbana_registry::credentials::InvalidHost;
+use zirbana_registry::{AuthConfig, Client, Connection};
+
+fn connect(home: &Path) -> Result<Client, InvalidHost> {
+    let connections = BTreeMap::from([("registry.internal:5000".parse()?, Connection::Http)]);
+    Ok(Client::new(AuthConfig::user(home)).with_connections(connections))
+}
+```
+
+`Connection::Http` sends the login unencrypted. `Connection::Authority` takes the PEM certificates of the authority that signed the registry's own. It trusts them for that registry and its token service alone, beside the authorities of the system.
+
+Reads start without a login. The client looks one up when the registry refuses or limits a read (401, 403 and 429), or asks for one before a write or deletion:
+1. Nobody has signed in, and the request goes out as it is
+2. Where the registry names a token service, that one gives a token without a login. Writes go on with the login when there is one
+3. When this is refused as well, the login signs in
+4. When the login is refused, the client looks it up again and signs in with another one
+
+Tokens that have ended are renewed for the same login first, so a transfer outlasts both. Reading needs the right to pull, writing to push and pull. Many token services stand at another address. Only a registry over HTTP may name one over HTTP. From an encrypted registry, that is the error `RegistryError::UnencryptedTokenService`.
+
+`Host` reads a name or an IP address with an optional port, such as `images.acme.test`, `192.0.2.7:5000`, `::1` and `[::1]:5000`. Image names in text cannot hold an IPv6 address, as their grammar has no brackets. For a registry at one, build the reference from its parts: `Reference::with_tag("[::1]:5000".to_owned(), "acme/shop".to_owned(), "1.4.0".to_owned())`.
+
+### [03.1]-[LOGINS]
+
+Entries in `AuthConfig::hosts` precede `DOCKER_AUTH_CONFIG`, and that document the file. Both use Docker's `config.json` format. Within each, a registry's `credHelpers` entry precedes its login in `auths`, and `credsStore` comes last.
+
+For Docker Hub, the client looks under `https://index.docker.io/v1/` first, where Docker keeps the login, and then under `docker.io`. A login in `auths` under `index.docker.io` or `registry-1.docker.io` counts as one for `docker.io`. A document without a login leads to the next one. Unreadable logins and other errors of a helper end the lookup.
 
 To take logins from elsewhere, such as a secret store or a cloud account that issues short-lived tokens, implement `Credentials` in place of `AuthConfig`. The client asks for a registry's login only when it needs one, so public images never open the store:
 
@@ -90,37 +116,42 @@ async fn issue(host: &Host) -> Result<String, CredentialError> {
 fn connect() -> Client { Client::new(Issued) }
 ```
 
-`Credential` and `PinnedImage` have no `Serialize`, so a report or log cannot contain a login by accident. To store an image with its login, put `#[serde(with = "PinnedImage")]` on the field and encrypt the text. `PinnedImage` parses from a reference with a digest, such as `ghcr.io/acme/shop:1.4.0@sha256:…`.
+`Credential` has no `Serialize`, so a report or log cannot contain a login by accident. `Client::login` tells which login an image needs, for a program that pulls it by itself, as [`zirbana-docker`](../docker/README.md) does.
 
-The client recovers from these on its own. When it gives up, `RegistryError::refusal` says what the registry answered:
-- `Unauthorized`: it wants a login. The error `RegistryError::Unauthorized` means that none was found, and any other that it refused the one it got
-- `RateLimited`: waiting did not help
-- `MissingManifest`: it knows no such manifest or repository. A 404 with another reason, or during sign-in, is another refusal
-- `UntrustedTokenService`: it sends clients to a token service that cannot be trusted
-- `Interrupted`: a later attempt can succeed
-- `Rejected`: anything else
+## [04]-[REMOVE]
 
-Registries can hide a repository behind a manifest 404, so `None` from `find` does not prove that a private image is absent.
-
-Registries on `localhost` or a loopback address are reached over HTTP, and all others over HTTPS. State a registry that differs, by the host its images name:
+`removal` plans what can leave a repository, and `remove` carries that plan out.
 
 ```rust
-use std::collections::BTreeMap;
+use std::error::Error;
 
-use zirbana_registry::credentials::InvalidHost;
-use zirbana_registry::{AuthConfig, Client, Connection};
+use oci_spec::distribution::Reference;
+use zirbana_registry::{Client, PinnedImage};
 
-fn connect(credentials: AuthConfig, certificate: String) -> Result<Client, InvalidHost> {
-    let connections = BTreeMap::from([("registry.internal:5000".parse()?, Connection::Http), ("images.acme.test".parse()?, Connection::Authority(certificate))]);
-    Ok(Client::new(credentials).with_connections(connections))
+async fn clean_up(client: &Client, repository: &Reference, releases: &[PinnedImage]) -> Result<(), Box<dyn Error>> {
+    let keep = releases.iter().map(|image| image.digest.clone()).collect::<Vec<_>>();
+    let removal = client.removal(repository, &keep, |manifest| manifest.annotations.get("example.owner").is_some_and(|owner| owner == "shop")).await?;
+    removal.manifests.iter().for_each(|manifest| println!("{} {}", manifest.digest, manifest.tags.join(", ")));
+    client.remove(removal).await?;
+    Ok(())
 }
 ```
 
-`Connection::Authority` takes the PEM certificates of the authority that signed the registry's own, and trusts them for that registry alone, beside the authorities of the system. `Connection::Http` sends the credential unencrypted.
+- Digests you keep stay, with their platforms, attestations, signatures and lists of artifacts
+- What the last argument refuses stays too, with all it needs, such as images of others in a shared repository. `Removal::refused` lists it
+- That argument is asked about each manifest that has a tag or that no index names. Artifacts go with their image
+- Plans end with an error when the repository lacks a digest to keep, or a manifest that a tag names cannot be read
+- Annotate what you write, with `Layout::annotated` and `join`, to find it again here
 
-`Host` reads a name or an IP address with an optional port, such as `images.acme.test`, `192.0.2.7:5000`, `::1` and `[::1]:5000`. Image names in text cannot hold an IPv6 address, as their grammar has no brackets. For a registry at one, build the reference from its parts: `Reference::with_tag("[::1]:5000".to_owned(), "acme/shop".to_owned(), "1.4.0".to_owned())`.
+`remove` reads the tags again before it deletes. An image that got or lost a tag since the plan stays, with all it needs, and so does what an image pushed since then consists of. The answer lists the manifests that left. Nothing leaves that the plan did not show, so somebody can approve it in between.
 
-## [04]-[LAYOUTS]
+Manifests leave by digest, each after those that name it, and all their tags go with them. After a failure, `RegistryError::Removal` holds the digests that are left. Plan again to go on.
+
+Only GitHub's registry lists manifests without a tag, and `Removal::lists_untagged` says so. Elsewhere, a plan finds what a tag, an index or an artifact leads to. The rest stays until the registry collects it, as do artifacts that only its own referrers API lists.
+
+Registries take the `DELETE` of the distribution specification, or refuse with the kind `Unsupported`. `ghcr.io` deletes through the GitHub Packages API, whose token needs `read:packages` and `delete:packages`.
+
+## [05]-[LAYOUTS]
 
 `Layout` is a tar archive that holds an image for one platform or more. `Layout::pack` makes one from files, and equal files give an equal digest.
 
@@ -130,28 +161,50 @@ use std::path::PathBuf;
 
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, ConfigBuilder, Os};
-use zirbana_registry::layout::{Kind, Layer};
+use zirbana_registry::layout::Layer;
 use zirbana_registry::{Client, Layout, PinnedImage, platforms};
 
 async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Result<PinnedImage, Box<dyn Error>> {
     let platform = platforms::new(Os::Linux, Arch::ARM64, None);
     let config = ConfigBuilder::default().entrypoint(["/relay", "--port", "7000"].map(str::to_owned)).build()?;
-    let layout = Layout::pack([(Kind::Image(platform, Box::new(config)), move |files: &mut Layer<'_>| files.append_path_with_name(&program, "relay"))]).await?;
+    let layout = Layout::pack([(platform, config, move |files: &mut Layer<'_>| files.append_path_with_name(&program, "relay"))]).await?;
     Ok(client.publish(&layout, reference).await?)
 }
 ```
 
+`Layout::artifact` makes a manifest of your own media type, with a configuration and one layer or more. `Client::unpack` reads one back, with its layers in the same order. `Layout::annotated` adds annotations to either.
+
+`Layout::read` takes the archive of `docker save` or of an OCI exporter as a stream. `publish` also writes the attestations such an archive holds beside its image.
+
 `Layout::serve` lets a Docker Engine pull from a layout over HTTP. It asks for no sign-in, so bind the listener to a loopback address.
 
-## [05]-[LIMITS]
+## [06]-[FAILURES]
 
-- Interrupted requests are repeated up to 3 times within some seconds. All but uploads end after 2 minutes without an answer, so set a deadline for those
-- Manifests and blobs on Docker Hub are read by digest from `mirror.gcr.io` when Docker Hub stays unavailable or limits requests
+`RegistryError::kind` says in the words of `std::io::ErrorKind` what a failure asks of you:
+
+| [INDEX] | [KIND]             | [MEANING]                                                                        |
+| :-----: | :----------------- | :------------------------------------------------------------------------------- |
+|  [01]   | `PermissionDenied` | Login or right is missing. For `RegistryError::Unauthorized`, no login was found |
+|  [02]   | `ResourceBusy`     | Requests are limited. `RegistryError::RateLimited` has the pause to wait for     |
+|  [03]   | `Interrupted`      | Later attempts can succeed                                                       |
+|  [04]   | `NotFound`         | Nothing has this name or digest. A 404 with another reason is another kind       |
+|  [05]   | `Unsupported`      | Registry does not offer the operation                                            |
+
+Registries can hide a repository behind a 404, so `None` from `find` does not prove that a private image is absent.
+
+## [07]-[LIMITS]
+
+- Requests that were interrupted or came too often are repeated up to 3 times within some seconds, or after the pause the registry asks for
+- When it asks for more than a minute, the call ends with that error
+- Manifests and blobs on Docker Hub come by digest from `mirror.gcr.io` when Docker Hub is unavailable or limits requests
+- `Client::with_mirrors` names a mirror of your own for any registry, such as a pull-through cache
+- `Client::with_copies` names a repository with copies of the images you list by digest. It is asked for these when their own registry fails
+- `Docker` with this client pulls from mirrors and copies too, with their login
+- Reads end after 2 minutes without an answer, and each part of an upload after 10
+- Each registry gets up to 16 requests and 4 uploads at once. Layers go in parts of 4 MiB
 - Docker credential lookup times out after 2 minutes. Blocking helpers can keep running after timeout or cancellation
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
-- Each layer is sent in one request, whose whole size a proxy in front of the registry has to accept
-- Token services at another address than their registry have to answer over HTTPS
-- `unpack` reads images with one layer alone, and none compressed with zstd
+- `unpack` reads no layers compressed with zstd
 
 Features `layout` and `server` are on by default. `layout` adds OCI layouts, packing and unpacking, and `server` adds `Layout::serve`.
 

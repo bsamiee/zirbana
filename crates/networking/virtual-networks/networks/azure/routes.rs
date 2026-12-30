@@ -8,17 +8,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission, Supplier, SyncStatus, azure, is_same};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Submission, Supplier, SyncStatus, azure, is_same};
 
 use super::{NETWORKS, PROVIDER, attached, observed, owner_of, parent_resource_id, rewrite, sibling_resource_id, update_subnet_attachment};
 use crate::networks::part_name;
-use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteTable, RouteTableRequest};
+use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteChange, RouteTable, RouteTableRequest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TABLES: ResourceType = ResourceType { name: "routeTables", ..NETWORKS };
-
-const FORWARDING: &str = "ip-forwarding";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,6 +45,7 @@ impl Kind<Subscription> for RouteTable {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = TABLES;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn id(account: &Subscription, _: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, TABLES, owner).map(Some) }
 
@@ -59,7 +58,7 @@ impl Kind<Subscription> for RouteTable {
     }
 
     async fn create(account: &Subscription, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        account.put::<Self>(&wanted, owner, json!({ "properties": { "routes": route_properties(&wanted, owner, Vec::new())? } })).await
+        account.put::<Self>(&wanted, owner, json!({ "properties": { "routes": route_properties(&wanted, owner, &[])? } })).await
     }
 
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &RouteTableRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -68,7 +67,7 @@ impl Kind<Subscription> for RouteTable {
         let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), ..table });
         match Self::compare(&joined, wanted, PROVIDER, ()).status() {
             SyncStatus::Synced => update_subnet_attachment(account, TABLES, wanted.subnet, (None, Some(id)), attempt).await,
-            _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| route_properties(wanted, owner, rows))).await,
+            _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| route_properties(wanted, owner, &rows))).await,
         }
     }
 
@@ -88,14 +87,22 @@ fn route(native: &azure::Resource<Value>) -> Result<Option<Route>, ProviderError
     Ok(destination.map(|destination| Route { destination, id, next_hop, owned, ready }))
 }
 
-fn route_properties(wanted: &RouteTableRequest<'_>, owner: Uuid, held: Vec<azure::Resource<Value>>) -> Result<Vec<Value>, ProviderError> {
-    let keep = |route: Route| wanted.deferred.contains(&route.destination) || !route.owned && !wanted.routes.contains_key(&route.destination);
-    let kept = held.into_iter().map(|native| Ok::<_, ProviderError>(route(&native)?.is_none_or(keep).then(|| json!(native))));
-    let stated = wanted.routes.iter().filter_map(|(destination, hop)| Some((destination, hop.as_ref()?))).map(|(destination, hop)| {
-        let address = hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a route needs an appliance address")))?;
+fn route_properties(request: &RouteTableRequest<'_>, owner: Uuid, natives: &[azure::Resource<Value>]) -> Result<Vec<Value>, ProviderError> {
+    let routes = natives.iter().map(route).filter_map(Result::transpose).collect::<Result<_, _>>()?;
+    let table = RouteTable { network: request.network.to_owned(), subnets: BTreeSet::new(), routes, inherited: BTreeSet::new() };
+    let changes = table.changes(request).collect::<Vec<_>>();
+    let is_left =
+        |native: &azure::Resource<Value>| changes.iter().any(|change| matches!(change, RouteChange::Delete(route) | RouteChange::Replace { route, .. } if native.id.as_ref() == Some(&route.id)));
+    let led = changes.iter().filter_map(|change| match change {
+        RouteChange::Create { destination, next_hop } => Some((destination, next_hop)),
+        RouteChange::Replace { route, next_hop } => Some((&route.destination, next_hop)),
+        RouteChange::Delete(_) => None,
+    });
+    let written = led.map(|(destination, next_hop)| {
+        let address = next_hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a route needs an appliance address")))?;
         Ok(json!({ "name": part_name(owner, destination), "properties": { "addressPrefix": destination, "nextHopIpAddress": address, "nextHopType": "VirtualAppliance" } }))
     });
-    kept.filter_map(Result::transpose).chain(stated).collect()
+    natives.iter().filter(|native| !is_left(native)).map(|native| Ok(json!(native))).chain(written).collect()
 }
 
 // --- [IP_FORWARDING]
@@ -105,7 +112,7 @@ impl Kind<Subscription> for IpForwarding {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = NETWORK_INTERFACES;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<Value>, ProviderError>> {
         account.resources(NETWORK_INTERFACES).try_filter(|native: &azure::Resource<Value>| ready(native.properties.as_ref().is_some_and(|held| held["enableIPForwarding"] == true))).boxed()
@@ -148,16 +155,17 @@ fn forwarding(native: azure::Resource<Value>) -> Result<(String, Observation<IpF
     let addresses = settings.ip_configurations.iter().filter_map(|held| held.properties.as_ref());
     let subnet = addresses.clone().find_map(|held| attached(held.subnet.as_ref())).ok_or_else(|| native.incomplete())?;
     let next_hops = addresses.filter_map(|held| held.private_ip_address.as_deref()?.parse::<IpAddr>().ok().filter(|address| address.is_ipv6() || held.primary != Some(false)));
-    let forwarding = IpForwarding { network: parent_resource_id(&subnet), enabled: settings.enable_ip_forwarding == Some(true), next_hops: next_hops.map(NextHop::Address).collect() };
-    let owner = native.tag(FORWARDING).and_then(Owner::parse);
+    let owner = native.tag(IpForwarding::MARK).and_then(Owner::parse);
+    let (network, next_hops) = (parent_resource_id(&subnet), next_hops.map(NextHop::Address).collect());
+    let forwarding = IpForwarding { network, enabled: settings.enable_ip_forwarding == Some(true), marked: owner.is_some(), next_hops };
     Ok((subnet, Observation { owner, ..observed(native, forwarding)? }))
 }
 
 async fn forward(account: &Subscription, found: &Observation<IpForwarding>, owner: Option<Uuid>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
     let change = |native: &mut azure::Resource<Value>| {
         native.properties.get_or_insert_default()["enableIPForwarding"] = owner.is_some().into();
-        let tags = native.tags.take().unwrap_or_default().into_iter().filter(|(key, _)| !key.eq_ignore_ascii_case(FORWARDING));
-        native.tags = Some(tags.chain(owner.map(|owner| (FORWARDING.to_owned(), owner.to_string()))).collect());
+        let tags = native.tags.take().unwrap_or_default().into_iter().filter(|(key, _)| !key.eq_ignore_ascii_case(IpForwarding::MARK));
+        native.tags = Some(tags.chain(owner.map(|owner| (IpForwarding::MARK.to_owned(), owner.to_string()))).collect());
         Ok(())
     };
     account.edit(NETWORK_INTERFACES, &found.identity.id, attempt, change).await

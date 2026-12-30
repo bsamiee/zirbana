@@ -6,7 +6,7 @@ use russh::{ChannelOpenFailure, client::RemoteDisconnectInfo, keys::ssh_key::Fin
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::{CommandError, is_closed};
 
-use crate::forwarding::Target;
+use crate::endpoint::Endpoint;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,6 +27,8 @@ pub enum NoExitStatus {
 pub enum SshError {
     #[error("could not open an SSH connection to `{host}` port {port}")]
     Unreached { host: String, port: NonZero<u16>, source: io::Error },
+    #[error("could not reach `{host}` through its jump host `{jump}`")]
+    Jump { host: String, jump: String, source: Arc<Self> },
     #[error("the SSH handshake with `{host}` failed")]
     Handshake { host: String, source: Box<russh::Error> },
     #[error("`{host}` presented host key {presented}, which is not trusted{}", revoked.as_ref().map_or_else(String::new, |key| format!(" ({key} is revoked)")))]
@@ -37,8 +39,6 @@ pub enum SshError {
     LoginTimeout { limit: Duration },
     #[error("the SSH agent could not sign in to `{host}` as `{user}`")]
     Agent { host: String, user: String, source: Box<russh::AgentAuthError> },
-    #[error("SSH on `{host}` uses a caller-provided transport and needs a new stream")]
-    CallerStream { host: String },
     #[error("the SSH connection to `{host}` ended")]
     Disconnected { host: String, source: Arc<Self> },
     #[error("the SSH peer disconnected ({:?}): {}", .0.reason_code, .0.message)]
@@ -47,7 +47,7 @@ pub enum SshError {
     Ssh(Box<russh::Error>),
     #[error("SSH cannot send `{}`", found.escape_debug())]
     Argument { found: String },
-    #[error("`{host}` opened no SSH session: {}", reason.description())]
+    #[error("`{host}` opened no SSH session: {}{}", reason.description(), if matches!(reason, ChannelOpenFailure::ConnectFailed) { ", which OpenSSH answers at `MaxSessions`" } else { "" })]
     Session { host: String, reason: ChannelOpenFailure },
     #[error("a command on `{host}` failed")]
     Command { host: String, source: CommandError },
@@ -63,11 +63,11 @@ pub enum SshError {
     #[error("terminal I/O with SSH on `{host}` failed")]
     ShellIo { host: String, source: TerminalError },
     #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
-    ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
+    ChannelOpen { host: String, address: Endpoint, reason: ChannelOpenFailure },
     #[error("could not listen locally at {address} for SSH on `{host}`")]
     Listen { host: String, address: SocketAddr, source: io::Error },
     #[error("`{host}` refused the SSH forward at {address}")]
-    Forward { host: String, address: Target },
+    Forward { host: String, address: Endpoint },
     #[error("no SSH algorithm of its kind is named `{name}`")]
     Algorithm { name: String },
     #[error("the SSH agent did not list its identities")]
@@ -105,9 +105,43 @@ impl SshError {
     }
 
     #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::HostKey { .. } | Self::Login { .. } | Self::Agent { .. } => ErrorKind::PermissionDenied,
+            Self::Handshake { source, .. } if matches!(**source, russh::Error::UnknownKey) => ErrorKind::PermissionDenied,
+            Self::Unreached { .. } => ErrorKind::HostUnreachable,
+            Self::LoginTimeout { .. } => ErrorKind::TimedOut,
+            Self::Jump { source, .. } => source.kind(),
+            Self::Session { reason, .. } | Self::ChannelOpen { reason, .. } => match reason {
+                ChannelOpenFailure::AdministrativelyProhibited => ErrorKind::PermissionDenied,
+                ChannelOpenFailure::ConnectFailed => ErrorKind::ConnectionRefused,
+                ChannelOpenFailure::ResourceShortage => ErrorKind::ResourceBusy,
+                _ => ErrorKind::Other,
+            },
+            Self::AgentIdentity { .. } | Self::Algorithm { .. } | Self::Argument { .. } => ErrorKind::InvalidInput,
+            Self::Certificate { .. } | Self::KnownHostsLine { .. } | Self::PrivateKey { .. } | Self::PublicKey { .. } => ErrorKind::InvalidData,
+            Self::KnownHosts { source, .. } | Self::Listen { source, .. } => source.kind(),
+            Self::ShellIo { source, .. } => source.source.kind(),
+            error if error.is_transport_loss() => ErrorKind::ConnectionAborted,
+            Self::Handshake { .. }
+            | Self::Disconnected { .. }
+            | Self::PeerDisconnect(_)
+            | Self::Ssh(_)
+            | Self::Command { .. }
+            | Self::NoExitStatus { .. }
+            | Self::Forward { .. }
+            | Self::AgentIdentities { .. } => ErrorKind::Other,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_login_refused(&self) -> bool { matches!(self, Self::Login { partial: false, .. }) }
+
+    #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::LoginTimeout { .. } | Self::Unreached { .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, .. } => true,
+            Self::Jump { source, .. } => source.is_retryable(),
             Self::Session { reason, .. } | Self::ChannelOpen { reason, .. } => matches!(reason, ChannelOpenFailure::ConnectFailed | ChannelOpenFailure::ResourceShortage),
             error => error.is_transport_loss(),
         }

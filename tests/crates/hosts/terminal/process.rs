@@ -1,10 +1,12 @@
-use core::{convert::identity, error::Error, future::pending, net::Ipv4Addr, time::Duration};
+use core::{convert::identity, error::Error, future::pending, iter, net::Ipv4Addr, time::Duration};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::{env, io, os::fd::OwnedFd, process::Stdio, thread};
 
 use rstest::rstest;
 use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
 use rustix::io::Errno;
-use rustix::process::{Pid, getpgid, test_kill_process_group};
+use rustix::process::{Pid, getpgid, test_kill_process, test_kill_process_group};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, sink, split};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,7 +14,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::{CommandError, ExitStatus, Process, Streams, line, run};
+use zirbana_terminal::process::{CommandError, ExitStatus, Process, Streams, line, run, with_group};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -23,7 +25,7 @@ mod foreground;
 pub(super) const DEADLINE: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_millis(200);
 
-fn shell(script: &str) -> Command {
+pub(super) fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
     command
@@ -53,12 +55,11 @@ fn held_group() -> io::Result<(TempDir, OwnedFd)> {
 // --- [PROCESS_GROUPS]
 
 #[rstest]
-#[case::that_ends_at_once("read -r release <&3 & echo $$; wait")]
-#[case::of_a_deaf_leader("trap '' TERM; read -r release <&3 & echo $$; wait")]
-#[case::of_a_deaf_descendant("(trap '' TERM; echo $$; read -r release <&3) & wait")]
-#[case::that_forks_while_it_is_killed("trap '' TERM; echo $$; while test -p idle; do read -r release <&3 & kill -KILL $!; wait; done")]
+#[case::that_ends_when_asked("read -r release <&3 & echo $$; wait", DEADLINE * 2)]
+#[case::of_a_deaf_descendant("(trap '' TERM; echo $$; read -r release <&3) & wait", GRACE)]
+#[case::that_forks_while_it_is_killed("trap '' TERM; echo $$; while test -p idle; do read -r release <&3 & kill -KILL $!; wait; done", GRACE)]
 #[tokio::test]
-async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str) -> Result<(), Box<dyn Error>> {
+async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str, #[case] grace: Duration) -> Result<(), Box<dyn Error>> {
     let (folder, _release) = held_group()?;
     let mut command = shell(&format!("exec 3<idle; {script}"));
     command.current_dir(&folder);
@@ -68,7 +69,7 @@ async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script:
         let pid = Pid::from_raw(leader.parse()?).ok_or("invalid group leader")?;
         getpgid(Some(pid)).map_err(Box::<dyn Error>::from)
     };
-    let capture = run(command, Streams::Copied { input: None, stdout: &mut stdout, stderr: &mut stderr }, GRACE, running);
+    let capture = run(command, Streams::Copied { input: None, stdout: &mut stdout, stderr: &mut stderr }, grace, running);
     let group = timeout(DEADLINE, capture).await??.err().ok_or("the interruption is the outcome")??;
     let ending = async {
         loop {
@@ -83,17 +84,17 @@ async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script:
 }
 
 #[tokio::test]
-async fn a_command_takes_its_input_and_ends_while_a_descendant_holds_its_output() -> Result<(), Box<dyn Error>> {
+async fn a_command_that_ends_by_itself_leaves_its_descendants_running() -> Result<(), Box<dyn Error>> {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let (folder, _release) = held_group()?;
     let input = b"input\0\n";
-    let diagnostic = "failed\n";
-    let mut command = shell(r#"exec 3<idle; cat; printf '%s' "$0" >&2; read -r release <&3 & exit 7"#);
-    command.arg(diagnostic).current_dir(&folder);
+    let mut command = shell(r#"exec 3<idle; cat; read -r release <&3 & echo "$!" >&2; exit 7"#);
+    command.current_dir(&folder);
     let capture = run(command, Streams::Copied { input: Some(input), stdout: &mut stdout, stderr: &mut stderr }, GRACE, pending::<()>());
     let output = timeout(DEADLINE, capture).await??;
-    let expected = (Ok(ExitStatus::Exited(7)), input.as_slice(), diagnostic.as_bytes());
-    assert_eq!((output, stdout.as_slice(), stderr.as_slice()), expected, "output queued before the parent exited");
+    assert_eq!((output, stdout.as_slice()), (Ok(ExitStatus::Exited(7)), input.as_slice()), "output queued before the command exited, whose pipes a descendant holds");
+    let descendant = Pid::from_raw(str::from_utf8(&stderr)?.trim_end().parse()?).ok_or("missing descendant")?;
+    assert_eq!(test_kill_process(descendant), Ok(()), "a stop alone ends what a command leaves behind");
     Ok(())
 }
 
@@ -149,5 +150,21 @@ async fn input_that_breaks_off_is_the_failure_of_the_command() -> Result<(), Box
     drop(peer);
     let failed = Process::spawn(&mut shell("cat"))?.output(input).await;
     assert_eq!(failed.map_err(|failure| failure.kind()), Err(io::ErrorKind::ConnectionReset), "input ended by TCP reset");
+    Ok(())
+}
+
+// --- [USER_GROUPS]
+
+#[test]
+fn a_command_runs_again_under_sg_with_each_word_and_its_own_path_whole() -> io::Result<()> {
+    let path = "/usr/bin:/bin:/opt/trial tools:/opt/a'path";
+    let words = [b"it's".as_slice(), b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
+    let invocation = iter::chain([b"/bin/sh".as_slice(), b"-c", br#"printf '%s\0' "$PATH" "${GROUP_COMMAND-unset}" "$@""#, b"sh"], words).map(OsStr::from_bytes);
+    let rerun = with_group("docker", Some(OsStr::new(path)), invocation).map_err(io::Error::other)?;
+    let handed = rerun.get_args().last().unwrap_or_default();
+    let carried = rerun.get_envs().filter_map(|(name, value)| Some((name, value?)));
+    let printed = std::process::Command::new("/bin/sh").arg("-c").arg(handed).env_clear().env("PATH", "/var/empty").envs(carried).output()?;
+    let want = iter::chain([path.as_bytes(), b"unset"], words).flat_map(|word| [word, b"\0"]).flatten().copied().collect::<Vec<_>>();
+    assert_eq!((rerun.get_program(), printed.stdout), (OsStr::new("sg"), want), "`/bin/sh -c {handed:?}` under a login shell whose start set `PATH=/var/empty`");
     Ok(())
 }

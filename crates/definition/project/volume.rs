@@ -1,16 +1,9 @@
-use core::str::FromStr;
-use std::collections::BTreeSet;
-
-use schemars::JsonSchema;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
-
-use crate::container::is_undeclared;
-use crate::errors::{InvalidValue, Refusal, Site, Subject, repeated};
-use crate::machine::assets::Disk;
-use crate::program::{Program, ProgramKind};
-use crate::reference::{Id, Kind, Origin, ResourceOptions};
+use crate::decoding::is_undeclared;
+use crate::errors::{Refusal, Site};
+use crate::file::{FileMode, FileOwner};
+use crate::quantities::{Duration, Size};
+use crate::reference::{Id, Kind, ResourceOptions};
 use crate::schema::{builder, record};
-use crate::values::{Evaluation, View};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,69 +13,60 @@ use crate::values::{Evaluation, View};
 #[expect(unevaluated_default_field_value, reason = "Defaults are independent of the assignment type")]
 pub struct Volume<M = ()> {
     pub id: Id<{ Kind::Volume }>,
-    #[schemars(description = "Disk holding this volume. It must be attached with a filesystem. Omit for storage on the chosen machine's Docker engine.")]
-    #[serde(default)]
-    pub disk: Option<Id<{ Kind::Disk }>> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
+    #[schemars(description = "Disk or shared filesystem that holds the volume. Omit to keep it where its programs run: in Docker on their machine, or in the default storage of their cluster.")]
+    pub storage: Option<Storage> = None,
+    #[schemars(description = "Machines that can mount the volume at one time. Defaults to `single-machine`. On machines, the other choices need a shared filesystem as `storage`.")]
+    pub access: Access = Access::SingleMachine,
+    #[schemars(description = "Space for everything the volume holds: all versions it keeps, and a restore beside the present data. A cluster requests it for the volume's claim, and grows it when you \
+        raise it. Docker sets no limit on a machine. Leave it out beside `storage`.")]
+    pub size: Option<Size> = None,
+    #[schemars(description = "Owner of the volume's root directory in numbers, as `user` or `user:group`. It is set when the directory is created and when you change it. What programs change stays.")]
+    pub owner: Option<FileOwner> = None,
+    #[schemars(description = "Permissions of the volume's root directory. They are set when the directory is created and when you change them. What programs change stays.")]
+    pub mode: Option<FileMode> = None,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+    #[schemars(default = "<()>::default")]
     #[serde(skip_deserializing, skip_serializing_if = "is_undeclared")]
-    #[schemars(skip)]
     pub on: M,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(with = "String", description = "Absolute directory path in the container.")]
-pub struct MountPath(String);
+impl<M> Volume<M> {
+    #[must_use]
+    pub fn disk(&self) -> Option<&Id<{ Kind::Disk }>> { self.storage.as_ref()?.try_as_disk_ref() }
 
-impl AsRef<str> for MountPath {
-    fn as_ref(&self) -> &str { &self.0 }
-}
+    #[must_use]
+    pub fn shared_filesystem(&self) -> Option<&Id<{ Kind::SharedFilesystem }>> { self.storage.as_ref()?.try_as_filesystem_ref() }
 
-impl FromStr for MountPath {
-    type Err = InvalidValue;
-
-    fn from_str(path: &str) -> Result<Self, Self::Err> {
-        path.strip_prefix('/')
-            .filter(|tail| tail.split('/').all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0')))
-            .map(|_| Self(path.to_owned()))
-            .ok_or_else(|| InvalidValue::new("an absolute directory other than the container's root, such as `/data`", path))
+    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
+        let storage = self.size.and(self.storage.as_ref())?;
+        Some(at.key("size").refuse(format!("`{storage}` says how much fits into `{}`. Leave out `size`", self.id)))
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn check(evaluation: &Evaluation<'_>) -> Vec<Refusal> {
-    let (view, site) = (evaluation.view, &evaluation.site);
-    let local = &view.document.local;
-    let (volumes, instances, disks) = view.environment.map_or((&local.volumes, &local.instances, None), |environment| (&environment.volumes, &environment.instances, Some(&environment.disks)));
-    let rows = site.rows("volumes", volumes);
-    let unbacked = rows.clone().filter_map(|(at, Volume { id, disk, .. })| {
-        let disk = disk.as_ref()?;
-        let reason = match disks.map(|disks| disks.iter().find(|declared| declared.id == *disk)) {
-            None => format!("`{id}` is local. Omit `disk` to store it in Docker"),
-            Some(None) => format!("no `{disk}` is declared beside `{id}`"),
-            Some(Some(Disk { detached: false, filesystem: Some(_), .. })) => return None,
-            Some(Some(_)) => format!("`{disk}` must be attached with a filesystem to hold `{id}`"),
-        };
-        Some(at.key("disk").refuse(reason))
-    });
-    let foreign = rows.filter(|(_, volume)| volume.origin != Origin::Create).map(|(at, _)| at.refuse("declare a volume by its name to open the storage of this environment"));
-    let servers = site.rows("instances", instances).filter_map(|(at, instance)| Some((at.key("volume"), instance.volume.as_ref()?)));
-    let shared = repeated(servers.clone().map(|(at, volume)| (volume, at)), |volume| format!("another instance already stores its data in `{volume}`"));
-    let programs = evaluation.running().filter(|program| view.environment.is_some() || !matches!(program.kind, ProgramKind::Process(..)));
-    let missing = undeclared(view, programs.flat_map(Program::mounts).chain(servers));
-    unbacked.chain(foreign).chain(shared).chain(missing).collect()
+#[record(strum::EnumTryAs, derive_more::Display, derive_more::From)]
+#[serde(untagged, expecting = "expected a declared disk or shared filesystem")]
+#[schemars(rename = "VolumeStorage", description = "Disk or shared filesystem that holds a volume.")]
+pub enum Storage {
+    Disk(Id<{ Kind::Disk }>),
+    Filesystem(Id<{ Kind::SharedFilesystem }>),
 }
 
-pub fn unmounted(view: View<'_>) -> impl Iterator<Item = Refusal> {
-    let processes = view.running().filter(|program| matches!(program.kind, ProgramKind::Process(..)));
-    undeclared(view, processes.flat_map(|program| program.mounts()))
+#[record(Copy)]
+#[schemars(rename = "VolumeAccess", description = "Machines that can mount a volume at one time.")]
+pub enum Access {
+    #[schemars(description = "Keep the programs that mount the volume on one machine.")]
+    #[serde(rename = "single-machine")]
+    SingleMachine,
+    #[schemars(description = "Let programs on several machines read and write.")]
+    Shared,
+    #[schemars(description = "Let programs on several machines read one published version. Programs change to another version one copy after the other.")]
+    Versions(Versions),
 }
 
-fn undeclared<'document>(view: View<'document>, mounts: impl Iterator<Item = (Site, &'document Id<{ Kind::Volume }>)>) -> impl Iterator<Item = Refusal> {
-    let (place, volumes) = view.environment.map_or((Subject::Local, &view.document.local.volumes), |environment| (Subject::from(&environment.id), &environment.volumes));
-    let declared = volumes.iter().map(|volume| &volume.id).collect::<BTreeSet<_>>();
-    mounts.filter(move |(_, volume)| !declared.contains(volume)).map(move |(at, volume)| at.refuse(format!("no `{volume}` is declared in {place}")))
+#[record(Copy)]
+#[schemars(rename = "VolumeVersions", description = "Published versions of a volume. Programs read them, and none writes to them.")]
+pub struct Versions {
+    #[schemars(description = "Time to keep a version after its last use, such as `30d`.")]
+    pub keep: Duration,
 }

@@ -3,18 +3,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, HostConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
-};
+use bollard::models::{ContainerCreateBody, ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use zirbana_registry::sha256;
 
-use crate::containers::ports::{PublishedPort, requested};
-use crate::containers::{ContainerSpec, labels, status};
+use super::{Container, State, specification::ContainerSpec};
 use crate::errors::{DockerError, decode};
-use crate::projects::Label;
+use crate::ownership::{Label, Namespace};
+use crate::ports::{PublishedPort, requested};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,9 +46,9 @@ pub struct Comparison {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ContainerSpec {
-    pub fn compare(&self, held: &ContainerInspectResponse) -> Result<Comparison, DockerError> {
+    pub fn compare(&self, container: &Container) -> Result<Comparison, DockerError> {
         let unset = HostConfig::default();
-        let [wanted, current] = [&self.body.host_config, &held.host_config].map(|host| host.as_ref().unwrap_or(&unset));
+        let [wanted, current] = [&self.body.host_config, &container.inspection.host_config].map(|host| host.as_ref().unwrap_or(&unset));
         let (fixed, update) = limit_changes(wanted, current)?;
         let ports = |host: &HostConfig| requested(Some(host)).collect::<BTreeSet<_>>();
         let [asked, bound] = [wanted, current].map(ports);
@@ -60,23 +58,23 @@ impl ContainerSpec {
                 Some(_) => bound.contains(port),
             });
         let changed = self
-            .record_changes(held)?
+            .record_changes(container)?
             .into_iter()
-            .chain(self.setting_changes(held)?)
-            .chain(self.changes_environment(held)?.then(|| "Config.Env".to_owned()))
+            .chain(self.setting_changes(container)?)
+            .chain(self.changes_environment(container)?.then(|| "Config.Env".to_owned()))
             .chain(ports_changed.then(|| "HostConfig.PortBindings".to_owned()))
             .chain(fixed);
-        let is_dead = status(held) == Some(ContainerStateStatusEnum::DEAD);
-        let differences = changed.map(|field| Difference::Field(field.into())).chain(is_dead.then_some(Difference::Dead));
+        let dead = matches!(container.state, State::Dead(_)).then_some(Difference::Dead);
+        let differences = changed.map(|field| Difference::Field(field.into())).chain(dead);
         Ok(Comparison { differences: differences.unique().collect(), update })
     }
 
     // --- [RECORD]
 
-    fn record_changes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
+    fn record_changes(&self, container: &Container) -> Result<Vec<String>, DockerError> {
         const DERIVED: [Label; 6] = [Label::Name, Label::Folder, Label::Readiness, Label::Home, Label::Session, Label::Engine];
         let namespace = &self.project.namespace;
-        let (wanted, actual) = (self.labels()?, labels(held));
+        let (wanted, actual) = (self.labels()?, container.labels());
         let deadline = namespace.key(Label::Deadline);
         let declared = self.body.labels.iter().flat_map(HashMap::keys).filter(|key| **key != deadline).cloned();
         let compared = DERIVED.map(|label| namespace.key(label)).into_iter().chain(declared);
@@ -91,31 +89,31 @@ impl ContainerSpec {
 
     // --- [LIVE_SETTINGS]
 
-    fn setting_changes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
-        let stated = self.fields()?;
-        let live = serialized_settings(held.image.as_deref(), &held.config, held.host_config.as_ref())?;
+    fn setting_changes(&self, container: &Container) -> Result<Vec<String>, DockerError> {
+        let (stated, inspection) = (self.fields()?, &container.inspection);
+        let live = serialized_settings(inspection.image.as_deref(), &inspection.config, inspection.host_config.as_ref())?;
         let inherits_command = self.body.entrypoint.as_ref().is_none_or(Vec::is_empty);
         let differs = |field: &str| {
             let [stated, live] = [&stated, &live].map(|settings| settings.get(field).unwrap_or(&Value::Null));
             match field.split_once("Config.").map_or(field, |(_, name)| name) {
-                "CpuPercent" | "Env" | "ExposedPorts" | "Labels" | "Links" | "MemorySwappiness" | "NetworkingConfig" | "OomKillDisable" | "PortBindings" => false,
+                "CpuPercent" | "Env" | "ExposedPorts" | "Labels" | "Links" | "MemorySwappiness" | "OomKillDisable" | "PortBindings" => false,
                 "MaskedPaths" | "ReadonlyPaths" | "ShmSize" if is_empty_setting(stated) => false,
                 "Cmd" if inherits_command && is_empty_setting(stated) => false,
                 "Entrypoint" if stated.is_null() => false,
                 "Cmd" | "Entrypoint" | "Shell" => stated != live && !(is_empty_setting(stated) && is_empty_setting(live)),
                 "Healthcheck" => stated.as_object().into_iter().flatten().any(|(key, setting)| !is_empty_setting(setting) && live.get(key) != Some(setting)),
                 "LogConfig" | "Ulimits" | "Volumes" => !agrees(stated, live),
-                _ => !agrees(stated, live) || extends(stated, live),
+                _ => !agrees(stated, live) || extends(&self.project.namespace, stated, live),
             }
         };
         Ok(stated.keys().chain(live.keys()).unique().filter(|field| differs(field)).cloned().collect())
     }
 
-    fn changes_environment(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
-        let (stated, live) = (self.body.env.as_deref(), held.config.as_ref().and_then(|config| config.env.as_deref()));
+    fn changes_environment(&self, container: &Container) -> Result<bool, DockerError> {
+        let (stated, live) = (self.body.env.as_deref(), container.inspection.config.as_ref().and_then(|config| config.env.as_deref()));
         let is_own = |entry: &str| declares_variable(stated, entry) && !self.provenance.variables.contains_key(variable(entry));
         let [wanted, current] = [stated, live].map(|entries| entries.into_iter().flatten().filter(|entry| is_own(entry)).sorted_by_key(|entry| variable(entry)));
-        let supplied = self.project.namespace.value(labels(held), Label::Inherited);
+        let supplied = self.project.namespace.value(container.labels(), Label::Inherited);
         let is_supplied = supplied.map(|supplied| fingerprint(&inherited(live, stated)).map(|digest| supplied == digest)).transpose()?;
         Ok(is_supplied == Some(false) || wanted.ne(current))
     }
@@ -128,11 +126,7 @@ pub(super) fn fingerprint(value: &impl Serialize) -> Result<String, DockerError>
 impl ContainerSpec {
     pub(super) fn fields(&self) -> Result<BTreeMap<String, Value>, DockerError> {
         let body = self.request();
-        let shared = self.shared.iter().map(|network| network.name(&self.project.namespace)).collect::<BTreeSet<_>>();
-        let endpoints = self.networks().filter(|(network, _)| !shared.contains(*network));
-        let endpoints = endpoints.map(|(network, endpoint)| (network.clone(), EndpointSettings { network_id: None, ..endpoint.clone() })).collect::<HashMap<_, _>>();
-        let networking_config = (!endpoints.is_empty()).then_some(NetworkingConfig { endpoints_config: Some(endpoints) });
-        let config = ContainerCreateBody { image: None, labels: None, host_config: None, networking_config, ..body.clone() };
+        let config = ContainerCreateBody { image: None, labels: None, host_config: None, networking_config: None, ..body.clone() };
         let labelled = body.labels.iter().flat_map(HashMap::keys).collect::<BTreeSet<_>>();
         let labelled = (!labelled.is_empty()).then(|| ("Config.Labels".to_owned(), json!(labelled)));
         Ok(serialized_settings(Some(self.image.digest.as_ref()), &config, body.host_config.as_ref())?.into_iter().chain(labelled).collect())
@@ -177,9 +171,11 @@ pub(crate) fn agrees(stated: &Value, live: &Value) -> bool {
     }
 }
 
-fn extends(stated: &Value, live: &Value) -> bool {
-    let is_supplied =
-        |entry: &Value| is_empty_setting(entry) || entry.pointer("/VolumeOptions/NoCopy") == Some(&Value::Bool(true)) || entry.as_str().is_some_and(|option| option.starts_with("label="));
+fn extends(namespace: &Namespace, stated: &Value, live: &Value) -> bool {
+    let is_kept = |mount: &Value| {
+        mount.pointer("/VolumeOptions/NoCopy") == Some(&Value::Bool(true)) || mount.pointer("/VolumeOptions/Labels").is_some_and(|labels| labels.get(namespace.key(Label::Name)).is_some())
+    };
+    let is_supplied = |entry: &Value| is_empty_setting(entry) || is_kept(entry) || entry.as_str().is_some_and(|option| option.starts_with("label="));
     match live {
         Value::Bool(is_set) => *is_set && stated.is_null(),
         Value::Array(entries) => entries.iter().any(|entry| !is_supplied(entry) && !stated.as_array().into_iter().flatten().any(|stated| agrees(stated, entry))),
@@ -237,17 +233,28 @@ fn limits(host: &HostConfig) -> ContainerUpdateBody {
     }
 }
 
-fn limit_changes(wanted: &HostConfig, held: &HostConfig) -> Result<(Vec<String>, Option<ContainerUpdateBody>), DockerError> {
+fn cleared<T>(stated: Option<Vec<T>>, live: Option<&Vec<T>>) -> Option<Vec<T>> { stated.or_else(|| live.filter(|rules| !rules.is_empty()).map(|_| Vec::new())) }
+
+fn limit_changes(wanted: &HostConfig, current: &HostConfig) -> Result<(Vec<String>, Option<ContainerUpdateBody>), DockerError> {
     const UNLIMITED: i64 = -1;
-    let default = wanted.memory.map(|limit| match held.memory_swap {
+    let default = wanted.memory.map(|limit| match current.memory_swap {
         Some(UNLIMITED) => UNLIMITED,
         _ => limit.saturating_mul(2),
     });
-    let update = ContainerUpdateBody { memory_swap: wanted.memory_swap.filter(|&limit| limit != 0).or(default), ..limits(wanted) };
-    let [stated, live] = [object(&update)?, object(&limits(held))?].map(|limits| limits.into_iter().filter(|(_, limit)| !is_empty_setting(limit)).collect::<Map<_, _>>());
+    let stated = limits(wanted);
+    let update = ContainerUpdateBody {
+        memory_swap: wanted.memory_swap.filter(|&limit| limit != 0).or(default),
+        blkio_weight_device: cleared(stated.blkio_weight_device, current.blkio_weight_device.as_ref()),
+        blkio_device_read_bps: cleared(stated.blkio_device_read_bps, current.blkio_device_read_bps.as_ref()),
+        blkio_device_read_iops: cleared(stated.blkio_device_read_iops, current.blkio_device_read_iops.as_ref()),
+        blkio_device_write_bps: cleared(stated.blkio_device_write_bps, current.blkio_device_write_bps.as_ref()),
+        blkio_device_write_iops: cleared(stated.blkio_device_write_iops, current.blkio_device_write_iops.as_ref()),
+        ..stated
+    };
+    let [stated, live] = [object(&update)?, object(&limits(current))?].map(|limits| limits.into_iter().filter(|(_, limit)| !is_empty_setting(limit)).collect::<Map<_, _>>());
     let changed = stated.keys().chain(live.keys()).unique().filter(|field| stated.get(*field) != live.get(*field)).collect::<Vec<_>>();
     let applies = |field: &str| match stated.get(field) {
-        None => false,
+        None => live.get(field).is_some_and(Value::is_array),
         Some(limit) if field == "MemorySwap" => *limit != UNLIMITED,
         Some(limit) => live.get(field).and_then(Value::as_array).into_iter().flatten().all(|device| limit.as_array().into_iter().flatten().any(|candidate| candidate["Path"] == device["Path"])),
     };

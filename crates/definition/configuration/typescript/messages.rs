@@ -1,35 +1,41 @@
-use core::iter;
+use core::{iter, ops::RangeInclusive};
 
 use itertools::Itertools;
-use serde_json::Value;
 use zirbana::resource::message::Scalar;
 
-use super::{literal, literal_key};
-use crate::messages::{Body, Declaration, Field, Others, Type};
-use crate::variables::Variables;
+use super::{documentation, literal_key, schema_literal, text};
+use crate::messages::{Body, Declaration, Field, Others, Type, Types, Union};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const JSON: &str = "object | string | number | bigint | boolean | null";
+
+const SAFE_INTEGERS: RangeInclusive<i128> = 1 - (1 << f64::MANTISSA_DIGITS)..=(1 << f64::MANTISSA_DIGITS) - 1;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn render(variables: &Variables<'_>) -> String {
-    let declarations = variables.messages.declarations.iter().map(|(name, declaration)| declared(name, declaration)).join("\n");
-    format!("// {}\n/* eslint-disable */\n\n{declarations}", variables.heading("Messages"))
-}
+pub(super) fn declarations(types: &Types) -> String { types.declarations.iter().map(|(name, declaration)| declared(name, declaration)).join("\n") }
 
-fn declared(name: &str, Declaration { description, body }: &Declaration<'_>) -> String {
+fn declared(name: &str, Declaration { description, body }: &Declaration) -> String {
     let declaration = match body {
         Body::Record { fields, others } => format!("interface {name} {{\n{}}}", fields.iter().map(member).chain(index_signature(fields, others)).join("")),
-        Body::Words(words) => format!("type {name} = {};", words.iter().map(|word| Value::from(word.text)).join(" | ")),
-        Body::Union { members, .. } => format!("type {name} = {};", members.iter().map(annotated).join(" | ")),
+        Body::Words { words, is_open } => {
+            let other = is_open.then(|| "(string & {})".to_owned());
+            format!("type {name} = {};", words.iter().map(|word| text(&word.text)).chain(other).join(" | "))
+        }
+        Body::Union(Union { cases, .. }) => format!("type {name} = {};", cases.iter().map(|case| annotated(&case.annotation)).unique().join(" | ")),
         Body::Alias(target) => format!("type {name} = {};", annotated(target)),
     };
     format!("{}export {declaration}\n", documentation("", description.as_deref()))
 }
 
-fn member(Field { key, description, is_required, annotation }: &Field<'_>) -> String {
-    format!("{}    readonly {}{}: {};\n", documentation("    ", description.as_deref()), literal_key(key), if *is_required { "" } else { "?" }, annotated(annotation))
+fn member(Field { key, description, is_required, is_deprecated, annotation }: &Field) -> String {
+    let documented = iter::chain(description.as_deref(), is_deprecated.then_some("@deprecated")).join(" ");
+    let documented = documentation("    ", Some(documented.as_str()).filter(|text| !text.is_empty()));
+    format!("{documented}    readonly {}{}: {};\n", literal_key(key), if *is_required { "" } else { "?" }, annotated(annotation))
 }
 
-fn index_signature(fields: &[Field<'_>], others: &Others<'_>) -> Option<String> {
+fn index_signature(fields: &[Field], others: &Others) -> Option<String> {
     let value = match (others, fields) {
         (Others::Typed(value), _) => annotated(value),
         (Others::Refused, []) => "never".to_owned(),
@@ -41,26 +47,27 @@ fn index_signature(fields: &[Field<'_>], others: &Others<'_>) -> Option<String> 
     Some(format!("    readonly [key: string]: {};\n", types.unique().join(" | ")))
 }
 
-fn annotated(annotation: &Type<'_>) -> String {
+pub(super) fn annotated(annotation: &Type) -> String {
     match annotation {
+        Type::Any => JSON.to_owned(),
         Type::Scalar(scalar) => name(*scalar).to_owned(),
-        Type::Constant(value) => literal(value),
-        Type::Word { word, .. } => Value::from(*word).to_string(),
+        Type::Constants(values) => values.iter().map(schema_literal).join(" | "),
+        Type::Word { word, .. } => text(word),
         Type::List(item) => format!("ReadonlyArray<{}>", annotated(item)),
-        Type::Map(value) => format!("{{ readonly [key: string]: {} }}", annotated(value)),
+        Type::Map { names: Some(names), values } => format!("{{ readonly [key in {names}]?: {} }}", annotated(values)),
+        Type::Map { names: None, values } => format!("{{ readonly [key: string]: {} }}", annotated(values)),
+        Type::Tuple { items, .. } => format!("readonly [{}]", items.iter().map(annotated).join(", ")),
         Type::Nullable(value) => format!("{} | null", annotated(value)),
         Type::Named(name) => name.clone(),
     }
 }
 
-const fn name(scalar: Scalar) -> &'static str {
+fn name(scalar: Scalar) -> &'static str {
     match scalar {
         Scalar::String => "string",
-        Scalar::Number => "number",
-        Scalar::Integer => "number | bigint",
+        Scalar::Integer(integer) if !integer.is_within(&SAFE_INTEGERS) => "number | bigint",
+        Scalar::Number | Scalar::Integer(_) => "number",
         Scalar::Boolean => "boolean",
         Scalar::Null => "null",
     }
 }
-
-fn documentation(indentation: &str, text: Option<&str>) -> String { text.map_or_default(|text| format!("{indentation}/** {} */\n", text.replace("*/", r"*\/"))) }

@@ -69,9 +69,9 @@ public sealed class Setting : Output, IProducer
 {
     private string? _address;
 
-    internal Setting(Expression value, Site site) : base(null, "value") => (Value, Site) = (value, site);
+    internal Setting(object value, Site site) : base(null, "value") => (Value, Site) = (value, site);
 
-    internal Expression Value { get; }
+    internal object Value { get; }
 
     internal Site Site { get; }
 
@@ -89,6 +89,66 @@ public sealed class Setting : Output, IProducer
         selected._address = address;
         return selected;
     }
+}
+
+// --- [PRIVACY]
+
+public class PrivateExpression : Expression
+{
+    internal PrivateExpression(object content) : base(content) { }
+
+    internal override string Name => Content is Expression held ? held.Name : base.Name;
+}
+
+public sealed class PrivateSetting : PrivateExpression
+{
+    internal PrivateSetting(Setting setting) : base(setting) => Setting = setting;
+
+    internal Setting Setting { get; }
+}
+
+[InterpolatedStringHandler]
+[StackTraceHidden]
+public sealed class PublicExpression : ExpressionChoice
+{
+    internal const string Refusal =
+        "What stands here counts as public, and this value is private. A build takes private values in `secrets`, and data without any as `Json(new PublicTree { … })`. A setting, `Base64` and `LocalValue` take text with a private part as `Private($\"…\")`";
+
+    public PublicExpression(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
+
+    private PublicExpression(object value) : base(value) { }
+
+    public static implicit operator PublicExpression(string text) => new((object)text);
+
+    public static implicit operator PublicExpression(long number) => new((object)number);
+
+    public static implicit operator PublicExpression(bool flag) => new((object)flag);
+
+    public static implicit operator PublicExpression(Expression value) => new((object)value);
+
+    [Obsolete(Refusal, error: true)]
+    public static implicit operator PublicExpression(PrivateExpression value) => new((object)value);
+
+    [Obsolete(Refusal, error: true)]
+    public void AppendFormatted(PrivateExpression value, int alignment = 0, string? format = null) => base.AppendFormatted(value, alignment, format);
+}
+
+// --- [VARIABLES]
+
+public sealed class Variables : Choice
+{
+    public Variables() : base(new Dictionary<string, object?>(StringComparer.Ordinal)) { }
+
+    private Variables(IEnumerable<KeyValuePair<string, object?>> values) : base(new Dictionary<string, object?>(values, StringComparer.Ordinal)) { }
+
+    public Expression this[string name]
+    {
+        set => ((Dictionary<string, object?>)Held)[name] = value;
+    }
+
+    public static implicit operator Variables(Dictionary<string, Expression> values) => new(values.Select(static entry => KeyValuePair.Create(entry.Key, (object?)entry.Value)));
+
+    public static implicit operator Variables(Dictionary<string, PublicExpression> values) => new(values.Select(static entry => KeyValuePair.Create(entry.Key, (object?)entry.Value)));
 }
 
 // --- [TREES]
@@ -135,12 +195,67 @@ public sealed class Tree : IEnumerable<Tree?>
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
+[CollectionBuilder(typeof(PublicTree), nameof(PublicTree.Create))]
+[InterpolatedStringHandler]
+[StackTraceHidden]
+public sealed class PublicTree : IEnumerable<PublicTree?>
+{
+    public PublicTree() => Content = new();
+
+    public PublicTree(int literalLength, int formattedCount) => Content = new(literalLength, formattedCount);
+
+    private PublicTree(Tree content) => Content = content;
+
+    internal Tree Content { get; }
+
+    public PublicTree? this[string key]
+    {
+        set => Content[key] = value?.Content;
+    }
+
+    public static implicit operator PublicTree(string text) => new((Tree)text);
+
+    public static implicit operator PublicTree(long number) => new((Tree)number);
+
+    public static implicit operator PublicTree(double number) => new((Tree)number);
+
+    public static implicit operator PublicTree(bool flag) => new((Tree)flag);
+
+    public static implicit operator PublicTree(Expression value) => new((Tree)value);
+
+    [Obsolete(PublicExpression.Refusal, error: true)]
+    public static implicit operator PublicTree(PrivateExpression value) => new((Tree)value);
+
+    public static PublicTree Create(ReadOnlySpan<PublicTree?> items) => new(Tree.Create([.. items.ToArray().Select(static item => item?.Content)]));
+
+    public void AppendLiteral(string text) => Content.AppendLiteral(text);
+
+    public void AppendFormatted<T>(T value, int alignment = 0, string? format = null) => Content.AppendFormatted(value, alignment, format);
+
+    [Obsolete(PublicExpression.Refusal, error: true)]
+    [OverloadResolutionPriority(1)]
+    public void AppendFormatted(PrivateExpression value, int alignment = 0, string? format = null) => Content.AppendFormatted(value, alignment, format);
+
+    public IEnumerator<PublicTree?> GetEnumerator() => Content.Select(static item => item is null ? null : new PublicTree(item)).GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 public static partial class Builders
 {
     /// <summary>Value of an app that other values can use. State it under a key in the settings of the app.</summary>
     /// <param name="value">Text, a whole number, a flag or another value.</param>
-    public static Setting Setting(Expression value, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Setting Setting(PublicExpression value, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(value, new(sourceFilePath, sourceLineNumber));
+
+    /// <summary>Private value of an app that other values can use. State it under a key in the settings of the app.</summary>
+    /// <param name="value">Secret, or another private value.</param>
+    public static PrivateSetting Setting(PrivateExpression value, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Setting(value, new(sourceFilePath, sourceLineNumber)));
+
+    /// <summary>Text or another value that has a private part. Settings, <c>Base64</c> and <c>LocalValue</c> then count as private too.</summary>
+    /// <param name="value">Interpolated text with a private part, such as <c>$"{db.User}:{db.Password}"</c>.</param>
+    public static PrivateExpression Private(Expression value) => new(value);
 }

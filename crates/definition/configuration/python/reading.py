@@ -96,28 +96,19 @@ class Unconnected:
     """Process that listens on no port."""
 
 
-@dataclass(frozen=True, slots=True)
-class _Refusal:
-    expected: str
-
-
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
 
-def _parse_whole(form: Callable[[str], int], least: int, most: int, expected: str, text: str, /) -> int | _Refusal:
-    return form(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and least <= int(text) <= most else _Refusal(expected)
+def _parse_whole(form: Callable[[str], int], least: int, most: int, text: str, /) -> int | None:
+    return form(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and least <= int(text) <= most else None
 
 
-def _parse_flag(text: str, /) -> bool | _Refusal:
-    return text == "true" if text in {"true", "false"} else _Refusal("true or false")
-
-
-_PARSERS: Mapping[Any, Callable[[str], object]] = {
-    str: str,
-    Secret: Secret,
-    Port: partial(_parse_whole, Port, 1, 65535, "a port from 1 to 65535"),
-    int: partial(_parse_whole, int, -(2**63), 2**63 - 1, "a whole number"),
-    bool: _parse_flag,
+_SCALARS: Mapping[Any, tuple[str, Callable[[str], object]]] = {
+    str: ("text", str),
+    Secret: ("text", Secret),
+    Port: ("a port from 1 to 65535", partial(_parse_whole, Port, 1, 65535)),
+    int: ("a whole number", partial(_parse_whole, int, -(2**63), 2**63 - 1)),
+    bool: ("true or false", {"true": True, "false": False}.get),
 }
 
 
@@ -125,7 +116,7 @@ def _decode(form: Any, source: Mapping[str, str], variable: str, messages: Mappi
     """Read a value, and what is wrong with each variable it comes from."""
     if isinstance(form, UnionType):
         return _decode(get_args(form)[0], source, variable, messages) if variable in source else (None, ())
-    match _PARSERS.get(form), source.get(variable):
+    match _SCALARS.get(form), source.get(variable):
         case None, _:
             record, prefix = get_origin(form) or form, variable and f"{variable}_"
             parts = {item.name: _decode(item.type, source, prefix + item.name.removesuffix("_").upper(), messages) for item in fields(record) if item.default is MISSING}
@@ -134,12 +125,9 @@ def _decode(form: Any, source: Mapping[str, str], variable: str, messages: Mappi
             return None if faults else record(**{name: value for name, (value, _) in parts.items()}, **declared), faults
         case _, None:
             return None, (f"{variable} is not set",)
-        case parse, text:
-            match parse(text):
-                case _Refusal(expected):
-                    return None, (f"{variable} holds {dumps(text, ensure_ascii=False)}, not {expected}",)
-                case value:
-                    return value, ()
+        case (expected, parse), text:
+            value = parse(text)
+            return value, (() if value is not None else (f"{variable} holds {dumps(text, ensure_ascii=False)}, not {expected}",))
 
 
 # --- [CONNECTIONS] ----------------------------------------------------------------------

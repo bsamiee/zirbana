@@ -12,19 +12,19 @@ cfg_select! {
         mod errors;
         #[cfg(feature = "opentelemetry")]
         mod metrics;
-        mod replication;
         mod server;
+        mod snapshot;
         mod statistics;
 
-        pub use acl::{ADMINISTRATOR, Access, Changes, Grant, Scope};
-        pub use errors::ValkeyError;
-        pub use replication::Snapshot;
+        pub use acl::{ADMINISTRATOR, Access, Changes, Grant, LoginState, Scope};
+        pub use errors::{Subject, ValkeyError};
         pub use server::Server;
-        pub use statistics::{Keyspace, ServerSample};
+        pub use snapshot::Snapshot;
+        pub use statistics::{Keyspace, Reading, ServerSample};
     }
     _ => {}
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use connection::{Endpoint, PORT, Tls, key_prefix};
+pub use connection::{Endpoint, Engine, Login, PORT, TLS_PORT, Tls, key_prefix};

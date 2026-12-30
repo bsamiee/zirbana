@@ -33,18 +33,22 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 
 `render` takes the name and version of your package and returns the text of each file by its path. It writes nothing.
 
-| [INDEX] | [CONTENT]                       | [TYPESCRIPT]            | [PYTHON]                                         |
-| :-----: | :------------------------------ | :---------------------- | :----------------------------------------------- |
-|  [01]   | Builders and types              | `definition.ts`         | `python/<package>/__init__.py` and `_records.py` |
-|  [02]   | Those of a module such as `aws` | `providers/<module>.ts` | `python/<package>/<module>.py`                   |
+| [INDEX] | [LANGUAGE] | [BUILDERS_AND_TYPES]                             | [THOSE_OF_A_MODULE_SUCH_AS_AWS] |
+| :-----: | :--------- | :----------------------------------------------- | :------------------------------ |
+|  [01]   | TypeScript | `definition.ts`                                  | `providers/<module>.ts`         |
+|  [02]   | Python     | `python/<package>/__init__.py` and `_records.py` | `python/<package>/<module>.py`  |
+|  [03]   | C#         | `Builders.g.cs`                                  | `<Module>.g.cs`                 |
+|  [04]   | Rust       | `lib.rs`                                         | `<module>.rs`                   |
 
 Generated code does not run without a small runtime, which you copy from the SDKs. Python has to be 3.15 or later.
 - TypeScript: [`values.ts`](../../../sdks/typescript/zirbana/values.ts), and `"imports": { "#*": "./*.ts" }` in your `package.json`
 - Python: `_values.py` and `_lists.py` of its [package](../../../sdks/python/zirbana/python/zirbana)
+- C#: `Declaration.cs`, `Evaluation.cs` and `Expression.cs` of its [package](../../../sdks/dotnet/Zirbana.Definition)
+- Rust: `declaration.rs` and `evaluation.rs` of its [crate](../declarations)
 
 When a module leaves the schema, delete its old file yourself. Generated files start with `Language::header`.
 
-A handle keeps its record to itself. It shows outputs, children and selections alone, so an option `port` and an output `port` never meet. The evaluator of each SDK writes the record where the handle is declared, and its address or key everywhere else. `JSON.stringify` writes the record too.
+Handles keep their record to themselves. They show outputs, children and selections alone, so an option `port` and an output `port` never meet. The evaluator of each SDK writes the record where the handle is declared, and its address or key everywhere else. `JSON.stringify` writes the record too.
 
 ## [02]-[ANNOTATIONS]
 
@@ -60,32 +64,45 @@ A handle keeps its record to itself. It shows outputs, children and selections a
 |  [08]   | `Key`        | Text                        | Takes text or what the builder of the variant with this tag returns                         |
 |  [09]   | `Copied`     | Definition                  | Takes what that builder returns and copies its fields                                       |
 |  [10]   | `Tree`       | Definition of plain data    | Takes maps, lists, fractions and empty values, and tags them by their kind                  |
-|  [11]   | `Public`     | Map of expressions          | Takes values that everyone may see, so a private one is a type error in TypeScript          |
+|  [11]   | `Public`     | Map of expressions          | Takes values that everyone may see, so a private one is a type error                        |
 |  [12]   | `Unnamed`    | Map of expressions          | Takes a `secret()` without a name, whose key names it. A map of `Rows` does so too          |
 |  [13]   | `Version`    | Text                        | Is written as the version given to `render`, and callers do not pass it                     |
+|  [14]   | `Recorded`   | Text                        | Makes a function per kind that takes the address of an object declared elsewhere            |
 
 Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`. Handles take the name of their builder, as `Postgres` for `postgres()`.
+
+`Recorded` names the module of its functions and what each kind of object supplies, as in `granted.database('shop/production/app:api/database:db').host`. The kinds under `bound` can stand in a map of variants, where the tag of the variant is written around them. In TypeScript the module is a file `<module>.ts`, and `definition.ts` exports it.
 
 ### [02.1]-[EXPRESSIONS]
 
 One definition of the schema can carry `Outputs`. Its values are known once a program runs, and it has a type for each encoding.
 
-- Handles get one member per output, such as `db.poolUrl`. An entry of a map with `Rows` stands under its owner and key (`app:api/database:db`), every other handle at its own address
+- Handles get one member per output, such as `db.poolUrl`
+- Entries of a map with `Rows` stand under their owner and key (`app:api/database:db`), every other handle at its own address
 - `setting(value)` gives a value of such a map a handle, which other values can use
 - `` join`${db.host}:${db.port}` `` in TypeScript and `t"{db.host}:{db.port}"` in Python write a join
-- Cases with `Builder` get a function. One named after an encoding has that encoding, as `secret` does. Leave the annotation off a case the runtime writes, as `join` is
+- `join(...)` in Python writes one too, and a type checker sees its parts
+- Cases with `Builder` get a function. One named after an encoding has that encoding, as `secret` does
+- Leave the annotation off a case the runtime writes, as `join` is
 - Data under a `Tree` stays as the developer writes it, so a key `output` is a key. Handles in it have to be values, and a refusal names the path
-- TypeScript refuses a value of another type in an override and in `localValue`, and a secret without a name outside the map
+- TypeScript refuses a value of another type in an override and in `localValue`
+- TypeScript, Python and Rust refuse a secret without a name outside the map. In C# it compiles, and whoever reads the record refuses it
 
 ## [03]-[SCHEMAS]
 
 `Builders::compile` reads draft 2020-12 with a `title` at its root and definitions under `$defs`. It returns its faults with their places in the schema.
 
 - Limits such as `pattern`, `minimum` and `uniqueItems` do not reach the types. Whoever reads the record has to enforce them
-- `null` is refused outside a `Tree`, and `schemars` writes it for every `Option`. Mark an `Option<String>` with `#[schemars(default, with = "String")]`
-- `allOf`, maps of any value, and fields beside variants or a map are refused. `#[serde(flatten)]` can make those
+- `null` is refused outside a `Tree`, and `schemars` writes it for every `Option`
+- Mark an `Option<String>` with `#[schemars(default, with = "String")]`
+- `allOf` and fields beside variants or a map are refused. `#[serde(flatten)]` can make those
+- Choices can hold a value or a list of such values
+- Any other list or map beside other values is refused, such as text beside a list of numbers. So are lists of lists and maps of maps
+- Maps of any value become a type that is open to every field, as for the JSON Schema of a message
 
-Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. Spell definitions as identifiers. Nothing refuses another name there, and the generated file does not parse.
+Cases of an untagged choice take the name of their Rust variant, for which the generator that writes the schema sets `untagged_enum_variant_titles`. Without a name, their required keys name them. C# and Rust make a function of each such case, as in `Extension.Version("vector", "0.8.7")`. Required fields keep the order of the Rust record, and the others follow by name.
+
+Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. Spell definitions as identifiers, and unlike the types of the C# runtime, such as `Part`. Nothing refuses another name there, and the generated file does not compile.
 
 ## [04]-[OPERATIONS]
 
@@ -95,13 +112,40 @@ To share a report across result types, mark its Rust record with `#[schemars(ext
 
 ```rust
 use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
-use zirbana_deployment::requests::{Failure, OperationResult, PROGRESS_PREFIX, Progress, releases::Apply};
-use zirbana_deployment::requests::releases::ApplyReport;
+use zirbana_deployment::Failure;
+use zirbana_deployment::host::progress::Progress;
+use zirbana_deployment::requests::releases::{Apply, ApplyReport};
+use zirbana_deployment::requests::{Declaration, OperationResult, PROGRESS_PREFIX};
 
 let mut operations = Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX);
 operations.template::<Failure<ResultParameter>>();
-operations.register::<Apply, ApplyReport<'static>>("apply");
+operations.register::<Apply, ApplyReport<'static>>(Apply::ID);
 let Sources { typescript, python, csharp } = operations.render()?;
 ```
 
 Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files.
+
+Engines can be newer than the SDK that reads their report. Words that occur in a report therefore admit unknown ones, and completion still offers the known ones. Requests take the known words alone.
+
+| [INDEX] | [LANGUAGE] | [WORD_OF_A_REPORT]                                          | [CASE_OF_A_REPORT]                                          |
+| :-----: | :--------- | :---------------------------------------------------------- | :---------------------------------------------------------- |
+|  [01]   | TypeScript | `LiteralUnion<Severity>`                                    | Known cases                                                 |
+|  [02]   | Python     | `Severity \| str`                                           | Known cases, in a `TypedDict` open to further keys          |
+|  [03]   | C#         | `closed record`, a case per word and `Unrecognized(string)` | `JsonElement` in a `union`, `<Name>Unrecognized` with a tag |
+
+### [04.1]-[PROTOCOLS]
+
+`operations::Protocol` writes the messages between programs that refuse each other unless their versions agree. Its types are closed, and C# keeps them `internal`, apart from those `new` names. `render` takes the first line of the files and the identity both sides compare.
+
+```rust
+use zirbana_bindings::operations::Protocol;
+use zirbana_jobs::bindings::{Initialize, Request, Response, protocol};
+
+let mut messages = Protocol::new(["RetryPolicy", "Schedule"]);
+messages.request::<Initialize>();
+messages.request::<Request>();
+messages.response::<Response<'static>>();
+let sources = messages.render("Messages of a worker.", &protocol())?;
+```
+
+Text with `"format": "microseconds"` is a `TimeSpan` in C#, for which the program supplies `MicrosecondsConverter`.

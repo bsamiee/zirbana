@@ -9,16 +9,16 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_placement::PlanError;
-use zirbana_provisioning::graph::{Action, Interruption};
+use zirbana_provisioning::graph::{Action, Graph, Interruption};
 
-use super::services::Service;
-use super::{Phase, Rotation};
+use super::{OpenRotation, OutOfService, meshes};
 use crate::DeploymentError;
 use crate::errors::refused;
 use crate::host::Run;
 use crate::operator::Operator;
 use crate::plan::{Proposal, report};
 use crate::state::Snapshot;
+use crate::state::work::rotation::{Direction, Phase};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,42 +40,54 @@ pub struct Plan {
     pub runs: BTreeSet<AwaitedRun>,
     pub backups: BTreeSet<Address>,
     pub unsupported: BTreeMap<Address, String>,
+    pub retained: BTreeSet<Address>,
     pub refusals: BTreeMap<Address, String>,
 }
 
 impl Plan {
-    pub(super) async fn new(run: &Run, operator: &Operator<'_>, (document, named): (&Document, &Environment), state: &Snapshot, rotation: &Rotation, interrupt: bool) -> Result<Self, DeploymentError> {
+    pub(super) async fn new(
+        run: &Run,
+        operator: &Operator<'_>,
+        (document, named): (&Document, &Environment),
+        state: &Snapshot,
+        rotation: &OpenRotation,
+        interrupt: bool,
+    ) -> Result<Self, DeploymentError> {
         let environment = named.id.name();
         let plan = Self {
             environment: environment.clone(),
-            id: state.rotation.as_deref().map(|recorded| recorded.id).filter(|id| *id == rotation.id),
-            phase: rotation.phase,
-            addresses: rotation.addresses.clone(),
+            id: OpenRotation::recorded(state).map(|recorded| recorded.id).filter(|id| *id == rotation.id),
+            phase: rotation.progress.phase,
+            addresses: rotation.progress.addresses.clone(),
             programs: BTreeMap::new(),
             machines: BTreeSet::new(),
             runs: BTreeSet::new(),
             backups: BTreeSet::new(),
-            unsupported: rotation.unsupported.clone(),
+            unsupported: meshes::supplied(state, &rotation.work.requested).chain(rotation.progress.unsupported.clone()).collect(),
+            retained: rotation.retained(state),
             refusals: BTreeMap::new(),
         };
-        match rotation.phase {
+        match rotation.progress.phase {
             Phase::Retiring | Phase::Complete | Phase::Withdrawing | Phase::Withdrawn => Ok(plan),
             Phase::Issuing | Phase::Moving | Phase::Returning => {
                 let mut expected = state.clone();
-                for service in &rotation.services {
+                for service in &rotation.credentials.services {
                     let instance = expected.services.instances.get_mut(&service.instance).ok_or_else(|| PlanError::unrecorded(&service.instance))?;
-                    service.renew_generations(instance);
+                    service.renew_generations(instance, rotation.progress.phase.direction(), rotation.id);
                 }
                 let releasing = rotation.release(run, operator, (document, named), (&expected, Some(&expected)), async |proposal: Proposal<'_>| proposal.into_report().resolved());
                 let released = Box::pin(releasing).await?;
-                let machine = |name: &Name| Address::from(Segment::Machine(name.clone()));
-                let awaited = rotation.awaited(run, operator, named, &expected).await?;
+                let awaited = rotation.awaited(run, operator, named, &expected, &OutOfService::of(state, named)).await?;
                 Ok(Self {
                     programs: released.iter().flat_map(|report| programs(report, named)).map(|(address, interruption)| (address.clone(), interruption)).collect(),
-                    machines: rotation.services.iter().filter_map(Service::consumer).map(machine).collect(),
+                    machines: rotation.credentials.services.iter().filter(|service| service.is_administered()).flat_map(|service| service.hosts(state)).map(Address::from).collect(),
                     runs: awaited.runs,
-                    backups: awaited.backups.iter().map(machine).collect(),
-                    refusals: released.iter().flat_map(|report| refusals(report, named, |address| interrupt || rotation.interrupted.contains(address))).collect(),
+                    backups: awaited.backups.iter().map(Address::from).collect(),
+                    refusals: released
+                        .iter()
+                        .flat_map(|report| refusals(report, named, |address| interrupt || rotation.progress.interrupted.contains(address)))
+                        .chain(rotation.rolling(state))
+                        .collect(),
                     ..plan
                 })
             }
@@ -91,17 +103,24 @@ impl fmt::Display for Plan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.id {
             None => writeln!(out, "Rotation of {}", self.environment),
-            Some(id) => writeln!(out, "Rotation {id} of {} is {}", self.environment, self.phase),
+            Some(id) => writeln!(out, "Rotation {id} of {} {}", self.environment, self.phase.summary()),
         }?;
-        let change = if matches!(self.phase, Phase::Returning | Phase::Withdrawing | Phase::Withdrawn) { "keeps its former login" } else { "gets a new login" };
-        self.addresses.iter().try_for_each(|address| writeln!(out, "  {address} {change}"))?;
+        let change = |address: &Address| match (address.segments(), self.phase.direction()) {
+            ([Segment::Machine(_), Segment::Mesh(_)], Direction::Forward) => "gets a new key, and its connections stay",
+            ([Segment::Ingress, Segment::Certificate], Direction::Forward) => "gets a new key at its certificate authority",
+            ([Segment::Machine(_), Segment::Mesh(_)] | [Segment::Ingress, Segment::Certificate], Direction::Back) => "keeps its former key",
+            (_, Direction::Forward) => "gets a new login",
+            (_, Direction::Back) => "keeps its former login",
+        };
+        self.addresses.iter().try_for_each(|address| writeln!(out, "  {address} {}", change(address)))?;
         self.programs.iter().try_for_each(|(address, interruption)| match interruption {
             Interruption::Service => writeln!(out, "  {address} stops, then starts with that login"),
             Interruption::None | Interruption::Queries | Interruption::Connections | Interruption::Unknown => writeln!(out, "  {address} is replaced and gets that login"),
         })?;
-        self.machines.iter().try_for_each(|address| writeln!(out, "  {address} restarts its relay and collector with that login"))?;
+        self.machines.iter().try_for_each(|address| writeln!(out, "  {address} restarts its relay and monitor with that login"))?;
         self.runs.iter().try_for_each(|AwaitedRun { workload, id }| writeln!(out, "  {workload} still has run {id}, and no login ends before it"))?;
         self.backups.iter().try_for_each(|address| writeln!(out, "  {address} is taking a backup, and no login ends before it"))?;
+        self.retained.iter().try_for_each(|address| writeln!(out, "  {address} keeps the logins of its standbys and routers, which do not rotate yet"))?;
         self.unsupported.iter().try_for_each(|(address, reason)| writeln!(out, "  {address} cannot rotate because {reason}"))
     }
 }
@@ -110,7 +129,7 @@ impl fmt::Display for Plan {
 
 fn programs<'plan>(report: &'plan report::Plan, named: &'plan Environment) -> impl Iterator<Item = (&'plan Address, Interruption)> {
     let is_scheduled = move |address: &Address| named.daemons.iter().any(|daemon| daemon.schedule.is_some() && Address::from(&daemon.id) == *address);
-    let changes = report.changes.iter().flat_map(|graph| graph.changes());
+    let changes = report.changes.iter().flat_map(Graph::changes);
     changes.filter_map(move |change| match change.address.segments() {
         [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Some((&change.address, change.interruption)),
         [Segment::Daemon(_)] if is_scheduled(&change.address) => Some((&change.address, Interruption::None)),
@@ -124,7 +143,7 @@ pub(super) fn refusals(report: &report::Plan, named: &Environment, may_stop: imp
     let servers = report
         .changes
         .iter()
-        .flat_map(|graph| graph.changes())
+        .flat_map(Graph::changes)
         .filter(|change| matches!((change.address.segments(), change.action), ([Segment::Machine(_) | Segment::Instance(_), Segment::Runtime], Action::Create | Action::Replace | Action::Remove)));
     let servers = servers.map(|change| (&change.address, "a rotation never replaces the containers of a server"));
     let stopping = programs(report, named).filter(|(_, interruption)| *interruption == Interruption::Service);

@@ -7,14 +7,16 @@ import os
 from pathlib import Path
 from subprocess import CompletedProcess, DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
-from typing import cast, IO, override, TypedDict, Unpack
+from typing import Any, cast, IO, overload, override, TypedDict, Unpack
 lazy from asyncio import create_task, gather, StreamReader, StreamWriter
 lazy from asyncio.subprocess import create_subprocess_exec, Process
 lazy from importlib.metadata import distribution, PackageNotFoundError
 lazy from json import dumps, loads
-lazy from zirbana.operations import _PROGRESS_PREFIX, Backend, Operation, OperationResult, Progress, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput
+lazy from zirbana.operations import _PROGRESS_PREFIX, Backend, Operation, OperationResult, Progress, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput, SuggestedCall
 
 # --- [TYPES] ----------------------------------------------------------------------------
+
+type _Follow = RunFollowInput | None
 
 
 class _Streams(TypedDict, total=False):
@@ -26,7 +28,7 @@ class _Streams(TypedDict, total=False):
 class OperationError(RuntimeError):
     """The engine stopped before it returned an operation result."""
 
-    def __init__(self, operation: str, status: int, diagnostics: str, follow: RunFollowInput | None) -> None:
+    def __init__(self, operation: str, status: int, diagnostics: str, follow: _Follow) -> None:
         """Keep the exit status, diagnostic output and any position from which to follow the run."""
         super().__init__(operation, status, diagnostics, follow)
         self.operation = operation
@@ -40,6 +42,30 @@ class OperationError(RuntimeError):
         return f"Operation {self.operation} ended with {self.status} before returning a result" + (f"\n{self.diagnostics}" if self.diagnostics else "")
 
 
+@dataclass(slots=True)
+class _ErrorStream:
+    """What an operation writes beside its result: diagnostics, and its run up to the last event that the program has processed."""
+
+    follow: _Follow
+    diagnostics: bytearray = field(default_factory=bytearray)
+
+    async def read(self, stream: StreamReader, on_progress: Callable[[Progress], Awaitable[None] | None] | None, /) -> None:
+        """Deliver each event, and keep every other line. An event that cannot be read is passed over."""
+        prefix = _PROGRESS_PREFIX.encode()
+        async for line in stream:
+            if on_progress is None or not line.startswith(prefix):
+                self.diagnostics.extend(line)
+            elif (event := _decode(line.removeprefix(prefix))) is not None:
+                self.follow = _name(self.follow, event)
+                if (processing := on_progress(cast("Progress", event))) is not None:
+                    await processing
+                self.follow = _advance(self.follow, event)
+
+    def lost(self, operation: str, status: int, /) -> OperationError:
+        """Return the failure of an operation that ended without a result."""
+        return OperationError(operation, status, self.diagnostics.decode(errors="replace").rstrip(), self.follow)
+
+
 def _executable() -> Path:
     """Find the binary the wheel installed, through its record or in the `bin` folder of a `--target` install."""
     name = __name__.partition(".")[0]
@@ -51,8 +77,9 @@ def _executable() -> Path:
         raise FileNotFoundError(f"No engine is installed with the package `{name}`. Install its wheel, or name an engine with `Engine(executable=...)`") from None
 
 
-def _drained(child: Popen[bytes]) -> tuple[bytes, bytes]:
-    """Read both streams until the engine stops, whatever a process it started still holds open."""
+def _stopped(child: Popen[bytes]) -> tuple[bytes, bytes]:
+    """Ask the engine to stop, and read both streams until it has, whatever a process it started still holds open."""
+    child.terminate()
     while True:
         stopped = child.poll() is not None
         try:
@@ -88,30 +115,44 @@ class Engine:
         with self.start(*arguments, stdin=DEVNULL, stdout=PIPE, stderr=PIPE) as child:
             try:
                 output, errors = child.communicate(timeout=timeout)
-            except BaseException as cause:
-                child.terminate()
-                ended = _drained(child)
-                if isinstance(cause, TimeoutExpired):
-                    cause.output, cause.stderr = ended
+            except TimeoutExpired as expired:
+                expired.output, expired.stderr = _stopped(child)
+                raise
+            except BaseException:
+                _stopped(child)
                 raise
             return CompletedProcess(child.args, child.returncode, output, errors)
 
+    @overload
     async def invoke[Input, Output](
-        self, operation: Operation[Input, Output], arguments: Input, /, *, definition: Backend | None = None, on_progress: Callable[[Progress], Awaitable[None] | None] | None = None
-    ) -> OperationResult[Output]:
-        """Call an operation and deliver its progress while it runs. `definition`, as `CONFIG` returns it, takes the place of the one in `directory`. Cancelling the await ends this invocation."""
+        self, call: Operation[Input, Output], arguments: Input, /, *, definition: Backend | None = None, on_progress: Callable[[Progress], Awaitable[None] | None] | None = None
+    ) -> OperationResult[Output]: ...
+
+    @overload
+    async def invoke(self, call: SuggestedCall, /, *, definition: Backend | None = None, on_progress: Callable[[Progress], Awaitable[None] | None] | None = None) -> OperationResult[object]: ...
+
+    async def invoke(
+        self, call: Operation[Any, Any] | SuggestedCall, arguments: Any = None, /, *, definition: Backend | None = None, on_progress: Callable[[Progress], Awaitable[None] | None] | None = None
+    ) -> OperationResult[Any]:
+        """Call an operation, or make the call that a failure suggests as `next`, and deliver its progress while it runs.
+
+        `definition`, as `CONFIG` returns it, takes the place of the one in `directory`. Cancelling the await ends this invocation.
+
+        Returns:
+            What the operation completed with, or its failure. An engine that ends without either raises an `OperationError`.
+        """
+        operation, arguments = (call, arguments) if isinstance(call, Operation) else (Operation(call["name"]), call["arguments"])
         request = "\n".join(dumps(value, allow_nan=False) for value in (arguments, definition) if value is not None).encode()
-        initial = cast("RunFollowInput", arguments).copy() if operation.name in {RUN_FOLLOW.name, RUN_CANCEL.name, RUN_RESUME.name} else None
+        told = _ErrorStream(cast("RunFollowInput", arguments).copy() if operation.name in {RUN_FOLLOW.name, RUN_CANCEL.name, RUN_RESUME.name} else None)
         child = await self.start_async("--progress", "none" if on_progress is None else "json", "internal", "operation", operation.name, stdin=PIPE, stdout=PIPE, stderr=PIPE, limit=sys.maxsize)
-        writer, output, errors = cast("tuple[StreamWriter, StreamReader, StreamReader]", (child.stdin, child.stdout, child.stderr))
-        response = create_task(output.read())
-        progress = create_task(_operations_progress(errors, on_progress, initial))
+        writer, output, errors = _pipes(child)
+        response, progress = create_task(output.read()), create_task(told.read(errors, on_progress))
         try:
             with suppress(BrokenPipeError, ConnectionResetError):
                 writer.write(request)
                 await writer.drain()
             writer.close()
-            result, (diagnostics, follow) = await gather(response, progress)
+            result, _ = await gather(response, progress)
             status = await child.wait()
         except BaseException:
             with suppress(ProcessLookupError):
@@ -122,45 +163,29 @@ class Engine:
             await child.communicate()
             raise
         try:
-            reply: object = loads(result)
-            _result(reply)
+            return _reply(operation, result)
         except (ValueError, RecursionError) as error:
-            raise OperationError(operation.name, status, diagnostics, follow) from error
-        return cast("OperationResult[Output]", reply)
+            raise told.lost(operation.name, status) from error
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
 
-def _result(reply: object) -> None:
-    match reply:
-        case {"status": "completed", "result": _}:
-            return
-        case {"status": "failed", "failure": _}:
-            return
+def _pipes(child: Process, /) -> tuple[StreamWriter, StreamReader, StreamReader]:
+    match child.stdin, child.stdout, child.stderr:
+        case StreamWriter() as writer, StreamReader() as output, StreamReader() as errors:
+            return writer, output, errors
         case _:
-            raise ValueError
+            raise ValueError("The engine was started without its three pipes")
 
 
-async def _operations_progress(stream: StreamReader, on_progress: Callable[[Progress], Awaitable[None] | None] | None, follow: RunFollowInput | None) -> tuple[str, RunFollowInput | None]:
-    if on_progress is None:
-        return (await stream.read()).decode(errors="replace").rstrip(), follow
-    prefix = _PROGRESS_PREFIX.encode()
-    diagnostics = bytearray()
-    async for line in stream:
-        if not line.startswith(prefix):
-            diagnostics.extend(line)
-            continue
-        event = _decode(line[len(prefix) :])
-        if event is None:
-            continue
-        follow = _name(follow, event)
-        position = _advance(follow, event)
-        action = on_progress(cast("Progress", event))
-        if action is not None:
-            await action
-        follow = position
-    return diagnostics.decode(errors="replace").rstrip(), follow
+def _reply[Output](operation: Operation[Any, Output], text: bytes, /) -> OperationResult[Output]:
+    """Return the result of an operation, which completed or failed."""
+    match loads(text):
+        case {"status": "completed", "result": _} | {"status": "failed", "failure": _} as reply:
+            return cast("OperationResult[Output]", reply)
+        case unknown:
+            raise ValueError(f"The engine answered {operation.name} with {unknown!r}, which is no result")
 
 
 def _decode(text: bytes) -> object:
@@ -170,15 +195,15 @@ def _decode(text: bytes) -> object:
         return None
 
 
-def _name(follow: RunFollowInput | None, event: object) -> RunFollowInput | None:
+def _name(follow: _Follow, event: object) -> _Follow:
     match event:
         case {"kind": "run", "id": str(run), "environment": str(environment)}:
-            return {**(follow or {}), "id": run, "environment": environment}
+            return {"id": run, "environment": environment} if follow is None else {**follow, "id": run, "environment": environment}
         case _:
             return follow
 
 
-def _advance(follow: RunFollowInput | None, event: object) -> RunFollowInput | None:
+def _advance(follow: _Follow, event: object) -> _Follow:
     match event:
         case {"kind": "runEvent", "id": str(run), "sequence": int(sequence)} if follow is not None and run == follow["id"] and sequence == (follow.get("after") or 0) + 1:
             return {**follow, "after": sequence}

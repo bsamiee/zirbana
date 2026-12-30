@@ -4,18 +4,15 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-import zirbana
-
-lazy from typing import NotRequired
+lazy import zirbana
 lazy from zirbana._lists import ListOf
+lazy from typing import NotRequired, TypedDict
 
 __all__ = ["Droplet", "Launch", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
 
 
-
-class Launch(TypedDict):
+class Launch(TypedDict, closed=True):
     """Image and network of a Droplet to create."""
 
     image: str
@@ -56,7 +53,7 @@ def droplet(
 
 
 class Postgres(Declaration):
-    """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams."""
+    """DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
 
     __slots__ = ()
 
@@ -68,7 +65,7 @@ def postgres(
     admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
 ) -> Postgres:
-    """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.
+    """DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
 
     Args:
         region: The DigitalOcean region slug.

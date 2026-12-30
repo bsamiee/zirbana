@@ -1,5 +1,6 @@
 #[cfg(any(feature = "export", feature = "prometheus"))]
 use core::net::IpAddr;
+use core::num::NonZero;
 
 #[cfg(any(feature = "export", feature = "prometheus"))]
 use reqwest::Url;
@@ -9,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "signals")]
 pub(crate) mod encoding;
-#[cfg(feature = "export")]
+#[cfg(any(feature = "export", feature = "receive"))]
+pub(crate) mod exchange;
+#[cfg(any(feature = "export", feature = "receive"))]
 pub(crate) mod messages;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,6 +40,14 @@ impl Protocol {
             Self::Grpc => "application/grpc",
             Self::HttpProtobuf => "application/x-protobuf",
             Self::HttpJson => "application/json",
+        }
+    }
+
+    #[must_use]
+    pub const fn port(self) -> NonZero<u16> {
+        match self {
+            Self::Grpc => const { NonZero::new(4317).unwrap() },
+            Self::HttpProtobuf | Self::HttpJson => const { NonZero::new(4318).unwrap() },
         }
     }
 }

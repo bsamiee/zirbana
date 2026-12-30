@@ -3,11 +3,11 @@ use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use zirbana::errors::grouped;
 use zirbana::reference::Address;
 
-use crate::definition::disclosure::Disclose;
+use crate::definition::disclosure::disclosed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,11 +20,13 @@ pub enum Reading {
 }
 
 impl Reading {
+    pub(crate) fn known(value: Option<impl Serialize>) -> Self { value.map_or(Self::Unknown, |value| json!(value).into()) }
+
     pub(crate) fn differs(&self, other: &Self) -> bool { *self != Self::Unknown && *other != Self::Unknown && self != other }
 }
 
 impl From<Value> for Reading {
-    fn from(value: Value) -> Self { Self::Value(value.disclosed()) }
+    fn from(value: Value) -> Self { Self::Value(disclosed(value)) }
 }
 
 impl From<Option<Value>> for Reading {

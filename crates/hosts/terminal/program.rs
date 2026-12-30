@@ -11,19 +11,19 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{LevelFilter, ParseError};
 use tracing_subscriber::fmt::MakeWriter;
 
+use crate::errors::{TerminalError, during};
 use crate::process::ignore_closed;
-use crate::raw_mode::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub trait Failure: core::error::Error {
-    fn exit_code(&self) -> ExitCode;
+    fn exit_code(&self) -> process::ExitCode;
 
     fn next_command(&self) -> Option<String> { None }
 }
 
 impl Failure for TerminalError {
-    fn exit_code(&self) -> ExitCode { self.source.kind().into() }
+    fn exit_code(&self) -> process::ExitCode { ExitCode::from(self.kind()).into() }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +64,7 @@ pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: i
 fn report(failure: &impl Failure) -> process::ExitCode {
     let next = failure.next_command().map_or_else(String::new, |command| format!("next: {command}\n"));
     drop(io::stderr().write_all(format!("error: {}\n{next}", Report::new(failure)).as_bytes()));
-    failure.exit_code().report()
+    failure.exit_code()
 }
 
 pub fn log(level: LevelFilter, directives: Option<&str>, writer: impl for<'event> MakeWriter<'event> + Send + Sync + 'static) -> Result<(), ParseError> {

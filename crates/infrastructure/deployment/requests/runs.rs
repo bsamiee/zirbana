@@ -5,7 +5,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 use zirbana::reference::LOCAL;
 
-use super::declared;
+use super::{Answered, Declaration, Operation, Reply, Single, declared, operations};
 use crate::DeploymentError;
 use crate::definition::target::Target;
 use crate::host::{Host, Run};
@@ -23,7 +23,7 @@ pub enum Action {
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
-pub struct Operation<const ACTION: Action> {
+pub struct RunRequest<const ACTION: Action> {
     #[arg(help = "The run identity")]
     pub id: Uuid,
     #[arg(default_value = LOCAL, help = "The run's environment")]
@@ -33,8 +33,21 @@ pub struct Operation<const ACTION: Action> {
     pub after: Option<u64>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl<const ACTION: Action> Operation for RunRequest<ACTION>
+where Self: Declaration
+{
+    type Answer<'answer> = Single<RunReport>;
 
-pub(super) async fn operate<const ACTION: Action>(Operation { id, environment, after }: Operation<ACTION>, lifetime: &Run, host: &Host) -> Result<RunReport, DeploymentError> {
-    declared(lifetime, host, environment.name(), async |run, document| runs::operate(run, document, &environment, id, host, ACTION, after).await).await
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { id, environment, after } = self;
+        reply.send(&declared(lifetime, host, environment.name(), async |run, document| runs::operate(run, document, &environment, id, host, ACTION, after).await).await?)
+    }
+}
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+operations! {
+    run follow: Read RunRequest<{ Action::Follow }>, "Follow a retained operation from its saved position";
+    run resume: Run RunRequest<{ Action::Resume }>, "Continue an interrupted operation";
+    run cancel: Change RunRequest<{ Action::Cancel }>, "Ask a worker to stop and report its current state";
 }

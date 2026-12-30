@@ -1,14 +1,15 @@
 use core::time::Duration;
 use std::collections::BTreeMap;
 
-use backon::{BackoffBuilder, ExponentialBuilder, RetryableWithContext};
 use itertools::Itertools;
 use serde::Deserialize;
-use tokio::time::{Instant, timeout};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-use crate::commands::{Privilege, shell};
-use crate::{errors::MachineError, machine::Machine};
+use crate::commands::shell;
+use crate::errors::MachineError;
+use crate::machine::{Machine, poll};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,55 +44,44 @@ struct Report {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn wait(machine: &mut Machine, within: Duration) -> Result<CloudInit, MachineError> {
-    let started = Instant::now();
-    let remaining = || within.saturating_sub(started.elapsed());
-    let observe = async |mut connection: Machine| {
-        let state = async {
-            if connection.is_disconnected() {
-                connection = connection.reconnect().await?;
-            }
-            status(&connection, remaining()).await
-        };
-        let state = state.await;
-        (connection, state)
-    };
-    let pauses = ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times().build();
-    let pauses = pauses.map(|pause| pause.min(remaining())).take_while(|pause| !pause.is_zero());
-    let (connection, state) = observe.retry(pauses).context(machine.clone()).when(should_retry).await;
-    *machine = connection;
-    state
+    let (host, deadline) = (machine.host().into_owned(), Instant::now() + within);
+    let connection = Mutex::new(machine);
+    poll(host, "cloud-init", within, || attempt(&connection, deadline), is_pending).await
 }
 
-fn should_retry(failure: &MachineError) -> bool {
+async fn attempt(connection: &Mutex<&mut Machine>, deadline: Instant) -> Result<CloudInit, MachineError> {
+    let mut machine = connection.lock().await;
+    **machine = machine.current().await?;
+    status(&machine, deadline.saturating_duration_since(Instant::now())).await
+}
+
+fn is_pending(failure: &MachineError) -> bool {
     match failure {
         MachineError::Timeout { .. } => true,
         MachineError::Command { source, .. } => matches!(source.status, ExitStatus::Signalled(_)),
         #[cfg(feature = "ssh")]
-        MachineError::Ssh(zirbana_ssh::SshError::Login { partial: false, .. }) => true,
-        failure => failure.is_retryable(),
+        MachineError::Ssh(failure) => failure.is_login_refused() || failure.is_retryable(),
+        MachineError::Malformed { .. } | MachineError::Failed { .. } | MachineError::Io(_) => false,
     }
 }
 
 async fn status(machine: &Machine, left: Duration) -> Result<CloudInit, MachineError> {
-    const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
     const ABSENT: ExitStatus = ExitStatus::Exited(66);
     const STATUS: &str = r#"
         command -v cloud-init >/dev/null || exit 66
         timeout "$1" cloud-init status --wait >/dev/null 2>&1
         exec cloud-init status --format=json"#;
-    let expired = |stage: &str| MachineError::Timeout { host: machine.host().into_owned(), operation: format!("cloud-init ({stage})") };
     let failed = |status, diagnostic| MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status".to_owned(), status, diagnostic } };
-    let command = shell(STATUS, [left.as_secs().max(1).to_string()]);
-    let output = timeout(left.saturating_add(ANSWERS_WITHIN), machine.run(command, &[], Privilege::User)).await.map_err(|_| expired("the host stopped answering"))??;
+    let output = machine.run(shell(STATUS).args([left.as_secs().max(1).to_string()])).await?;
     let status = match output.status {
         ABSENT => return Ok(CloudInit::Absent),
-        status @ ExitStatus::Exited(0..=2) => status,
+        status @ ExitStatus::Exited(0..=2) if !output.stdout.trim_ascii().is_empty() => status,
         status => return Err(failed(status, String::from_utf8_lossy(&output.stderr).into_owned())),
     };
     let Report { status: stage, detail, errors, recoverable_errors } = machine.decode("cloud-init status", &output.stdout)?;
     let warnings = recoverable_errors.iter().flat_map(|(level, messages)| messages.iter().map(move |message| format!("{level}: {message}"))).join("\n");
     match stage {
-        Stage::NotStarted | Stage::Running => Err(expired("its first boot is unfinished")),
+        Stage::NotStarted | Stage::Running => Err(MachineError::Timeout { host: machine.host().into_owned(), operation: "its first boot".to_owned() }),
         Stage::Disabled => Ok(CloudInit::Disabled { detail }),
         Stage::Error => Err(failed(status, match errors.as_slice() {
             [] => detail,

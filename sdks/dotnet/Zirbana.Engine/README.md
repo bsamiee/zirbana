@@ -13,7 +13,7 @@ cp "$bundle"/nuget/*.nupkg vendor/zirbana/
 - .NET 11 or later, on Linux (x64, arm64) or a Mac with Apple silicon
 - Docker for tests. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
 
-[`Zirbana`](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md) comes with this package. It reads connections and sends jobs. The definition is in [TypeScript](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md) or [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md), whose package has the `zirbana` command.
+[`Zirbana`](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md) comes with this package. It reads connections and sends jobs. The definition is in [C#](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana.Definition/README.md), [TypeScript](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md), [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md) or [Rust](https://github.com/bsamiee/zirbana/blob/main/crates/definition/declarations/README.md). The installation bundle has the `zirbana` command for all of them.
 
 To develop the SDK itself, [reference a checkout](#041-checkout).
 
@@ -51,61 +51,58 @@ Jobs run at least once, and attempts of one job can overlap. For a single delive
 - Throw to repeat a job after a wait. Return `Outcome.Retry(delay)` to choose the wait, and `Outcome.Failed(reason)` to give up
 - After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `Retry` to survive longer outages
 - Dead letters stay until an operator releases them or monitoring releases them after alert delivery
-- Released letters expire after the queue's `retention` from failure, seven days by default. Unresolved effects keep the letter from expiring
-- Use the queue, `--job` and `--finished` from `queue dead` to replay, release or discard a failure
+- Released letters expire after the queue's `keep` from failure, seven days by default. Unresolved effects keep the letter from expiring
+- Pass the `TIME/UUID` of a letter from `queue dead` as `--letter` to replay, release or discard it
 - `queue replay` resets attempts and keeps the job ID and steps. Cancellation or another job's reservation of the key blocks replay
 - Resolve pending effects with the supplier before `queue discard` deletes their keys and receipts
 - Seeking a stream back replaces delivery history and can repeat effects
 - State a `Timeout`. Without one, a handler that hangs keeps its job and slot forever
 - `Slots` counts handlers. Requests that one handler makes at once share its slot, so limit them yourself
-- `job.Enqueued` is the time the job arrived, also on a later attempt. Compare it with an age limit to skip stale jobs
+- `job.Enqueued` is the time the job arrived, also on a later attempt
+- `job.Deadline` is the end of a job that was sent with a `Deadline`
+- Jobs past their `Deadline` are dead letters with the cause `expired`, whatever attempts are left
 - Pass `cancelled` on. Handlers that ignore it run on beside the next attempt
+- `job.Cancellation` says why `cancelled` was signaled: `Timeout` of this attempt, `Expired` for the job's deadline, `Shutdown`, `Lost` or `Suspended`
+- `Lost` means that another worker took the job
 - When the host signals `stopping`, handlers have `GracePeriod` to finish, 8 seconds by default. Unfinished jobs can run again
-- The drain itself signals `cancelled` only once that time is over
-- For a longer wait use `SleepAsync` or `WaitAsync`, which suspend the job and let the worker go
-- What a handler records and returns within `GracePeriod` after its `Timeout` still counts
+- Drains signal `cancelled` only once that time is over
+- For a longer wait [pause the job](#012-pauses), which lets the worker go
+- What a handler records and returns within `GracePeriod` after its `Timeout` or `Deadline` still counts
 - `WorkAsync` and `SubscribeAsync` wait for handlers that ignore cancellation, even after the grace period
 - Allow `GracePeriod` plus one lease in `HostOptions.ShutdownTimeout` for settlement. The default grace and lease can need 38 seconds
 - `WorkAsync` throws after handler cleanup if the engine exits unexpectedly. Restart depends on the host and container settings
 - Set `Failed` to call your logger for a failed attempt. The worker ends if `Failed` throws
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry for one span per attempt
-- With a schema in `message`, `Job<ReceiptsMessage>.Payload` has the generated type, and a payload that does not match it fails before your handler runs. Without a schema it is a `JsonElement`
+- Workers in a named environment tell the engine their process, release and copy
+- `ZIRBANA_PROCESS`, `ZIRBANA_RELEASE` and `ZIRBANA_REPLICA` hold these values
+- With a schema in `message`, `Job<ReceiptsMessage>.Payload` has the generated type. Payloads that do not match it fail before your handler runs
+- Without a schema, `Payload` is a `JsonElement`
 - `Json` states how payloads, signals and results of steps are read. Trimmed apps set the options of their `JsonSerializerContext`
-- `Schedules` sends jobs at the times of a cron expression, as in `Schedules = [new("0 4 * * * [Europe/Vienna]", "digest")]`
+- Payloads nested deeper than 127 levels need `Json = new() { MaxDepth = … }`, unless the handler takes a `JsonElement`
+- `Schedules` sends jobs at the times of a cron expression, as in `Schedules = [new() { Cron = "0 4 * * * [Europe/Vienna]", Name = "digest" }]`
 
 ### [01.1]-[STEPS]
 
-Record work as steps and suspend the job without holding a slot. Here `QuoteAsync`, `AuditAsync` and `MailAsync` belong to the app.
+Steps record work, so that a retry goes on where the last attempt ended. Here `QuoteAsync`, `AuditAsync` and `MailAsync` belong to the app.
 
 ```csharp
 await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
 {
     Task<Quote> quoted = job.StepAsync("quote", () => QuoteAsync(job.Payload, cancelled));
     await Task.WhenAll(quoted, job.StepAsync("audit", () => AuditAsync(job.Payload, cancelled)));
-    try
-    {
-        await job.WaitAsync<JsonElement>($"approved {(await quoted).Id}", TimeSpan.FromDays(2));
-    }
-    catch (TimeoutException)
-    {
-        return Outcome.Failed("Nobody approved the quote");
-    }
-
-    await job.SleepAsync(TimeSpan.FromHours(1));
-    await job.StepAsync("mail", () => MailAsync(job.Payload, job.IdempotencyKey("mail"), cancelled));
-    return Outcome.Completed;
+    Quote quote = await quoted;
+    await job.StepAsync("mail", () => MailAsync(quote, job.IdempotencyKey("mail"), cancelled));
 }, stopping: stopping);
 ```
 
 `job.IdempotencyKey(name)` gives the same key anywhere in this job, including inside nested steps and across retries. Give each distinct request a distinct name.
 
 - Retries restart the handler and read recorded results. Ordinary steps can repeat if the worker dies before recording them
-- Ordinary steps can run side by side and call other steps. Sleeps and waits begin once the worker has decoded all preceding results
+- Ordinary steps can run side by side and call other steps
 - Decoding errors fail the step even when the handler catches the exception
 - Calls of the same kind and name count within their enclosing step. Replaying a recorded parent skips its children
 - Unfinished parents must read their recorded children again before finishing
 - Handlers that branch on the time or another reading can take another branch on a retry. Record the reading in a step
-- When `SleepAsync` or `WaitAsync` suspends the job, let `OperationCanceledException` pass. A recorded timeout raises `TimeoutException`
 - When you catch the exception of a failed step, return `Outcome.Failed` or `Outcome.Retry`, as the attempt can no longer complete
 
 `StepInTransactionAsync` records a result with the app's writes. Make `CompleteInTransactionAsync` the last operation to commit final writes with job completion. Give each operation an open, idle connection to the database holding the job. Use the supplied `DbTransaction` for every write and let the SDK commit or roll back.
@@ -129,7 +126,7 @@ await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
 `StepExternalAsync` reserves a key for this occurrence of the step under its parent before calling `ChargeOrderAsync`. Pass that key to the supplier. After an interruption, `FindChargeAsync` receives the same key and any saved receipt. It must also work when the worker lost the reply before saving a receipt.
 
 - You can nest `StepExternalAsync` inside `StepAsync` or `StepInTransactionAsync`. Rolling back leaves the supplier request in place
-- Successful lookups skip dispatch. Supplier callbacks cannot run nested steps, sleeps or waits
+- Successful lookups skip dispatch. The engine refuses a step inside a supplier callback and fails the attempt
 - Return `new EffectOutcome<Charge>.Applied(result, receipt)` for an applied charge. The receipt is optional
 - Return `new EffectOutcome<Charge>.Unknown(receipt)` to retry lookup with any saved receipt. `EffectUnknownException` reports the key and receipt
 - Return `new EffectOutcome<Charge>.Absent()` only when lookup confirms no request exists and repeating the request is safe
@@ -140,7 +137,38 @@ await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
 - After a lost commit reply, the SDK reads back the step or completion
 - Let the worker retry after `CommitUnknownException`, which identifies the job and delivery if the lookup fails
 
-### [01.2]-[STREAMS]
+### [01.2]-[PAUSES]
+
+Handlers that sleep or wait for a signal are async iterators. They yield the pause, and the worker lets the job go. When the pause is over, the handler starts again, reads its recorded steps and goes on behind the `yield`.
+
+```csharp
+await engine.WorkAsync(Resources.Receipts.Read(), ApproveAsync, stopping: stopping);
+
+static async IAsyncEnumerable<JobCommand> ApproveAsync(Job<ReceiptsMessage> job, [EnumeratorCancellation] CancellationToken cancelled)
+{
+    Quote quote = await job.StepAsync("quote", () => QuoteAsync(job.Payload, cancelled));
+    SignalWait<Approval> approval = JobCommand.Wait<Approval>($"approved {quote.Id}", TimeSpan.FromDays(2));
+    yield return approval;
+    if (approval.Result is not SignalResult<Approval>.Signal { Payload: var given })
+    {
+        yield return Outcome.Failed("Nobody approved the quote");
+        yield break;
+    }
+
+    yield return JobCommand.Sleep(TimeSpan.FromHours(1));
+    await job.StepAsync("mail", () => MailAsync(quote, given, job.IdempotencyKey("mail"), cancelled));
+}
+```
+
+- Nothing behind the `yield` of a suspended job runs. `finally` and `using` let go of what the handler holds, and no `catch` sees the suspension
+- C# has no `yield` in a lambda, so the effect of a step can neither sleep nor wait
+- Steps that fail beside the `yield` fail the pause. `Failed` then gets an `EngineException` with the step's exception as its `InnerException`
+- `Wait` ends with a `Signal` and its payload, or with `Timeout`. Read `Result` after the `yield`
+- Yielding an `Outcome` ends the job with it. A handler that runs to its end completes the job
+- Pauses begin once the worker has decoded the results of all steps before them
+- Other handlers can stay lambdas. Take a method or a local function for one that pauses
+
+### [01.3]-[STREAMS]
 
 `SubscribeAsync` runs a handler for each record of a stream. Consumers with one name share the records, and each name gets all of them. A new name begins at `From`, and a known one where it stopped.
 
@@ -152,6 +180,8 @@ await engine.SubscribeAsync(
     new() { From = InitialPosition.End },
     stopping);
 ```
+
+To push records to browsers as they come, [follow the stream](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md#03-follow_a_stream) without a consumer.
 
 [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 
@@ -214,13 +244,16 @@ await db.CrashAsync();
 await db.StartAsync();
 ```
 
-- `Resources.Receipts.Queue` sends and receives, whichever side the app has. Lease and read it in place of `Resources.Receipts` to send to a handler or work off what the app sent
+- `Resources.Receipts.Queue` sends and receives, whichever side the app has
+- Lease and read `Queue` in place of `Resources.Receipts` to send to a handler or work off what the app sent
 - `DisposeAsync` writes a release that failed to standard error, so the failure of the test stays the one you see. `ReleaseAsync` throws it
-- `FixtureException` names what the engine refused, with its code in `Code` and the path of an invalid field in `Detail`
+- Constants of another app throw a `KeyNotFoundException`, also when both apps have a `db`
+- `FixtureException` names what the engine refused, and its `Field` is the path of an invalid field
+- `Class` says what helps, such as `FailureClass.Unavailable` for a Docker that is gone
 - For malformed connection values, inspect `ResourceException.Faults`
 - Tests find the project once `zirbana generate` ran there. Tests outside of it set `Directory` of the `Engine`
 - `Environment` of the `Engine` sets variables for a leased app, which otherwise has those of your first fixture
-- [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) says what a fixture contains and what it cannot test
+- [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) states what fixtures contain and cannot test
 
 ## [03]-[COMMANDS]
 
@@ -247,21 +280,26 @@ switch (started)
 
 - Keep the run's `Environment` and `Id` together. Omitting `Environment` selects `local`
 - Read `Failure.Diagnostics` for messages and source positions and `Failure.Run` for an accepted run
+- Follow `Failure.Next` with `await engine.InvokeAsync(next)`, which returns the result as a `JsonElement`
+- `SuggestedCallUnrecognized` has lost its name and throws `NotSupportedException`, so run that one from the text of the failure
+- Match a word of a report by its case, as in `DeadLetterCause.Cancelled`. `Word` holds the text of each, also of `Unrecognized`
+- Newer engines can send a case this version does not know: `JsonElement`, or `Unrecognized` with its `Fields` where cases have a tag
 - Cancelling a follow leaves the worker running. Use `Requests.RunCancel` to request a stop
 - If the worker failed to start, review the environment's release history before retrying with `Requests.RunResume`
 
 `Requests.RunCancel` and `Requests.RunResume` return the observed status. Use `Requests.RunFollow` to wait for the outcome. A completed call can report a failed deployment. Match `Result.Status` against `RunStateFailed` to read `Failure.Partial`.
 
-`RunStateSucceeded`, `RunStateFailed` and `RunStateCancelled` are final even when `End` is `null`. To read more events, set `After = report.Cursor` while `report.End is { } end && report.Cursor < end`. Zero in `End` means no events. If the final sequence is unknown, save the last processed sequence and follow again once the event history is readable.
+`RunStateSucceeded`, `RunStateFailed` and `RunStateCancelled` are final even when `End` is `null`. A follow returns once it reported every event behind `After`. Zero in `End` means no events. If the final sequence is unknown, save the last processed sequence and follow again once the event history is readable.
 
 Passing an already cancelled token throws `OperationCanceledException` before launch. After launch, cancellation preserves a complete reply. For an unreadable reply, catch `OperationException` directly or find it in `OperationCanceledException.InnerException` after cancellation.
 
 Read `ExitStatus` and `Diagnostics` from the `OperationException`. When `error.Follow is { } follow`, reconnect with `await engine.InvokeAsync(Requests.RunFollow, follow)`. Follow, resume and cancel preserve the original run and cursor before the first event. For `Requests.Apply`, pass `IProgress<Progress>` so the SDK can learn the run ID before the receipt arrives. Repeating the deployment can start another run.
 
-Live progress can extend beyond the report page. Events this version cannot read are passed over. Behind a gap in the run sequence, later events still arrive, and `Follow.After` stays before the gap. The SDK advances `Follow.After` when `Report` returns for a `ProgressRunEvent`. With `Progress<T>`, callbacks can still be pending. Set `After` to the last sequence you processed without a gap, even when `Follow.After` is higher.
+Live progress can extend beyond the report page. Events of a kind this version does not know arrive as `ProgressUnrecognized`. Behind a gap in the run sequence, later events still arrive, and `Follow.After` stays before the gap. The SDK advances `Follow.After` when `Report` returns for a `ProgressRunEvent`. With `Progress<T>`, callbacks can still be pending. Set `After` to the last sequence you processed without a gap, even when `Follow.After` is higher.
 
 - For `Exec`, `Connect` and `Logs`, inspect `Result.ExitCode`, `Result.Signal` and `Result.Interruption` even on a completed call
 - While `Requests.Up` follows local edits, read `ProgressCurrent.Current` for each process with its ports
+- `Requests.Up` and `Requests.TelemetryServe` go on until `cancellationToken` ends them, so take addresses from `progress`
 - `ProgressSettled` says that all processes run from your latest edit, or failed on it
 - `RunAsync` returns [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) output and exit status
 - `Command` returns a `ProcessStartInfo` for `Process.Start`, for `logs --follow` and commands that need a terminal
@@ -273,22 +311,21 @@ Use `Requests.QueueDead` with the queue address and order key. This example sele
 ```csharp
 QueueDeadInput query = new() { Address = "queue:receipts", Environment = "production", Key = orderId };
 var found = await engine.InvokeAsync(Requests.QueueDead, query);
-if (found is OperationResultCompleted<QueueReport<IReadOnlyList<DeadLetter>>>
-    { Result.Databases: [{ Database: var database, Result: [var letter] }] } && ShouldReplay(letter))
+if (found is OperationResultCompleted<QueueReport<IReadOnlyDictionary<string, DeadLetter>>>
+    { Result.Databases: [{ Database: var database, Result: { Count: 1 } letters }] } && letters.Single() is (var address, var letter) && ShouldReplay(letter))
 {
     var replay = await engine.InvokeAsync(Requests.QueueReplay, new()
     {
         Address = query.Address,
         Environment = query.Environment,
         Database = database,
-        Job = letter.Id,
-        Finished = letter.Finished,
+        Letter = address,
     });
     Console.WriteLine(replay);
 }
 ```
 
-`Requests.QueueDiscard` and `Requests.QueueRelease` use the same fields. Keep the exact `Finished` value. If a replayed job fails again, its new finish time distinguishes it from the earlier failure.
+`Requests.QueueDiscard` and `Requests.QueueRelease` use the same fields. If a replayed job fails again, that letter has another address.
 
 ## [04]-[ENGINE]
 

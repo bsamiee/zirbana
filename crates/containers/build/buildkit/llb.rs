@@ -1,9 +1,11 @@
-use bollard_buildkit_proto::pb::{Definition, DiffOp, FileAction, FileActionMkFile, FileOp, Input, LowerDiffInput, Op, OpMetadata, SourceOp, UpperDiffInput, file_action::Action, op};
+use bollard_buildkit_proto::pb::{self, Definition, DiffOp, FileAction, FileActionMkFile, FileOp, Input, LowerDiffInput, Op, OpMetadata, SourceOp, UpperDiffInput, file_action::Action, op};
 use itertools::Itertools;
 use prost::{DecodeError, Message};
 use zirbana_registry::sha256;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ENCODING]
 
 pub(super) fn file(path: String, data: Vec<u8>) -> Definition {
     let written = FileActionMkFile { path, mode: 0o644, data, ..FileActionMkFile::default() };
@@ -27,11 +29,6 @@ pub(super) fn difference(lower: Definition, upper: Definition) -> Result<Definit
     })
 }
 
-fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> {
-    let last = stage.def.last().map(|last| Op::decode(last.as_slice())).transpose()?;
-    Ok(last.and_then(|last| last.inputs.into_iter().next()))
-}
-
 fn definition(operation: op::Op, inputs: Vec<Input>, Definition { mut def, mut metadata, .. }: Definition) -> Definition {
     let encoded = Op { inputs, op: Some(operation), ..Op::default() }.encode_to_vec();
     let digest = sha256(&encoded).to_string();
@@ -39,4 +36,19 @@ fn definition(operation: op::Op, inputs: Vec<Input>, Definition { mut def, mut m
     def.extend([encoded, last]);
     metadata.insert(digest, OpMetadata::default());
     Definition { def, metadata, source: None }
+}
+
+// --- [DECODING]
+
+fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> {
+    let last = stage.def.last().map(|last| Op::decode(last.as_slice())).transpose()?;
+    Ok(last.and_then(|last| last.inputs.into_iter().next()))
+}
+
+pub(super) fn sources(graph: &Definition) -> Result<Vec<(SourceOp, Option<pb::Platform>)>, DecodeError> {
+    let read = |step: &Vec<u8>| match Op::decode(step.as_slice())? {
+        Op { op: Some(op::Op::Source(source)), platform, .. } => Ok(Some((source, platform))),
+        _ => Ok(None),
+    };
+    graph.def.iter().map(read).filter_map(Result::transpose).collect()
 }

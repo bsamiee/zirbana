@@ -1,0 +1,126 @@
+[
+  {
+    "name": "a server that crashed is given back with its fixture",
+    "turns": [
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 1, "result": { "handle": 19, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 2, "method": "perform", "params": { "handle": 19, "action": { "resource": "resource", "operation": "crash" } } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 2, "result": null }],
+        "worker": [{ "jsonrpc": "2.0", "id": 3, "method": "release", "params": { "handle": 19 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 3, "result": null }],
+        "worker": [{ "jsonrpc": "2.0", "id": 4, "method": "acquire", "params": { "resources": [{ "key": "resource", "request": { "postgres": { "extensions": ["pg_trgm"] } } }], "instance": "own" } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 4, "result": { "handle": 20, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 5, "method": "release", "params": { "handle": 20 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 5, "result": null }],
+        "worker": []
+      }
+    ],
+    "outcomes": [{ "database": "studio", "port": 5432, "variables": { "ZIRBANA_DB_DATABASE": "studio" } }, { "database": "studio", "port": 5432, "variables": { "ZIRBANA_DB_DATABASE": "studio" } }]
+  },
+  {
+    "name": "a refused operation is the failure, also when the release is refused too",
+    "turns": [
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 1, "result": { "handle": 19, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 2, "method": "perform", "params": { "handle": 19, "action": { "resource": "resource", "operation": "crash" } } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 2, "error": { "code": -32000, "message": "no such container", "data": { "class": "refused" } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 3, "method": "release", "params": { "handle": 19 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 3, "error": { "code": -32000, "message": "Docker is gone", "data": { "class": "unavailable" } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 4, "method": "acquire", "params": { "resources": [{ "key": "resource", "request": { "postgres": { "extensions": ["pg_trgm"] } } }], "instance": "own" } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 4, "result": { "handle": 20, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 5, "method": "release", "params": { "handle": 20 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 5, "result": null }],
+        "worker": []
+      }
+    ],
+    "outcomes": [{ "code": -32000, "data": { "class": "refused" } }, { "database": "studio", "port": 5432, "variables": { "ZIRBANA_DB_DATABASE": "studio" } }]
+  },
+  {
+    "name": "a refused release fails the test that left the server behind",
+    "turns": [
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 1, "result": { "handle": 19, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 2, "method": "perform", "params": { "handle": 19, "action": { "resource": "resource", "operation": "crash" } } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 2, "result": null }],
+        "worker": [{ "jsonrpc": "2.0", "id": 3, "method": "release", "params": { "handle": 19 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 3, "error": { "code": -32602, "message": "Invalid params", "data": "handle" } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 4, "method": "acquire", "params": { "resources": [{ "key": "resource", "request": { "postgres": { "extensions": ["pg_trgm"] } } }], "instance": "own" } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 4, "result": { "handle": 20, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 5, "method": "release", "params": { "handle": 20 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 5, "result": null }],
+        "worker": []
+      }
+    ],
+    "outcomes": [{ "code": -32602, "data": "handle" }, { "database": "studio", "port": 5432, "variables": { "ZIRBANA_DB_DATABASE": "studio" } }]
+  },
+  {
+    "name": "a server whose address cannot be read is given back",
+    "turns": [
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 1, "result": { "handle": 19, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "0", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 2, "method": "release", "params": { "handle": 19 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 2, "result": null }],
+        "worker": [{ "jsonrpc": "2.0", "id": 3, "method": "acquire", "params": { "resources": [{ "key": "resource", "request": { "postgres": { "extensions": ["pg_trgm"] } } }], "instance": "own" } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 3, "result": { "handle": 20, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 4, "method": "release", "params": { "handle": 20 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 4, "result": null }],
+        "worker": []
+      }
+    ],
+    "outcomes": ["unreadable", { "database": "studio", "port": 5432, "variables": { "ZIRBANA_DB_DATABASE": "studio" } }]
+  },
+  {
+    "name": "a refused request says which part of it is wrong",
+    "turns": [
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": "invalid parameters", "data": "resources[0].request.postgres.extensions" } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 2, "method": "acquire", "params": { "resources": [{ "key": "resource", "request": { "postgres": { "extensions": ["pg_trgm"] } } }], "instance": "own" } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 2, "result": { "handle": 20, "values": { "resources": { "resource": { "HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false" } }, "variables": { "ZIRBANA_DB_DATABASE": "studio" } } } }],
+        "worker": [{ "jsonrpc": "2.0", "id": 3, "method": "release", "params": { "handle": 20 } }]
+      },
+      {
+        "engine": [{ "jsonrpc": "2.0", "id": 3, "result": null }],
+        "worker": []
+      }
+    ],
+    "outcomes": [{ "code": -32602, "data": "resources[0].request.postgres.extensions" }, { "database": "studio", "port": 5432, "variables": { "ZIRBANA_DB_DATABASE": "studio" } }]
+  },
+  {
+    "name": "an engine that ends fails its fixture, and the next one starts another",
+    "status": 75,
+    "turns": [],
+    "outcomes": ["ended", "ended"]
+  }
+]

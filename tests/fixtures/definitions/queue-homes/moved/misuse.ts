@@ -1,4 +1,4 @@
-import { app, type App, backend, cache, container, daemon, environment, instance, join, localValue, node, output, override, postgres, queue, receive, route, secret, setting } from 'zirbana';
+import { app, type App, backend, cache, container, daemon, disk, diskKind, environment, granted, instance, join, json, localValue, node, output, override, postgres, queue, receive, route, secret, setting } from 'zirbana';
 import type { Engine } from 'zirbana/engine';
 import type { QueueDeadInput, QueueReplayInput } from 'zirbana/operations';
 import { bills, host, store } from './parts.ts';
@@ -9,7 +9,7 @@ const token = setting(secret());
 const crm = app('crm', node('crm'), { resources: { db }, processes: { web: { port: 3000 } }, settings: { region, limit: 3, beta: false, token } });
 declare const engine: Engine;
 declare const anyApp: App;
-declare const request: ['queue dead', QueueDeadInput] | ['queue replay', QueueReplayInput];
+declare const request: ['queue-dead', QueueDeadInput] | ['queue-replay', QueueReplayInput];
 
 export const accepted = [
     engine.invoke(...request),
@@ -20,6 +20,11 @@ export const accepted = [
     override(crm, { settings: { token: secret() } }),
     override(crm, { settings: { token: localValue(secret(), 'none') } }),
     override(anyApp, { settings: { title: 'Shop', limit: 4, token: secret() }, resources: { db: { existing: 'crm' } } }),
+    app('three', node('three', { env: { CONFIG: json({ region, hosts: [db.host, 'localhost'], retries: 3 }) } }), { env: { CONFIG: json({ url: db.url }) } }),
+    override(crm, { resources: { db: granted.database('studio/production/app:books/database:db') } }),
+    node('site', { env: { LEDGER: granted.database('studio/production/app:books/database:db').host } }),
+    disk('data', { on: host, size: '20 GiB' }, diskKind('gp3')),
+    node('route', { env: { API: output('route:api.example.com', 'url') } }),
     app('two', node('two', { env: { API: output('studio/production/app:api/process:web', 'publicUrl') }, secrets: { NPM_TOKEN: localValue(secret(), 'none') } }), { settings: { token: localValue(secret(), 'none') } }),
 ];
 
@@ -28,6 +33,14 @@ export const refused = [
     engine.invoke(request[0], { address: request[1].address }),
     // @ts-expect-error a cache has no replica to read from
     cache().readUrl,
+    // @ts-expect-error a granted bucket has no pool
+    granted.bucket('studio/production/bucket:media').poolUrl,
+    // @ts-expect-error a granted bucket for a request of a database
+    override(crm, { resources: { db: granted.bucket('studio/production/bucket:media') } }),
+    // @ts-expect-error the address of a machine in place of a database
+    override(crm, { resources: { db: granted.machine('studio/production/machine:web') } }),
+    // @ts-expect-error the password of a granted database as a build argument
+    node('site', { env: { LEDGER: granted.database('studio/production/app:books/database:db').password } }),
     // @ts-expect-error an option of a request is no output
     db.structure,
     // @ts-expect-error the port of a process is a number once it runs, no text
@@ -36,6 +49,10 @@ export const refused = [
     container('search', { image: 'busybox:1.37.0', env: { TOKEN: secret() } }),
     // @ts-expect-error the same inside a local value
     container('search', { image: 'busybox:1.37.0', env: { TOKEN: localValue(secret(), 'none') } }),
+    // @ts-expect-error a credential in the data of a build argument
+    node('site', { env: { CONFIG: json({ replicas: [{ url: db.url }] }) } }),
+    // @ts-expect-error a private setting as a build argument
+    node('site', { env: { TOKEN: crm.setting(token) } }),
     // @ts-expect-error a secret for a setting of text
     override(crm, { settings: { region: secret() } }),
     // @ts-expect-error a local value of another type
@@ -50,6 +67,14 @@ export const refused = [
     receive(queue()),
     // @ts-expect-error a queue as a database
     queue({ database: bills }),
+    // @ts-expect-error the password of a database as a build argument
+    node('site', { env: { PASSWORD: output('app:crm/database:db', 'password') } }),
+    // @ts-expect-error a URL with a password in it, though that of a process is public
+    node('site', { env: { URL: output('studio/production/app:books/database:db', 'url') } }),
+    // @ts-expect-error a field no bucket has
+    output('studio/production/bucket:media', 'poolUrl'),
+    // @ts-expect-error a disk without a machine
+    disk('data'),
     // @ts-expect-error a container without an image
     container('search'),
     // @ts-expect-error an option no container has

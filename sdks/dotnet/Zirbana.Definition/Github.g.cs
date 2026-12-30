@@ -11,33 +11,33 @@ public sealed record GithubEngineRelease : IFields
     /// <summary>GitHub repository that publishes the engine release.</summary>
     public required string Repository { get; init; }
 
-    /// <summary>GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets.</summary>
-    public long? Run { get; init; }
-
     /// <summary>Exact engine version, without the release tag's <c>v</c> prefix.</summary>
     public required string Version { get; init; }
 
-    IEnumerable<(string Key, object? Value)> IFields.Fields => [("repository", Repository), ("run", Run), ("version", Version)];
+    /// <summary>GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets.</summary>
+    public long? Run { get; init; }
+
+    IEnumerable<(string Key, object? Value)> IFields.Fields => [("repository", Repository), ("version", Version), ("run", Run)];
 }
 
 public sealed record GithubPreviewPolicy : IFields
 {
-    /// <summary>Application secret source for previews. Keys are scoped to each preview's environment name.</summary>
-    public SecretSource? ApplicationSecrets { get; init; }
-
-    /// <summary>Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds.</summary>
-    public Environment? Data { get; init; }
-
     /// <summary>Named environment to use as the preview template.</summary>
     public required Environment Environment { get; init; }
 
     /// <summary>Maximum lifetime from pull request creation.</summary>
     public required string Lifetime { get; init; }
 
+    /// <summary>Application secret source for previews. Keys are scoped to each preview's environment name.</summary>
+    public SecretSource? ApplicationSecrets { get; init; }
+
+    /// <summary>Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds.</summary>
+    public Environment? Data { get; init; }
+
     /// <summary>Run the schedules of processes and queues in previews that start from <c>data</c>. Defaults to <c>false</c>, so no preview repeats what the original does by the clock.</summary>
     public bool? Schedules { get; init; }
 
-    IEnumerable<(string Key, object? Value)> IFields.Fields => [("applicationSecrets", ApplicationSecrets), ("data", Data), ("environment", Environment), ("lifetime", Lifetime), ("schedules", Schedules)];
+    IEnumerable<(string Key, object? Value)> IFields.Fields => [("environment", Environment), ("lifetime", Lifetime), ("applicationSecrets", ApplicationSecrets), ("data", Data), ("schedules", Schedules)];
 }
 
 /// <summary>GitHub delivery settings. By default, use the Git repository's origin and default branch.</summary>
@@ -57,6 +57,6 @@ public static class Github
     /// <param name="preview">Preview deployments for open pull requests and their expiration policy.</param>
     /// <param name="repository">Repository owned by the named GitHub user or organization.</param>
     /// <param name="runner">GitHub Actions runner label for the workflow.</param>
-    public static GithubDelivery Delivery(Environment @production, string? @branch = null, string? @drift = null, GithubEngineRelease? @engine = null, GithubPreviewPolicy? @preview = null, string? @repository = null, string? @runner = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Github.Delivery", new(sourceFilePath, sourceLineNumber)) { Tag = "github.delivery", Fields = [("production", @production), ("branch", @branch), ("drift", @drift), ("engine", @engine), ("preview", @preview), ("repository", @repository), ("runner", @runner)] });
+    public static GithubDelivery Delivery(Environment production, string? branch = null, string? drift = null, GithubEngineRelease? engine = null, GithubPreviewPolicy? preview = null, string? repository = null, string? runner = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Github.Delivery", new(sourceFilePath, sourceLineNumber)) { Tag = "github.delivery", Fields = [("production", production), ("branch", branch), ("drift", drift), ("engine", engine), ("preview", preview), ("repository", repository), ("runner", runner)] });
 }

@@ -78,7 +78,7 @@ Each change without `from` creates a resource, one without `to` removes it and o
 
 - Index wire integers by `BigInt(value)`. Small ones arrive as `number` and large ones as `bigint`, and a map treats `7` and `7n` as different keys
 - Look up names from outside in a `Map`, as `table['constructor']` finds a member of every object
-- Build `new Map(pairs)` in chronological order to keep the latest entry of each key
+- Build `new Map(pairs)` in chronological order to keep the latest entry of each key, and take `Map.groupBy(rows, key)` where every row counts
 - Return an empty collection when readers treat absence and emptiness alike. Loops, `map` and `Promise.all` then need no test before them
 
 ## [02]-[FUNCTIONS]

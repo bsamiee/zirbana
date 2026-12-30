@@ -25,6 +25,7 @@ impl ServerName {
             ["com", "azure", "database", "postgres", .., id] | ["net", "usgovcloudapi", "database", "postgres", .., id] | ["cn", "chinacloudapi", "database", "postgres", .., id] =>
                 Some(named(Provider::Azure, None, Some(id))),
             ["com", "ondigitalocean", "db", _, ..] => Some(named(Provider::Digitalocean, None, None)),
+            ["tech", "neon", cloud, region, .., _] => Some(named(Provider::Neon, Some(&format!("{cloud}-{region}")), None)),
             ["goog", "sql" | "sql-psc", region, _, ..] => Some(named(Provider::Google, Some(*region).filter(|region| *region != "global"), None)),
             _ => {
                 let [id, region, project] = name.rsplitn(3, ':').collect_array()?;
@@ -47,7 +48,7 @@ impl Located {
         let Some(server) = servers.find_host(name).await? else { return Ok(None) };
         let account = servers.account().await?;
         let holder = (servers as &dyn Supplier<Server>).holder(&server, records, account.as_deref());
-        let route = server.observed.endpoint(Route::Host(name)).map_or(Route::Public, |_| Route::Host(name));
+        let route = [Route::Host(name), Route::Public, Route::Private].into_iter().find(|route| server.observed.endpoint(*route).is_some()).unwrap_or(Route::Public);
         let connection = servers.connection(&server, route, principal).await?;
         Ok(Some(Self { server, holder, connection }))
     }

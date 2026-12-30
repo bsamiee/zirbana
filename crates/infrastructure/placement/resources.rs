@@ -1,44 +1,36 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::{NEBTreeMap, NEVec};
+use nonempty_collections::NEVec;
 use serde::Serialize;
 use zirbana::app::App;
 use zirbana::app::process::{Lifecycle, Process, Trigger};
 use zirbana::daemon::{Daemon, Supervision};
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::Subject;
+use zirbana::file::MountPath;
+use zirbana::quantities::{Cpus, Duration, Size};
 use zirbana::reference::{Id, Kind, ProcessReference};
-use zirbana::values::View;
-use zirbana::volume::{MountPath, Volume};
+use zirbana::volume::Volume;
 use zirbana::{app::source::Source, container::Container};
-use zirbana::{
-    project::Document,
-    quantities::{Cpus, Duration, Size},
-};
 use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
-use crate::dependencies::Dependencies;
-use crate::services::{Instance, NativeNames};
-use crate::{PlanError, catalog::ServiceEngine, placement::Intent};
+use crate::candidates::Assignment;
+use crate::errors::UnconnectedReason;
+use crate::services::Instance;
+use crate::{PlanError, catalog::ServiceEngine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Os {
-    Macos,
-    Linux,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resources<M = (), P = ServiceEngine> {
+pub struct Resources<M = (), P = ServiceEngine, V = M> {
     pub containers: Vec<Container<Lifecycle<NonZero<u16>>, M>>,
     pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, M>>,
     pub instances: Vec<Instance<P>>,
-    pub volumes: Vec<Volume<M>>,
+    pub volumes: Vec<Volume<V>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
+pub struct Run<On = Assignment> {
     pub process: ProcessReference,
     #[schemars(with = "Option<Vec<String>>")]
     pub entry: Option<NEVec<String>>,
@@ -53,21 +45,16 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub trigger: Trigger,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
-    pub on: Assignment,
+    pub on: On,
     pub keep: Lifecycle<NonZero<u16>>,
 }
 
-impl Resources {
-    #[must_use]
-    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(View { document, environment: None }, self) }
-}
-
-impl<Assignment> Run<Assignment> {
+impl<On> Run<On> {
     pub fn command(&self, source: &Source) -> Result<Option<NEVec<String>>, PlanError> {
         match (source, &self.entry) {
             (_, Some(entry)) => Ok(Some(entry.clone())),
             (Source::Files(_) | Source::Dockerfile(_) | Source::Image(_), None) => Ok(None),
-            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), "needs an `entry`")),
+            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), UnconnectedReason::Entry)),
         }
     }
 }
@@ -88,7 +75,7 @@ impl Run<()> {
             trigger: process.run.clone(),
             timeout: process.timeout,
             on: (),
-            keep: process.keep.clone().at(port),
+            keep: process.lifecycle(port),
         }
     }
 }
@@ -98,5 +85,3 @@ impl Run<()> {
 pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<Item = Run<()>> {
     apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)))
 }
-
-pub fn resolved(document: &Document, os: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> { Intent::local(document, os, native).map(|intent| intent.resources) }

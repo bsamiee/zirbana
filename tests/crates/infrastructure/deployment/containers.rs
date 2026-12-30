@@ -1,22 +1,50 @@
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
-use bollard::models::{ContainerConfig, ContainerInspectResponse};
-use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
-use zirbana::app::process::Lifecycle;
-use zirbana::container::{Container, Lifetime};
+use uuid::Uuid;
 use zirbana::literal;
-use zirbana::quantities::Duration;
-use zirbana::reference::{ProcessReference, ResourceOptions};
-use zirbana_deployment::containers::declared;
-use zirbana_deployment::host::ownership::{Component, ServiceRole, labelled, project};
-use zirbana_docker::expiry::Deadline;
-use zirbana_docker::{Gateway, Label};
-use zirbana_registry::PinnedImage;
+use zirbana::reference::{Id, ProcessReference};
+use zirbana_backup::Selection;
+use zirbana_deployment::containers::volumes::versions::Origin;
+use zirbana_deployment::host::ownership::{Component, ServiceRole};
+use zirbana_deployment::state::volumes::{Mounts, NamedStorage, NamedVolume, Published, VolumeSource};
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::folder_on_this_computer("./dataset", None)]
+#[case::folder_named_like_a_kind("volumes/dataset", None)]
+#[case::whole_volume("volume:uploads", Some(""))]
+#[case::folder_of_a_volume("volume:uploads/2026-12-29/raw", Some("2026-12-29/raw"))]
+fn a_version_comes_from_a_folder_here_or_in_another_volume(#[case] text: &str, #[case] within: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let want = match within {
+        None => Origin::Folder(text.into()),
+        Some(path) => Origin::Volume { volume: Id::parse_name("uploads")?, path: path.into() },
+    };
+    assert_eq!(text.parse::<Origin>()?, want, "`{text}`");
+    Ok(())
+}
+
+#[test]
+fn a_version_comes_back_from_an_archive_by_its_name_alone() -> Result<(), Box<dyn Error>> {
+    let read = ["archive:latest", "archive:0198f2b4-7c1e-7000-8000-000000000007", "archive:newest"].map(|text| text.parse::<Origin>().ok());
+    let exact = "0198f2b4-7c1e-7000-8000-000000000007".parse()?;
+    assert_eq!(read, [Some(Origin::Archive(Selection::Latest)), Some(Origin::Archive(Selection::Exact(exact))), None]);
+    Ok(())
+}
+
+#[test]
+fn programs_mount_the_published_version_alone_and_cannot_write_to_it() -> Result<(), Box<dyn Error>> {
+    let published = Published { version: "5e".repeat(32).parse()?, folder: Uuid::from_u128(2) };
+    let mounts = Mounts::Versions { targets: BTreeSet::new(), published: Some(published) };
+    let storage = NamedStorage::Shared { filesystem: Id::parse_name("media")?, directory: Uuid::from_u128(1), mounts };
+    let dataset = NamedVolume { volume: "shop-dataset".to_owned(), archive: None, storage };
+    let files = "00000000-0000-0000-0000-000000000002/files".to_owned();
+    assert_eq!(dataset.source(), VolumeSource { volume: dataset.volume, subpath: Some(files), read_only: true });
+    Ok(())
+}
 
 #[test]
 fn a_container_tells_without_a_record_what_it_belongs_to() -> Result<(), Box<dyn Error>> {
@@ -26,55 +54,12 @@ fn a_container_tells_without_a_record_what_it_belongs_to() -> Result<(), Box<dyn
         Component::Process { process, replica: NonZero::new(2) },
         Component::Container("container:db".parse()?),
         Component::Service { instance: instance.clone(), role: ServiceRole::Server },
-        Component::Service { instance, role: ServiceRole::Pooler },
+        Component::Service { instance: instance.clone(), role: ServiceRole::Pooler },
+        Component::Service { instance, role: ServiceRole::Router },
         Component::Ingress,
         Component::Tunnel("zone:example.com".parse()?),
     ];
     let read = components.iter().map(|component| Component::read(Some(&HashMap::from([component.label()])))).collect::<Option<Vec<_>>>();
     assert_eq!(read.as_deref(), Some(&components[..]));
-    Ok(())
-}
-
-#[rstest]
-#[case::renewed("search", None, None, Some(("held", 30)), Some(false), Some(30))]
-#[case::shortened("search", None, None, Some(("held", 5)), Some(false), Some(5))]
-#[case::another_record("search", None, None, Some(("other", 5)), Some(false), Some(18))]
-#[case::malformed_deadline("search", None, Some((Label::Deadline, "soon")), None, Some(false), Some(48))]
-#[case::changed_policy("search", None, None, None, Some(true), Some(48))]
-#[case::another_name("other", None, None, None, Some(false), Some(48))]
-#[case::renamed("other", Some("container:other"), None, None, Some(false), Some(18))]
-#[case::another_project("search", None, Some((Label::Project, "shop.local")), None, Some(false), Some(48))]
-#[case::stable("search", None, None, Some(("held", 5)), None, None)]
-fn replacements_inherit_only_their_own_unmodified_lifetime(
-    #[case] name: &str,
-    #[case] alias: Option<&str>,
-    #[case] label: Option<(Label, &str)>,
-    #[case] record: Option<(&str, i64)>,
-    #[case] renew: Option<bool>,
-    #[case] expected: Option<i64>,
-) -> Result<(), Box<dyn Error>> {
-    let owner = project(&literal!(Name, "tools"), &literal!(Name, "local"));
-    let at = |hours| Timestamp::UNIX_EPOCH + SignedDuration::from_hours(hours);
-    let time = "2d".parse::<Duration>()?;
-    let earlier = zirbana_docker::expiry::Lifetime::new(*time.as_ref(), false)?;
-    let labels = owner.labels().into_iter().chain(earlier.labels(&owner.namespace, at(18))).chain(label.map(|(key, value)| (owner.namespace.key(key), value.to_owned()))).collect();
-    let held = ContainerInspectResponse {
-        id: Some("held".to_owned()),
-        name: Some(format!("/{}", owner.container_name(name))),
-        config: Some(ContainerConfig { labels: Some(labels), ..ContainerConfig::default() }),
-        ..ContainerInspectResponse::default()
-    };
-    let records = record.into_iter().map(|(id, hours)| (id.to_owned(), Deadline { at: at(hours), accepted: 0 })).collect();
-    let source = Container::new("container:search".parse()?, "busybox:1.37.0".parse()?);
-    let image = PinnedImage::new(source.image.as_ref(), format!("sha256:{}", "9".repeat(64)).parse()?, None);
-    let container = Container {
-        lifetime: renew.map_or(Lifetime::Stable, |renew| Lifetime::Expiring { time, renew }),
-        options: ResourceOptions { aliases: alias.map(str::parse).transpose()?.into_iter().collect(), .. },
-        keep: Lifecycle::default(),
-        ..source
-    };
-    let replacement = declared(&owner, &container, Gateway::Native, &image, at(0), (&[held], &records), (Vec::new(), &BTreeMap::new()))?;
-    let deadline = labelled(Some(&replacement.labels()?), Label::Deadline).map(str::parse::<Timestamp>).transpose()?;
-    assert_eq!(deadline, expected.map(at), "{name} {record:?}");
     Ok(())
 }

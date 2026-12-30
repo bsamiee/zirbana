@@ -2,6 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
+import type * as definition from "#definition";
 import { build, type Declared } from "#values";
 
 /** Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`. */
@@ -10,21 +11,21 @@ export type Cron = string;
 export type EngineRelease = {
     /** GitHub repository that publishes the engine release. */
     readonly repository: Repository;
-    /** GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets. */
-    readonly run?: number;
     /** Exact engine version, without the release tag's `v` prefix. */
     readonly version: string;
+    /** GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets. */
+    readonly run?: number;
 };
 
 export type PreviewPolicy = {
-    /** Application secret source for previews. Keys are scoped to each preview's environment name. */
-    readonly applicationSecrets?: import("#definition").SecretSource;
-    /** Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds. */
-    readonly data?: import("#definition").Environment;
     /** Named environment to use as the preview template. */
-    readonly environment: import("#definition").Environment;
+    readonly environment: definition.Environment;
     /** Maximum lifetime from pull request creation. */
-    readonly lifetime: import("#definition").Duration;
+    readonly lifetime: definition.Duration;
+    /** Application secret source for previews. Keys are scoped to each preview's environment name. */
+    readonly applicationSecrets?: definition.SecretSource;
+    /** Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds. */
+    readonly data?: definition.Environment;
     /** Run the schedules of processes and queues in previews that start from `data`. Defaults to `false`, so no preview repeats what the original does by the clock. */
     readonly schedules?: boolean;
 };
@@ -55,7 +56,7 @@ export interface Delivery extends Declared<"github.delivery"> {}
  *
  * @param production Environment deployed when a revision reaches the production branch.
  */
-function delivery(production: import("#definition").Environment, options?: DeliveryOptions): Delivery;
+function delivery(production: definition.Environment, options?: DeliveryOptions): Delivery;
 function delivery(...stated: unknown[]): unknown {
     return build({"arguments":["production"],"builder":"github.delivery","kind":"Delivery","tag":"github.delivery"}, stated);
 }

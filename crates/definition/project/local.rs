@@ -1,19 +1,15 @@
-use core::{iter, num::NonZero};
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use crate::environment::{check_workloads, declared};
-use crate::errors::{Refusal, Site, Subject, listed};
-use crate::hosting::{Instance, SelfHostedService, check_instances};
-use crate::overrides::{self, Binding, Override};
-use crate::project::{Declaration, DeclarationIndex, Document};
+use crate::errors::{Site, Subject};
+use crate::hosting::{Instance, SelfHostedService};
+use crate::overrides::Override;
 use crate::quantities::Size;
-use crate::reference::{Address, Id, Kind};
-use crate::resource::postgres::check_settings;
+use crate::reference::{Address, Declaration, Origin, declared};
 use crate::schema::{builder, record, words};
 use crate::secrets::Source;
-use crate::values::{Evaluation, SettingValue};
-use crate::volume::{self, Volume};
-use crate::{app::App, container::Container, daemon::Daemon};
+use crate::values::SettingValue;
+use crate::{container::Container, daemon::Daemon, volume::Volume};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,7 +39,8 @@ pub struct Local {
 impl Local {
     pub(crate) fn declarations(&self) -> impl Iterator<Item = Declaration<'_>> {
         let root = Site::from(Subject::Local);
-        declared!(self, root, instances, volumes, containers, daemons)
+        let volumes = root.rows("volumes", &self.volumes).map(|(at, volume)| Declaration::new(Address::from(&volume.id), at).managed(&Origin::Create, &volume.options));
+        declared!(self, root, instances, containers, daemons).chain(volumes)
     }
 }
 
@@ -63,27 +60,4 @@ pub struct Docker {
 pub enum DockerStart {
     #[schemars(description = "Start when the user signs in.")]
     Login,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn check<'document>(evaluation: &Evaluation<'document>, declared: &Evaluation<'document>, index: &DeclarationIndex<'document, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
-    let (Document { local, apps, .. }, root) = (evaluation.view.document, &evaluation.site);
-    let granted = root.rows("overrides", &local.overrides).flat_map(|(at, row)| row.resources.iter().map(move |(key, binding)| (at.keys(&["resources", key.as_ref()]), binding)));
-    let granted = granted
-        .filter(|(_, binding)| matches!(binding, Binding::Granted(_)))
-        .map(|(at, _)| at.refuse("a development computer holds no object of another environment. State an `endpoint`, or omit it to run one here"));
-    let instances = check_instances(root, &local.instances, apps, |app| index.find(app).err());
-    let hosted = root.rows("instances", &local.instances).filter(|(_, instance)| instance.hosted.is_some());
-    let hosted = hosted.map(|(at, instance)| at.key("hosted").refuse(format!("`{}` runs on this computer. Omit `hosted`, or declare the instance in an environment", instance.id)));
-    let services = listed(&root.key("selfHosted"), &local.self_hosted);
-    check_workloads(root, &local.containers, &local.daemons)
-        .chain(instances)
-        .chain(hosted)
-        .chain(services)
-        .chain(volume::check(evaluation))
-        .chain(check_settings(root.key("postgres"), &local.postgres))
-        .chain(overrides::check((evaluation, declared), &local.overrides, |app| index.find(app)))
-        .chain(granted)
-        .collect()
 }

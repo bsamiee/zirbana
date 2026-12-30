@@ -5,19 +5,21 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::FutureExt;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions};
-use sqlx::{AssertSqlSafe, ConnectOptions, PgConnection, Postgres, query::QueryScalar};
+use sqlx::{AssertSqlSafe, ConnectOptions, PgConnection, Postgres, Transaction, query::QueryScalar};
 use tokio::time::{sleep, timeout};
 use url::Host;
 
 use crate::connection::{Connection, Tls};
-#[cfg(feature = "docker")]
-use crate::docker::Container;
 use crate::errors::PostgresError;
-use crate::installation::{ADMINISTRATOR, IDLE_IN_TRANSACTION, LOCK_TIMEOUT};
+use crate::installation::{IDLE_IN_TRANSACTION, LOCK_TIMEOUT};
+#[cfg(feature = "docker")]
+use crate::{docker::Container, installation::ADMINISTRATOR};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ANSWERING: Duration = Duration::from_secs(15);
+
+pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 
 pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
@@ -36,20 +38,17 @@ pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("standard_conforming_strings", "on"),
 ];
 
+pub(crate) const LOCAL_COMMIT: &str = "SET LOCAL synchronous_commit = local";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub enum Hosting<'server> {
+pub enum Hosting {
     Managed,
-    SelfHosted {
-        pooler: Option<NonZero<u16>>,
-        former_administrator: Option<(&'server str, &'server SecretString)>,
-        #[cfg(feature = "docker")]
-        container: Option<Container<'server>>,
-    },
+    SelfHosted { pooler: Option<NonZero<u16>> },
 }
 
-impl<'server> Hosting<'server> {
+impl Hosting {
     pub(crate) const fn is_superuser(self) -> bool {
         match self {
             Self::Managed => false,
@@ -61,16 +60,7 @@ impl<'server> Hosting<'server> {
     pub const fn pooler(self) -> Option<NonZero<u16>> {
         match self {
             Self::Managed => None,
-            Self::SelfHosted { pooler, .. } => pooler,
-        }
-    }
-
-    #[cfg(feature = "docker")]
-    #[must_use]
-    pub const fn container(self) -> Option<Container<'server>> {
-        match self {
-            Self::Managed => None,
-            Self::SelfHosted { container, .. } => container,
+            Self::SelfHosted { pooler } => pooler,
         }
     }
 }
@@ -78,18 +68,20 @@ impl<'server> Hosting<'server> {
 #[derive(Debug, Clone, Copy)]
 pub struct Server<'server> {
     pub administrator: Connection<'server>,
-    pub hosting: Hosting<'server>,
+    pub hosting: Hosting,
     pub owner: &'server str,
     pub reserved_schemas: &'server [&'server str] = &[],
     pub system: Option<u64> = None,
     pub concurrency: NonZero<usize>,
-    pub drain: Duration = Duration::from_secs(30),
+    pub drain: Duration = DRAIN,
+    #[cfg(feature = "docker")]
+    pub container: Option<Container<'server>> = None,
 }
 
 impl Server<'_> {
     #[must_use]
     pub const fn direct(mut self) -> Self {
-        if let Hosting::SelfHosted { pooler, .. } = &mut self.hosting {
+        if let Hosting::SelfHosted { pooler } = &mut self.hosting {
             *pooler = None;
         }
         self
@@ -98,7 +90,7 @@ impl Server<'_> {
     pub fn options(&self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let options = Connection { database, ..self.administrator }.maintenance_options(LOCK_TIMEOUT)?;
         let assumed = cfg_select! {
-            feature = "docker" => self.hosting.container().filter(|_| self.administrator.user != ADMINISTRATOR).map(|_| ("role", ADMINISTRATOR)),
+            feature = "docker" => self.container.filter(|_| self.administrator.user != ADMINISTRATOR).map(|_| ("role", ADMINISTRATOR)),
             _ => None,
         };
         Ok(options.options(self.hosting.is_superuser().then_some(("session_preload_libraries", "")).into_iter().chain(assumed)))
@@ -136,7 +128,7 @@ impl Server<'_> {
 
     pub(crate) async fn with_options<T>(&self, options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         cfg_select! {
-            feature = "docker" => match self.hosting.container().zip(NonZero::new(options.get_port())) {
+            feature = "docker" => match self.container.zip(NonZero::new(options.get_port())) {
                 Some((Container { docker, .. }, port)) => docker.with_loopback(port, async |local| with_connection(&options.port(local.get()), run).await).await,
                 None => with_connection(&options, run).await,
             },
@@ -161,12 +153,9 @@ impl Connection<'_> {
         let inherited = [("PGOPTIONS", true), ("PGHOSTADDR", address.is_none()), ("PGSSLCERT", is_encrypted), ("PGSSLKEY", is_encrypted)];
         let inherited = inherited.into_iter().filter(|&(name, is_read)| is_read && env::var_os(name).is_some_and(|value| !value.is_empty()));
         PostgresError::unless("client", inherited.map(|(name, _)| format!("has `{name}` set, which would change every session")))?;
-        let authority = match self.tls {
-            Tls::Verified { authority } => authority.clone().into_bytes(),
-            Tls::Disabled | Tls::Require | Tls::PublicRoots => Vec::new(),
-        };
-        let options = PgConnectOptions::new_without_pgpass().host(&self.host.to_string()).port(self.reached_port()).username(self.user).password(self.password.expose_secret());
-        let options = options.database(self.database).application_name(env!("CARGO_PKG_NAME")).ssl_mode(self.ssl_mode().parse()?).ssl_root_cert_from_pem(authority);
+        let (host, authority) = (numeric.map_or_else(|| self.host.to_string(), |address| address.to_string()), self.tls.authority().unwrap_or_default());
+        let options = PgConnectOptions::new_without_pgpass().host(&host).port(self.reached_port()).username(self.user).password(self.password.expose_secret());
+        let options = options.database(self.database).application_name(env!("CARGO_PKG_NAME")).ssl_mode(self.tls.ssl_mode().parse()?).ssl_root_cert_from_pem(authority.into());
         Ok(match address {
             Some(address) => options.hostaddr(address),
             None => options,
@@ -189,7 +178,7 @@ fn is_unanswered(failure: &sqlx::Error) -> bool {
     }
 }
 
-async fn with_connection<T>(options: &PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+pub(crate) async fn with_connection<T>(options: &PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
     let session = async {
         let connecting = async || bounded(options.connect()).boxed().await;
         let mut connection = match connecting().await {
@@ -231,6 +220,14 @@ pub(crate) async fn poll<T, E>(within: Duration, mut observe: impl AsyncFnMut() 
     };
     let polled = timeout(within, polling).await;
     polled.map_or(Ok(Err(pending)), |settled| settled.map(Ok))
+}
+
+// --- [TRANSACTIONS]
+
+pub(crate) async fn rolled_back<T, E: From<sqlx::Error>>(transaction: Transaction<'_, Postgres>, outcome: Result<T, E>) -> Result<T, E> {
+    let ended = transaction.rollback().await;
+    let value = outcome?;
+    Ok(ended.map(|()| value)?)
 }
 
 // --- [STATEMENTS]

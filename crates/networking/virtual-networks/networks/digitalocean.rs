@@ -7,11 +7,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
 use zirbana_accounts::{
-    CONCURRENT_READS, Discovery, Identity, Kind, Location, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier, present, uncontended,
+    Discovery, Guarantees, Idempotency, Identity, Kind, Location, MutationBatch, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier,
+    present, uncontended,
 };
 
 use super::{Claim, NAME, Networks, named};
-use crate::resources::{Network, NetworkCapabilities, NetworkRanges, NextHop, Occupant, Peering, PeeringRequest, Ports, Protocol, Reach, State, Subnet, SubnetRequest};
+use crate::resources::{
+    ExplicitRoutes, FirewallEffects, Network, NetworkCapabilities, NetworkRanges, NextHop, Occupant, Peering, PeeringRequest, Ports, Protocol, Reach, State, Subnet, SubnetRequest,
+};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -84,9 +87,12 @@ impl Kind<Team> for Network {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpcs", listings: &[("vpcs", &[])], tagged_as: None };
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
-    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ranges: NetworkRanges::Single, exempts_next_hops: true, admits: Reach::Nothing, .. } }
+    fn capabilities() -> NetworkCapabilities {
+        let firewall = FirewallEffects { denies_unlisted: true, .. };
+        NetworkCapabilities { ranges: NetworkRanges::Single, explicit_routes: ExplicitRoutes::NatGateways, exempts_next_hops: true, admits: Reach::Nothing, firewall, .. }
+    }
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Vpc { id, name, region, ip_range, default } = PROVIDER.decode(native)?;
@@ -98,7 +104,7 @@ impl Kind<Team> for Network {
     }
 
     async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let erase = uncontended(is_occupied, || team.erase(<Self as Kind<Team>>::ENDPOINT, found, request));
+        let erase = uncontended(team.limits(), is_occupied, || team.erase(<Self as Kind<Team>>::ENDPOINT, found, request));
         let untag = async { present(team.client.delete(["tags", &network_tag(&found.identity.id)]).await).map(|_| None) };
         MutationBatch::default().then([erase]).await?.then([untag]).await.map(|sent| sent.operation)
     }
@@ -113,9 +119,11 @@ fn is_occupied(error: &ProviderError) -> bool {
 
 #[async_trait]
 impl Supplier<Subnet> for Team {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, Subnet> {
         let held = Supplier::<Network>::list(self).map_ok(async |network| subnets(self, &network.identity.id).await);
-        held.try_buffered(CONCURRENT_READS).map_ok(|subnets| stream::iter(subnets.into_iter().map(Ok))).try_flatten().boxed()
+        held.try_buffered(self.limits().concurrency.get()).map_ok(|subnets| stream::iter(subnets.into_iter().map(Ok))).try_flatten().boxed()
     }
 
     async fn find_order(&self, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<Observation<Subnet>>, ProviderError> {
@@ -129,8 +137,6 @@ impl Supplier<Subnet> for Team {
         self.client.write::<Answer<Vpc>>(Method::POST, ["vpcs", wanted.network, "subnets"], &body).await.map(|created| Submission::new(created.item.id, None))
     }
 
-    fn marks(&self) -> bool { false }
-
     async fn delete(&self, found: &Observation<Subnet>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.client.delete(["vpcs", &found.observed.network, "subnets", &found.identity.id]).await.map(|()| None)
     }
@@ -138,7 +144,7 @@ impl Supplier<Subnet> for Team {
 
 async fn subnets(team: &Team, network: &str) -> Result<Vec<Observation<Subnet>>, ProviderError> {
     let subnet = |Vpc { id, name, region, ip_range, default }: Vpc| {
-        let subnet = Subnet { network: network.to_owned(), prefixes: [ip_range].into(), assigns_ipv6: false, location: Some(region.clone()), default };
+        let subnet = Subnet { network: network.to_owned(), prefixes: [ip_range].into(), ipv6: None, location: Some(region.clone()), default };
         observed(&id, name, Some(region), true, subnet)
     };
     present(team.client.list(["vpcs", network, "subnets"], []).await).map(|held| held.into_iter().flatten().map(subnet).collect())
@@ -151,7 +157,7 @@ impl Kind<Team> for Peering {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_peerings", listings: &[("vpc_peerings", &[])], tagged_as: None };
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let NativePeering { id, name, vpc_ids: (network, remote), status } = PROVIDER.decode(native)?;

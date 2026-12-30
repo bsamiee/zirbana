@@ -10,31 +10,40 @@ use std::sync::Arc;
 use itertools::{Either, Itertools};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::{Serialize, Serializer};
+use serde_json::Value;
 use serde_with::SerializeAs;
 use validated::Validated;
+use zirbana::DocumentError;
+use zirbana::diagnostics::Diagnostic;
 use zirbana::errors::{InvalidValue, Refusal, Subject, grouped};
 use zirbana::names::Name;
-use zirbana::project::DocumentError;
+use zirbana::project::Document;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, Producer, Segment};
+use zirbana::reference::{Address, Kind, LOCAL, Producer, Segment};
 use zirbana_accounts::ProviderError;
-use zirbana_backup::{RepositoryError, Unread};
 use zirbana_build::{BuildError, EcosystemError, SourceError};
-use zirbana_code_hosts::GitHubError;
+use zirbana_certificates::CertificateError;
+use zirbana_certificates::acme::RequestError;
+use zirbana_code_hosts::github::GitHubError;
 use zirbana_configuration::ProjectError;
 use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
 use zirbana_docker::devices::DeviceError;
+use zirbana_filesystem::DownloadError;
+use zirbana_firewall::FirewallError;
 use zirbana_jobs::JobsError;
+use zirbana_kubernetes::KubernetesError;
 use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_machine::docker::{GROUP, PreparationError};
+use zirbana_maintenance::MaintenanceError;
+use zirbana_mesh_networks::MeshError;
 use zirbana_monitoring::InvalidSetting;
 use zirbana_object_storage::container::ContainerError;
 use zirbana_placement::PlanError;
 use zirbana_postgres::PostgresError;
-use zirbana_provisioning::errors::{ChangeError, Failure, Fault, StepError};
+use zirbana_provisioning::errors::{ChangeError, Fault, LedgerError, Pending, StepError};
 use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
 use zirbana_registry::credentials::InvalidHost;
@@ -47,37 +56,17 @@ use zirbana_telemetry::export::DeliveryError;
 use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 use zirbana_valkey::ValkeyError;
+use zirbana_volumes::{ServerError, VolumeError};
 
 use self::class::FailureClass;
-use crate::accounts::AccountError;
-use crate::continuity::data::Data;
-use crate::definition::EvaluationError;
-use crate::development::checkouts::CheckoutError;
-use crate::network::connectivity::PathError;
-use crate::plan::report::{Plan, Scope};
-use crate::releases::delivery::ReconcileError;
-use crate::releases::runs::RunHandle;
-use crate::retirement::RemovalError;
+use self::failure::{Failure, RunHandle, SuggestedArguments, SuggestedCall, SuggestedRemoval, Suggestion};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod class;
+pub(crate) mod failure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-pub enum Exchange {
-    #[display("did not start")]
-    Start,
-    #[display("does not hold this session")]
-    Hold,
-    #[display("could not exchange a fixture")]
-    Fixture,
-    #[display("could not give a program its address")]
-    Address,
-    #[display("could not serve")]
-    Serve,
-}
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Cancel {
@@ -102,21 +91,68 @@ impl RecordError {
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> { NEVec::try_from_vec(reasons.into_iter().collect()).map_or(Ok(()), |reasons| Err(Self::Retained(reasons))) }
 }
 
+// --- [CAUSES]
+
 #[derive(Debug, derive_more::Display)]
 #[display("{source}")]
-pub struct Annotated<A, E: ?Sized> {
-    pub(crate) annotation: A,
-    pub(crate) source: Box<E>,
+pub struct ScopedError {
+    environment: Name,
+    is_declared: bool,
+    source: Box<DeploymentError>,
 }
 
-impl<A> Annotated<A, dyn Error + Send + Sync> {
+impl Error for ScopedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> { self.source.source() }
+}
+
+#[derive(Debug, derive_more::Display)]
+#[display("{source}")]
+pub struct ForeignError {
+    recovery: Box<Recovery>,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl ForeignError {
+    #[must_use]
+    pub const fn class(&self) -> FailureClass { self.recovery.class }
+
     #[must_use]
     pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> { self.source.downcast_ref() }
 }
 
-impl<A: fmt::Debug, E: Error + ?Sized> Error for Annotated<A, E> {
+impl Error for ForeignError {
     fn source(&self) -> Option<&(dyn Error + 'static)> { self.source.source() }
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct Recovery {
+    pub(crate) class: FailureClass,
+    pub(crate) next: Option<Suggestion> = None,
+    pub(crate) diagnostics: Vec<Diagnostic<String>> = Vec::new(),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Surrounding<'held> {
+    environment: &'held Name,
+    is_declared: bool,
+}
+
+impl<'held> Surrounding<'held> {
+    pub(crate) const fn declared(environment: &'held Name) -> Self { Self { environment, is_declared: true } }
+
+    pub(crate) const fn preview(environment: &'held Name) -> Self { Self { environment, is_declared: false } }
+
+    pub(crate) fn of(document: &Document, environment: &'held Name) -> Self {
+        Self { environment, is_declared: environment.as_ref() == LOCAL || document.environment(environment).is_some_and(|named| !named.preview) }
+    }
+
+    fn at(subject: &'held Subject, outer: Option<Self>) -> Option<Self> {
+        let entered = environment_of(subject).filter(|environment| outer.is_none_or(|outer| outer.environment != *environment));
+        entered.map(Self::declared).or(outer)
+    }
+}
+
+// --- [FAILURES]
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -124,7 +160,7 @@ pub enum DeploymentError {
     #[error("{subject}")]
     At { subject: Subject, source: Box<Self> },
     #[error(transparent)]
-    Within(Annotated<Name, Self>),
+    Within(ScopedError),
     #[error("could not {operation}")]
     During { operation: Cow<'static, str>, source: Box<Self> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
@@ -132,9 +168,9 @@ pub enum DeploymentError {
     #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(transparent)]
-    Foreign(Annotated<FailureClass, dyn Error + Send + Sync>),
-    #[error(transparent)]
     Shared(#[from] Arc<Self>),
+    #[error(transparent)]
+    Foreign(ForeignError),
     #[error("{}", refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
     #[error("the definition holds no {kind} `{name}`{}", listed(*kind, name, held))]
@@ -151,50 +187,200 @@ pub enum DeploymentError {
     Unsupported { target: Name, reason: String },
     #[error("{address} {reason}")]
     Resource { address: Box<Address>, reason: String },
-    #[error("{0}")]
-    Reported(String),
+    #[error("{reason}")]
+    Reported { class: FailureClass, reason: String },
     #[error("run {id}: {}", failure.message)]
-    RunFailed { id: uuid::Uuid, failure: Box<crate::requests::Failure<serde_json::Value>> },
-    #[error("app `{app}` was not released, as {} did not finish", needs.iter().format(", "))]
-    Unreleased { app: Name, needs: BTreeSet<Address> },
-    #[error(transparent)]
-    Change(#[from] ChangeError<Address>),
+    RunFailed { id: uuid::Uuid, failure: Box<Failure<Value>> },
     #[error("unresolved: {0}")]
     Unresolved(&'static str),
     #[error("{}", waiting(_0))]
     Unsupplied(BTreeMap<Producer, BTreeSet<String>>),
     #[error("the saved plan for `{environment}` no longer applies because {reason}")]
     Stale { environment: Name, reason: String },
-    #[error("the plan for `{}` has unresolved parts{}", _0.environment, unresolved(_0))]
-    PartialPlan(Box<Plan>),
-    #[error("the session process {exchange}")]
-    Session { exchange: Exchange, source: LeaseError },
-    #[error("could not reconcile the queues of database `{database}`")]
-    Queues { database: String, source: JobsError },
-    #[error("no retained archive for {0}")]
-    NoArchive(Box<Data>),
-    #[error("the report lists backups that failed")]
-    IncompleteBackup,
     #[error(transparent)]
-    Definition(Box<EvaluationError>),
+    Change(Box<ChangeError<Address>>),
     #[error(transparent)]
     Store(#[from] StateFailure),
     #[error(transparent)]
-    Ssh(#[from] SshError),
+    Ssh(#[from] Arc<SshError>),
     #[error(transparent)]
-    Account(#[from] AccountError),
-    #[error("{_0}. `backup remove` plans its removal")]
-    Unread(Box<Unread>),
+    Provider(Box<ProviderError>),
     #[error(transparent)]
-    Repository(RepositoryError),
-    #[error(transparent)]
-    Retirement(Box<RemovalError>),
-    #[error(transparent)]
-    Postgres(#[from] PostgresError),
+    Postgres(Box<PostgresError>),
 }
 
 impl DeploymentError {
-    pub(crate) fn retained_failure(&self) -> Option<&crate::requests::Failure<serde_json::Value>> {
+    // --- [CONSTRUCTION]
+
+    pub(crate) fn raised(recovery: Recovery, source: impl Error + Send + Sync + 'static) -> Self { Self::Foreign(ForeignError { recovery: Box::new(recovery), source: Box::new(source) }) }
+
+    pub(crate) fn foreign(class: FailureClass, source: impl Error + Send + Sync + 'static) -> Self { Self::raised(Recovery { class, .. }, source) }
+
+    #[must_use]
+    pub fn reported(class: FailureClass, reason: impl Into<String>) -> Self { Self::Reported { class, reason: reason.into() } }
+
+    pub(crate) fn unsupplied(producer: Producer, value: impl fmt::Display) -> Self { Self::Unsupplied(BTreeMap::from([(producer, BTreeSet::from([value.to_string()]))])) }
+
+    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
+
+    pub(crate) fn collected<T>(outcomes: impl IntoIterator<Item = Result<T, Self>>) -> Result<Vec<T>, Self> {
+        let (values, errors): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
+        Self::all(errors).map(|()| values)
+    }
+
+    // --- [CONTEXT]
+
+    #[must_use]
+    pub fn at(self, subject: impl Into<Subject>) -> Self {
+        match (subject.into(), self) {
+            (Subject::Declared(address), Self::Change(error)) if address == error.address => Self::Change(error),
+            (subject, Self::Failed(failures)) => Self::Failed(failures.into_nonempty_iter().map(|failure| failure.at(subject.clone())).collect()),
+            (subject, Self::At { subject: held, source }) if subject == held => Self::At { subject, source },
+            (subject, source) => Self::At { subject, source: Box::new(source) },
+        }
+    }
+
+    #[must_use]
+    pub fn during(self, operation: impl Into<Cow<'static, str>>) -> Self { Self::During { operation: operation.into(), source: Box::new(self) } }
+
+    pub(crate) fn within(self, surrounding: Option<Surrounding<'_>>) -> Self {
+        match surrounding {
+            Some(Surrounding { environment, is_declared }) => Self::Within(ScopedError { environment: environment.clone(), is_declared, source: Box::new(self) }),
+            None => self,
+        }
+    }
+
+    pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { failure: Box::new(self), cleanup: Box::new(cleanup.into()) } }
+
+    pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
+        match (result, cleanup) {
+            (Err(source), Err(failure)) => Err(source.cleanup(failure)),
+            (result, Ok(())) => result,
+            (Ok(_), Err(failure)) => Err(failure),
+        }
+    }
+
+    // --- [TRAVERSAL]
+
+    pub(crate) fn leaves<'held>(&'held self, within: Option<Surrounding<'held>>) -> Box<dyn Iterator<Item = (Option<Surrounding<'held>>, &'held Self)> + 'held> {
+        match self {
+            Self::At { subject, source } => source.leaves(Surrounding::at(subject, within)),
+            Self::Within(ScopedError { environment, is_declared, source }) => source.leaves(Some(Surrounding { environment, is_declared: *is_declared })),
+            Self::During { source, .. } => source.leaves(within),
+            Self::Shared(source) => source.leaves(within),
+            Self::Failed(errors) => Box::new(errors.iter().flat_map(move |error| error.leaves(within))),
+            Self::Cleanup { failure, cleanup } => Box::new(failure.leaves(within).chain(cleanup.leaves(within))),
+            leaf => Box::new(iter::once((within, leaf))),
+        }
+    }
+
+    pub(crate) fn map_leaves(self, within: Option<&Name>, map: &impl Fn(Self, Option<&Name>) -> Self) -> Self {
+        match self {
+            Self::At { subject, source } => source.map_leaves(environment_of(&subject).or(within), map).at(subject),
+            Self::Within(ScopedError { environment, is_declared, source }) => source.map_leaves(Some(&environment), map).within(Some(Surrounding { environment: &environment, is_declared })),
+            Self::During { operation, source } => source.map_leaves(within, map).during(operation),
+            Self::Shared(source) => Arc::try_unwrap(source).map_or_else(Self::Shared, |source| source.map_leaves(within, map)),
+            Self::Failed(errors) => Self::Failed(errors.into_nonempty_iter().map(|error| error.map_leaves(within, map)).collect()),
+            Self::Cleanup { failure, cleanup } => failure.map_leaves(within, map).cleanup(cleanup.map_leaves(within, map)),
+            leaf => map(leaf, within),
+        }
+    }
+
+    fn causes(&self) -> impl Iterator<Item = &(dyn Error + 'static)> {
+        let held: Option<&(dyn Error + 'static)> = match self {
+            Self::Foreign(ForeignError { source, .. }) => Some(source.as_ref()),
+            Self::Change(error) => Some(&**error),
+            Self::Store(error) => Some(error),
+            Self::Ssh(error) => Some(&**error),
+            Self::Provider(error) => Some(&**error),
+            Self::Postgres(error) => Some(&**error),
+            leaf => leaf.source(),
+        };
+        held.into_iter().flat_map(class::causes)
+    }
+
+    #[must_use]
+    pub fn find<E: Error + 'static>(&self) -> Option<&E> { self.leaves(None).find_map(|(_, leaf)| leaf.causes().find_map(<dyn Error>::downcast_ref)) }
+
+    pub(crate) fn into_source<E: Error + 'static>(self) -> Result<E, Self> {
+        match self {
+            Self::Foreign(ForeignError { recovery, source }) => source.downcast::<E>().map(|source| *source).map_err(|source| Self::Foreign(ForeignError { recovery, source })),
+            error => Err(error),
+        }
+    }
+
+    // --- [QUESTIONS]
+
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        match self {
+            Self::Failed(errors) => errors.nonempty_iter().map(Self::class).max(),
+            Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::Within(ScopedError { source, .. }) => source.class(),
+            Self::Shared(source) => source.class(),
+            Self::Foreign(error) => error.class(),
+            Self::Reported { class, .. } => *class,
+            Self::Change(error) => (&error.fault).into(),
+            Self::Store(error) => error.into(),
+            Self::Ssh(error) => FailureClass::from(&**error),
+            Self::Provider(error) => (&**error).into(),
+            Self::Postgres(error) => (&**error).into(),
+            Self::RunFailed { failure, .. } => failure.class,
+            Self::Ended { .. } | Self::Stale { .. } => FailureClass::Retry,
+            Self::Regroup => FailureClass::Forbidden,
+            Self::Unplanned { .. } => FailureClass::Defect,
+            Self::Unresolved(_) | Self::Unsupplied(_) => FailureClass::Unavailable,
+            Self::Destination { .. } | Self::Refused { .. } | Self::Resource { .. } | Self::Undeclared { .. } | Self::Unsupported { .. } => FailureClass::Refused,
+        }
+    }
+
+    #[must_use]
+    pub fn advice(&self) -> Option<SuggestedCall> { self.advice_within(None) }
+
+    pub(crate) fn advice_within(&self, outer: Option<&Name>) -> Option<SuggestedCall> { self.leaves(outer.map(Surrounding::declared)).find_map(|(environment, leaf)| leaf.suggestion(environment)) }
+
+    fn suggestion(&self, surrounding: Option<Surrounding<'_>>) -> Option<SuggestedCall> {
+        let environment = surrounding.map(|Surrounding { environment, .. }| environment);
+        let here = |call: fn(SuggestedArguments) -> SuggestedCall| Suggestion::Here(call).call(environment);
+        let own = |partition: &str| partition.parse::<Name>().ok().filter(|_| environment.map_or(LOCAL, AsRef::as_ref) == partition);
+        let suggested = match self {
+            Self::Foreign(ForeignError { recovery, .. }) => recovery.next.as_ref()?.call(environment),
+            Self::RunFailed { failure, .. } => failure.next.clone(),
+            Self::Stale { environment, .. } => Some(SuggestedCall::Plan(environment.clone().into())),
+            Self::Store(StateFailure::Held { partition, .. }) => own(partition).map(|name| SuggestedCall::StateInspect(name.into())),
+            Self::Store(StateFailure::Changed { partition, .. }) => own(partition).map(|name| SuggestedCall::Plan(name.into())),
+            Self::Change(ChangeError { address, fault, .. }) => match fault {
+                Fault::Stale => here(SuggestedCall::Plan),
+                Fault::Open => here(SuggestedCall::StateRepair),
+                Fault::Unresolved(_) => here(SuggestedCall::StateInspect),
+                Fault::Abandoned(objects) => {
+                    let delete = objects.iter().map(|object| address.child(Segment::Order(object.request))).collect();
+                    Some(SuggestedCall::Destroy(SuggestedRemoval { environment: environment?.clone(), workloads: false, delete, place: None }))
+                }
+                Fault::Incomparable(_)
+                | Fault::Invalid(_)
+                | Fault::Irreversible
+                | Fault::Rejected(_)
+                | Fault::Unfinished(_)
+                | Fault::Unrecorded(_)
+                | Fault::Unrestored { .. }
+                | Fault::Unsupplied { .. } => None,
+            },
+            _ => None,
+        };
+        suggested.filter(|call| !matches!(call, SuggestedCall::Plan(_)) || surrounding.is_none_or(|surrounding| surrounding.is_declared))
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<Diagnostic<String>> {
+        let diagnostics = self.leaves(None).flat_map(|(_, leaf)| match leaf {
+            Self::Foreign(ForeignError { recovery, .. }) => recovery.diagnostics.as_slice(),
+            Self::RunFailed { failure, .. } => &failure.diagnostics,
+            _ => &[],
+        });
+        diagnostics.cloned().collect()
+    }
+
+    pub(crate) fn retained_failure(&self) -> Option<&Failure<Value>> {
         self.leaves(None).exactly_one().ok().and_then(|(_, leaf)| match leaf {
             Self::RunFailed { failure, .. } => Some(failure.as_ref()),
             _ => None,
@@ -211,39 +397,14 @@ impl DeploymentError {
             .ok()
     }
 
-    pub(crate) fn leaves<'held>(&'held self, within: Option<&'held Name>) -> Box<dyn Iterator<Item = (Option<&'held Name>, &'held Self)> + 'held> {
-        match self {
-            Self::At { subject, source } => source.leaves(environment_of(subject).or(within)),
-            Self::Within(Annotated { annotation, source }) => source.leaves(Some(annotation)),
-            Self::During { source, .. } => source.leaves(within),
-            Self::Shared(source) => source.leaves(within),
-            Self::Failed(errors) => Box::new(errors.iter().flat_map(move |error| error.leaves(within))),
-            Self::Cleanup { failure, cleanup } => Box::new(failure.leaves(within).chain(cleanup.leaves(within))),
-            leaf => Box::new(iter::once((within, leaf))),
-        }
-    }
-
-    pub(crate) fn map_leaves(self, within: Option<&Name>, map: &impl Fn(Self, Option<&Name>) -> Self) -> Self {
-        match self {
-            Self::At { subject, source } => source.map_leaves(environment_of(&subject).or(within), map).at(subject),
-            Self::Within(Annotated { annotation, source }) => source.map_leaves(Some(&annotation), map).within(Some(annotation)),
-            Self::During { operation, source } => source.map_leaves(within, map).during(operation),
-            Self::Failed(errors) => Self::Failed(errors.into_nonempty_iter().map(|error| error.map_leaves(within, map)).collect()),
-            Self::Cleanup { failure, cleanup } => failure.map_leaves(within, map).cleanup(cleanup.map_leaves(within, map)),
-            leaf => map(leaf, within),
-        }
-    }
-
-    pub(crate) fn is_superseded(&self) -> bool {
-        let is_ended = |cause: &(dyn Error + 'static)| matches!(cause.downcast_ref(), Some(StateFailure::Ended { .. }));
-        self.leaves(None).any(|(_, leaf)| match leaf {
-            Self::Store(failure) => is_ended(failure),
-            leaf => iter::successors(leaf.source(), |&cause| cause.source()).any(is_ended),
-        })
-    }
-
     #[must_use]
-    pub fn is_unfinished(&self) -> bool { self.leaves(None).all(|(_, leaf)| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
+    pub fn is_unfinished(&self) -> bool { self.leaves(None).all(|(_, leaf)| leaf.unfinished().is_some()) }
+
+    pub(crate) fn is_awaited(&self) -> bool { self.leaves(None).all(|(_, leaf)| matches!(leaf.unfinished(), Some(Pending::Awaiting(_)))) }
+
+    fn unfinished(&self) -> Option<&Pending> { if let Self::Change(error) = self { error.pending() } else { self.causes().find_map(<dyn Error>::downcast_ref) } }
+
+    pub(crate) fn is_superseded(&self) -> bool { self.leaves(None).flat_map(|(_, leaf)| leaf.causes()).any(|cause| matches!(cause.downcast_ref(), Some(StateFailure::Ended { .. }))) }
 
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -266,83 +427,12 @@ impl DeploymentError {
             .unwrap_or_default()
     }
 
-    #[must_use]
-    pub fn class(&self) -> FailureClass {
-        match self {
-            Self::Failed(errors) => errors.nonempty_iter().map(Self::class).max(),
-            Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::Within(Annotated { source, .. }) => source.class(),
-            Self::Shared(source) => source.class(),
-            Self::Foreign(Annotated { annotation, .. }) => *annotation,
-            Self::Change(error) => (&error.fault).into(),
-            Self::Store(error) => error.into(),
-            Self::Session { source, .. } => source.into(),
-            Self::Ssh(error) => error.into(),
-            Self::Account(error) => error.into(),
-            Self::Repository(error) => error.into(),
-            Self::Retirement(error) => FailureClass::from(&**error),
-            Self::Postgres(error) => error.into(),
-            Self::Queues { source, .. } => source.into(),
-            Self::RunFailed { failure, .. } => failure.class,
-            Self::Ended { .. } => FailureClass::Retry,
-            Self::Regroup => FailureClass::Forbidden,
-            Self::Unplanned { .. } => FailureClass::Defect,
-            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Reported(_) | Self::Unread(_) | Self::Unreleased { .. } | Self::Unresolved(_) | Self::Unsupplied(_) => FailureClass::Unavailable,
-            Self::Definition(_)
-            | Self::Destination { .. }
-            | Self::NoArchive(_)
-            | Self::Refused { .. }
-            | Self::Resource { .. }
-            | Self::Stale { .. }
-            | Self::Undeclared { .. }
-            | Self::Unsupported { .. } => FailureClass::Refused,
-        }
-    }
-
-    pub(crate) fn foreign(class: FailureClass, source: impl Error + Send + Sync + 'static) -> Self { Self::Foreign(Annotated { annotation: class, source: Box::new(source) }) }
-
-    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
-
-    pub(crate) fn collected<T>(outcomes: impl IntoIterator<Item = Result<T, Self>>) -> Result<Vec<T>, Self> {
-        let (values, errors): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
-        Self::all(errors).map(|()| values)
-    }
-
-    pub(crate) fn unsupplied(producer: Producer, value: impl fmt::Display) -> Self { Self::Unsupplied(BTreeMap::from([(producer, BTreeSet::from([value.to_string()]))])) }
-
-    #[must_use]
-    pub fn at(self, subject: impl Into<Subject>) -> Self {
-        match (subject.into(), self) {
-            (Subject::Declared(address), Self::Change(error)) if address == error.address => error.into(),
-            (subject, Self::Failed(failures)) => Self::Failed(failures.into_nonempty_iter().map(|failure| failure.at(subject.clone())).collect()),
-            (subject, Self::At { subject: held, source }) if subject == held => Self::At { subject, source },
-            (subject, source) => Self::At { subject, source: Box::new(source) },
-        }
-    }
-
-    #[must_use]
-    pub fn during(self, operation: impl Into<Cow<'static, str>>) -> Self { Self::During { operation: operation.into(), source: Box::new(self) } }
-
-    pub(crate) fn within(self, environment: Option<Name>) -> Self {
-        match environment {
-            Some(environment) => Self::Within(Annotated { annotation: environment, source: Box::new(self) }),
-            None => self,
-        }
-    }
+    // --- [RESULTS]
 
     pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
         match result {
-            Err(error) if error.leaves(None).any(|(_, leaf)| matches!(leaf, Self::Store(_) | Self::Change(ChangeError { fault: Fault::Unrecorded(_), .. }))) => Err(error),
+            Err(error) if error.is_unrecorded() => Err(error),
             result => Ok(result),
-        }
-    }
-
-    pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { failure: Box::new(self), cleanup: Box::new(cleanup.into()) } }
-
-    pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
-        match (result, cleanup) {
-            (Err(source), Err(failure)) => Err(source.cleanup(failure)),
-            (result, Ok(())) => result,
-            (Ok(_), Err(failure)) => Err(failure),
         }
     }
 
@@ -355,7 +445,29 @@ impl DeploymentError {
 }
 
 impl StepError<Address> for DeploymentError {
-    fn is_stopped(&self) -> bool { self.leaves(None).all(|(_, leaf)| matches!(leaf, Self::Change(error) if error.is_stopped())) }
+    fn pending(&self) -> Option<&Pending> {
+        self.leaves(None).map(|(_, leaf)| leaf.unfinished()).max_by_key(|pending| match pending {
+            Some(Pending::Stopped) => 0,
+            Some(Pending::Expired) => 1,
+            Some(Pending::Awaiting(_)) => 2,
+            None => 3,
+            Some(Pending::Unobserved | Pending::Underway) => 4,
+        })?
+    }
+
+    fn is_unrecorded(&self) -> bool {
+        self.leaves(None).any(|(_, leaf)| match leaf {
+            Self::Store(_) => true,
+            Self::Change(error) => error.is_unrecorded(),
+            leaf => leaf.causes().any(<dyn Error>::is::<LedgerError>),
+        })
+    }
+
+    fn with_cleanup(self, cleanup: Self) -> Self { self.cleanup(cleanup) }
+}
+
+impl From<SshError> for DeploymentError {
+    fn from(error: SshError) -> Self { Arc::new(error).into() }
 }
 
 impl<E> From<NEVec<E>> for DeploymentError
@@ -389,6 +501,9 @@ macro_rules! foreign {
 }
 
 converted! {
+    ChangeError<Address> => |value| Self::Change(Box::new(value)),
+    PostgresError => |value| Self::Postgres(Box::new(value)),
+    ProviderError => |value| Self::Provider(Box::new(value)),
     bollard::errors::Error => |value| DockerError::from(value).into(),
     serde_json::Error => |value| Self::foreign(FailureClass::Defect, value).during("write a value as JSON"),
     serde_path_to_error::Error<serde_json::Error> => |value| Self::foreign(FailureClass::Refused, value).during("read the recorded JSON value"),
@@ -397,8 +512,8 @@ converted! {
     ContainerError => |value| match value {
         ContainerError::Docker(source) => (*source).into(),
         ContainerError::Store(source) => source.into(),
+        value => Self::foreign(value.kind().into(), value),
     },
-    EvaluationError => |value| Self::Definition(Box::new(value)),
     DockerError => |value| match value {
         DockerError::Cleanup { failure, cleanup } => Self::from(*failure).cleanup(*cleanup),
         value => Self::foreign(FailureClass::from(&value), value),
@@ -407,25 +522,19 @@ converted! {
         DocumentError::Rules { refusals, .. } => Self::Refused { refusals, environment: None },
         DocumentError::Shape(source) => source.into(),
     },
-    DnsError => |value| AccountError::from(value).into(),
-    Failure<Address, ProviderError> => |value| match value {
-        Failure::Change(error) => error.into(),
-        Failure::Effect(error) => error.into(),
+    zirbana_provisioning::errors::Failure<Address, ProviderError> => |value| match value {
+        zirbana_provisioning::errors::Failure::Change(error) => error.into(),
+        zirbana_provisioning::errors::Failure::Effect(error) => error.into(),
+        zirbana_provisioning::errors::Failure::Unrestored { failure, cleanup } => Self::from(*failure).cleanup(*cleanup),
     },
     EcosystemError => |value| BuildError::from(value).into(),
-    GitHubError => |value| ReconcileError::from(value).into(),
     InvalidValue => |value| Self::from(Refusal::from(value)),
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     PlanError => |value| match value {
         PlanError::Refused(refusals) => Self::Refused { refusals, environment: None },
         PlanError::Unissued { producer, values } => Self::Unsupplied(BTreeMap::from([(producer.into(), values.iter().map(ToString::to_string).collect())])),
-        value => Self::foreign(FailureClass::Refused, value),
-    },
-    ProviderError => |value| AccountError::from(value).into(),
-    RepositoryError => |value| match value {
-        RepositoryError::Unread(unread) => Self::Unread(unread),
-        value => Self::Repository(value),
+        value => Self::foreign(value.kind().into(), value),
     },
     RouteError => |value| match value {
         RouteError::Docker(source) => Self::from(*source),
@@ -439,8 +548,9 @@ converted! {
 }
 
 foreign! {
-    io::Error, BuildError, CheckoutError, DeliveryError, DeviceError, Invalid<Address>, InvalidHost, InvalidSetting, LimaError, MachineError, PathError, PreparationError, ProjectError, ReconcileError,
-    RecordError, RegistryError, ServiceError, StoreError, TerminalError,
+    io::Error, BuildError, CertificateError, DeliveryError, DeviceError, DnsError, DownloadError, FirewallError, GitHubError, Invalid<Address>, InvalidHost, InvalidSetting, JobsError,
+        KubernetesError, LeaseError, LimaError, MachineError, MaintenanceError, MeshError,
+    PreparationError, ProjectError, RecordError, RegistryError, RequestError, ServerError, ServiceError, StoreError, TerminalError, VolumeError,
 }
 
 // --- [SCOPES]
@@ -470,6 +580,8 @@ impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
 
 pub(crate) fn refused(address: &Address, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { address: Box::new(address.clone()), reason: reason.into() } }
 
+pub(crate) fn unsupported_by(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }
+
 pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, DeploymentError>) -> Result<(A, B), DeploymentError> {
     Validated::from(first).map2(Validated::from(second), |first, second| (first, second)).ok().map_err(DeploymentError::from)
 }
@@ -484,19 +596,6 @@ fn listed(kind: Kind, missing: &Name, held: &[Name]) -> impl fmt::Display {
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),
-        }
-    })
-}
-
-fn unresolved(plan: &Plan) -> impl fmt::Display {
-    fmt::from_fn(|out| match &plan.scope {
-        Scope::Local { failures, .. } => failures.iter().try_for_each(|failure| write!(out, "\n{}", Report::new(failure))),
-        Scope::Named { inventory, .. } => {
-            inventory.unscheduled.iter().try_for_each(|failure| write!(out, "\n{}", Report::new(failure)))?;
-            inventory.unresolved().try_for_each(|(subject, reason)| match subject {
-                Some(subject) => write!(out, "\n`{subject}`: {reason}"),
-                None => write!(out, "\n{reason}"),
-            })
         }
     })
 }

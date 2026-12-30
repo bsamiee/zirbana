@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{error::Error, num::NonZero};
+use core::{assert_matches, error::Error, num::NonZero};
 use std::io;
 use std::sync::{Arc, nonpoison::Mutex};
 
@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio_util::task::AbortOnDropHandle;
-use zirbana_docker::containers::output::Stream;
+use zirbana_docker::output::Stream;
 use zirbana_docker::progress::{Event, Observer, Progress};
-use zirbana_docker::{Docker, Host};
+use zirbana_docker::{Docker, DockerError, Host};
 use zirbana_registry::PinnedImage;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -58,6 +58,13 @@ async fn a_pull_outlasts_a_rate_limit_that_ends_within_a_minute() -> Result<(), 
     let served = daemon(registry(answer, LIMITED + 1))?;
     let image = web().parse::<PinnedImage>()?;
     assert_eq!(served.docker.acquire(&image, None).await?.id, image.digest);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pull_that_brings_another_image_is_refused() -> Result<(), Box<dyn Error>> {
+    let (served, image) = (daemon(registry(|_| lines(None), usize::MAX))?, web().parse::<PinnedImage>()?);
+    assert_matches!(served.docker.acquire(&image, None).await, Err(DockerError::ImageChanged { digest, .. }) if digest == image.digest);
     Ok(())
 }
 

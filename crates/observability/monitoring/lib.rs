@@ -1,17 +1,35 @@
-#![feature(default_field_values, error_reporter)]
+#![feature(array_try_map, default_field_values, float_gamma)]
+#![cfg_attr(feature = "probes", feature(error_reporter))]
+#![cfg_attr(feature = "storage", feature(cmp_minmax))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod alerts;
-pub mod captures;
-#[cfg(feature = "probes")]
-pub mod objectives;
-#[cfg(feature = "probes")]
-pub mod probes;
-#[cfg(feature = "storage")]
-pub mod storage;
+pub mod comparison;
+pub mod contact;
+pub mod loss;
+pub mod schedules;
 pub mod thresholds;
-mod timing;
+
+cfg_select! {
+    feature = "probes" => {
+        pub mod objectives;
+        pub mod probes;
+
+        pub use objectives::ServiceLevelObjective;
+        pub use probes::Probe;
+    }
+    _ => {}
+}
+
+cfg_select! {
+    feature = "storage" => {
+        pub mod storage;
+
+        pub use storage::MonitoringStore;
+    }
+    _ => {}
+}
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,12 +43,3 @@ pub struct InvalidSetting {
 impl InvalidSetting {
     pub(crate) fn new(setting: &'static str, reason: impl Into<String>) -> Self { Self { setting, reason: reason.into() } }
 }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-#[cfg(feature = "probes")]
-pub use objectives::ServiceLevelObjective;
-#[cfg(feature = "probes")]
-pub use probes::Probe;
-#[cfg(feature = "storage")]
-pub use storage::MonitoringStore;

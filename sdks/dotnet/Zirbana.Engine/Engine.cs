@@ -33,7 +33,9 @@ public sealed partial class Engine
         cancellationToken.ThrowIfCancellationRequested();
         using SafeFileHandle input = File.OpenNullHandle();
         ProcessStartInfo command = Command(arguments);
-        (command.StandardInputHandle, command.RedirectStandardOutput, command.RedirectStandardError) = (input, true, true);
+        command.StandardInputHandle = input;
+        command.RedirectStandardOutput = true;
+        command.RedirectStandardError = true;
         using Process engine = Process.Start(command)!;
         await using CancellationTokenRegistration interruption = cancellationToken.Register(() => engine.Signal(PosixSignal.SIGTERM));
         using CancellationTokenSource stopped = new();
@@ -58,7 +60,8 @@ public sealed partial class Engine
     private Process Attach(string exchange)
     {
         ProcessStartInfo command = Command("internal", exchange);
-        (command.RedirectStandardInput, command.RedirectStandardOutput) = (true, true);
+        command.RedirectStandardInput = true;
+        command.RedirectStandardOutput = true;
         return Process.Start(command)!;
     }
 

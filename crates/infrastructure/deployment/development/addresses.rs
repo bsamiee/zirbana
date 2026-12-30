@@ -11,71 +11,21 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
-use url::Url;
 use zirbana::app::process::Ready;
 use zirbana::project::Document;
 use zirbana::reference::{Address, ProcessReference};
 use zirbana_docker::Project;
-use zirbana_docker::containers::ports::{self, Reservation};
+use zirbana_docker::ports::{self, Reservation};
 use zirbana_leases::{Client, Handle, Lease, LeaseError};
 use zirbana_reverse_proxy::tcp::{Upstream, forward};
 
-use super::checkouts::{Checkout, Records};
 use super::sessions::{ComponentKey, LeaseAction, LeaseRequest, Serves, Status, Substitute};
-use crate::host::ownership::{checkout_name, network_alias};
+use crate::host::ownership::network_alias;
 use crate::host::paths::EngineHome;
-use crate::{DeploymentError, Exchange};
+use crate::state::checkouts::{Listening, Records, listening};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-pub struct Endpoint {
-    #[schemars(with = "String")]
-    pub url: Url,
-    pub host: SocketAddr,
-    pub network: String,
-}
-
-// --- [ENDPOINTS]
-
-#[derive(Debug)]
-struct Listening {
-    workload: Address,
-    name: String,
-    alias: String,
-    port: NonZero<u16>,
-}
-
-fn processes(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
-    document.apps.iter().flat_map(move |app| {
-        app.processes().filter_map(move |(process, declared)| {
-            let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
-            let (name, alias) = (format!("{process}.{}", app.id.name()), network_alias(project, reference.hostname()));
-            Some(Listening { workload: (&reference).into(), name, alias, port: app.serving_port(declared)? })
-        })
-    })
-}
-
-fn containers(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
-    document.local.containers.iter().filter_map(move |container| {
-        let name = container.id.name();
-        Some(Listening { workload: (&container.id).into(), name: name.to_string(), alias: network_alias(project, name), port: container.port? })
-    })
-}
-
-impl Checkout {
-    #[must_use]
-    #[expect(clippy::expect_used, reason = "names and a digest form a hostname")]
-    pub fn endpoints(&self, project: &Project, document: &Document) -> BTreeMap<Address, Endpoint> {
-        let checkout = checkout_name(project);
-        let published = processes(project, document).chain(containers(project, document)).filter_map(|Listening { workload, name, alias, port }| {
-            let published = self.ports.get(&workload)?.get();
-            let url = format!("http://{name}.{checkout}.localhost:{published}").parse().expect("the URL of a workload");
-            Some((workload, Endpoint { url, host: (Ipv4Addr::LOCALHOST, published).into(), network: format!("{alias}:{port}") }))
-        });
-        published.collect()
-    }
-}
 
 // --- [LISTENERS]
 
@@ -107,7 +57,7 @@ impl Listener {
 // --- [PORTS]
 
 pub(super) fn vacant(project: &Project, document: &Document, workloads: &BTreeSet<Address>, recorded: &BTreeMap<Address, NonZero<u16>>) -> BTreeSet<Address> {
-    let listening = processes(project, document).chain(containers(project, document)).map(|listening| listening.workload);
+    let listening = listening(project, document).map(|listening| listening.workload);
     listening.filter(|workload| workloads.contains(workload) && !recorded.contains_key(workload)).collect()
 }
 
@@ -170,7 +120,7 @@ impl Routes {
         let taken = routes.values().filter_map(|route| route.program?.port).chain(elsewhere).collect::<BTreeSet<_>>();
         let route = routes.entry(process.clone()).or_default();
         let is_vacant = route.program.is_none();
-        is_vacant.ok_or_else(|| DeploymentError::Reported(format!("a program of this computer already runs in place of `{}`. End it first", process.component)))?;
+        is_vacant.ok_or_else(|| DeploymentError::reported(FailureClass::Refused, format!("a program of this computer already runs in place of `{}`. End it first", process.component)))?;
         let reserving = declared.map(|port| {
             let candidates = iter::chain([port], ports::lasting(&taken)).filter(|port| !taken.contains(port));
             ports::reserve(candidates)?.ok_or_else(|| io::Error::from(io::ErrorKind::AddrInUse))
@@ -256,7 +206,7 @@ impl Leases {
         match self.relays.get(alias) {
             Some(relay) if (relay.port, relay.target) == (port, target) => Ok(()),
             former => {
-                let former = former.map(|relay| relay.handle);
+                let former = former.map(|relay| relay.handle.clone());
                 let Lease { handle, values: () } = self.acquire(LeaseRequest::Relay { checkout: checkout.to_owned(), alias: alias.to_owned(), port, target }).await?;
                 self.relays.insert(alias.to_owned(), Relaying { handle, port, target });
                 match former {
@@ -295,7 +245,7 @@ impl Addresses {
 
     pub(crate) async fn retain(&self, components: &BTreeSet<Address>) -> Result<(), DeploymentError> {
         let mut leases = self.leases.lock().await;
-        let former = leases.components.iter().filter(|(component, _)| !components.contains(*component)).map(|(component, &handle)| (component.clone(), handle)).collect::<Vec<_>>();
+        let former = leases.components.iter().filter(|(component, _)| !components.contains(*component)).map(|(component, handle)| (component.clone(), handle.clone())).collect::<Vec<_>>();
         for (component, handle) in former {
             leases.release(handle).await?;
             leases.components.remove(&component);
@@ -312,9 +262,9 @@ impl Addresses {
 
     pub(crate) async fn open(&self, recorded: &BTreeMap<Address, NonZero<u16>>, document: &Document, workloads: &BTreeSet<Address>) -> Result<BTreeMap<Address, NonZero<u16>>, DeploymentError> {
         let mut leases = self.leases.lock().await;
-        let declared = processes(&self.project, document).chain(containers(&self.project, document)).filter(|listening| workloads.contains(&listening.workload));
+        let declared = listening(&self.project, document).filter(|listening| workloads.contains(&listening.workload));
         let listening = declared.map(|listening| (listening.workload.clone(), listening)).collect::<BTreeMap<_, _>>();
-        let former = leases.listeners.iter().filter(|(workload, _)| !listening.contains_key(*workload)).map(|(workload, opened)| (workload.clone(), opened.handle)).collect::<Vec<_>>();
+        let former = leases.listeners.iter().filter(|(workload, _)| !listening.contains_key(*workload)).map(|(workload, opened)| (workload.clone(), opened.handle.clone())).collect::<Vec<_>>();
         for (workload, listening) in listening {
             match leases.listeners.get_mut(&workload) {
                 Some(opened) => opened.listening = listening,
@@ -334,8 +284,8 @@ impl Addresses {
 
     pub(crate) async fn direct(&self, workload: &Address, upstream: Upstream) -> Result<(), DeploymentError> {
         let mut leases = self.leases.lock().await;
-        let Some(handle) = leases.listeners.get(workload).map(|opened| opened.handle) else { return Ok(()) };
-        leases.client.perform(handle, &LeaseAction::Direct(upstream)).await.map_err(failed)
+        let Some(handle) = leases.listeners.get(workload).map(|opened| opened.handle.clone()) else { return Ok(()) };
+        leases.client.perform(&handle, &LeaseAction::Direct(upstream)).await.map_err(failed)
     }
 
     pub(crate) async fn substitute(&self, process: &ProcessReference) -> Result<Option<NonZero<u16>>, DeploymentError> {
@@ -360,4 +310,4 @@ impl Addresses {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn failed(source: LeaseError) -> DeploymentError { DeploymentError::Session { exchange: Exchange::Address, source } }
+fn failed(source: LeaseError) -> DeploymentError { DeploymentError::from(source).during("give a program its address") }

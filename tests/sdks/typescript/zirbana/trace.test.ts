@@ -1,63 +1,35 @@
 import assert from 'node:assert/strict';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { setImmediate } from 'node:timers/promises';
-import { context, createContextKey, propagation, ROOT_CONTEXT, type Context } from '@opentelemetry/api';
+import { context, ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { send } from 'zirbana/jobs';
-import { delivery, queue, runWorker, SHUTDOWN } from './exchange.ts';
+import { queue } from './exchange.ts';
+import { installTracing } from './tracing.ts';
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-await test('a job carries the trace of its sender to its handler, and a stated header wins', { timeout: 10_000 }, async (suite) => {
-    const [held, trace] = [new AsyncLocalStorage<Context>(), createContextKey('trace')];
-    context.setGlobalContextManager({
-        active: () => held.getStore() ?? ROOT_CONTEXT,
-        with: (entered, run, self, ...given) => held.run(entered, () => run.apply(self, given)),
-        bind: (_context, target) => target,
-        enable() { return this; },
-        disable() { return this; },
-    });
-    propagation.setGlobalPropagator({
-        inject: (active, carrier, setter) => { setter.set(carrier, 'traceparent', String(active.getValue(trace))); },
-        extract: (active, carrier, getter) => active.setValue(trace, getter.get(carrier, 'traceparent')),
-        fields: () => ['traceparent'],
-    });
-    suite.after(() => {
-        context.disable();
-        propagation.disable();
-    });
+await test('a send carries the trace it is made in, and a stated header wins', async () => {
+    installTracing();
     const transaction = { query: (_text: string, parameters: readonly unknown[]) => Promise.resolve({ rows: [{ id: parameters[4] }] }) };
-    const sent = (headers?: Readonly<Record<string, string>>) =>
-        context.with(ROOT_CONTEXT.setValue(trace, 'order'), () => send(transaction, { ...queue, role: 'sender' }, null, { headers }));
-    assert.deepEqual([await sent(), await sent({ traceparent: 'stated' })], [{ id: '{"traceparent":"order"}' }, { id: '{"traceparent":"stated"}' }]);
-
-    const observed: unknown[] = [];
-    const raw = delivery('null', 1, '{"Traceparent":"order"}').toString('latin1');
-    await runWorker(suite, { turns: [{ engine: [], raw, worker: [null] }, SHUTDOWN] }, async () => {
-        await setImmediate();
-        observed.push(context.active().getValue(trace));
-    });
-    assert.deepEqual(observed, ['order']);
+    const active = trace.setSpanContext(ROOT_CONTEXT, { traceId: '0af7651916cd43dd8448eb211c80319c', spanId: 'b7ad6b7169203331', traceFlags: 1 });
+    const sent = (headers?: Readonly<Record<string, string>>) => context.with(active, () => send(transaction, { ...queue, role: 'sender' }, null, { headers }));
+    assert.deepEqual([await sent(), await sent({ traceparent: 'stated' })], [{ id: '{"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}' }, { id: '{"traceparent":"stated"}' }]);
 });
 
 await Promise.all([
-    { api: 'absent', resolved: "next(specifier, { ...context, parentURL: 'file:///absent.js' })", warned: [] },
-    {
-        api: 'broken',
-        resolved: "{ shortCircuit: true, format: 'module', url: 'data:text/javascript,throw new Error(%22no global scope%22)' }",
-        warned: ['@opentelemetry/api is installed and does not load, so jobs carry no trace: no global scope'],
-    },
-].map(({ api, resolved, warned }) => test(`jobs are sent without a trace where the tracing API is ${api}, and a broken one is named once`, { timeout: 10_000 }, () => {
+    { api: 'absent', resolved: "next(specifier, { ...context, parentURL: 'file:///absent.js' })", warnings: 0 },
+    { api: 'broken', resolved: "{ shortCircuit: true, format: 'module', url: 'data:text/javascript,throw new Error(%22no global scope%22)' }", warnings: 1 },
+].map(({ api, resolved, warnings }) => test(`jobs are sent without a trace where the tracing API is ${api}, and a broken one is named once`, { timeout: 10_000 }, () => {
     const program = `
         import { registerHooks } from 'node:module';
         registerHooks({ resolve: (specifier, context, next) => (specifier === '@opentelemetry/api' ? ${resolved} : next(specifier, context)) });
-        process.on('warning', ({ message }) => { console.log(message); });
+        let warnings = 0;
+        process.on('warning', () => { warnings += 1; });
         const { send } = await import('zirbana/jobs');
         const transaction = { query: (_text, parameters) => Promise.resolve({ rows: [{ id: parameters[4] }] }) };
         const sent = await Promise.all([1, 2].map(() => send(transaction, { name: 'mail', role: 'sender' }, null)));
-        process.on('exit', () => { console.log(...sent.map(({ id }) => id)); });
+        process.on('exit', () => { console.log(JSON.stringify([warnings, ...sent.map(({ id }) => id)])); });
     `;
     const { status, stdout } = spawnSync(process.execPath, ['--input-type=module', '--eval', program], { cwd: import.meta.dirname, encoding: 'utf8' });
-    assert.deepEqual([status, stdout.trimEnd().split('\n')], [0, [...warned, '{} {}']]);
+    assert.deepEqual([status, JSON.parse(stdout)], [0, [warnings, '{}', '{}']]);
 })));

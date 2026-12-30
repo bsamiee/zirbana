@@ -1,17 +1,16 @@
-use core::{iter, ops::Range};
-use std::collections::BTreeSet;
+use core::ops::Range;
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_costexplorer::Client;
 use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, Group, GroupDefinition, GroupDefinitionType, ResultByTime};
-use futures::{StreamExt, future::join3, stream};
-use itertools::Itertools;
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
-use zirbana_accounts::aws::{Account, account_id, read_error};
+use zirbana_accounts::aws::{Account, read_error};
 use zirbana_accounts::{Provider, ProviderError, http::pages};
 
-use super::{Billing, Charge, ChargeCategory, Statement};
+use super::{Billing, Charge, ChargeCategory, Entry};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -20,89 +19,104 @@ const QUANTITY: &str = "UsageQuantity";
 
 const USAGE: [&str; 4] = ["DiscountedUsage", "SavingsPlanCoveredUsage", "SavingsPlanNegation", "Usage"];
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Breakdown {
+    Regions,
+    Resources,
+    RecordTypes,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Billing for Account {
-    async fn statement(&self, period: Range<Date>, at: Timestamp) -> Result<Statement, ProviderError> {
-        let account = account_id(self.config()).await?;
-        let client = Client::new(self.config());
-        let resource_window_start = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).max(period.start).min(period.end);
-        let (by_resource, older_by_region, beside_usage) = Box::pin(join3(
-            charges(&client, &account, &Dimension::ResourceId, resource_window_start..period.end),
-            charges(&client, &account, &Dimension::Region, period.start..resource_window_start),
-            charges(&client, &account, &Dimension::RecordType, period.clone()),
-        ))
-        .await;
-        let complete_by_resource = by_resource.iter().all(Result::is_ok);
-        let recent_start = if complete_by_resource { period.end } else { resource_window_start };
-        let recent_by_region = charges(&client, &account, &Dimension::Region, recent_start..period.end).await;
-        let covered =
-            recent_by_region.iter().any(Result::is_err).then(|| recent_by_region.iter().filter_map(|row| row.as_ref().ok()).map(|row| (row.period_start, &row.service_name)).collect::<BTreeSet<_>>());
-        let recent = by_resource.into_iter().filter_ok(|row| complete_by_resource || covered.as_ref().is_some_and(|seen| !seen.contains(&(row.period_start, &row.service_name)))).collect::<Vec<_>>();
-        Ok(Statement::new(Provider::Aws, Some(account), period, recent.into_iter().chain(recent_by_region).chain(older_by_region).chain(beside_usage)))
+    fn supplier(&self) -> Provider { Provider::Aws }
+
+    fn entries(&self, Range { start, end }: Range<Date>, at: Timestamp) -> Vec<BoxStream<'_, Result<Entry, ProviderError>>> {
+        let recent = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).max(start).min(end);
+        let by_resource = async move {
+            match charges(self, Breakdown::Resources, recent..end).try_collect::<Vec<_>>().await {
+                Ok(entries) => stream::iter(entries).map(Ok).left_stream(),
+                Err(error) => {
+                    let resources = format!("resources since {recent}, so the charges name their region alone: {}", Report::new(error));
+                    stream::iter([Ok(Entry::Omission(resources))]).chain(charges(self, Breakdown::Regions, recent..end)).right_stream()
+                }
+            }
+        };
+        let account = async move { self.account_id().await.map(Entry::Account) };
+        vec![account.into_stream().boxed(), charges(self, Breakdown::Regions, start..recent).boxed(), by_resource.flatten_stream().boxed(), charges(self, Breakdown::RecordTypes, start..end).boxed()]
     }
 }
 
-async fn charges(client: &Client, account: &str, detail: &Dimension, Range { start, end }: Range<Date>) -> Vec<Result<Charge, ProviderError>> {
-    let rows = pages(Provider::Aws, None, async |token: Option<String>| {
-        let interval = DateInterval::builder().start(start.to_string()).end(end.to_string()).build().map_err(ProviderError::sdk(Provider::Aws, "form the Cost Explorer date range"))?;
-        let among = |key: Dimension, values: Vec<String>| Expression::builder().dimensions(DimensionValues::builder().key(key).set_values(Some(values)).build()).build();
-        let usage = among(Dimension::RecordType, USAGE.map(str::to_owned).to_vec());
-        let record_types = if *detail == Dimension::RecordType { Expression::builder().not(usage).build() } else { usage };
-        let filter = Expression::builder().and(among(Dimension::LinkedAccount, vec![account.to_owned()])).and(record_types).build();
-        let groups = [&Dimension::Service, detail].map(|dimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(dimension.as_str()).build()).to_vec();
-        let metrics = [COST, QUANTITY].map(str::to_owned).to_vec();
-        macro_rules! read {
-            ($call:expr, $operation:literal) => {{
-                let request = $call.time_period(interval).granularity(Granularity::Daily).filter(filter).set_group_by(Some(groups)).set_metrics(Some(metrics)).set_next_page_token(token);
-                let answer = request.send().await.map_err(read_error($operation))?;
-                (answer.results_by_time, answer.next_page_token)
-            }};
-        }
-        let (days, next) = match detail {
-            Dimension::ResourceId => read!(client.get_cost_and_usage_with_resources(), "read Cost Explorer usage by resource"),
-            Dimension::RecordType => read!(client.get_cost_and_usage(), "read Cost Explorer fees, taxes, credits and refunds"),
-            _ => read!(client.get_cost_and_usage(), "read Cost Explorer usage by region"),
-        };
-        let days = days.ok_or_else(|| ProviderError::sdk(Provider::Aws, "read Cost Explorer charges")("the response omitted ResultsByTime"))?;
-        Ok((days.iter().flat_map(|day| day.groups().iter().map(|group| charge(detail, day, group))).collect::<Vec<_>>(), Ok(next.filter(|page| !page.is_empty()).map(Some))))
+fn charges(account: &Account, breakdown: Breakdown, period: Range<Date>) -> impl Stream<Item = Result<Entry, ProviderError>> + Send + '_ {
+    let rows = Some(period).filter(|period| !period.is_empty()).map(|period| {
+        let read = move |token| page(account, breakdown, period.clone(), token).map_ok(|(rows, next)| (rows, Ok(next.map(Some))));
+        pages(Provider::Aws, None, read)
     });
-    stream::iter((start < end).then_some(rows)).flatten().map(Result::flatten).collect().await
+    stream::iter(rows).flatten().map(|row| row.flatten().map(Entry::Charge))
 }
 
-fn charge(detail: &Dimension, day: &ResultByTime, group: &Group) -> Result<Charge, ProviderError> {
+async fn page(account: &Account, breakdown: Breakdown, Range { start, end }: Range<Date>, token: Option<String>) -> Result<(Vec<Result<Charge, ProviderError>>, Option<String>), ProviderError> {
+    let (client, own) = (Client::new(account.config()), account.account_id().await?);
+    let interval = DateInterval::builder().start(start.to_string()).end(end.to_string()).build().map_err(ProviderError::sdk(Provider::Aws, "form the Cost Explorer date range"))?;
+    let among = |key: Dimension, values: Vec<String>| Expression::builder().dimensions(DimensionValues::builder().key(key).set_values(Some(values)).build()).build();
+    let usage = among(Dimension::RecordType, USAGE.map(str::to_owned).to_vec());
+    let (dimension, record_types) = match breakdown {
+        Breakdown::Regions => (Dimension::Region, usage),
+        Breakdown::Resources => (Dimension::ResourceId, usage),
+        Breakdown::RecordTypes => (Dimension::RecordType, Expression::builder().not(usage).build()),
+    };
+    let filter = Expression::builder().and(among(Dimension::LinkedAccount, vec![own])).and(record_types).build();
+    let groups = [Dimension::Service, dimension].map(|dimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(dimension.as_str()).build()).to_vec();
+    let metrics = [COST, QUANTITY].map(str::to_owned).to_vec();
+    macro_rules! read {
+        ($call:expr, $operation:literal) => {{
+            let request = $call.time_period(interval).granularity(Granularity::Daily).filter(filter).set_group_by(Some(groups)).set_metrics(Some(metrics)).set_next_page_token(token);
+            let answer = request.send().await.map_err(read_error($operation))?;
+            (answer.results_by_time, answer.next_page_token)
+        }};
+    }
+    let (days, next) = match breakdown {
+        Breakdown::Regions => read!(client.get_cost_and_usage(), "read Cost Explorer usage by region"),
+        Breakdown::Resources => read!(client.get_cost_and_usage_with_resources(), "read Cost Explorer usage by resource"),
+        Breakdown::RecordTypes => read!(client.get_cost_and_usage(), "read Cost Explorer fees, taxes, credits and refunds"),
+    };
+    let days = days.ok_or_else(|| ProviderError::sdk(Provider::Aws, "read Cost Explorer charges")("the response omitted ResultsByTime"))?;
+    Ok((days.iter().flat_map(|day| day.groups().iter().map(|group| charge(breakdown, day, group))).collect(), next.filter(|page| !page.is_empty())))
+}
+
+fn charge(breakdown: Breakdown, day: &ResultByTime, group: &Group) -> Result<Charge, ProviderError> {
     let unreadable = || ProviderError::sdk(Provider::Aws, "read a Cost Explorer charge")(format!("incomplete row for {:?}", group.keys()));
     let metric = |name| {
         let value = group.metrics()?.get(name)?;
         Some((value.amount()?.parse::<Decimal>().ok()?, value.unit().filter(|unit| !matches!(*unit, "" | "N/A"))?.to_owned()))
     };
-    let group_key = |dimension: Dimension| {
-        let (_, key) = iter::zip([&Dimension::Service, detail], group.keys()).find(|(grouped, _)| **grouped == dimension)?;
-        (!matches!(key.as_str(), "" | "NoRegion" | "NoResourceId")).then(|| key.clone())
-    };
-    let (billed_cost, billing_currency) = metric(COST).ok_or_else(unreadable)?;
+    let [service, detail] = group.keys().as_array::<2>().ok_or_else(unreadable)?.each_ref().map(|key| Some(key.clone()).filter(|key| !matches!(key.as_str(), "" | "NoRegion" | "NoResourceId")));
+    let (billed_cost, currency) = metric(COST).ok_or_else(unreadable)?;
     let (quantity, unit) = metric(QUANTITY).unzip();
-    let description = group_key(Dimension::RecordType);
-    let category = match description.as_deref() {
-        None => ChargeCategory::Usage,
-        Some("Credit") => ChargeCategory::Credit,
-        Some("Tax") => ChargeCategory::Tax,
-        Some("Fee" | "RIFee" | "SavingsPlanRecurringFee" | "SavingsPlanUpfrontFee" | "Support") => ChargeCategory::Purchase,
-        Some(_) => ChargeCategory::Adjustment,
-    };
-    Ok(Charge {
+    let charge = Charge {
         period_start: day.time_period().and_then(|period| period.start().parse().ok()).ok_or_else(unreadable)?,
-        category,
         billed_cost,
-        billing_currency,
+        billing_currency: currency.parse().map_err(ProviderError::sdk(Provider::Aws, "read the currency of a charge"))?,
         quantity,
         unit,
-        service_name: group_key(Dimension::Service),
-        region_id: group_key(Dimension::Region),
-        resource_id: group_key(Dimension::ResourceId),
-        description,
+        service_name: service,
         estimated: day.estimated(),
         ..
+    };
+    Ok(match breakdown {
+        Breakdown::Regions => Charge { region_id: detail, ..charge },
+        Breakdown::Resources => Charge { resource_id: detail, ..charge },
+        Breakdown::RecordTypes => {
+            let category = match detail.as_deref() {
+                Some("Credit") => ChargeCategory::Credit,
+                Some("Tax") => ChargeCategory::Tax,
+                Some("Fee" | "RIFee" | "SavingsPlanRecurringFee" | "SavingsPlanUpfrontFee" | "Support") => ChargeCategory::Purchase,
+                Some(_) | None => ChargeCategory::Adjustment,
+            };
+            Charge { category, description: detail, ..charge }
+        }
     })
 }

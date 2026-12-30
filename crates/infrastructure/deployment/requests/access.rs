@@ -1,23 +1,29 @@
 use std::ffi::OsString;
 
-use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::{As, FromInto};
 use zirbana::reference::{Address, LOCAL};
-use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::process;
 
-use super::{Command, Moment, Streams, defined};
+use super::{Answered, Moment, Operation, Process, Reply, Streams, defined, operations};
+use crate::DeploymentError;
 use crate::definition::target::Target;
+use crate::development::command::Program;
 use crate::host::{Host, Run};
-use crate::{Cancel, DeploymentError};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod connect;
+mod containers;
+mod logs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Connect {
-    #[arg(help = "Address of a machine, process, resource or container, such as app:shop/database:db. Prefix it with machine:<name>/ to select a host")]
+    #[arg(help = "Address of a machine, process, resource or container, such as app:shop/database:db. Prefix it with machine:<name>/ or cluster:<name>/ to select a host")]
     pub name: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
@@ -45,18 +51,27 @@ pub struct Exec {
     pub stdin: Option<String>,
 }
 
-#[async_trait(?Send)]
-impl Command for Exec {
-    async fn execute(self, run: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+impl Operation for Exec {
+    type Answer<'answer> = Process;
+
+    async fn answer(self, run: &Run, host: &Host, mut reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
         let Self { program, command, stdin } = &self;
-        defined(run, host, async |run, definition| program.exec(run, definition, host, (command, stdin.as_deref()), streams).await).await
+        let streams = match reply.streams() {
+            None => process::Streams::Inherited,
+            Some(Streams { stdout, stderr }) => process::Streams::Copied { input: stdin.as_deref().map(str::as_bytes), stdout, stderr },
+        };
+        let executing = defined(run, host, None, async |run, definition| {
+            let bound = run.bounded(async || definition.bound(host).await).await?;
+            program.exec(run, bound.as_ref().unwrap_or(definition), host, command, streams).await
+        });
+        reply.send(&executing.await?)
     }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
-    #[arg(help = "Address of an app, process, resource or container, such as app:shop/process:web. Prefix it with machine:<name>/ to select a host")]
+    #[arg(help = "Address of an app, process, resource or container, such as app:shop/process:web. Prefix it with machine:<name>/ or cluster:<name>/ to select a host")]
     pub name: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
@@ -82,6 +97,10 @@ impl Logs {
     const fn recent() -> Option<usize> { Some(100) }
 }
 
-// --- [EXPORTS] -------------------------------------------------------------------------
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub use crate::development::access::Program;
+operations! {
+    connect: Run Connect, "Open a machine shell, a service client, or a command inside a deployed container";
+    exec: Run Exec, "Run a local command with the app's settings and service connections";
+    logs: Read Logs, "Read the standard output and errors of every container of an app, process or service";
+}

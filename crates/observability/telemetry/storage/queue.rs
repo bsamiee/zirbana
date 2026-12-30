@@ -1,17 +1,27 @@
 use core::fmt;
+use std::collections::BTreeMap;
 
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Row, types::Text};
-use sqlx_sqlite::SqliteRow;
+use sqlx::types::{Json, Text};
+use sqlx::{FromRow, Row, Transaction};
+use sqlx_sqlite::{Sqlite, SqliteRow};
+use strum::VariantArray;
 
 use super::database::UnixNanos;
-use super::queries::{QueryKind, Request, joined, named};
-use super::retention::{expire_and_commit, expire_history};
+use super::queries::{QueryKind, Request, field, list};
+use super::retention::expire_and_commit;
 use super::{StoreError, TelemetryStore};
 use crate::Signal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subscription {
+    Arrivals,
+    History { endpoint: String, position: u32 },
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +44,7 @@ pub struct QueueStatus {
     pub destination: String,
     pub signal: Signal,
     pub pending: u64,
+    pub history: u64,
     pub bytes: u64,
     pub dropped: u64,
     pub refused: u64,
@@ -48,12 +59,12 @@ pub struct QueueStatus {
 
 impl fmt::Display for QueueStatus {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(&joined(" · ", [
+        out.write_str(&list(" · ", [
             format!("{} {}", self.destination, self.signal),
-            format!("{} pending ({} bytes), {} dropped, {} refused", self.pending, self.bytes, self.dropped, self.refused),
-            named("oldest", self.oldest),
-            named("attempted", self.attempted),
-            named("available", self.available),
+            format!("{} pending ({} bytes, {} of them history), {} dropped, {} refused", self.pending, self.bytes, self.history, self.dropped, self.refused),
+            field("oldest", self.oldest),
+            field("attempted", self.attempted),
+            field("available", self.available),
             self.failure.clone().unwrap_or_default(),
         ]))
     }
@@ -62,49 +73,53 @@ impl fmt::Display for QueueStatus {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl TelemetryStore {
-    pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
+    pub async fn subscribe(&self, subscriptions: &BTreeMap<String, Subscription>, now: Timestamp) -> Result<BTreeMap<String, String>, StoreError> {
         let mut transaction = self.indexed_writer().await?;
-        sqlx::query(
-            "UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE destination = ?1 AND outcome IS NULL;
-             UPDATE telemetry_queue SET owner = NULL, available = NULL, failure = NULL WHERE destination = ?1;",
-        )
-        .bind(destination)
-        .execute(&mut *transaction)
-        .await?;
-        Ok(expire_and_commit(transaction, now).await?)
+        let others = sqlx::query_as::<_, (String, Option<String>)>(
+            "
+            SELECT DISTINCT name, iif(EXISTS (SELECT 1 FROM telemetry_owed WHERE destination = name), endpoint, NULL)
+            FROM telemetry_destination WHERE name NOT IN (SELECT value FROM json_each(?))
+            ",
+        );
+        let others = others.bind(Json(subscriptions.keys().collect::<Vec<_>>())).fetch_all(&mut *transaction).await?;
+        let (leaving, ended): (_, Vec<_>) = others.into_iter().partition_map(|(name, endpoint)| match endpoint {
+            Some(endpoint) => Either::Left((name, endpoint)),
+            None => Either::Right(name),
+        });
+        end_subscriptions(&mut transaction, &ended).await?;
+        let declaration = sqlx::query(
+            "
+            INSERT INTO telemetry_destination (name, signal, endpoint, position, history)
+            SELECT destination.key, signal.value, destination.value ->> 0, destination.value ->> 1, iif(destination.value IS NULL, NULL, 1 + ifnull((SELECT max(sequence) FROM telemetry_batch), 0))
+            FROM json_each(?1) AS destination CROSS JOIN json_each(?2) AS signal WHERE TRUE
+            ON CONFLICT (name, signal) DO UPDATE SET endpoint = excluded.endpoint, position = excluded.position, store = iif(endpoint IS excluded.endpoint, store, NULL),
+                history = iif(endpoint IS excluded.endpoint, history, excluded.history)
+            ",
+        );
+        let stores = subscriptions.iter().map(|(destination, subscription)| match subscription {
+            Subscription::Arrivals => (destination, None),
+            Subscription::History { endpoint, position } => (destination, Some((endpoint, position))),
+        });
+        declaration.bind(Json(stores.collect::<BTreeMap<_, _>>())).bind(Json(Signal::VARIANTS)).execute(&mut *transaction).await?;
+        expire_and_commit(transaction, now).await?;
+        Ok(leaving)
     }
 
-    pub async fn replicate(&self, destination: &str, target: Option<&str>, now: Timestamp) -> Result<(), StoreError> {
+    pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
         let mut transaction = self.indexed_writer().await?;
-        expire_history(&mut transaction, now).await?;
-        let change = match target {
-            Some(target) => sqlx::query("INSERT INTO telemetry_replica VALUES (?, ?) ON CONFLICT (destination) DO UPDATE SET target = excluded.target WHERE target <> excluded.target")
-                .bind(destination)
-                .bind(target),
-            None => sqlx::query("DELETE FROM telemetry_replica WHERE destination = ?").bind(destination),
-        };
-        if change.execute(&mut *transaction).await?.rows_affected() > 0 {
-            let redirect = sqlx::query(
-                "
-                UPDATE telemetry_queue SET owner = NULL, available = NULL, failure = NULL WHERE destination = ?1;
-                UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE destination = ?1 AND history AND outcome IS NULL AND NOT ?2;
-                DELETE FROM telemetry_delivery WHERE destination = ?1 AND replica AND outcome IS NOT NULL;
-                UPDATE telemetry_delivery SET replica = ?2 WHERE destination = ?1 AND outcome IS NULL;
-                WITH history AS MATERIALIZED (
-                    SELECT batch.sequence, batch.signal, received, length(payload) AS bytes, capacity - coalesce(queue.bytes, 0) AS budget,
-                           sum(length(payload)) OVER (PARTITION BY batch.signal ORDER BY received DESC, batch.sequence DESC) AS total
-                    FROM telemetry_batch AS batch JOIN telemetry_limit USING (signal)
-                    LEFT JOIN telemetry_queue AS queue ON queue.destination = ?1 AND queue.signal = batch.signal
-                    WHERE ?2 AND NOT EXISTS (SELECT 1 FROM telemetry_delivery AS owed WHERE owed.destination = ?1 AND owed.batch = batch.sequence AND owed.replica)
-                )
-                INSERT INTO telemetry_delivery (batch, signal, destination, bytes, replica, history, outcome)
-                SELECT sequence, signal, ?1, bytes, TRUE, TRUE, iif(total > budget, 'dropped', NULL) FROM history ORDER BY received, sequence;
-                ",
-            );
-            redirect.bind(destination).bind(target.is_some()).execute(&mut *transaction).await?;
-        }
-        Ok(transaction.commit().await?)
+        end_subscriptions(&mut transaction, &[destination.to_owned()]).await?;
+        Ok(expire_and_commit(transaction, now).await?)
     }
+}
+
+async fn end_subscriptions(transaction: &mut Transaction<'_, Sqlite>, destinations: &[String]) -> sqlx::Result<()> {
+    let end = sqlx::query(
+        "
+        UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE destination IN (SELECT value FROM json_each(?1)) AND outcome IS NULL;
+        UPDATE telemetry_destination SET endpoint = NULL, position = NULL, history = NULL, owner = NULL, available = NULL, failure = NULL WHERE name IN (SELECT value FROM json_each(?1));
+        ",
+    );
+    end.bind(Json(destinations)).execute(&mut **transaction).await.map(drop)
 }
 
 impl Request for QueueQuery {
@@ -115,10 +130,11 @@ impl Request for QueueQuery {
     async fn answer(&self, store: &TelemetryStore, _: Timestamp) -> Result<Queues, StoreError> {
         let queues = sqlx::query_as(
             "
-            SELECT *, (
-                SELECT min(received) FROM telemetry_delivery AS item JOIN telemetry_batch ON telemetry_batch.sequence = item.batch
-                WHERE (item.destination, item.signal) = (queue.destination, queue.signal) AND item.outcome IS NULL
-            ) AS oldest FROM telemetry_queue AS queue WHERE ?1 IS NULL OR signal = ?1 ORDER BY destination, signal
+            SELECT target.name AS destination, target.signal, count(batch) AS pending, coalesce(sum(is_history), 0) AS history, coalesce(sum(length(payload)), 0) AS bytes,
+                   dropped, refused, min(received) AS oldest, attempted, available, failure
+            FROM telemetry_destination AS target LEFT JOIN telemetry_owed AS owed ON (owed.destination, owed.signal) = (target.name, target.signal)
+                LEFT JOIN telemetry_batch ON sequence = batch
+            WHERE ?1 IS NULL OR target.signal = ?1 GROUP BY target.name, target.signal ORDER BY target.name, target.signal
             ",
         );
         Ok(Queues(queues.bind(self.signal.map(Text)).fetch_all(&store.database.reader().await?).await?))
@@ -132,6 +148,7 @@ impl FromRow<'_, SqliteRow> for QueueStatus {
             destination: row.try_get("destination")?,
             signal: row.try_get::<Text<Signal>, _>("signal")?.0,
             pending: row.try_get("pending")?,
+            history: row.try_get("history")?,
             bytes: row.try_get("bytes")?,
             dropped: row.try_get("dropped")?,
             refused: row.try_get("refused")?,

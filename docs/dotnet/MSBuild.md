@@ -63,7 +63,7 @@ Before it writes a reader, the [generator](../../crates/definition/configuration
 
 Evaluate each framework of a project apart. With `TargetFrameworks`, the outer evaluation has an empty `TargetFramework` and the items of no framework. Pass `-p:TargetFramework=<name>` for each entry, and accept the reader only when all of them compile it.
 
-References count when the project states them for every framework, as a package identifier or as the file name of a project. Packages that another package brings along are in no item before a restore. When one framework lacks the reference, the reader embeds its types for all.
+References count when the project states them for every framework, as a package identifier or as the file name of a project. What packages and projects bring along stands in the assets file of the last restore (`ProjectAssetsFile`), under each framework with the assemblies the compiler gets. Before a restore, the projects it refers to are evaluated as well, and one that cannot be evaluated refuses the reader by its name. When one framework lacks the reference, the reader embeds its types for all.
 
 - Pass secrets of a private feed as environment variables, and keep evaluated values out of diagnostics
 - Turn off node reuse for a query, so that no process stays behind
@@ -104,6 +104,8 @@ Our engine package adds a target to the build of every app that uses it. It runs
 |  [03]   | `buildTransitive/<PackageId>.targets` | Builds of direct and indirect consumers. No other name is imported |
 
 - References to a project bring its assembly alone. Files under `runtimes/` and `buildTransitive/` reach consumers of the package
+- Analyzers of a package reach every project behind it, whatever `PrivateAssets` says, as the SDK takes them from the lock file
+- Remove such analyzers from `Analyzer` in `buildTransitive/<PackageId>.targets`, and import that file beside a project reference
 - Pass `Version` as a global property. The referenced library then packs with it and becomes a dependency on that version or a later one
 - `DeterministicTimestamp`, which our `Directory.Build.props` takes from `SOURCE_DATE_EPOCH`, makes archives reproducible. An empty one turns that off
 - Programs in a package can arrive without execute permission. Set `UnixFileMode.UserExecute` before the start

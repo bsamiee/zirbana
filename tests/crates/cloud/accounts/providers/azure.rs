@@ -34,6 +34,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let next = next.map(|first| format!("https://management.azure.com/{address}?api-version=2018-05-01&$skipToken={first}"));
             json_reply(StatusCode::OK, &json!({ "value": shown, "nextLink": next }))
         }
+        ("GET", [server @ .., "instanceView"]) => match objects.resources.get(&resource_key(&server.join("/"))) {
+            Some(_) => json_reply(StatusCode::OK, objects.template("instanceView").unwrap_or(&Value::Null)),
+            None => missing(),
+        },
         ("GET", [owner @ .., kind]) if objects.template(kind).is_some() => {
             let owner = if let [subscriptions, id, "providers", _] = owner { format!("{subscriptions}/{id}/") } else { format!("{}/", owner.join("/")) };
             let (owner, kind) = (resource_key(&owner), kind.to_ascii_lowercase());
@@ -65,7 +69,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let created = json_reply(StatusCode::CREATED, &object);
             if is_in_dns { created } else { with_operation(objects, created) }
         }
-        ("POST", [.., "virtualMachines", _, step @ ("start" | "powerOff" | "deallocate")]) => {
+        ("POST", [.., kind, _, step @ ("start" | "powerOff" | "deallocate")]) if kind.eq_ignore_ascii_case("virtualMachines") => {
             let power = match *step {
                 "start" => "running",
                 "powerOff" => "stopped",
@@ -119,6 +123,7 @@ fn resource(objects: &Objects, place: &str) -> Option<Value> {
             let holder = configurations.find(|held| resource_key(text(held, "/properties/publicIPAddress/id")) == place);
             holder.map_or_else(|| json!({}), |held| json!({ "ipConfiguration": { "id": held["id"] } }))
         }
+        "dnszones" => json!({ "numberOfRecordSets": objects.resources.keys().filter(|held| held.strip_prefix(place).is_some_and(|rest| rest.starts_with('/'))).count() }),
         "natgateways" => json!({ "subnets": users("natGateway") }),
         "routetables" => {
             let routes = array(held, "/properties/routes").iter().map(|route| {

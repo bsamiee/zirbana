@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 use std::{io, sync::Arc};
 
 use bollard::{API_DEFAULT_VERSION, BollardRequest, errors::Error};
-use futures::TryFutureExt;
 use futures::future::{BoxFuture, OptionFuture};
+use futures::{FutureExt, TryFutureExt};
 use http::{Method, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use tokio_util::either::Either;
 use tower::service_fn;
 #[cfg(feature = "ssh")]
-use zirbana_ssh::{SshError, forwarding::Target};
+use zirbana_ssh::{Endpoint, SshError};
 
 #[cfg(feature = "ssh")]
 use crate::client::hosts::SYSTEM_SOCKET;
@@ -50,7 +50,7 @@ pub(super) struct RequestPolicy {
     pub(super) timeout: Option<Duration>,
     pub(super) accepted: Option<Arc<Notify>>,
     #[debug(skip)]
-    pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + Sync>>,
+    pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, io::Result<()>> + Send + Sync>>,
 }
 
 impl Connection for Box<dyn EngineStream> {
@@ -80,13 +80,16 @@ impl Connector {
                 Ok(Box::new(stream))
             }
             #[cfg(feature = "ssh")]
-            Host::Ssh(client) => Ok(Box::new(match self.channel(client).await? {
-                Some(channel) => Either::Left(channel),
-                None => {
-                    let process = client.process(["docker", "system", "dial-stdio"]).await?;
-                    Either::Right(process.fail_on_exit_status().map_err(ConnectionError::from))
-                }
-            })),
+            Host::Ssh(client) => {
+                let client = client.current().await.map_err(ConnectionError::Ssh)?;
+                Ok(Box::new(match self.channel(&client).await? {
+                    Some(channel) => Either::Left(channel),
+                    None => {
+                        let process = client.hold(["docker", "system", "dial-stdio"]).await?;
+                        Either::Right(process.fail_on_exit_status().map_err(ConnectionError::from))
+                    }
+                }))
+            }
         }
     }
 
@@ -96,7 +99,7 @@ impl Connector {
         if known == Some(false) {
             return Ok(None);
         }
-        match client.direct(Target::Unix(SYSTEM_SOCKET.into())).await {
+        match client.direct(Endpoint::Unix(SYSTEM_SOCKET.into())).await {
             Ok(channel) => {
                 self.is_direct.get_or_init(|| true);
                 Ok(Some(channel))
@@ -117,7 +120,7 @@ impl Connector {
 pub(super) fn connect(connector: Connector) -> Result<bollard::Docker, Error> {
     let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).build(service_fn(move |_: Uri| {
         let connector = connector.clone();
-        Box::pin(async move { connector.open().await.map(TokioIo::new) })
+        async move { connector.open().await.map(TokioIo::new) }.boxed()
     }));
     let send = move |mut request: BollardRequest| {
         let policy = request.extensions_mut().remove::<Arc<RequestPolicy>>();

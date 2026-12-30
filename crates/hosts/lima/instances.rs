@@ -1,41 +1,75 @@
 use core::cmp::Ordering;
-use core::future::pending;
 use core::iter;
+use core::num::NonZero;
 use core::time::Duration;
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::io::{self, ErrorKind, SeekFrom};
-use std::os::unix::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use futures::future::{OptionFuture, join_all};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
-use tokio::time::{Instant, sleep, timeout_at};
-use tokio::{net::UnixStream, process::Command};
-use zirbana_filesystem::{Artifact, Download, DownloadError, existing};
-use zirbana_terminal::process::{CommandError, Process, line};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+use tokio::time::{sleep, timeout};
+use zirbana_filesystem::existing;
+
+use crate::events::{AgentStatus, Requirement, latest};
+use crate::limactl::{Lima, LimaError, undecodable};
+use crate::template::{Allocation, Driver, Template};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LISTING: &str = r#"{"instance":{{json .}},"errors":[{{range $index, $error := .Errors}}{{if $index}},{{end}}{{json $error.Error}}{{end}}]}"#;
+
+const IMMUTABLE: [&str; 3] = ["arch", "os", "vmType"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DISCOVERY]
+// --- [OBSERVATIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Stopped,
+    Orphaned,
     Running,
-    Degraded,
     Outdated,
+    Degraded { errors: Vec<String> },
 }
 
-#[derive(Deserialize)]
-struct Listing {
-    status: ListedStatus,
-    #[serde(default, rename = "hostAgentPID")]
-    agent: u32,
-    #[serde(default)]
-    errors: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance {
+    pub name: String,
+    pub directory: PathBuf,
+    pub status: Status,
+    pub driver: Driver,
+    pub allocation: Allocation,
+    pub disk: NonZero<u64>,
+    pub is_protected: bool,
+    pub settings: Map<String, Value>,
+}
+
+impl Instance {
+    fn change(&self, mut declared: Map<String, Value>) -> Result<Change, LimaError> {
+        let current = |setting: &str| self.settings.get(setting).unwrap_or(&Value::Null);
+        declared.retain(|setting, value| setting != "images" && value != current(setting));
+        let immutable = IMMUTABLE.into_iter().find_map(|setting| declared.remove(setting).filter(|value| !value.is_null() && value != "default").and(Some(setting)));
+        match (immutable, &self.status) {
+            (Some(setting), _) => Err(LimaError::Immutable { instance: self.name.clone(), setting: setting.to_owned(), current: current(setting).clone() }),
+            (None, Status::Running) if declared.is_empty() => Ok(Change::Unchanged),
+            (None, Status::Running | Status::Outdated | Status::Degraded { .. }) => Ok(Change::Restart(declared)),
+            (None, Status::Stopped | Status::Orphaned) => Ok(Change::Start(declared)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub address: String,
+    pub port: NonZero<u16>,
+    pub user: String,
+    pub identity: PathBuf,
+    pub known_hosts: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -44,296 +78,270 @@ enum ListedStatus {
     Stopped,
     Broken,
     #[serde(other)]
-    Unknown,
-}
-
-// --- [EVENTS]
-
-#[derive(Deserialize)]
-struct Event {
-    status: AgentStatus,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct AgentStatus {
-    running: bool,
-    degraded: bool,
-    requirement_progress: Option<Requirement>,
+    Other,
 }
 
 #[derive(Deserialize)]
-struct WatchedEvent {
-    event: Event,
+struct User {
+    name: String,
 }
 
 #[derive(Deserialize)]
-struct ReportedRequirement {
-    step: u32,
-    total: u32,
-    description: String,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    failed: bool,
+struct Configuration {
+    user: User,
+    #[serde(flatten)]
+    settings: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequirementState {
-    Pending,
-    Done,
-    Failed,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedInstance {
+    name: String,
+    dir: PathBuf,
+    status: ListedStatus,
+    vm_type: Driver,
+    #[serde(default, rename = "hostAgentPID")]
+    agent: u32,
+    #[serde(default, rename = "driverPID")]
+    process: u32,
+    cpus: Option<NonZero<u16>>,
+    memory: Option<NonZero<u64>>,
+    disk: Option<NonZero<u64>>,
+    config: Option<Configuration>,
+    ssh_address: Option<String>,
+    ssh_local_port: Option<NonZero<u16>>,
+    #[serde(rename = "IdentityFile")]
+    identity: PathBuf,
+    protected: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "ReportedRequirement")]
-pub struct Requirement {
-    pub step: u32,
-    pub total: u32,
-    pub description: String,
-    pub state: RequirementState,
-}
+impl ListedInstance {
+    async fn stale_files(&self) -> io::Result<Vec<PathBuf>> {
+        let is_unreachable = self.agent != 0 && matches!(self.status, ListedStatus::Broken);
+        let is_refused = is_unreachable && UnixStream::connect(self.dir.join("ha.sock")).await.is_err_and(|refused| refused.kind() == ErrorKind::ConnectionRefused);
+        let is_stale = is_refused && latest(&self.dir.join("ha.stdout.log")).await?.is_some();
+        let driver = (self.process == self.agent).then(|| format!("{}.pid", self.vm_type));
+        let files = iter::chain(["ha.pid".to_owned(), "ha.sock".to_owned()], driver).map(|file| self.dir.join(file));
+        Ok(files.filter(|_| is_stale).collect())
+    }
 
-impl From<ReportedRequirement> for Requirement {
-    fn from(ReportedRequirement { step, total, description, done, failed }: ReportedRequirement) -> Self {
-        let state = match (failed, done) {
-            (true, _) => RequirementState::Failed,
-            (false, true) => RequirementState::Done,
-            (false, false) => RequirementState::Pending,
+    fn login(self) -> Option<Login> {
+        let Self { status: ListedStatus::Running, dir, config: Some(Configuration { user: User { name: user }, .. }), ssh_address: Some(address), ssh_local_port: Some(port), identity, .. } = self
+        else {
+            return None;
         };
-        Self { step, total, description, state }
+        Some(Login { address, port, user, identity, known_hosts: dir.join("ssh.known_hosts") })
     }
 }
 
-// --- [MACHINES]
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Instance {
-    pub status: Status,
-    pub template: Map<String, Value>,
+#[derive(Deserialize)]
+struct Listing {
+    instance: ListedInstance,
+    errors: Vec<String>,
 }
+
+impl Listing {
+    const fn is_stopped(&self) -> bool { matches!(self.instance.status, ListedStatus::Stopped) }
+
+    async fn inspect(self) -> Result<Option<Instance>, LimaError> {
+        let has_stale_agent = !self.instance.stale_files().await?.is_empty();
+        let Self { instance: ListedInstance { name, dir: directory, status, vm_type: driver, agent, process, cpus, memory, disk, config, protected: is_protected, .. }, errors } = self;
+        let (Some(cpus), Some(memory), Some(disk), Some(config)) = (cpus, memory, disk, config) else {
+            let Some(mut entries) = existing(fs_err::tokio::read_dir(&directory).await)? else { return Ok(None) };
+            return match entries.next_entry().await? {
+                None => Ok(None),
+                Some(_) => Err(LimaError::Invalid { instance: name, errors }),
+            };
+        };
+        let file = directory.join("lima.yaml");
+        let Some(configuration) = existing(fs_err::tokio::read(&file).await)? else { return Ok(None) };
+        let immutable = config.settings.into_iter().filter(|(setting, _)| IMMUTABLE.contains(&setting.as_str()));
+        let settings = iter::chain(decode(&configuration).map_err(undecodable(&file.display().to_string()))?, immutable).collect();
+        let modified = async |file: &str| existing(fs_err::tokio::metadata(directory.join(file)).await)?.map(|metadata| metadata.modified()).transpose();
+        let settled = match (status, latest(&directory.join("ha.stdout.log")).await?) {
+            (ListedStatus::Stopped, _) => Some(Status::Stopped),
+            (ListedStatus::Running, Some(AgentStatus { running: true, degraded: true, errors, .. })) => Some(Status::Degraded { errors }),
+            (ListedStatus::Running, Some(AgentStatus { running: true, .. })) => modified("ha.pid").await?.zip(modified("lima.yaml").await?).map(|(started, edited)| match edited.cmp(&started) {
+                Ordering::Greater => Status::Outdated,
+                Ordering::Less | Ordering::Equal => Status::Running,
+            }),
+            (ListedStatus::Broken, _) if agent == 0 && process == 0 => return Err(LimaError::Invalid { instance: name, errors }),
+            (ListedStatus::Broken, _) if has_stale_agent && (process == 0 || process == agent) => Some(Status::Stopped),
+            (ListedStatus::Broken, _) if has_stale_agent || agent == 0 => Some(Status::Orphaned),
+            (ListedStatus::Running | ListedStatus::Broken | ListedStatus::Other, _) => None,
+        };
+        match settled {
+            Some(status) => Ok(Some(Instance { name, directory, status, driver, allocation: Allocation { cpus, memory }, disk, is_protected, settings })),
+            None => Err(LimaError::Busy { instance: name, errors }),
+        }
+    }
+}
+
+// --- [CHANGES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Create(Map<String, Value>),
-    Start,
-    Edit(Map<String, Value>),
+    Start(Map<String, Value>),
     Restart(Map<String, Value>),
     Unchanged,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum LimaError {
-    #[error("Lima virtual machines run on macOS alone")]
-    UnsupportedPlatform,
-    #[error("Lima is not installed at `{}`", program.display())]
-    NotInstalled { program: PathBuf },
-    #[error("Lima is starting or stopping instance `{instance}`, or its machine does not answer{}{}", if errors.is_empty() { "" } else { ": " }, errors.join(", "))]
-    Busy { instance: String, errors: Vec<String> },
-    #[error("`{}` gives instance `{instance}` a socket path of {bytes} bytes", home.display())]
-    SocketPath { home: PathBuf, instance: String, bytes: usize, source: io::Error },
-    #[error("could not decode what Lima keeps for instance `{instance}`")]
-    Decode { instance: String, source: Box<serde_saphyr::Error> },
-    #[error("could not read the status of Lima instance `{instance}`")]
-    Listing { instance: String, source: io::Error },
-    #[error("`{}` cannot be part of a search path", folder.display())]
-    SearchPath { folder: PathBuf, source: env::JoinPathsError },
-    #[error(transparent)]
-    Download(#[from] DownloadError),
-    #[error(transparent)]
-    Command(#[from] CommandError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+#[must_use]
+#[derive(Debug)]
+pub struct Plan<'lima> {
+    pub mut(self) change: Change,
+    lima: &'lima Lima,
+    name: String,
+    instance: Option<Instance>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Lima {
-    program: PathBuf,
-    home: PathBuf,
-    search: OsString,
-}
-
-impl Lima {
-    pub const PROGRAM: &str = "bin/limactl";
-
-    pub const RELEASE: Option<Download<'static>> = cfg_select! {
-        all(target_os = "macos", target_arch = "aarch64") => Some(Download {
-            url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-arm64.tar.gz",
-            sha256: hex_literal::hex!("40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"),
-        }),
-        all(target_os = "macos", target_arch = "x86_64") => Some(Download {
-            url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-x86_64.tar.gz",
-            sha256: hex_literal::hex!("ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"),
-        }),
-        _ => None,
-    };
-
-    pub fn new(program: PathBuf, home: PathBuf, path: &OsStr) -> Result<Self, LimaError> {
-        let (program, home) = (std::path::absolute(program)?, std::path::absolute(home)?);
-        let folder = program.parent().unwrap_or_else(|| Path::new("/"));
-        let entries = env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty());
-        let search = env::join_paths(iter::chain([folder.to_owned()], entries)).map_err(|source| LimaError::SearchPath { folder: folder.to_owned(), source })?;
-        Ok(Self { program, home, search })
-    }
-
-    // --- [INSTALLATION]
-
-    pub async fn is_installed(root: &Path) -> Result<bool, LimaError> {
-        let release = Self::RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
-        Ok(release.is_installed(Artifact::Archive { root: root.into(), executable: Self::PROGRAM.into() }).await?)
-    }
-
-    pub async fn install(root: &Path) -> Result<(), LimaError> {
-        let release = Self::RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
-        Ok(release.install(Artifact::Archive { root: root.into(), executable: Self::PROGRAM.into() }).await?)
-    }
-
-    // --- [COMMANDS]
-
-    #[must_use]
-    pub const fn start_arguments(name: &str) -> [&str; 3] { ["start", "--tty=false", name] }
-
-    #[must_use]
-    pub fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(&self.program);
-        command.args(arguments).current_dir("/").env("LIMA_HOME", &self.home).env("PATH", &self.search);
-        command
-    }
-
-    pub(crate) async fn run(&self, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, LimaError> {
-        let process = existing(Process::spawn(&mut self.command(arguments)))?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
-        process.output(input).await?.success(|| line(iter::chain([self.program.as_os_str()], arguments.first().map(OsStr::new)))).map_err(LimaError::Command)
-    }
-
-    // --- [INSTANCES]
-
-    fn folder(&self, name: &str) -> Result<PathBuf, LimaError> {
-        let instance = Path::new(name).file_name().filter(|file| *file == OsStr::new(name)).ok_or_else(|| io::Error::from(ErrorKind::InvalidFilename))?;
-        let folder = self.home.join(instance);
-        let socket = folder.join("ssh.sock.1234567890123456");
-        SocketAddr::from_pathname(&socket).map_err(|source| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), bytes: socket.as_os_str().len(), source })?;
-        Ok(folder)
-    }
-
-    pub async fn instance(&self, name: &str, within: Duration) -> Result<Option<Instance>, LimaError> {
-        let deadline = Instant::now() + within;
-        loop {
-            match self.observe(name).await {
-                Err(busy @ LimaError::Busy { .. }) => timeout_at(deadline, sleep(Duration::from_millis(500))).await.map_err(|_| busy)?,
-                settled => break settled,
-            }
-        }
-    }
-
-    async fn observe(&self, name: &str) -> Result<Option<Instance>, LimaError> {
-        let folder = self.folder(name)?;
-        let template = match fs_err::tokio::read(folder.join("lima.yaml")).await {
-            Err(source) if source.kind() == ErrorKind::NotFound => {
-                let Some(mut entries) = existing(fs_err::tokio::read_dir(&folder).await)? else { return Ok(None) };
-                return match entries.next_entry().await? {
-                    None => Ok(None),
-                    Some(_) => Err(source.into()),
-                };
-            }
-            result => serde_saphyr::from_slice(&result?).map_err(|source| LimaError::Decode { instance: name.to_owned(), source: Box::new(source) })?,
+impl Plan<'_> {
+    pub fn with_restart(self) -> Self {
+        let change = match self.change {
+            Change::Unchanged => Change::Restart(Map::new()),
+            change => change,
         };
-        Ok(Some(Instance { status: self.status(name, &folder).await?, template }))
+        Self { change, ..self }
     }
 
-    async fn status(&self, name: &str, folder: &Path) -> Result<Status, LimaError> {
-        let listing = self.run(&["list", "--json", name], &[]).await?;
-        let Listing { status, agent, errors } = decode(&listing).map_err(|source| LimaError::Listing { instance: name.to_owned(), source })?;
-        let log = existing(end_of(&folder.join("ha.stdout.log")).await)?.unwrap_or_default();
-        let latest = log.trim_ascii_end().rsplit(|&byte| byte == b'\n').next().and_then(|line| decode::<Event>(line).ok()).map(|event| event.status);
-        let settled = match (status, latest) {
-            (ListedStatus::Stopped, _) => Some(Status::Stopped),
-            (ListedStatus::Running, Some(AgentStatus { running: true, degraded: true, .. })) => Some(Status::Degraded),
-            (ListedStatus::Running, Some(AgentStatus { running: true, .. })) => {
-                let modified = async |file: &str| existing(fs_err::tokio::metadata(folder.join(file)).await)?.map(|metadata| metadata.modified()).transpose();
-                let (started, edited) = (modified("ha.pid").await?, modified("lima.yaml").await?);
-                started.map(|started| match edited.cmp(&Some(started)) {
-                    Ordering::Greater => Status::Outdated,
-                    Ordering::Less | Ordering::Equal => Status::Running,
-                })
-            }
-            (ListedStatus::Broken, _) if agent == 0 => Some(Status::Stopped),
-            (ListedStatus::Broken, Some(_)) => {
-                let reached = UnixStream::connect(folder.join("ha.sock")).await;
-                reached.is_err_and(|refused| refused.kind() == ErrorKind::ConnectionRefused).then_some(Status::Stopped)
-            }
-            (ListedStatus::Running | ListedStatus::Broken | ListedStatus::Unknown, _) => None,
-        };
-        settled.ok_or_else(|| LimaError::Busy { instance: name.to_owned(), errors })
-    }
-
-    pub async fn apply(&self, name: &str, change: &Change, progress: impl FnMut(Requirement)) -> Result<(), LimaError> {
-        let encode = |settings: &Map<String, Value>| serde_json::to_vec(settings).map_err(io::Error::from);
-        let assignment = |settings: &Map<String, Value>| Ok::<_, io::Error>(format!(r#". += ("{}" | @base64d | from_json)"#, Base64Display::new(&encode(settings)?, &STANDARD)));
-        let expression;
-        let arguments = match change {
+    pub async fn apply(self, progress: impl FnMut(Requirement)) -> Result<(), LimaError> {
+        let Self { change, lima, name, instance } = self;
+        lima.confirm(&name, instance.as_ref()).await?;
+        let command = match change {
             Change::Unchanged => return Ok(()),
-            Change::Start => Self::start_arguments(name).to_vec(),
-            Change::Create(template) => {
-                let folder = self.folder(name)?;
-                let template = encode(template)?;
-                existing(fs_err::tokio::remove_dir(folder).await).map(drop)?;
-                self.run(&["create", "--name", name, "--tty=false", "-"], &template).await?;
-                Self::start_arguments(name).to_vec()
+            Change::Restart(settings) => lima.with_settings("restart", &name, &settings)?,
+            Change::Create(settings) => {
+                let leftover = lima.listing(&name).await?.map(|listing| fs_err::tokio::remove_dir(listing.instance.dir));
+                OptionFuture::from(leftover).await.transpose()?;
+                lima.run(&["create", "--name", &name, "--tty=false", "-"], encode(&settings)?.as_bytes()).await?;
+                lima.start_command(&name)
             }
-            Change::Edit(settings) => {
-                self.run(&["edit", "--tty=false", "--set", &assignment(settings)?, name], &[]).await?;
-                Self::start_arguments(name).to_vec()
-            }
-            Change::Restart(settings) if settings.is_empty() => vec!["restart", "--tty=false", name],
-            Change::Restart(settings) => {
-                expression = assignment(settings)?;
-                vec!["restart", "--tty=false", "--set", &expression, name]
+            Change::Start(settings) => {
+                let editing = (!settings.is_empty()).then(|| lima.with_settings("edit", &name, &settings)).transpose()?.map(|edit| lima.complete(edit, &[]));
+                OptionFuture::from(editing).await.transpose()?;
+                lima.start_command(&name)
             }
         };
-        self.follow(name, &arguments, progress).await
+        lima.follow(&name, command, progress).await
     }
-
-    async fn follow(&self, name: &str, arguments: &[&str], mut progress: impl FnMut(Requirement)) -> Result<(), LimaError> {
-        let watching = async {
-            let Ok(events) = Process::spawn(&mut self.command(&["watch", "--json", name])) else { return pending().await };
-            let mut lines = BufReader::new(events).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                decode::<WatchedEvent>(line.as_bytes()).ok().and_then(|watched| watched.event.status.requirement_progress).into_iter().for_each(&mut progress);
-            }
-            pending().await
-        };
-        tokio::select! {
-            biased;
-            started = self.run(arguments, &[]) => started.map(drop),
-            unwatched = watching => unwatched,
-        }
-    }
-
-    pub async fn provisioning_log(&self, name: &str) -> Result<String, LimaError> {
-        let log = self.run(&["shell", "--tty=false", "--workdir", "/", name, "sudo", "tail", "-n", "20", "/var/log/cloud-init-output.log"], &[]).await?;
-        Ok(String::from_utf8_lossy_owned(log))
-    }
-
-    pub async fn stop(&self, name: &str) -> Result<(), LimaError> { self.run(&["stop", name], &[]).await.map(drop) }
-
-    pub async fn remove(&self, name: &str) -> Result<(), LimaError> { self.run(&["delete", "--force", name], &[]).await.map(drop) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn end_of(log: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs_err::tokio::File::open(log).await?;
-    let length = file.metadata().await?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(1 << 16))).await?;
-    let mut end = Vec::new();
-    file.read_to_end(&mut end).await?;
-    Ok(end)
+impl Lima {
+    // --- [OBSERVATIONS]
+
+    async fn listing(&self, name: &str) -> Result<Option<Listing>, LimaError> {
+        let listings = self.lines::<Listing>(&["list", "--format", LISTING]).await?;
+        Ok(listings.into_iter().find(|listing| listing.instance.name == name))
+    }
+
+    async fn observe(&self, name: &str) -> Result<Option<Instance>, LimaError> { OptionFuture::from(self.listing(name).await?.map(Listing::inspect)).await.transpose().map(Option::flatten) }
+
+    async fn confirm(&self, name: &str, expected: Option<&Instance>) -> Result<(), LimaError> {
+        (self.observe(name).await?.as_ref() == expected).ok_or_else(|| LimaError::Changed { instance: name.to_owned() })
+    }
+
+    pub async fn instances(&self) -> Result<Vec<Result<Instance, LimaError>>, LimaError> {
+        let listings = self.lines::<Listing>(&["list", "--format", LISTING]).await?;
+        Ok(join_all(listings.into_iter().map(Listing::inspect)).await.into_iter().filter_map(Result::transpose).collect())
+    }
+
+    pub async fn instance(&self, name: &str, within: Duration) -> Result<Option<Instance>, LimaError> {
+        let mut busy = LimaError::Busy { instance: name.to_owned(), errors: Vec::new() };
+        let settling = async {
+            loop {
+                match self.observe(name).await {
+                    Err(answer @ LimaError::Busy { .. }) => busy = answer,
+                    settled => break settled,
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let settled = timeout(within, settling).await;
+        settled.unwrap_or(Err(busy))
+    }
+
+    pub async fn login(&self, name: &str) -> Result<Login, LimaError> {
+        let login = self.listing(name).await?.and_then(|listing| listing.instance.login());
+        login.ok_or_else(|| LimaError::NotRunning { instance: name.to_owned() })
+    }
+
+    // --- [CHANGES]
+
+    pub async fn plan(&self, name: &str, within: Duration, template: &Template) -> Result<Plan<'_>, LimaError> {
+        let instance = self.instance(name, within).await?;
+        let inherited = match &instance {
+            Some(Instance { directory, .. }) => {
+                let base = directory.with_file_name("_config").join("base.yaml");
+                fs_err::tokio::try_exists(&base).await?.then_some(base)
+            }
+            None => self.directory(name).await.map(|_| None)?,
+        };
+        let (unset, declared) = template.settings(inherited.as_deref());
+        let embedded = self.run(&["template", "copy", "--embed-all", "-", "-"], encode(&declared)?.as_bytes()).await?;
+        let change = match &instance {
+            Some(instance) => instance.change(iter::chain(unset, decode(&embedded).map_err(undecodable("limactl template"))?).collect())?,
+            None => Change::Create(declared),
+        };
+        Ok(Plan { change, lima: self, name: name.to_owned(), instance })
+    }
+
+    pub async fn resume(&self, name: &str, within: Duration) -> Result<Option<Plan<'_>>, LimaError> {
+        let Some(instance) = self.instance(name, within).await? else { return Ok(None) };
+        Ok(Some(Plan { change: instance.change(Map::new())?, lima: self, name: name.to_owned(), instance: Some(instance) }))
+    }
+
+    fn with_settings(&self, operation: &str, name: &str, settings: &Map<String, Value>) -> Result<Command, LimaError> {
+        const BYTES_PER_ARGUMENT: usize = 3 << 14;
+        let encoded = (!settings.is_empty()).then(|| encode(settings)).transpose()?;
+        let expressions = encoded.iter().flat_map(|yaml| {
+            let parts = yaml.as_bytes().chunks(BYTES_PER_ARGUMENT).map(|part| format!(r#"--set=($settings + "{}") as $settings"#, Base64Display::new(part, &STANDARD)));
+            iter::once(r#"--set="" as $settings"#.to_owned()).chain(parts).chain(["--set=. += ($settings | @base64d | from_yaml)".to_owned()])
+        });
+        let mut command = self.command(&[operation, "--tty=false", name]);
+        command.args(expressions);
+        Ok(command)
+    }
+
+    async fn discard_stale_agent(&self, name: &str) -> Result<Option<Listing>, LimaError> {
+        let listing = self.listing(name).await?;
+        let files = OptionFuture::from(listing.as_ref().map(|listing| listing.instance.stale_files())).await.transpose()?.unwrap_or_default();
+        match files.as_slice() {
+            [] => Ok(listing),
+            files => {
+                files.iter().try_for_each(|file| existing(fs_err::remove_file(file)).map(drop))?;
+                self.listing(name).await
+            }
+        }
+    }
+
+    pub async fn stop(&self, name: &str) -> Result<(), LimaError> {
+        let force: &[&str] = match self.discard_stale_agent(name).await? {
+            Some(Listing { instance: ListedInstance { status: ListedStatus::Broken, agent: 0, process: 1.., .. }, .. }) => &["--force"],
+            Some(listing) if !listing.is_stopped() => &[],
+            Some(_) | None => return Ok(()),
+        };
+        match self.run(&[&["stop"][..], force, &[name]].concat(), &[]).await {
+            Err(refused) if !self.listing(name).await.is_ok_and(|listing| listing.as_ref().is_none_or(Listing::is_stopped)) => Err(refused),
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+
+    pub async fn remove(&self, instance: &Instance) -> Result<(), LimaError> {
+        self.confirm(&instance.name, Some(instance)).await?;
+        self.discard_stale_agent(&instance.name).await?;
+        let force: &[&str] = match instance.status {
+            Status::Stopped => &[],
+            Status::Orphaned | Status::Running | Status::Outdated | Status::Degraded { .. } => &["--force"],
+        };
+        self.run(&[&["delete"][..], force, &[instance.name.as_str()]].concat(), &[]).await.map(drop)
+    }
 }
 
-pub(crate) fn decode<'data, T: Deserialize<'data>>(bytes: &'data [u8]) -> io::Result<T> {
-    let mut json = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut json).map_err(io::Error::other)?;
-    json.end()?;
-    Ok(value)
-}
+// --- [CODEC]
+
+fn decode(yaml: &[u8]) -> io::Result<Map<String, Value>> { serde_saphyr::from_slice(yaml).map_err(io::Error::other) }
+
+fn encode(settings: &Map<String, Value>) -> io::Result<String> { serde_saphyr::to_string_with_options(settings, serde_saphyr::ser_options! { quote_all: true }).map_err(io::Error::other) }

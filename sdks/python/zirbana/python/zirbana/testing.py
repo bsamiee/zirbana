@@ -20,6 +20,7 @@ lazy from asyncio import wrap_future
 from zirbana._values import Declaration, ServiceRequest
 from zirbana.engine import Engine
 lazy from zirbana.connections import CONNECTIONS, Fixture, Program
+lazy from zirbana.operations import FailureClass
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
@@ -37,16 +38,26 @@ class FixtureError(RuntimeError):
 
     code: int
     message: str
-    data: object = None
+    data: Mapping[str, Any] | str | None = None
+    """Path of a field that the engine cannot read, or the class of any other failure."""
 
     def __post_init__(self) -> None:
         """Keep the fields for a copy in another process."""
         self.args = (self.code, self.message, self.data)
 
+    @property
+    def failure_class(self) -> FailureClass | None:
+        """What helps: a server that is `unavailable`, a `retry`, another request where it is `refused` or `forbidden`, or a repair of the engine after a `defect`."""
+        match self.data:
+            case {"class": word}:
+                return cast("FailureClass", word)
+            case _:
+                return None
+
     @override
     def __str__(self) -> str:
-        """Engine's message with what it is about, such as the path of an invalid field."""
-        return self.message if self.data is None else f"{self.message} ({self.data})"
+        """Engine's message, with the path of the field it is about."""
+        return f"{self.message} ({self.data})" if isinstance(self.data, str) else self.message
 
 
 # --- [SOURCES]
@@ -130,7 +141,11 @@ class _Session:
 
     def __init__(self, engine: Engine, /) -> None:
         self._child = engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
-        self._requests, self._replies = cast("tuple[BufferedWriter, BufferedReader]", (self._child.stdin, self._child.stdout))
+        match self._child.stdin, self._child.stdout:
+            case BufferedWriter() as requests, BufferedReader() as replies:
+                self._requests, self._replies = requests, replies
+            case _:
+                raise ValueError("The engine was started without its pipes")
         self._pending: dict[int, Future[Any]] = {}
         self._last = 0
         self._ended: Exception | None = None
@@ -225,12 +240,13 @@ class Lease[Entered, EnteredAsync]:
         """Keep what the scope asks for once it is entered."""
         self._engine = engine
         self._plan = plan
+        self._held: tuple[_Session, int] | None = None
         self.variables = {}
 
     def __enter__(self) -> Entered:
         """Wait for the services and return their connections."""
-        with self._acquire() as acquiring:
-            return cast("Entered", self._connect(acquiring.result(), Future.result))
+        with _acquire(self._engine, self._plan) as (session, acquiring):
+            return cast("Entered", self._connect(session, acquiring.result(), Future.result))
 
     def __exit__(self, _kind: type[BaseException] | None, error: BaseException | None, _trace: TracebackType | None, /) -> None:
         """Release the services."""
@@ -239,45 +255,32 @@ class Lease[Entered, EnteredAsync]:
 
     async def __aenter__(self) -> EnteredAsync:
         """Wait for the services and return their connections. A cancelled wait releases them once they are there."""
-        with self._acquire() as acquiring:
-            return cast("EnteredAsync", self._connect(await wrap_future(acquiring), wrap_future))
+        with _acquire(self._engine, self._plan) as (session, acquiring):
+            return cast("EnteredAsync", self._connect(session, await wrap_future(acquiring), wrap_future))
 
     async def __aexit__(self, _kind: type[BaseException] | None, error: BaseException | None, _trace: TracebackType | None, /) -> None:
         """Release the services."""
         with _kept(error):
             await wrap_future(self._release())
 
-    @contextmanager
-    def _acquire(self) -> Generator[Future[Any]]:
-        """Ask for the lease, and release it whenever it arrives if the scope is never entered."""
-
-        def release(lease: Future[Any]) -> None:
-            if lease.exception() is None:
-                self._session.ask("release", {"handle": lease.result()["handle"]})
-
-        self._session = _session(self._engine)
-        acquiring = self._session.ask("acquire", self._plan.request, self._plan.encode)
-        try:
-            yield acquiring
-        except BaseException:
-            acquiring.add_done_callback(release)
-            raise
-
-    def _connect(self, lease: Mapping[str, Any], settle: Callable[[Future[Any]], object], /) -> object:
+    def _connect(self, session: _Session, lease: Mapping[str, Any], settle: Callable[[Future[Any]], object], /) -> object:
         """Read every connection, and join them with the operations on their servers and processes."""
-        self._handle, plan = lease["handle"], self._plan
-        self.variables = lease["values"]["variables"]
+        handle, values, plan = lease["handle"], lease["values"], self._plan
 
-        def read(part: str, readers: Mapping[str, _Reader[object]], values: Mapping[str, Mapping[str, str]]) -> tuple[Mapping[str, object], list[_Part]]:
-            members = {name: reader.read(values.get(reader.key, {})) for name, reader in readers.items()}
+        def read(part: str, readers: Mapping[str, _Reader[object]], answers: Mapping[str, Mapping[str, str]]) -> tuple[Mapping[str, object], list[_Part]]:
+            members = {name: reader.read(answers.get(reader.key, {})) for name, reader in readers.items()}
             return members, [(members[name], {part: reader.key}) for name, reader in readers.items()]
 
-        connections, servers = read("resource", plan.resources, lease["values"].get("resources", {}))
-        running, processes = read("process", plan.processes, lease["values"].get("processes", {}))
-        return plan.arrange(connections, running, [*servers, *processes], lambda action: settle(self._session.ask("perform", {"handle": self._handle, "action": action})))
+        connections, servers = read("resource", plan.resources, values.get("resources", {}))
+        running, processes = read("process", plan.processes, values.get("processes", {}))
+        self._held, self.variables = (session, handle), values["variables"]
+        return plan.arrange(connections, running, [*servers, *processes], lambda action: settle(session.ask("perform", {"handle": handle, "action": action})))
 
     def _release(self) -> Future[Any]:
-        return self._session.ask("release", {"handle": self._handle})
+        if self._held is None:
+            raise RuntimeError("The scope of this fixture was never entered")
+        session, handle = self._held
+        return session.ask("release", {"handle": handle})
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -307,6 +310,23 @@ def _abandon_sessions() -> None:
 
 atexit.register(_close_sessions)
 os.register_at_fork(before=_OPENING.acquire, after_in_parent=_OPENING.release, after_in_child=_abandon_sessions)
+
+
+@contextmanager
+def _acquire(engine: Engine, plan: _Plan, /) -> Generator[tuple[_Session, Future[Any]]]:
+    """Ask for a lease, and release it whenever it arrives if its scope is never entered."""
+
+    def release(lease: Future[Any]) -> None:
+        if lease.exception() is None:
+            session.ask("release", {"handle": lease.result()["handle"]})
+
+    session = _session(engine)
+    acquiring = session.ask("acquire", plan.request, plan.encode)
+    try:
+        yield session, acquiring
+    except BaseException:
+        acquiring.add_done_callback(release)
+        raise
 
 
 @contextmanager

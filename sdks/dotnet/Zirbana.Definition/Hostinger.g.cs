@@ -9,16 +9,16 @@ namespace Zirbana.Definition;
 /// <summary>Purchase and set up a prepaid VPS in the selected data center.</summary>
 public sealed record HostingerOrder : IFields
 {
-    public long? PaymentMethod { get; init; }
-
-    public long? PostInstallScript { get; init; }
-
     /// <summary>The catalog price item ID including the selected currency and prepaid term.</summary>
     public required string Price { get; init; }
 
     public required long Template { get; init; }
 
-    IEnumerable<(string Key, object? Value)> IFields.Fields => [("paymentMethod", PaymentMethod), ("postInstallScript", PostInstallScript), ("price", Price), ("template", Template)];
+    public long? PaymentMethod { get; init; }
+
+    public long? PostInstallScript { get; init; }
+
+    IEnumerable<(string Key, object? Value)> IFields.Fields => [("price", Price), ("template", Template), ("paymentMethod", PaymentMethod), ("postInstallScript", PostInstallScript)];
 }
 
 /// <summary>A VPS plan in the Hostinger billing catalog. Without <c>order</c>, the plan prices the offering and creates nothing.</summary>
@@ -31,9 +31,9 @@ public sealed partial class HostingerVps : Declaration
 public static class Hostinger
 {
     /// <summary>A VPS plan in the Hostinger billing catalog. Without <c>order</c>, the plan prices the offering and creates nothing.</summary>
+    /// <param name="plan">The billing catalog item ID of the VPS plan.</param>
     /// <param name="credential">Credential variable prefix for Hostinger.</param>
     /// <param name="dataCenter">The VPS data center ID. Omit it to discover every VPS data center the account can see. Required with <c>order</c>.</param>
-    /// <param name="plan">The billing catalog item ID of the VPS plan.</param>
-    public static HostingerVps Vps(string @plan, string? @credential = null, long? @dataCenter = null, HostingerOrder? @order = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Hostinger.Vps", new(sourceFilePath, sourceLineNumber)) { Tag = "hostinger.vps", Fields = [("credential", @credential), ("dataCenter", @dataCenter), ("order", @order), ("plan", @plan)] });
+    public static HostingerVps Vps(string plan, string? credential = null, long? dataCenter = null, HostingerOrder? order = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Hostinger.Vps", new(sourceFilePath, sourceLineNumber)) { Tag = "hostinger.vps", Fields = [("plan", plan), ("credential", credential), ("dataCenter", dataCenter), ("order", order)] });
 }

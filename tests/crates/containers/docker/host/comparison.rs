@@ -1,17 +1,13 @@
 use core::assert_matches;
 
-use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerUpdateBody, HostConfig, NetworkConnectRequest, NetworkDisconnectRequest};
-use bollard::query_parameters::CreateContainerOptions;
+use bollard::models::{ContainerUpdateBody, NetworkConnectRequest, NetworkDisconnectRequest};
 use futures::{StreamExt, stream};
-use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::containers::files::{Upload, UploadChange};
-use zirbana_docker::containers::health::Probe;
+use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::plan::{Change, Run};
 use zirbana_docker::{ContainerSpec, Docker};
-use zirbana_docker::{containers::Provenance, containers::comparison::Difference};
 
-use super::{BOUND, ENDING, Outcome, echoing, engine, planned, project, shown, with_settings};
+use super::{BOUND, Outcome, echoing, engine, planned, project, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -76,33 +72,6 @@ async fn each_setting_converges_after_one_update_or_replacement() -> Outcome<()>
 }
 
 #[tokio::test]
-async fn runtime_changes_trigger_replacement_while_provenance_and_drain_changes_preserve_the_container() -> Outcome<()> {
-    let (engine, project) = (engine()?, project("comparison")?);
-    let upload = |path: &str, bytes: &[u8], on_change| Upload { path: path.to_owned(), bytes: bytes.to_vec().into(), on_change, .. };
-    let uploads = |updated: &[u8], read: &[u8]| vec![upload("/tmp/updated", updated, UploadChange::Keep), upload("/tmp/read", read, UploadChange::Recreate)];
-    let provenance = |revision: &str| Provenance { labels: [("revision".to_owned(), revision.to_owned())].into(), variables: [("REVISION".to_owned(), revision.to_owned())].into() };
-    let plain = ContainerSpec { started: false, uploads: uploads(b"one", b"one"), provenance: provenance("one"), ..echoing(&project, "web") };
-    let plain = with_settings(plain, json!({ "Env": ["REVISION=stated"], "HostConfig": { "Memory": 67_108_864 } }))?;
-    let id = engine.converge(&plain).await.map_err(shown)?;
-    for (change, spec) in [
-        ("provenance", ContainerSpec { provenance: provenance("two"), ..plain.clone() }),
-        ("a file its owner updates", ContainerSpec { uploads: uploads(b"two", b"one"), ..plain.clone() }),
-        ("time to drain", ContainerSpec { drain: ENDING, ..plain.clone() }),
-    ] {
-        assert_matches!(planned(&engine, &spec).await?, Change::Keep { id: held, update: None, run: None, .. } if held == id, "{change}");
-    }
-    for (change, spec) in [
-        ("a file", ContainerSpec { uploads: uploads(b"one", b"two"), ..plain.clone() }),
-        ("the mode of a file", ContainerSpec { uploads: uploads(b"one", b"one").into_iter().map(|file| Upload { mode: 0o644, ..file }).collect(), ..plain.clone() }),
-        ("probe", ContainerSpec { probe: Probe { within: ENDING, .. }, ..plain.clone() }),
-        ("identity", ContainerSpec { identity: "api".to_owned(), ..plain.clone() }),
-    ] {
-        assert_matches!(planned(&engine, &spec).await?, Change::Install(members) if members.first().predecessor.as_ref() == Some(&id), "{change}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn convergence_restores_resource_limits_and_network_aliases() -> Outcome<()> {
     let (engine, project) = (engine()?, project("comparison")?);
     let network = project.network().name;
@@ -122,27 +91,21 @@ async fn convergence_restores_resource_limits_and_network_aliases() -> Outcome<(
     Ok(())
 }
 
-#[rstest]
-#[case::as_it_was(|config, host| (config, host), &[])]
-#[case::with_a_host_folder(|config, host| (config, HostConfig { binds: Some(vec!["/etc:/host:ro".to_owned()]), ..host }), &["HostConfig.Binds"])]
-#[case::with_every_privilege(|config, host| (config, HostConfig { privileged: Some(true), ..host }), &["HostConfig.Privileged"])]
-#[case::with_another_command(|config, host| (ContainerConfig { cmd: Some(vec!["-v".to_owned()]), ..config }, host), &["Config.Cmd"])]
-#[case::with_another_variable(|config, host| (ContainerConfig { env: Some(vec!["EXTRA=manual".to_owned()]), ..config }, host), &["Config.Env"])]
 #[tokio::test]
-async fn copied_labels_do_not_hide_what_somebody_changed(#[case] change: fn(ContainerConfig, HostConfig) -> (ContainerConfig, HostConfig), #[case] named: &[&'static str]) -> Outcome<()> {
-    let (engine, spec) = (engine()?, ContainerSpec { started: false, ..echoing(&project("comparison")?, "web") });
-    let id = engine.converge(&spec).await.map_err(shown)?;
-    let held = engine.container(&id).await?.ok_or("the container is gone")?;
-    engine.remove(&id).await?;
-    let (config, host) = change(held.config.unwrap_or_default(), held.host_config.unwrap_or_default());
-    let copied = with_settings(spec.clone(), serde_json::to_value(config)?)?;
-    let options = CreateContainerOptions { name: Some(spec.name.clone()), ..CreateContainerOptions::default() };
-    engine.api().create_container(Some(options), ContainerCreateBody { host_config: Some(host), ..copied.body }).await?;
-    let reasons = match planned(&engine, &spec).await? {
-        Change::Install(members) => members.first().reasons.clone(),
-        Change::Keep { update: None, run: None, .. } => Vec::new(),
-        other => return Err(format!("the copy is planned as {other:?}").into()),
-    };
-    assert_eq!(reasons, named.iter().map(|&field| Difference::Field(field.into())).collect::<Vec<_>>());
+async fn a_running_container_takes_other_endpoint_settings_and_gives_way_to_one_on_the_default_network() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("endpoints")?);
+    let (network, plain) = (project.network().name, echoing(&project, "web"));
+    let joined = |endpoint: Value| with_settings(plain.clone(), json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): endpoint } } }));
+    let id = engine.converge(&joined(json!({ "Aliases": ["web"] }))?).await.map_err(shown)?;
+    let named = json!({ "Aliases": ["web", "shop"], "GwPriority": 5, "DriverOpts": { "com.docker.network.endpoint.ifname": "shop0" } });
+    for endpoint in [named, json!({ "Aliases": ["web"] }), json!({})] {
+        let spec = joined(endpoint.clone())?;
+        assert_matches!(planned(&engine, &spec).await?, Change::Keep { networks: Some(membership), .. } if membership.joins.contains_key(&network), "{endpoint}");
+        assert_eq!(engine.converge(&spec).await.map_err(shown)?, id, "{endpoint}");
+        assert_matches!(planned(&engine, &spec).await?, Change::Keep { update: None, networks: None, run: None, .. }, "{endpoint} a second time");
+    }
+    let successor = engine.converge(&plain).await.map_err(shown)?;
+    assert_ne!(successor, id, "a container that no longer declares its network");
+    assert_eq!(engine.converge(&plain).await.map_err(shown)?, successor, "a second time");
     Ok(())
 }

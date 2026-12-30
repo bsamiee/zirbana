@@ -1,14 +1,17 @@
-use core::num::NonZero;
-use std::path::PathBuf;
+use core::{num::NonZero, ops::Deref};
 
+use async_trait::async_trait;
 use bytesize::GIB;
 use futures::future::join_all;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use zirbana_accounts::{Comparison, Difference, Fixed, Identity, Location, Lookup, ObjectReference, Observation, Provider, ProviderError, Refusal, Resource, Supplier, SyncStatus, is_same};
 
-use crate::machines::{DiskDisposition, DiskRetention, Machine, MachineDisk};
+use crate::attachments::{Attachment, Move, Placement, Position, Slot};
+use crate::fencing::{Evidence, Halted};
+use crate::hardware::DiskKind;
+use crate::machines::{AttachedDisks, DiskDisposition, DiskRetention, Machine, MachineDisk};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -23,6 +26,10 @@ pub(crate) mod google;
 #[cfg(feature = "incus")]
 pub mod incus;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ELSEWHERE: Refusal = Refusal::State("it is attached to another machine or interface");
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [DISKS]
@@ -30,6 +37,7 @@ pub mod incus;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub allocation_unit: NonZero<u64> = const { NonZero::new(GIB).unwrap() },
+    pub takes_over_regional_disks: bool = false,
 }
 
 impl Capabilities {
@@ -51,45 +59,69 @@ impl Disk {
     pub const fn growth(&self, bytes: NonZero<u64>, capabilities: Capabilities) -> SyncStatus {
         match self.bytes {
             None => SyncStatus::Refused(Refusal::State("growing a disk requires its current capacity")),
-            Some(held) if !capabilities.fits(held, bytes) => SyncStatus::Refused(Refusal::Unsupported("a disk cannot shrink")),
-            Some(held) if held >= bytes.get() => SyncStatus::Synced,
+            Some(current) if !capabilities.fits(current, bytes) => SyncStatus::Refused(Refusal::Unsupported("a disk cannot shrink")),
+            Some(current) if current >= bytes.get() => SyncStatus::Synced,
             Some(_) => SyncStatus::OutOfSync,
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct DiskKind {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iops: Option<NonZero<u32>> = None,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub throughput: Option<NonZero<u32>> = None,
-}
-
-impl DiskKind {
-    pub(crate) const fn has_rates(&self) -> bool { self.iops.is_some() || self.throughput.is_some() }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Attachment {
-    pub machine: String,
-    pub interface: Option<String> = None,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<GuestDevice> = None,
-}
-
-impl Attachment {
     #[must_use]
-    pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
-        is_same(provider, &self.machine, machine) && interface.is_none_or(|wanted| self.interface.as_deref().is_some_and(|held| is_same(provider, wanted, held)))
-    }
+    pub fn position(&self, provider: Provider, change: Move<'_>) -> Position { change.position(&self.attached, |slot| self.attached.iter().any(|attachment| attachment.is_at(provider, slot))) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct GuestDevice {
-    pub links: Vec<PathBuf>,
-    pub serials: Vec<String> = Vec::new(),
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct Exclusivity {
+    disk: Identity,
+    machine: Option<String>,
+    #[schemars(with = "String")]
+    at: Timestamp,
+}
+
+impl Exclusivity {
+    #[must_use]
+    pub fn of(provider: Provider, disk: &Observation<Disk>, machine: Option<Slot<'_>>, read_at: Timestamp) -> Option<Self> {
+        let is_alone = !disk.is_pending() && disk.observed.attached.iter().all(|attachment| machine.is_some_and(|machine| attachment.slot().is_on(provider, machine)));
+        is_alone.then(|| Self { disk: disk.identity.clone(), machine: disk.observed.attached.first().map(|attachment| attachment.machine.clone()), at: read_at })
+    }
+
+    pub async fn read(disks: &dyn Supplier<Disk>, disk: &ObjectReference, machine: Option<Slot<'_>>) -> Result<Option<Self>, ProviderError> {
+        let read_at = Timestamp::now();
+        disks.require(disk).await.map(|current| Self::of(disks.provider(), &current, machine, read_at))
+    }
+
+    #[must_use]
+    pub const fn disk(&self) -> &Identity { &self.disk }
+
+    #[must_use]
+    pub fn machine(&self) -> Option<&str> { self.machine.as_deref() }
+
+    #[must_use]
+    pub const fn at(&self) -> Timestamp { self.at }
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Detachment {
+    Complete(Exclusivity),
+    Ready(Halted),
+    Blocked,
+    Underway,
+    Elsewhere,
+}
+
+impl Detachment {
+    pub fn of(provider: Provider, disk: &Observation<Disk>, Move { source, target }: Move<'_>, halted: Option<Halted>, read_at: Timestamp) -> Self {
+        let is_on = |attachment: &Attachment, machine: Option<Slot<'_>>| machine.is_some_and(|machine| attachment.slot().is_on(provider, machine));
+        let attached = &disk.observed.attached;
+        match (Exclusivity::of(provider, disk, target, read_at), halted) {
+            (Some(exclusivity), _) => Self::Complete(exclusivity),
+            _ if !attached.iter().all(|attachment| is_on(attachment, source) || is_on(attachment, target)) => Self::Elsewhere,
+            _ if attached.iter().all(|attachment| is_on(attachment, target)) => Self::Underway,
+            (None, Some(halted)) if halted.evidence() != Evidence::Suspended && source.is_some_and(|server| halted.slot().is_on(provider, server)) => Self::Ready(halted),
+            (None, _) => Self::Blocked,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,16 +135,15 @@ impl Request<'_> {
     pub async fn source(&self, account: &(impl Supplier<Disk> + Supplier<Snapshot>)) -> Result<Option<Identity>, ProviderError> {
         let Some(source) = self.snapshot else { return Ok(None) };
         let (snapshots, provider): (&dyn Supplier<Snapshot>, _) = (account, account.provider());
-        let found = snapshots.require(source).await?;
-        let reason = if found.is_pending() { "the source snapshot is still being created" } else { "the source snapshot failed" };
-        (found.ready && found.failure.is_none()).ok_or_else(|| provider.refuse(&source.identity.id, Refusal::State(reason)))?;
+        let snapshot = snapshots.require(source).await?;
         let capabilities = Supplier::<Disk>::capabilities(account);
-        found
-            .observed
-            .bytes
-            .is_none_or(|size| capabilities.fits(size, self.bytes))
-            .ok_or_else(|| provider.refuse(&source.identity.id, Refusal::Unsupported("a disk cannot be smaller than its source snapshot")))?;
-        Ok(Some(found.identity))
+        let refusal = match (snapshot.ready, &snapshot.failure, snapshot.observed.bytes) {
+            (_, Some(_), _) => Refusal::State("the source snapshot failed"),
+            (false, None, _) => Refusal::State("the source snapshot is still being created"),
+            (true, None, Some(bytes)) if !capabilities.fits(bytes, self.bytes) => Refusal::Unsupported("a disk cannot be smaller than its source snapshot"),
+            (true, None, _) => return Ok(Some(snapshot.identity)),
+        };
+        Err(provider.refuse(&source.identity.id, refusal))
     }
 }
 
@@ -124,37 +155,55 @@ pub enum Change<'input> {
     #[strum(serialize = "attached")]
     Attach(Placement<'input>),
     #[strum(serialize = "attached")]
+    ForceAttach(Placement<'input>),
+    #[strum(serialize = "attached")]
     Detach(Placement<'input>),
+    #[strum(serialize = "attached")]
+    ForceDetach(#[serde(serialize_with = "halted_server")] &'input Halted),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Placement<'input> {
-    pub machine: &'input Observation<Machine>,
-    pub interface: Option<&'input str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct Slot<'attachment> {
-    machine: &'attachment str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    interface: Option<&'attachment str>,
-}
-
-impl<'input> Placement<'input> {
-    pub(crate) fn slot(&self) -> Slot<'input> { Slot { machine: &self.machine.identity.id, interface: self.interface } }
-
-    pub(crate) fn occupied<'held>(&self, attached: &'held [Attachment]) -> Vec<Slot<'held>> {
-        attached.iter().map(|held| Slot { machine: &held.machine, interface: held.interface.as_deref().filter(|_| self.interface.is_some()) }).collect()
+impl Change<'_> {
+    fn status(&self, disk: &Observation<Disk>, provider: Provider, capabilities: Capabilities) -> SyncStatus {
+        let Observation { identity, location, observed, .. } = disk;
+        let takes_over = capabilities.takes_over_regional_disks && location.zone.is_none();
+        match (self, observed.attached.as_slice()) {
+            (Self::Grow(bytes), _) => observed.growth(*bytes, capabilities),
+            (Self::ForceDetach(halted), attached) if attached.iter().any(|attachment| attachment.slot().is_on(provider, halted.slot())) => SyncStatus::OutOfSync,
+            (Self::ForceDetach(_), _) | (Self::Detach(_), []) => SyncStatus::Synced,
+            (Self::Detach(place), [attachment]) if !attachment.slot().is_on(provider, place.slot()) => SyncStatus::Synced,
+            (Self::Attach(_) | Self::Detach(_), [_, _, ..]) => SyncStatus::Refused(Refusal::State("it has several attachments")),
+            (Self::Attach(place) | Self::ForceAttach(place) | Self::Detach(place), _) if let Err(reason) = place.accepts(provider, observed, identity, location) => SyncStatus::Refused(reason),
+            (Self::Attach(place) | Self::ForceAttach(place), [attachment]) if attachment.is_at(provider, place.slot()) => SyncStatus::Synced,
+            (Self::Detach(place), [attachment]) if !attachment.is_at(provider, place.slot()) => SyncStatus::Refused(ELSEWHERE),
+            (Self::ForceAttach(_), [_, ..]) if !takes_over => SyncStatus::Refused(Refusal::Unsupported("its supplier takes no such disk from another machine. Detach it there first")),
+            (Self::Attach(_), [_]) => SyncStatus::Refused(ELSEWHERE),
+            (Self::Attach(_), []) | (Self::ForceAttach(_), _) | (Self::Detach(_), [_]) => SyncStatus::OutOfSync,
+        }
     }
 
+    fn difference(&self, disk: &Disk, provider: Provider) -> Difference {
+        let attached = &disk.attached;
+        match self {
+            Self::Grow(bytes) => Difference::new("bytes", bytes, disk.bytes),
+            Self::Attach(place) | Self::ForceAttach(place) => Difference::new("attached", [place.requested(attached)], place.occupied(attached)),
+            Self::Detach(place) => Difference::new("attached", Vec::<Slot<'_>>::new(), place.occupied(attached)),
+            Self::ForceDetach(halted) => {
+                let remaining = attached.iter().filter(|attachment| !attachment.slot().is_on(provider, halted.slot()));
+                Difference::new("attached", remaining.map(Attachment::slot).collect::<Vec<_>>(), attached.iter().map(Attachment::slot).collect::<Vec<_>>())
+            }
+        }
+    }
+}
+
+impl Placement<'_> {
     pub fn accepts(&self, provider: Provider, disk: &Disk, identity: &Identity, location: &Location) -> Result<(), Refusal> {
-        let is_this = |held: &MachineDisk| held.id.as_deref().is_some_and(|id| is_same(provider, id, &identity.id));
-        let attached = &self.machine.observed.disks;
-        let interface = self.interface.or_else(|| disk.default_interface.as_deref().filter(|_| !attached.iter().any(is_this)));
-        let is_rival = |held: &MachineDisk| !is_this(held) && interface.zip(held.interface.as_deref()).is_some_and(|(wanted, held)| is_same(provider, wanted, held));
+        let is_this = |slot: &MachineDisk| slot.id.as_deref().is_some_and(|id| is_same(provider, id, &identity.id));
+        let slots = &self.machine.observed.disks;
+        let interface = self.interface.or_else(|| disk.default_interface.as_deref().filter(|_| !slots.iter().any(is_this)));
+        let is_rival = |slot: &MachineDisk| !is_this(slot) && interface.zip(slot.interface.as_deref()).is_some_and(|(requested, current)| is_same(provider, requested, current));
         location.contains(provider, &self.machine.location).ok_or(Refusal::Unsupported("it is in another location than the machine"))?;
-        (!attached.iter().any(|held| held.boot && is_this(held))).ok_or(Refusal::Unsupported("the machine boots from it"))?;
-        (!attached.iter().any(is_rival)).ok_or(Refusal::State("the machine holds another disk at the requested interface"))
+        (!slots.iter().any(|slot| slot.boot && is_this(slot))).ok_or(Refusal::Unsupported("the machine boots from it"))?;
+        (!slots.iter().any(is_rival)).ok_or(Refusal::State("the machine holds another disk at the requested interface"))
     }
 }
 
@@ -163,33 +212,18 @@ impl Resource for Disk {
     type Change<'input> = Change<'input>;
     type Capabilities = Capabilities;
 
+    const KIND: &'static str = "disk";
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
-        let attached = &found.observed.attached;
-        let status = match (change, attached.as_slice()) {
-            (Change::Grow(bytes), _) => found.observed.growth(*bytes, capabilities),
-            (Change::Detach(_), []) => SyncStatus::Synced,
-            (Change::Detach(place), [held]) if !held.is_at(provider, &place.machine.identity.id, None) => SyncStatus::Synced,
-            (_, [_, _, ..]) => SyncStatus::Refused(Refusal::State("it has several attachments")),
-            (Change::Attach(place) | Change::Detach(place), _) if let Err(reason) = place.accepts(provider, &found.observed, &found.identity, &found.location) => SyncStatus::Refused(reason),
-            (Change::Attach(place) | Change::Detach(place), [held]) if !held.is_at(provider, &place.machine.identity.id, place.interface) =>
-                SyncStatus::Refused(Refusal::State("it is attached to another machine or interface")),
-            (Change::Attach(_), [_]) => SyncStatus::Synced,
-            (Change::Attach(_), []) | (Change::Detach(_), [_]) => SyncStatus::OutOfSync,
-        };
-        let difference = match change {
-            Change::Grow(bytes) => Difference::new("bytes", bytes, found.observed.bytes),
-            Change::Attach(place) => Difference::new("attached", [place.slot()], place.occupied(attached)),
-            Change::Detach(place) => Difference::new("attached", Vec::<Slot<'_>>::new(), place.occupied(attached)),
-        };
-        Comparison { is_changing: found.is_pending(), ..Comparison::of(status, difference) }
+    fn compare(disk: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
+        let is_changing = disk.is_pending() && !matches!(change, Change::ForceDetach(_));
+        Comparison { is_changing, ..Comparison::of(change.status(disk, provider, capabilities), change.difference(&disk.observed, provider)) }
     }
 
-    fn removal(found: &Observation<Self>) -> SyncStatus {
-        match found.observed.attached.as_slice() {
+    fn removal(disk: &Observation<Self>) -> SyncStatus {
+        match disk.observed.attached.as_slice() {
             [_, ..] => SyncStatus::Refused(Refusal::State("it is attached to a machine")),
-            [] if found.is_pending() => SyncStatus::Progressing,
+            [] if disk.is_pending() => SyncStatus::Progressing,
             [] => SyncStatus::OutOfSync,
         }
     }
@@ -200,6 +234,8 @@ impl Resource for Disk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Snapshot {
     pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String> = None,
     pub source: Option<String>,
     #[schemars(with = "Option<String>")]
     pub created_at: Option<Timestamp>,
@@ -208,6 +244,8 @@ pub struct Snapshot {
 impl Resource for Snapshot {
     type Request<'input> = &'input Observation<Disk>;
     type Change<'input> = Fixed;
+
+    const KIND: &'static str = "snapshot";
 
     fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, (): ()) -> Comparison { Comparison::default() }
 }
@@ -227,6 +265,8 @@ impl Resource for Image {
     type Request<'input> = &'input Observation<Machine>;
     type Change<'input> = Fixed;
 
+    const KIND: &'static str = "image";
+
     fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, (): ()) -> Comparison { Comparison::default() }
 }
 
@@ -240,28 +280,34 @@ fn require_stopped_machine(machine: &Observation<Machine>, provider: Provider) -
     (machine.observed.power == crate::machines::PowerState::Stopped).ok_or_else(|| provider.refuse(&machine.identity.id, Refusal::State("an image is captured from a stopped machine")))
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-pub(crate) async fn owned_disks(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>) -> Result<Vec<Observation<Disk>>, ProviderError> {
-    let slots = machine.observed.disks.iter().filter(|_| machine.owner.is_some()).filter_map(|disk| Some((disk.id.as_deref()?, disk)));
-    let own = slots.map(async |(id, slot)| {
-        let disk = disks.read(Lookup::Id(id)).await?.filter(|disk| disk.owner == machine.owner);
-        disk.map(|disk| exclusive(disks.provider(), machine, slot, &disk).map(|()| disk)).transpose()
-    });
-    join_all(own).await.into_iter().filter_map(Result::transpose).collect()
+#[async_trait]
+impl<Account: Supplier<Disk> + ?Sized> AttachedDisks for Account {
+    async fn owned_disks(&self, machine: &Observation<Machine>) -> Result<Vec<Observation<()>>, ProviderError> {
+        let slots = machine.observed.disks.iter().filter(|_| machine.owner.is_some()).filter_map(|disk| Some((disk.id.as_deref()?, disk)));
+        let own = slots.map(async |(id, slot)| {
+            let disk = self.find(Lookup::Id(id)).await?.filter(|disk| disk.owner == machine.owner);
+            disk.map(|disk| exclusive(self.provider(), machine, slot, &disk).map(|()| disk.map(|_| ()))).transpose()
+        });
+        join_all(own).await.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn check_exclusive(&self, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
+        let deleted = machine.observed.disks.iter().filter(|disk| disposition.map_or(disk.retention, |disposition| disposition.for_disk(disk)) == DiskRetention::Delete);
+        let checks = deleted.filter_map(|disk| Some((disk.id.as_deref()?, disk))).map(async |(id, slot)| {
+            let disk = self.find(Lookup::Id(id)).await?.ok_or_else(|| self.provider().refuse(id, Refusal::Absent))?;
+            exclusive(self.provider(), machine, slot, &disk)
+        });
+        join_all(checks).await.into_iter().collect()
+    }
 }
 
 fn exclusive(provider: Provider, machine: &Observation<Machine>, slot: &MachineDisk, disk: &Observation<Disk>) -> Result<(), ProviderError> {
-    let attached = matches!(disk.observed.attached.as_slice(), [held] if held.is_at(provider, &machine.identity.id, slot.interface.as_deref()));
-    let ours = disk.owner == machine.owner || slot.boot && disk.owner.is_none();
-    (ours && attached && disk.location.contains(provider, &machine.location)).ok_or_else(|| provider.refuse(&disk.identity.id, Refusal::Foreign))
+    let is_attached = matches!(disk.observed.attached.as_slice(), [attachment] if attachment.is_at(provider, Placement { machine, interface: slot.interface.as_deref() }.slot()));
+    let is_ours = disk.owner == machine.owner || slot.boot && disk.owner.is_none();
+    (is_ours && is_attached && disk.location.contains(provider, &machine.location)).ok_or_else(|| provider.refuse(&disk.identity.id, Refusal::Foreign))
 }
 
-pub async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
-    let deleted = machine.observed.disks.iter().filter(|disk| disposition.map_or(disk.retention, |disposition| disposition.for_disk(disk)) == DiskRetention::Delete);
-    let provider = disks.provider();
-    let checks = deleted.filter_map(|disk| Some((disk.id.as_deref()?, disk))).map(async |(id, slot)| {
-        let disk = disks.read(Lookup::Id(id)).await?.ok_or_else(|| provider.refuse(id, Refusal::Absent))?;
-        exclusive(provider, machine, slot, &disk)
-    });
-    join_all(checks).await.into_iter().collect()
+fn halted_server<S>(halted: &impl Deref<Target = Halted>, serializer: S) -> Result<S::Ok, S::Error>
+where S: Serializer {
+    halted.server().serialize(serializer)
 }

@@ -2,10 +2,8 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod environment;
 mod memory;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use environment::{Parted, Step, follows, holder, keeps, over};
-pub use memory::Memory;
+pub use memory::{Memory, holder, over};

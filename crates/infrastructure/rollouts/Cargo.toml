@@ -1,0 +1,43 @@
+[package]
+name = "zirbana-rollouts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Decide how many copies of a program run and where, and how a new version takes over from the one that runs"
+keywords = ["replicas", "autoscaling", "canary", "rollout", "rollback"]
+categories = ["development-tools", "algorithms"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "rollouts"
+path = "../../../tests/crates/infrastructure/rollouts/main.rs"
+
+[features]
+provisioning = ["dep:zirbana-provisioning"]
+schema = ["dep:schemars", "zirbana-monitoring/schema"]
+
+[dependencies]
+derive_more = { workspace = true, features = ["display", "from", "into"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+schemars = { workspace = true, features = ["derive", "std"], optional = true }
+serde.workspace = true
+thiserror.workspace = true
+zirbana-monitoring.workspace = true
+zirbana-provisioning = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["attr-macro"] }
+rstest.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+
+[lints]
+workspace = true

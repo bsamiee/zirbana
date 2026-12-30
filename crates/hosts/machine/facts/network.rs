@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use super::linux;
 #[cfg(target_os = "macos")]
 use super::macos;
-use crate::{commands::Privilege, errors::MachineError, machine::Machine};
+use crate::{errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -96,7 +96,7 @@ impl Interface {
             #[serde(flatten)]
             interface: Interface,
         }
-        let reply = machine.exec(["ip", "-json", "-details", "address", "show"], &[], Privilege::User).await?;
+        let reply = machine.exec(["ip", "-json", "-details", "address", "show"]).await?;
         let devices = machine.decode::<Vec<Device>>("Linux network interfaces", &reply)?.into_iter();
         Ok(devices.filter(|device| device.flags.iter().any(|flag| flag == "UP")).map(|device| device.interface).collect())
     }
@@ -127,7 +127,7 @@ impl Route {
             via: Option<Via>,
         }
         let target = destination.to_string();
-        let reply = machine.exec(["ip", "-json", "route", "get", &target], &[], Privilege::User).await?;
+        let reply = machine.exec(["ip", "-json", "route", "get", &target]).await?;
         let [Reply { route, via }] = machine.decode(&format!("kernel route to {target}"), &reply)?;
         Ok(Self { gateway: route.gateway.or(via.map(|via| via.host)), ..route })
     }
@@ -148,9 +148,9 @@ pub struct Socket {
 
 impl Socket {
     pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
-        let sockets = match machine {
+        let sockets = match &machine.transport {
             #[cfg(target_os = "macos")]
-            Machine::Local => macos::sockets(machine).await?,
+            crate::machine::Transport::Local => macos::sockets(machine).await?,
             #[cfg(any(target_os = "linux", feature = "ssh"))]
             _ => linux::sockets(machine).await?,
         };

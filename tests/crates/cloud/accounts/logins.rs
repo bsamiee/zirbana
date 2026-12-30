@@ -58,14 +58,14 @@ async fn google_token() -> Result<(), ProviderError> { google::Client::connect(g
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::an_sso_session_that_is_gone(Provider::Aws, "aws sso login", aws_credentials)]
-#[case::the_azure_cli_without_an_account(Provider::Azure, "az login", azure_token)]
-#[case::a_refresh_token_google_refuses(Provider::Google, "gcloud auth application-default login", google_token)]
-fn an_ended_login_names_its_provider_and_command(#[case] provider: Provider, #[case] command: &str, #[case] issue: impl AsyncFn() -> Result<(), ProviderError>) -> Outcome {
+#[case::an_sso_session_that_is_gone(Provider::Aws, aws_credentials)]
+#[case::the_azure_cli_without_an_account(Provider::Azure, azure_token)]
+#[case::a_refresh_token_google_refuses(Provider::Google, google_token)]
+fn an_ended_login_names_its_provider(#[case] provider: Provider, #[case] issue: impl AsyncFn() -> Result<(), ProviderError>) -> Outcome {
     let computer = Computer::with_azure_cli("echo 'no subscription found' >&2; exit 1")?;
     computer.uses(|| {
         online(Answers(|_| None), async |_| {
-            assert_matches!(issue().await, Err(ProviderError::SignedOut { provider: found, remedy, .. }) if found == provider && remedy.contains(command));
+            assert_matches!(issue().await, Err(ProviderError::SignedOut { provider: found, .. }) if found == provider);
             Ok(())
         })
     })

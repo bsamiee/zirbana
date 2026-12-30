@@ -29,7 +29,7 @@ public sealed partial class DigitaloceanDroplet : Declaration
     internal DigitaloceanDroplet(Call call) : base(call) { }
 }
 
-/// <summary>DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.</summary>
+/// <summary>DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.</summary>
 public sealed partial class DigitaloceanPostgres : Declaration
 {
     internal DigitaloceanPostgres(Call call) : base(call) { }
@@ -57,29 +57,29 @@ public sealed partial class DigitaloceanZone : Declaration
 public static class Digitalocean
 {
     /// <summary>A Droplet size and region. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
+    /// <param name="size">The size slug of the Droplet.</param>
     /// <param name="credential">Credential variable prefix for DigitalOcean.</param>
     /// <param name="launch">Image and network of the Droplet to create.</param>
     /// <param name="region">A region slug. Omit it to discover the size in every offered region. Required with <c>launch</c>.</param>
-    /// <param name="size">The size slug of the Droplet.</param>
-    public static DigitaloceanDroplet Droplet(string @size, string? @credential = null, DigitaloceanLaunch? @launch = null, string? @region = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Digitalocean.Droplet", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.droplet", Fields = [("credential", @credential), ("launch", @launch), ("region", @region), ("size", @size)] });
+    public static DigitaloceanDroplet Droplet(string size, string? credential = null, DigitaloceanLaunch? launch = null, string? region = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Digitalocean.Droplet", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.droplet", Fields = [("size", size), ("credential", credential), ("launch", launch), ("region", region)] });
 
-    /// <summary>DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.</summary>
-    /// <param name="admits">Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and <c>runner</c> for the computer that applies. Omit to admit those machines alone.</param>
+    /// <summary>DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.</summary>
     /// <param name="region">The DigitalOcean region slug.</param>
     /// <param name="size">The database plan size slug.</param>
-    public static DigitaloceanPostgres Postgres(string @region, string @size, IEnumerable<Admission>? @admits = null, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Digitalocean.Postgres", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.postgres", Fields = [("admits", @admits), ("credential", @credential), ("region", @region), ("size", @size)] });
+    /// <param name="admits">Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and <c>runner</c> for the computer that applies. Omit to admit those machines alone.</param>
+    public static DigitaloceanPostgres Postgres(string region, string size, IEnumerable<Admission>? admits = null, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Digitalocean.Postgres", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.postgres", Fields = [("region", region), ("size", size), ("admits", admits), ("credential", credential)] });
 
     /// <summary>DigitalOcean Spaces for app object storage. Provisioning is unavailable.</summary>
-    /// <param name="credential">Credential variable prefix for the provider account.</param>
     /// <param name="region">Provider region for the bucket.</param>
-    public static DigitaloceanSpaces Spaces(string @region, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Digitalocean.Spaces", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.spaces", Fields = [("credential", @credential), ("region", @region)] });
+    /// <param name="credential">Credential variable prefix for the provider account.</param>
+    public static DigitaloceanSpaces Spaces(string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Digitalocean.Spaces", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.spaces", Fields = [("region", region), ("credential", credential)] });
 
     /// <summary>DigitalOcean VPC network in one region.</summary>
-    public static DigitaloceanVpc Vpc(string @region, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Digitalocean.Vpc", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.vpc", Fields = [("region", @region), ("credential", @credential)] });
+    public static DigitaloceanVpc Vpc(string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Digitalocean.Vpc", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.vpc", Fields = [("region", region), ("credential", credential)] });
 
     /// <summary>DigitalOcean DNS zone in the account selected by the credentials.</summary>
     /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
@@ -88,6 +88,6 @@ public static class Digitalocean
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
-    public static DigitaloceanZone Zone(string @domain, string? @adopt = null, IEnumerable<string>? @aliases = null, string? @credential = null, string? @existing = null, string? @mark = null, bool? @protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Digitalocean.Zone", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.zone", Fields = [("id", $"zone:{@domain}"), ("adopt", @adopt), ("aliases", @aliases), ("credential", @credential), ("existing", @existing), ("mark", @mark), ("protect", @protect)] });
+    public static DigitaloceanZone Zone(string domain, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Digitalocean.Zone", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.zone", Fields = [("id", $"zone:{domain}"), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
 }

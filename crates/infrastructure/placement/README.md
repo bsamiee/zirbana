@@ -6,14 +6,14 @@
 use std::error::Error;
 use std::fs;
 
-use microlp::SolveOptions;
 use nonempty_collections::nebts;
 use zirbana::names::Name;
-use zirbana::project::Project;
+use zirbana::Project;
 use zirbana::reference::Address;
 use zirbana_placement::PlanError;
+use zirbana_placement::inventory::{Availability, Evidence, Limits};
 use zirbana_placement::placement::placed;
-use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_placement::scheduling::SearchLimits;
 use zirbana_placement::selection::Change;
 use zirbana_placement::services::NativeNames;
 
@@ -22,13 +22,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let document = project.document();
     let production = document.environment(&Name::try_new("production")?).ok_or("no environment has this name")?;
 
-    let limits = |mebibytes: u64| Limits { available: true, cpus: Some(4), memory_bytes: Some(mebibytes << 20), disk_bytes: Some(40 << 30), ..Limits::default() };
+    let limits = |mebibytes: u64| Limits { availability: Availability::Active, cpus: Some(4), memory_bytes: Some(mebibytes << 20), disk_bytes: Some(40 << 30), ..Limits::default() };
     let machines = [(Name::try_new("web")?, limits(8192)), (Name::try_new("edge")?, limits(460))].into();
     let evidence = Evidence { machines, ..Evidence::default() };
 
     let candidates = placed(document, production, &NativeNames::default()).map_err(PlanError::Refused)?;
     let change = Change { chosen: Some(nebts!["app:shop".parse::<Address>()?]), removed: false };
-    let placement = candidates.schedule(document, production, change, evidence).solve(SolveOptions::default())?;
+    let placement = candidates.schedule(production, change, evidence).solve(SearchLimits::default())?;
 
     print!("{}", placement.selection);
     placement.choices.iter().for_each(|(workload, choice)| print!("{workload} {choice}"));
@@ -50,36 +50,53 @@ instance:main on machine:web (1)
   not machine:edge: edge is short of memory: 512.0 MiB (536870912 bytes) needed (instance:main 512.0 MiB), 0 B (0 bytes) held by its other workloads, 460.0 MiB (482344960 bytes) observed
 ```
 
-`placement.processes`, `placement.resources` and `placement.routes` hold the same result as values to act on. The package needs a nightly Rust toolchain.
+`placement.processes`, `placement.resources` and `placement.routes` hold the same result as values to act on. `Run::on` is an `Assignment`: copies per machine, or one cluster with a count. For a continuous process without data on a machine, it lists every machine the process may use, with zero where no copy is. The package needs a nightly Rust toolchain.
 
 ## [01]-[EVIDENCE]
 
 `Evidence` states what runs already. What you leave out counts as absent, so its memory and ports count as free, and the result can create a second, empty server beside one that holds data.
 
-| [INDEX] | [FIELD]                          | [STATES]                                  | [LEFT_OUT]                                     |
-| :-----: | :------------------------------- | :---------------------------------------- | :--------------------------------------------- |
-|  [01]   | `machines`                       | Hardware, price, failure domain           | Machine gets no workload                       |
-|  [02]   | `running`                        | Copies of each workload on each machine   | Workload is new                                |
-|  [03]   | `present`                        | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
-|  [04]   | `retained`                       | Machine that stores the data of a server  | Server can go to any machine                   |
-|  [05]   | `compute`                        | Limits per workload and machine           | Declared limits and service defaults count     |
-|  [06]   | `servers`                        | Category and engine of a running server   | Server outside the definition holds no memory  |
-|  [07]   | `messages`                       | Queues and streams each database holds    | They are as the definition states them         |
-|  [08]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
-|  [09]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
-|  [10]   | `allocating`, `quotas`           | Machines to order, limits and orders      | Machine exists, order has no limit             |
-|  [11]   | `reviewed`                       | Machines and copies of an earlier review  | Every allowed machine is considered            |
-|  [12]   | `released`                       | Machines of the release under repair      | Every allowed machine is considered            |
+| [INDEX] | [FIELD]       | [STATES]                                  | [LEFT_OUT]                                     |
+| :-----: | :------------ | :---------------------------------------- | :--------------------------------------------- |
+|  [01]   | `machines`    | Hardware, price, failure domain           | Machine gets no workload                       |
+|  [02]   | `running`     | Copies of each workload on each machine   | Workload is new                                |
+|  [03]   | `clustered`   | Cluster and copies of a workload there    | It runs on machines, or nowhere                |
+|  [04]   | `present`     | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
+|  [05]   | `retained`    | Machines that store the data of a server  | Server can go to any machine                   |
+|  [06]   | `compute`     | Limits per workload and machine           | Declared limits and service defaults count     |
+|  [07]   | `servers`     | Category and engine of a running server   | Server outside the definition holds no memory  |
+|  [08]   | `messages`    | Queues and streams each database holds    | They are as the definition states them         |
+|  [09]   | `installed`   | PostgreSQL extensions of a running server | No restart is predicted                        |
+|  [10]   | `hosts`       | Addresses and networks of each host       | Workloads reach their own machine alone        |
+|  [11]   | `quotas`      | Limits of an account and what orders take | Orders have no limit                           |
+|  [12]   | `desired`     | Wanted copies of a process with a range   | Range starts at its fewest copies              |
+|  [13]   | `connections` | Copies a database can take at once        | Databases limit no app                         |
+|  [14]   | `assigned`    | Places of a workload that are decided     | Every allowed machine is considered            |
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
 
-Both `reviewed` and `released` fix where a workload runs. If one workload of a review cannot stay, the solver refuses all of them. In a release under repair it refuses that app or service alone.
+Use `assigned` for a plan somebody reviewed, or for a release under repair. `Evidence::assignments` returns where everything is now, on machines and in clusters. An assignment that no longer fits is refused for its app or service alone.
 
-Use `Limits::available` to mark a machine suitable for consideration. An absent entry means its availability is unknown. Deployment can estimate placement and price for an offering, and requires launch settings or an existing server ID to act on it.
+Mount targets of a hosted shared filesystem are hosts as well, under the address of the filesystem. Every program that mounts it needs a path there.
+
+`Limits::availability` says what a machine takes:
+
+| [INDEX] | [AVAILABILITY] | [MEANING]                                              | [NEW_COPIES] | [COUNTS_AS_COST] |
+| :-----: | :------------- | :----------------------------------------------------- | :----------: | :--------------: |
+|  [01]   | `Absent`       | No server, and none can be ordered                     |      No      |        No        |
+|  [02]   | `Unordered`    | Placement may choose it, and you order it then         |     Yes      |        No        |
+|  [03]   | `Ordered`      | On its way                                             |     Yes      |       Yes        |
+|  [04]   | `Lost`         | Known to be off or gone. `each` counts without it      |      No      |       Yes        |
+|  [05]   | `Unreachable`  | Did not answer, so nobody knows. This is the default   |      No      |       Yes        |
+|  [06]   | `Cordoned`     | Keeps copies that fit nowhere else, and gets no others |      No      |       Yes        |
+|  [07]   | `Retiring`     | Leaves, unless its pool needs it again                 |     Pool     |       Yes        |
+|  [08]   | `Active`       | In service                                             |     Yes      |       Yes        |
+
+Outside of a pool, a `Retiring` machine counts as `Cordoned`.
 
 Use `Limits::incompatible` for restrictions specific to a machine. An app address excludes its processes. A resource address excludes its self-hosted server or the programs that need its hosted supplier. An instance address applies to every share.
 
-Saved assignments must still meet current replica counts, machine restrictions and disk attachments. Admission uses the solved assignments even when new evidence includes a different review.
+Assignments must still meet current replica counts, machine restrictions and disk attachments. When copies have moved since a placement was solved, give `assigned` with their new places to `admit` and `surge`. Without it, both use the solved ones.
 
 Index `compute` by workload address and then machine name, like `running`. When copies on one machine have different limits, combine them with `Compute::reserve` to take the largest value of each resource. Placement charges that amount per copy on that machine, subject to the declared limits and service defaults.
 
@@ -95,8 +112,6 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 
 With `removed`, an app loses its processes, tasks, routes and caches and keeps its stored data. A database you name beside the app loses its data as well.
 
-When a queue changes its database, each sender outside the change has to stay on the machine of the new one. `PlacementConflict::Parted` names queue, sender, old and new database.
-
 `Placement::dependencies` holds a `Link` for each use, and its `Relation` says what follows from it:
 
 | [INDEX] | [RELATION]   | [EXAMPLE]                                    | [WAITS] | [KEEPS] | [PRIVATE_PATH] |
@@ -108,10 +123,11 @@ When a queue changes its database, each sender outside the change has to stay on
 |  [05]   | `Follows`    | `after`, and release tasks before a process  |   Yes   |   No    |       No       |
 |  [06]   | `Configures` | Bucket server and the proxy in front of it   |   No    |   Yes   |       No       |
 |  [07]   | `Serves`     | Process and the route that leads to it       |   No    |   No    |       No       |
+|  [08]   | `Runs`       | App and its process                          |   No    |   No    |       No       |
+|  [09]   | `RunsOn`     | Shared filesystem and the machine serving it |   No    |   Yes   |       No       |
 
+- Shared filesystems stay when the apps with a volume on them are removed
 - `Dependencies::awaited` returns what must be ready before a program starts, and `references` what it names without waiting
-- `Dependencies::consumers` answers who still needs an object. Pass it the uses you recorded, so a running app that left the definition counts
-- `Consumers::of` returns the direct consumers of an object, and `reached` everything behind them
 - `Dependencies::readers` returns the owner and each reader of a database or bucket. Each `existing` request is a reader, also before it is deployed
 
 Readers can write data without owning it. Use these pairs to pause consumers during recovery.
@@ -120,6 +136,8 @@ Read `Placement::selection` before you act. It gives each address one role, with
 - `Included` is created, changed or removed
 - `Required` has to be there and stays as it is
 - `Affected` stays as well, but uses something that changes, such as another app on a server that restarts
+
+Apps that only share a proxy or a relay with the change have no role.
 
 ## [03]-[RESULTS]
 
@@ -130,59 +148,95 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 |  [01]   | `Placement::refused` has entries | Chosen addresses that got no machine, with reasons. Others are placed  |
 |  [02]   | `PlanError::Conflicts`           | Nothing fits. `Joint` names workloads that fit alone and not together  |
 |  [03]   | `PlanError::Refused`             | Definition cannot be placed, whatever the machines have                |
-|  [04]   | `Placement::termination` is set  | Limit ended the search. Placement is valid, and a better one can exist |
-|  [05]   | `PlanError::Interrupted`         | Limit ended the search before every workload had a machine             |
+|  [04]   | `Placement::unmet` has entries   | Range got fewer copies than wanted. `limits` says why for each machine |
+|  [05]   | `Placement::interruption` is set | Limit ended the search. Placement is valid, and a better one can exist |
+|  [06]   | `PlanError::Interrupted`         | Limit ended the search before every workload had a machine             |
 
-- Set `SolveOptions::time_limit`, as the search blocks its thread and has no limit of its own
-- Capacities count to the byte. `microlp` calculates in floating point, so the solver splits a limit it cannot represent exactly into smaller ones
-- Releases count one set of copies, although old and new ones run side by side. Leave memory free for the second set
+- Set `SearchLimits::time`, as the search blocks its thread and has no limit of its own
+- `microlp` calculates in floating point. An amount counts as fitting up to a hundred-thousandth of the largest number in its limit
+- Conflicts begin with what keeps a workload from every machine. What fails only because that workload is missing follows
+- When ranges compete for room, the smallest part of a wanted count is raised first, then the number of copies
+- Pools give the fewest members that the wanted copies need, and `spend` counts every member that costs already
+- Members a pool keeps by its `min` are those it has, whatever this change asks about: first those in use, a leaving or lost one last
+- One that has to be ordered counts as new, whatever its number
+- Copies move to gain another failure domain or machine, never for balance
+- Members above the `min` of their pool are no such gain, so they empty once the others have room
+- New copies that need more than one of those still stand apart
+- Standbys on a lost machine are left out, and nothing takes their place. Servers that never had data still get a machine
+- Processes with `each` leave out a lost machine, and a cordoned one on which they have no copy. At least one copy has to run
+- Releases count one set of copies. `Placement::surge` says how many of the next one fit beside it. With `None`, one copy has to stop first
 - Prices decide only among machines on which nothing else runs, and only when all of them have one in the same currency
-- Bucket servers share one proxy reservation per machine. PostgreSQL divides spare memory after reservations for other programs
-- `Limits::failure_domain` spreads copies over zones or regions. Machines without one count as no further domain
+- Each machine in service where a caller of another process may run gets a proxy, and has to hold its 64 MiB also without a copy
+- Bucket servers and callers share one proxy reservation per machine
+- PostgreSQL divides spare memory after reservations for other programs. On a member of a cluster it gets its least, as the rest belongs to the pods
+- Copies and standbys spread over each `Limits::failure_domain`, a site or a zone of a supplier. Machines without one add no further place
+- Sleeping processes reserve nothing, and still need one machine from which they reach what they use
+- `Run::on` lists that machine with zero copies, also beside a volume. `admit` refuses the process once none is left
+- Shared volumes stand on every machine in service where a program of theirs may run and reaches the files, whatever its copies
+- Workloads outside the change stay on their machines or in their cluster, also when their rule has changed
+- `connections` counts the copies of all apps that use the database at once, in clusters too, and those of a release beside the former ones
+- `Placement::memory` has the budget of each server on each of its machines
+- `Placement::reserved` has the CPU and memory of all that runs on a machine beside the pods of its cluster, for the scheduler there to hold back
+- Ranges count there at their most copies, spread evenly over their machines, so copies that move change nothing. A member of a cluster takes no more
+- `Reserved::unstated` names the workloads whose CPU or memory nobody states and no machine shows, as they count as nothing
+- `Unmet` and `PlacementConflict` are records you can store and read elsewhere, and `Display` gives their sentence
 
 ## [04]-[BEFORE_YOU_ACT]
 
-Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If `Admission::result` is an error, a workload no longer fits or cannot reach what it uses, so solve again. Otherwise use `Admission::paths` for routing and `Admission::memory` for each server's budget by instance address.
+Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If `Admission::result` is an error, a workload no longer fits or cannot reach what it uses, so solve again. Otherwise use `Admission::links` for routing and `Admission::memory` for the budget of each server by instance and machine.
 
 - Include running copies, retained volumes and container limits for workloads outside the change
 - Include restarted servers in `running` even when `retained` holds their volumes
 - For a server removed from the definition, give `servers` its category and engine so admission can reserve its default memory
 - On available machines, `admit` uses current limits
 - Omitting an unchanged process or standalone container from `running` releases its reservation
-- Give each required volume, instance, daemon or continuous standalone container a single location
-- For machines in `allocating` absent from `addresses`, `solve` can use declared subnets. Call `admit` once the machines run
-- `admit` uses observed addresses and skips destinations whose address the source machine also holds
-- Choosing only a route requires a running backend and an available ingress machine that can reach every running copy
-- Pass `Limits::service_capacity()` to `Placement::service_memory` for an estimate
+- Give each required volume, daemon or continuous standalone container a single location, and an instance one for each of its servers
+- `solve` also uses networks in which a machine has no address yet. `admit` counts observed addresses alone, so call it once the machines run
+- Choosing only a route requires a running backend and available entrances that each reach every running copy
 - PostgreSQL's share accounts for workload reservations and other projects' memory commitments
 - Unreserved memory use can prevent placement without changing PostgreSQL settings
 
 ## [05]-[CONNECTIONS]
 
-Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app from what you know of the servers, one `Serving` each. A server you run is described by its published ports, a hosted one by its `Endpoint`.
+Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server and the login behind each request, and `Bindings::connect` returns the environment variables of an app.
 
-- `Bindings::field` resolves one field for a process, container or daemon. `None` is a field without a value, such as an unused certificate path
-- `Bindings::get` answers `Binding::Endpoint` or `Binding::Granted` for a request that an environment binds to a server elsewhere. It gets no server and no variables from here
+Tell it in `Servers` what the program reaches:
+- `services` has a `Serving` for each server by name, with its `Endpoint` as reached from where the program runs, and its `credentials` by login
+- `workloads` has the processes and containers the program can call
+- `authorities` is the folder where the program finds certificate authorities. `Servers::certificates` returns the files it needs there, by path
+
+`DatabaseEndpoint::alike` picks an endpoint for each server so that one `Tls` fits all, for clients that take a single one, such as a standby with more than one writer to follow.
+
+`Instance::listener` says where a server you run answers for a `Binding`, with a name for each port. `Endpoint::new` takes these ports from `Listener::endpoints`, or from a `Path` of [`zirbana-reachability`](../../networking/reachability/README.md) to another machine.
+
+- `Bindings::field` returns one field for a process, container or daemon. `None` is a field without a value, such as an unused certificate path
+- `Bindings::get` returns the `Binding` of one request. `Endpoint` and `Granted` lead to servers elsewhere, and get no variables from here
+- `ServiceBinding::login` is the login to rotate, and `principal` the address it belongs to
+- `Bindings::home` returns the server and database that hold the messages of a queue or stream
+- `Serving::values` returns the fields you name for one login, without a definition
 - `PlanError::Unissued` names the server and what it has yet to issue, its endpoint or a login. What a name decides resolves before that
-- `Access` says which network the program is in, and `Access::authorities` returns the certificates it needs, by path
-- `connection::outputs` returns the fields you name of one endpoint for a login, without a definition
-- `Placement::connections` lists the private links that carry these requests between machines
+- `Placement::connections` lists the private links that carry these requests and the messages of queues between machines
+- `Placement::relays` has the machines with the relay of each database that sends or stores messages
+- Relays run on the machines of the sending server, or of the app's processes when a supplier runs that server
+- `Placement::relays` has no machine for a database when all these processes run in a cluster
+- Each machine with a relay needs a path to the servers of the receivers
+- `Placement::called` has each process that another program calls, with every machine or cluster a caller runs on
+- Each of these machines gets a service proxy once the environment has a second machine or a cluster. `scheduling::proxy` returns its address
 
-`ServiceBinding::credential_owner` and `credential_name` identify the login to rotate. A direct queue sender has its own login on the receiving database. A sender using an outbox keeps the login of its publishing database.
+Direct queue senders have a login of their own on the receiving database. Senders with an outbox keep the login of their publishing database.
 
-Engines that no deployment can run, as Zitadel for `identity()`, are `Hosting::Unserved`. They get no machine, memory or port, and nothing that needs them is refused, so hold back the apps that use them.
+`Instance::hosting` says where a server runs:
+- `Hosting::Machines` has its engine and every machine it runs on
+- `Hosting::Provider` has the offering that supplies it
+- `Hosting::Unserved` is an engine that no deployment can run, as Zitadel for `identity()`
+- `Hosting::outside` has the servers that stay when the failure domain of one machine is lost
+- `Hosting::exposed` lists the machines whose loss leaves fewer servers than you need
 
-Self-hosted servers run the images pinned in [`images.toml`](images.toml). `Instance::postgres_installation` collects the requested extensions. `postgres::image` picks its image, and `Installation::parameters` derives the required settings.
+Unserved engines get no machine, memory or port. Nothing that needs one is refused, so hold back the apps that use it.
 
-Set `memory`, `cpus`, `volume` and `settings` on the instance. A declared volume places all its users on one machine. CPU limits start at `0.01` and accept thousandths. Use PostgreSQL parameter names, Redis and Valkey option names without `--`, SeaweedFS `mini` flags without `-`, or RustFS environment variable names beginning with `RUSTFS_`. Redis and Valkey receive booleans as `yes` or `no`. The pinned engine determines which native options apply. The deployment owns credentials, ports and data paths.
+Self-hosted servers run the images pinned in [`images.toml`](images.toml). `Instance::postgres_installation` collects the requested extensions. `catalog::postgres_image` picks its image, and `Installation::parameters` derives the required settings.
 
-### [05.1]-[OTHER_ENVIRONMENTS]
-
-Two environments know each other's machines by what each reports as a `reach::Host`: its SSH host key and its private interfaces. `Host::reached` returns the `Endpoint`s of a service that a program on the other machine can use.
-
-- `Host::links` pairs the private interfaces that reach each other, by the native ID of their network, a declared peering, or ranges that contain both addresses
-- `Path` says who can use an endpoint: programs of the same host, containers on a shared bridge, or sources a firewall accepts
-- `Gap::Closed` means a path exists that the service has not opened yet. `Gap::Apart` means none exists
+Set `memory`, `cpus`, `volume` and `settings` on the instance. A declared volume places all its users on one machine, unless a shared filesystem holds its files. CPU limits start at `0.01` and accept thousandths. Use PostgreSQL parameter names, Redis and Valkey option names without `--`, SeaweedFS `mini` flags without `-`, or RustFS environment variable names beginning with `RUSTFS_`. Redis and Valkey receive booleans as `yes` or `no`. Options reach the server as you write them, and the server says which ones it refuses. It does so once the former one has stopped, so a refused option keeps it down for up to a minute. The deployment owns credentials, ports and data paths.
 
 ## [06]-[ONE_COMPUTER]
 
@@ -193,16 +247,16 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 
-use zirbana::project::Project;
+use zirbana::Project;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::Intent;
-use zirbana_placement::resources::Os;
 use zirbana_placement::selection::Target;
 use zirbana_placement::services::NativeNames;
+use zirbana_service_manager::supervision::Manager;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let project = Project::from_json(&fs::read("shop.json")?)?;
-    let whole = Intent::local(project.document(), Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let whole = Intent::local(project.document(), Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?;
     let selected = whole.select(&BTreeSet::from([Target::Component("app:shop/process:web".parse()?)]))?;
 
     selected.processes.iter().for_each(|run| println!("{}", run.process));

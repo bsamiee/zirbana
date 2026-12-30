@@ -1,9 +1,15 @@
 use core::{error, fmt, time::Duration};
+use std::{collections::BTreeSet, io::ErrorKind};
 
+use hickory_resolver::proto::rr::RecordType;
+use itertools::Itertools;
+use jiff::Timestamp;
 use reqwest::StatusCode;
 use zirbana_accounts::{Operation, ProviderError};
 
-use crate::{propagation::Propagation, records::RecordKey};
+use crate::capabilities::Unsupported;
+use crate::records::{RecordKey, RecordSet};
+use crate::{delegation::Delegation, moves::Copies, propagation::Propagation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -15,12 +21,22 @@ pub enum DnsError {
     Protocol { operation: String, source: Box<dyn error::Error + Send + Sync> },
     #[error("{subject} is refused: {reason}")]
     Refused { subject: String, reason: &'static str },
-    #[error("{0} changed after planning")]
-    Stale(String),
-    #[error("the name servers of {zone} do not answer as published yet{}", fmt::from_fn(|lines| unproven.iter().try_for_each(|seen| write!(lines, "\n{seen}"))))]
-    Unconfirmed { zone: String, after: Option<Duration>, unproven: Vec<Propagation> },
-    #[error("the provider made a part of the plan, and another change failed: {source}{}", fmt::from_fn(|lines| completed.iter().try_for_each(|key| write!(lines, "\n{key} is as planned"))))]
+    #[error("{key} is refused: {reason}")]
+    Unsupported { key: RecordKey, reason: Unsupported, source: Option<Box<ProviderError>> },
+    #[error("the name servers of {zone} do not answer as published yet{}", fmt::from_fn(|lines| unproven.iter().try_for_each(|proof| write!(lines, "\n{proof}"))))]
+    Unconfirmed { zone: String, unproven: Vec<Propagation>, source: Option<Box<Self>> },
+    #[error("the provider made a part of the changes ({}), and another one failed: {source}", completed.iter().format(", "))]
     Partial { completed: Vec<RecordKey>, operations: Vec<Operation>, source: Box<Self> },
+    #[error("{key} differs between both copies. The source holds {}, the destination {}. Give both the same", content(copies.source.as_ref()), content(copies.destination.as_ref()))]
+    Diverged { key: RecordKey, copies: Box<Copies<Option<RecordSet>>> },
+    #[error("{zone} cannot move to its other provider as it is:{}", fmt::from_fn(|lines| reasons.iter().try_for_each(|reason| write!(lines, "\n{reason}"))))]
+    Unmovable { zone: String, reasons: Vec<Self> },
+    #[error("every server of the parent zone has to name {} and no others:\n{delegation}", servers.iter().format(", "))]
+    Undelegated { servers: BTreeSet<String>, delegation: Box<Delegation> },
+    #[error("resolvers can hold the former {kind} records of {zone} until {until}")]
+    Held { zone: String, kind: RecordType, until: Timestamp },
+    #[error("the source of the move of {zone} no longer exists, and whoever is still sent there can get no answer: {source}")]
+    Missing { zone: String, source: Box<Self> },
 }
 
 impl DnsError {
@@ -31,14 +47,23 @@ impl DnsError {
 
     pub(crate) fn refused(subject: impl fmt::Display, reason: &'static str) -> Self { Self::Refused { subject: subject.to_string(), reason } }
 
-    pub(crate) fn unsupported(key: &RecordKey) -> Self { Self::refused(key, "the provider does not support the record set") }
-
     #[must_use]
     pub const fn is_rejected(&self) -> bool {
         match self {
             Self::Provider(source) => source.is_rejected(),
-            Self::Protocol { .. } | Self::Refused { .. } => true,
-            Self::Stale(_) | Self::Unconfirmed { .. } | Self::Partial { .. } => false,
+            Self::Protocol { .. } | Self::Refused { .. } | Self::Unsupported { .. } | Self::Diverged { .. } | Self::Unmovable { .. } => true,
+            Self::Unconfirmed { .. } | Self::Partial { .. } | Self::Undelegated { .. } | Self::Held { .. } | Self::Missing { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Provider(source) => source.kind(),
+            Self::Partial { source, .. } | Self::Missing { source, .. } => source.kind(),
+            Self::Protocol { .. } => ErrorKind::Other,
+            Self::Refused { .. } | Self::Unsupported { .. } | Self::Diverged { .. } | Self::Unmovable { .. } => ErrorKind::InvalidInput,
+            Self::Unconfirmed { .. } | Self::Undelegated { .. } | Self::Held { .. } => ErrorKind::TimedOut,
         }
     }
 
@@ -46,18 +71,24 @@ impl DnsError {
     pub fn status(&self) -> Option<StatusCode> { self.provider_error()?.status() }
 
     #[must_use]
-    pub fn retry_after(&self) -> Option<Duration> {
-        match self {
-            Self::Unconfirmed { after, .. } => *after,
-            other => other.provider_error()?.retry_after(),
-        }
-    }
+    pub fn retry_after(&self) -> Option<Duration> { self.provider_error()?.retry_after() }
 
     fn provider_error(&self) -> Option<&ProviderError> {
         match self {
             Self::Provider(source) => Some(source),
-            Self::Partial { source, .. } => source.provider_error(),
-            Self::Protocol { .. } | Self::Refused { .. } | Self::Stale(_) | Self::Unconfirmed { .. } => None,
+            Self::Partial { source, .. } | Self::Missing { source, .. } | Self::Unconfirmed { source: Some(source), .. } => source.provider_error(),
+            Self::Unsupported { source, .. } => source.as_deref(),
+            Self::Protocol { .. } | Self::Refused { .. } | Self::Unconfirmed { source: None, .. } | Self::Diverged { .. } | Self::Unmovable { .. } | Self::Undelegated { .. } | Self::Held { .. } =>
+                None,
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn content(records: Option<&RecordSet>) -> impl fmt::Display {
+    fmt::from_fn(move |text| match records {
+        Some(records) => write!(text, "{records}"),
+        None => text.write_str("nothing"),
+    })
 }

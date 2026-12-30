@@ -10,8 +10,8 @@ use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{net::UnixStream, time::timeout};
 
-use crate::connection::{ConnectionState, Handler};
 use crate::errors::SshError;
+use crate::transport::{Handler, Transport};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,11 +35,10 @@ impl Auth {
         Ok(Self::Certificate { key: Arc::new(key), certificate: Arc::new(certificate) })
     }
 
-    pub async fn agent(socket: Option<&Path>, key: Option<&str>, limit: Duration) -> Result<Self, SshError> {
-        let key = key.map(public_key).transpose()?;
+    pub async fn agent(socket: Option<&Path>, key: Option<&PublicKey>, limit: Duration) -> Result<Self, SshError> {
         let listing = timeout(limit, async { connect_agent(socket).await?.request_identities().await }).await.map_err(|elapsed| russh::keys::Error::IO(elapsed.into())).flatten();
         let identities = listing.map_err(|source| SshError::AgentIdentities { source: Box::new(source) })?;
-        let matching = identities.into_iter().filter(|identity| key.as_ref().is_none_or(|key| key.key_data() == identity.public_key().key_data()));
+        let matching = identities.into_iter().filter(|identity| key.is_none_or(|key| key.key_data() == identity.public_key().key_data()));
         let logins = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).unique_by(|identity| identity.public_key().key_data().clone());
         let identity = logins.exactly_one().map_err(|logins| SshError::AgentIdentity { matching: logins.count() })?;
         Ok(Self::Agent { socket: socket.map(Path::to_path_buf), identity: Arc::new(identity) })
@@ -53,16 +52,16 @@ impl Auth {
         }
     }
 
-    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, state: &ConnectionState) -> Result<(), SshError> {
+    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, transport: &Transport) -> Result<(), SshError> {
         let hash = match self.public_key().algorithm() {
-            Algorithm::Rsa { .. } => state.check(handle.best_supported_rsa_hash().await).await?.unwrap_or(Some(HashAlg::Sha512)),
+            Algorithm::Rsa { .. } => transport.check(handle.best_supported_rsa_hash().await).await?.unwrap_or(Some(HashAlg::Sha512)),
             _ => None,
         };
         let answer = match self {
             Self::Key(key) => handle.authenticate_publickey_direct(user, PrivateKeyWithHashAlg::new(key.clone(), hash)).await,
             Self::Certificate { key, certificate } => handle.authenticate_openssh_cert(user, PrivateKeyWithHashAlg::new(key.clone(), hash), certificate.as_ref().clone()).await,
             Self::Agent { socket, identity } => {
-                let failure = |source| SshError::Agent { host: state.host.to_string(), user: user.to_owned(), source: Box::new(source) };
+                let failure = |source| SshError::Agent { host: transport.host.to_string(), user: user.to_owned(), source: Box::new(source) };
                 let mut agent = connect_agent(socket.as_deref()).await.map_err(|source| failure(source.into()))?;
                 if let Some(binding) = handle.agent_session_binding() {
                     let bound = agent.bind_session(binding, false).await.or_else(|refusal| matches!(refusal, russh::keys::Error::AgentFailure).ok_or(refusal));
@@ -78,11 +77,11 @@ impl Auth {
                 }
             }
         };
-        let refusal = |partial| SshError::Login { host: state.host.to_string(), user: user.to_owned(), partial };
-        match state.check(answer).await? {
+        let refusal = |partial| SshError::Login { host: transport.host.to_string(), user: user.to_owned(), partial };
+        match transport.check(answer).await? {
             AuthResult::Success => Ok(()),
             AuthResult::Failure { remaining_methods, partial_success: partial } if partial || !remaining_methods.is_empty() => Err(refusal(partial)),
-            AuthResult::Failure { .. } => Err(match state.disconnected().await {
+            AuthResult::Failure { .. } => Err(match transport.disconnected().await {
                 SshError::Disconnected { source, .. } if matches!(source.as_ref(), SshError::Ssh(error) if matches!(error.as_ref(), russh::Error::NoAuthMethod)) => refusal(false),
                 ended => ended,
             }),

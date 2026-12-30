@@ -1,5 +1,5 @@
 use core::{fmt, ops::Range, str::FromStr, time::Duration};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -7,9 +7,14 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::InvalidSetting;
-use crate::alerts::{Alert, AlertState, Coverage, Evaluation, Rule};
+use crate::alerts::{Alert, AlertState, Coverage, Evaluation, Rule, format_duration, parse_duration};
 use crate::probes::{CheckResult, FailureKind, ProbeIdentity};
-use crate::timing::{Interval, format_duration, parse_duration};
+use crate::schedules::Interval;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+#[cfg(feature = "storage")]
+pub(crate) mod checks;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -84,9 +89,9 @@ pub struct BurnRateState {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Availability {
-    pub available: u32,
-    pub failed: u32,
-    pub unobserved: u32,
+    pub available: u64,
+    pub failed: u64,
+    pub unobserved: u64,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -113,7 +118,8 @@ impl ServiceLevelObjective {
                 let [short, long, interval, window] = [*short, *long, interval, window].map(format_duration);
                 InvalidSetting::new("alert", format!("{rule} has windows {short} and {long} out of order between {interval} and {window}"))
             })?;
-            (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.allowed_failures(*budget) < objective.interval.count(*long).into())
+            let allowed = *budget * (Decimal::ONE - target) * Decimal::from(objective.interval.count(window));
+            (Decimal::ZERO < *budget && *budget <= Decimal::ONE && allowed < objective.interval.count(*long).into())
                 .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} spends {budget} of the budget, more than {} can spend", format_duration(*long))))
         })?;
         objective.rules.iter().map(|rule| &rule.name).all_unique().ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
@@ -131,63 +137,66 @@ impl ServiceLevelObjective {
         let mut checks = results.into_iter().map(|check| (self.interval.start(check.started), check)).filter(|(slot, _)| range.contains(slot)).collect::<Vec<_>>();
         checks.sort_by_key(|(slot, check)| (*slot, check.failure.is_none(), check.started));
         checks.dedup_by_key(|(slot, _)| *slot);
+        let requests = checks.iter().map(|(_, check)| u128::from(check.requests)).sum::<u128>();
+        let average = |missing: u32| match requests {
+            0 => missing.into(),
+            requests => u64::try_from((u128::from(missing) * requests).div_ceil(checks.len() as u128)).unwrap_or(u64::MAX),
+        };
         let measure = |until: Timestamp, length: Duration| {
             let position = |time| checks.partition_point(|(slot, _)| *slot < time);
-            let observed = checks.get(position(until.saturating_sub(length).unwrap_or(Timestamp::MIN))..position(until)).unwrap_or_default();
-            let (available, failed) = observed.iter().fold((0, 0), |(available, failed), (_, check)| match check.failure {
-                Some(_) => (available, failed + 1),
-                None => (available + 1, failed),
-            });
-            Availability { available, failed, unobserved: self.interval.count(length).saturating_sub(available + failed) }
+            let read = checks.get(position(until.saturating_sub(length).unwrap_or(Timestamp::MIN))..position(until)).unwrap_or_default();
+            let (requests, failed) = read.iter().fold((0, 0), |(requests, failed), (_, check)| (requests + check.requests, failed + check.failed));
+            let missing = self.interval.count(length).saturating_sub(u32::try_from(read.len()).unwrap_or(u32::MAX));
+            Availability { available: requests.saturating_sub(failed), failed, unobserved: average(missing) }
         };
-        let outages = checks
-            .split_inclusive(|(_, check)| check.failure.is_none())
-            .filter_map(|run| {
-                let (slot, first) = run.first().filter(|(_, check)| check.failure.is_some())?;
-                let recovery = run.last().filter(|(_, check)| check.failure.is_none());
-                let until = recovery.map_or(range.end, |(at, _)| *at);
-                Some(Outage {
-                    began: first.started,
-                    recovered: recovery.map(|(_, check)| check.started),
-                    measured: measure(until, until.duration_since(*slot).unsigned_abs()),
-                    causes: run.iter().filter_map(|(_, check)| check.failure).collect(),
-                })
-            })
-            .collect();
         let error_budget = Decimal::ONE - self.target;
-        let burn_rate = |measured: Availability| Decimal::from(measured.failed) / (Decimal::from(measured.expected()) * error_budget);
+        let is_down = |check: &CheckResult| Decimal::from(check.failed) > error_budget * Decimal::from(check.requests);
+        let served = checks.iter().filter(|(_, check)| check.requests > 0).collect::<Vec<_>>();
+        let outages = served.split_inclusive(|(_, check)| !is_down(check)).filter_map(|run| {
+            let (slot, first) = run.first().filter(|(_, check)| is_down(check))?;
+            let recovery = run.last().filter(|(_, check)| !is_down(check));
+            let until = recovery.map_or(range.end, |(at, _)| *at);
+            Some(Outage {
+                began: first.started,
+                recovered: recovery.map(|(_, check)| check.started),
+                measured: measure(until, until.duration_since(*slot).unsigned_abs()),
+                causes: run.iter().filter(|(_, check)| is_down(check)).filter_map(|(_, check)| check.failure).collect(),
+            })
+        });
+        let measured = measure(range.end, self.window);
+        let allowed = |budget: Decimal| budget * error_budget * Decimal::from(measured.expected());
+        let rate = |failed: Decimal, expected: u64| failed.checked_div(Decimal::from(expected) * error_budget).unwrap_or_default();
+        let burn_rate = |measured: Availability| rate(measured.failed.into(), measured.expected());
         let alerts = self.rules.iter().map(|rule| {
             let [long, short] = [rule.condition.long, rule.condition.short].map(|window| measure(range.end, window));
-            let (allowed, expected) = (self.allowed_failures(rule.condition.budget), Decimal::from(long.expected()));
+            let allowed = allowed(rule.condition.budget);
+            let allowed_shortly = (allowed * Decimal::from(short.expected())).checked_div(long.expected().into()).unwrap_or_default();
             BurnRateState {
                 rule: rule.clone(),
-                limit: allowed / (expected * error_budget),
+                limit: rate(allowed, long.expected()),
                 burn_rate: burn_rate(long).min(burn_rate(short)),
                 long,
                 short,
-                state: long.exceeds(allowed).min(short.exceeds(allowed * Decimal::from(short.expected()) / expected)),
+                state: long.exceeds(allowed).min(short.exceeds(allowed_shortly)),
             }
         });
-        let measured = measure(range.end, self.window);
         ObjectiveReport {
             probe,
             objective: self,
             through,
             measured,
             availability: Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed)),
-            state: measured.exceeds(self.allowed_failures(Decimal::ONE)),
+            state: measured.exceeds(allowed(Decimal::ONE)),
             budget_consumed: burn_rate(measured),
-            outages,
+            outages: outages.collect(),
             alerts: alerts.collect(),
         }
     }
-
-    fn allowed_failures(&self, share: Decimal) -> Decimal { share * (Decimal::ONE - self.target) * Decimal::from(self.interval.count(self.window)) }
 }
 
 impl Availability {
     #[must_use]
-    pub const fn expected(self) -> u32 { self.available + self.failed + self.unobserved }
+    pub const fn expected(self) -> u64 { self.available + self.failed + self.unobserved }
 
     fn exceeds(self, allowed: Decimal) -> AlertState { AlertState::decided(Decimal::from(self.failed) > allowed, Decimal::from(self.failed + self.unobserved) > allowed) }
 }
@@ -200,7 +209,10 @@ impl ObjectiveReport<'_> {
 
     #[must_use]
     pub fn evaluation(&self) -> Evaluation<&Self> {
-        let alert = |BurnRateState { rule, state, .. }: &BurnRateState| Alert { rule: rule.name.clone(), subject: self.probe.into(), state: *state, severity: rule.severity, evidence: self };
+        let ProbeIdentity { namespace, environment, name, .. } = self.probe;
+        let subject = BTreeMap::from([("namespace", namespace), ("environment", environment), ("name", name)].map(|(label, value)| (label.to_owned(), value.to_owned())));
+        let alert =
+            |BurnRateState { rule, state, .. }: &BurnRateState| Alert { rule: rule.name.clone(), subject: subject.clone(), state: *state, severity: rule.severity, since: None, evidence: self };
         Evaluation { rules: self.alerts.iter().map(|state| state.rule.name.clone()).collect(), alerts: self.alerts.iter().map(alert).collect(), coverage: Coverage::default() }
     }
 }

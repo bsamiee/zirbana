@@ -29,15 +29,15 @@ use url::Url;
 use uuid::Uuid;
 use zirbana::app::process::Ready;
 use zirbana::names::Name;
-use zirbana::reference::{Address, ProcessReference};
-use zirbana_docker::containers::events::State;
-use zirbana_docker::containers::output::{self, Line, Selection, Stream};
-use zirbana_docker::containers::{has_ended, ports};
-use zirbana_docker::{Docker, DockerError, Label, Project};
-use zirbana_telemetry::receive::Limits;
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
+use zirbana_docker::containers::events::Action;
+use zirbana_docker::containers::logs::{Line, Selection};
+use zirbana_docker::output::{self, Stream};
+use zirbana_docker::{Docker, DockerError, Label, Project, ports};
+use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{OutputStream, log_record, output_record, text};
-use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, ErrorGroup, JournalEntry, Page, Query, Request, StoreError, StoredBatch};
-use zirbana_telemetry::{OtlpReceiver, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, ErrorGroup, Filter, JournalEntry, Page, Query, StoreError, StoredBatch};
+use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryServer, TelemetryStore};
 
 use crate::DeploymentError;
 use crate::errors::class::FailureClass;
@@ -63,10 +63,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub(crate) const ALIAS: &str = "telemetry.internal";
-
     pub(super) fn listen(home: EngineHome<'_>) -> io::Result<(Self, TcpListener)> {
-        let candidates = iter::chain([OtlpReceiver::PORT], ports::lasting(&BTreeSet::new()));
+        let candidates = iter::chain([TelemetryServer::PORT], ports::lasting(&BTreeSet::new()));
         let listener = ports::reserve(candidates)?.ok_or(io::ErrorKind::AddrInUse)?.ipv4;
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
@@ -101,7 +99,7 @@ impl Receiver {
         let place = [exception.function, exception.file, exception.frame].into_iter().flatten().join(" ");
         let trace = latest_trace.map(|trace| self.page("trace", &trace));
         let exception = Exception { kind: exception.kind, message: exception.message, place: Some(place).filter(|place| !place.is_empty()), at: last, trace };
-        Some(Progress::Exception { address: process(&service)?, exception })
+        Some(Progress::Exception { address: program(&service)?, exception })
     }
 }
 
@@ -151,10 +149,10 @@ impl Recording {
         Self { stop, running: AbortOnDropHandle::new(tokio::spawn(Arc::new(collector).run())) }
     }
 
-    pub(super) async fn finish(self) {
+    pub(super) async fn finish(self) -> io::Result<()> {
         let Self { stop, running } = self;
         stop.cancel();
-        drop(timeout(Ready::within().into(), running).await);
+        timeout(Ready::within().into(), running).await?.map_err(io::Error::from)
     }
 }
 
@@ -189,13 +187,13 @@ impl Collector {
             let since = Timestamp::now();
             let containers = self.docker.project_containers(&self.project).await?;
             let existing = containers.into_iter().filter_map(|held| Some(Started { id: held.id?, labels: held.labels.unwrap_or_default() }));
-            let started = self.docker.events(&self.project, since).try_filter_map(|event| ready(Ok((event.state == State::Started).then_some(Started { id: event.id, labels: event.labels }))));
+            let started = self.docker.events(&self.project, since).try_filter_map(|event| ready(Ok((event.action == Action::Started).then_some(Started { id: event.id, labels: event.labels }))));
             Ok::<_, DockerError>(stream::iter(existing.map(Ok)).chain(started))
         };
         observing.try_flatten_stream()
     }
 
-    async fn pause(&self) -> Option<()> { self.stop.run_until_cancelled(sleep(Limits::default().delivery_interval)).await }
+    async fn pause(&self) -> Option<()> { self.stop.run_until_cancelled(sleep(Forwarding::INTERVAL)).await }
 
     async fn read(&self, Started { id, labels }: Started) {
         let labels = Some(&labels);
@@ -209,7 +207,7 @@ impl Collector {
                     tracing::warn!(container = id, error = %Report::new(error), "could not store the output of a container, which waits");
                     let Some(()) = self.pause().await else { break };
                 }
-                FailureClass::Refused | FailureClass::Forbidden | FailureClass::Defect => {
+                FailureClass::Paused | FailureClass::Refused | FailureClass::Forbidden | FailureClass::Defect => {
                     tracing::warn!(container = id, error = %Report::new(error), "the output of a container is not stored");
                     break;
                 }
@@ -250,7 +248,7 @@ impl Collector {
     async fn outlasted(&self, id: &str) {
         self.stop.cancelled().await;
         match self.docker.container(id).await {
-            Ok(Some(held)) if !has_ended(&held) => (),
+            Ok(Some(held)) if !held.has_ended() => (),
             Ok(_) => pending().await,
             Err(error) => tracing::warn!(container = id, error = %Report::new(error), "cannot see whether a container has more output"),
         }
@@ -269,8 +267,6 @@ impl Collector {
 #[expect(clippy::expect_used, reason = "a host and a port form a URL")]
 fn endpoint(address: impl core::fmt::Display) -> Url { format!("http://{address}").parse().expect("the URL of a receiver") }
 
-pub(crate) fn container_endpoint() -> Url { endpoint(format_args!("{}:{}", Receiver::ALIAS, OtlpReceiver::PORT)) }
-
 fn journal(container: &str) -> String { format!("container:{container}") }
 
 async fn latest(store: &TelemetryStore) -> i64 {
@@ -280,22 +276,17 @@ async fn latest(store: &TelemetryStore) -> i64 {
             Ok(page) => break page.after,
             Err(error) => tracing::warn!(error = %Report::new(error), "cannot read what the apps report, trying again"),
         }
-        sleep(Limits::default().delivery_interval).await;
+        sleep(Forwarding::INTERVAL).await;
     }
 }
 
-fn follow<F, R>(store: TelemetryStore, query: Query<F>, events: impl Fn(R) -> Vec<Progress> + Send + 'static) -> impl futures::Stream<Item = Progress> + Send + 'static
-where
-    F: Clone + Send + 'static,
-    R: Send + 'static,
-    Query<F>: Request<Response = Page<R>>,
-{
+fn follow<F: Filter + Clone>(store: TelemetryStore, query: Query<F>, events: impl Fn(F::Record) -> Vec<Progress> + Send + 'static) -> impl futures::Stream<Item = Progress> + Send + 'static {
     let query = Query { limit: Some(NonZero::<u32>::MAX), ..query };
     let records = stream::unfold((store.follow(query.clone()).boxed(), store, query), async |(mut pages, store, query)| match pages.next().await? {
         Ok(Page { after, records, .. }) => Some((records, (pages, store, Query { after: Some(after), ..query }))),
         Err(error) => {
             tracing::warn!(error = %Report::new(error), "cannot read what the apps report, trying again");
-            sleep(Limits::default().delivery_interval).await;
+            sleep(Forwarding::INTERVAL).await;
             Some((Vec::new(), (store.follow(query.clone()).boxed(), store, query)))
         }
     });
@@ -306,12 +297,15 @@ fn printed(StoredBatch { batch, .. }: StoredBatch) -> Vec<Progress> {
     let bodies = batch.log_records().filter_map(|(resource, record)| {
         text(&record.attributes, LOG_IOSTREAM)?;
         let Some(Value::StringValue(body)) = &record.body.as_ref()?.value else { return None };
-        Some((process(&ServiceIdentity::read(resource))?, body))
+        Some((program(&ServiceIdentity::read(resource))?, body))
     });
     bodies.flat_map(|(address, body)| body.lines().map(move |line| Progress::Output { address: address.clone(), text: line.to_owned() })).collect()
 }
 
-fn process(ServiceIdentity { name, process, .. }: &ServiceIdentity) -> Option<Address> {
-    let (app, process) = (name.as_ref()?.parse::<Name>().ok()?, process.as_ref()?.parse().ok()?);
-    Some(Address::from(&ProcessReference { app: app.try_into().ok()?, process }))
+fn program(ServiceIdentity { name, process, .. }: &ServiceIdentity) -> Option<Address> {
+    let owner = name.as_ref()?.parse::<Name>().ok()?;
+    match process {
+        Some(process) => Some(Address::from(&ProcessReference { app: owner.try_into().ok()?, process: process.parse().ok()? })),
+        None => Some(Address::from(&Id::<{ Kind::Container }>::try_from(owner).ok()?)),
+    }
 }

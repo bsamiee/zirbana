@@ -1,15 +1,18 @@
 use core::{fmt, num::NonZero};
 
-use async_trait::async_trait;
 use futures::future::{OptionFuture, join, join3};
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_accounts::{Declaration, Fixed, Observation, ProviderError, Records, Resource, Supplier, Survey, is_same};
+use zirbana_accounts::{Declaration, Fixed, ProviderError, Records, Resource, Supplier, Survey, is_same};
 
 use crate::addresses::{self, Address};
-use crate::disks::{self, Attachment, Disk, Image, Placement, Snapshot};
+use crate::attachments::{Attachment, Placement};
+use crate::disks::{self, Disk, Image, Snapshot};
+use crate::health::Monitor;
+use crate::logins::Logins;
 use crate::machines::{self, Machine};
 use crate::offers::Catalog;
+use crate::orders::Orders;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,30 +25,8 @@ pub struct Suppliers<'account> {
     pub addresses: Option<&'account dyn Supplier<Address>> = None,
 }
 
-#[async_trait]
-pub trait Compute: Catalog {
+pub trait Compute: Catalog + Logins<Machine> + Monitor<Machine> + Orders<Machine> {
     fn suppliers(&self) -> Suppliers<'_>;
-
-    async fn user(&self, _: &Observation<Machine>, _: &str) -> Result<Option<String>, ProviderError> { Ok(None) }
-
-    async fn key_authority(&self, _: &Observation<Machine>, _: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> { Ok(KeyAuthority::Guest) }
-
-    async fn place_key(&self, machine: &Observation<Machine>, _: LoginKey<'_>, _: bool) -> Result<(), ProviderError> {
-        Err(self.provider().refuse(&machine.identity.id, "no supplier operation manages this machine's SSH login keys"))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyAuthority {
-    Guest,
-    Machine,
-    Shared,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct LoginKey<'key> {
-    pub user: &'key str,
-    pub public: &'key str,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,11 +55,8 @@ pub struct Inventory {
 
 impl fmt::Display for Inventory {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}", self.machines.lines("machine"))?;
-        self.disks.iter().try_for_each(|survey| write!(out, "{}", survey.lines("disk")))?;
-        self.snapshots.iter().try_for_each(|survey| write!(out, "{}", survey.lines("snapshot")))?;
-        self.images.iter().try_for_each(|survey| write!(out, "{}", survey.lines("image")))?;
-        self.addresses.iter().try_for_each(|survey| write!(out, "{}", survey.lines("address")))
+        let Self { machines, disks, snapshots, images, addresses } = self;
+        write!(out, "{machines}{}{}{}{}", disks.iter().format(""), snapshots.iter().format(""), images.iter().format(""), addresses.iter().format(""))
     }
 }
 
@@ -91,10 +69,10 @@ impl dyn Compute + '_ {
             let machines = suppliers.machines.survey(records, &declared.machines).await;
             let place = |attachment: Option<&'input Attachment>| {
                 let attachment = attachment?;
-                let matches = machines
-                    .resources
-                    .iter()
-                    .filter(|machine| is_same(provider, &machine.found.identity.id, &attachment.machine) || machine.requested.as_deref().is_some_and(|id| is_same(provider, id, &attachment.machine)));
+                let matches = machines.resources.iter().filter(|machine| {
+                    attachment.slot().is_on(provider, Placement { machine: &machine.found, interface: None }.slot())
+                        || machine.requested.as_deref().is_some_and(|id| is_same(provider, id, &attachment.machine))
+                });
                 let unread = || provider.refuse(&attachment.machine, "the survey read no such machine, so what attaches to it is not compared");
                 Some(
                     provider
@@ -144,17 +122,10 @@ where
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 macro_rules! suppliers {
-    ($($feature:literal $account:path { $($kind:ident),* } $([$user:path, $authority:path, $key:path])?)+) => {$(
+    ($($feature:literal $account:path { $($kind:ident),* })+) => {$(
         #[cfg(feature = $feature)]
-        #[async_trait]
         impl Compute for $account {
             fn suppliers(&self) -> Suppliers<'_> { Suppliers { machines: self, $($kind: Some(self),)* .. } }
-
-            $(
-                async fn user(&self, machine: &Observation<Machine>, public_key: &str) -> Result<Option<String>, ProviderError> { $user(self, machine, public_key).await }
-                async fn key_authority(&self, machine: &Observation<Machine>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> { $authority(self, machine, key).await }
-                async fn place_key(&self, machine: &Observation<Machine>, key: LoginKey<'_>, present: bool) -> Result<(), ProviderError> { $key(self, machine, key, present).await }
-            )?
         }
     )+};
 }
@@ -163,7 +134,7 @@ suppliers! {
     "aws" zirbana_accounts::aws::Account { disks, snapshots, images, addresses }
     "azure" zirbana_accounts::azure::Subscription { disks, snapshots, images, addresses }
     "digitalocean" zirbana_accounts::digitalocean::Team { disks, snapshots, images, addresses }
-    "google" zirbana_accounts::google::Project { disks, snapshots, images, addresses } [machines::google::user, machines::google::key_authority, machines::google::place_key]
+    "google" zirbana_accounts::google::Project { disks, snapshots, images, addresses }
     "hostinger" machines::hostinger::Account {}
     "incus" zirbana_accounts::incus::Project { disks, snapshots, images }
 }

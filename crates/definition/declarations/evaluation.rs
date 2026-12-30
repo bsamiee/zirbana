@@ -7,7 +7,7 @@ use std::{env, fs};
 use serde_json::{Value, json};
 
 use crate::Backend;
-use crate::declaration::{Content, Declaration, Producer, Setting, Site};
+use crate::declaration::{Content, Declaration, Producer, Site};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,13 +25,17 @@ impl<'backend> Place<'backend> {
 
     fn within(&self, declaration: &'backend Declaration) -> Self { Self { site: Some(declaration.site), above: self.above.iter().copied().chain([declaration]).collect(), ..self.clone() } }
 
-    fn holders(&self, identity: u64) -> Vec<&'backend Declaration> {
+    fn owners(&self, identity: u64) -> Vec<&'backend Declaration> {
         let holds = |declaration: &&Declaration| !declaration.keys(identity).is_empty();
         match self.above.iter().rev().copied().find(holds) {
             Some(nearest) => vec![nearest],
-            None => self.above.first().into_iter().flat_map(|root| root.listed()).filter(holds).collect(),
+            None => self.above.first().into_iter().flat_map(|root| root.declarations()).filter(holds).collect(),
         }
     }
+
+    fn output(&self, producer: Result<String, String>, field: &str) -> Part { self.written(producer.map(|from| json!({ "output": { "from": from, "field": field } }))) }
+
+    fn written(&self, content: Result<Value, String>) -> Part { content.map_or_else(|reason| self.refuse(&reason), Part::from) }
 
     fn refuse(&self, content: &str) -> Part {
         let site = self.site.map_or_else(String::new, |site| format!("{}:{}: ", site.file(), site.line()));
@@ -60,6 +64,8 @@ impl Part {
         Self { content: build(contents), positions: positions.concat(), refusals: refusals.concat() }
     }
 
+    fn list<'backend>(items: &'backend [Content], place: &Place<'backend>) -> Self { Self::gather(items.iter().enumerate().map(|(index, item)| item.write(&place.at(index))), Value::Array) }
+
     fn record<'backend>(fields: impl Iterator<Item = (&'backend str, &'backend Content)>, place: &Place<'backend>) -> Self {
         let (names, rows): (Vec<_>, Vec<_>) = fields.map(|(name, value)| (name.to_owned(), value.write(&place.at(name)))).unzip();
         Self::gather(rows.into_iter(), |contents| names.into_iter().zip(contents).collect())
@@ -76,17 +82,17 @@ impl Content {
     fn write<'backend>(&'backend self, place: &Place<'backend>) -> Part {
         match self {
             Self::Json(content) => content.clone().into(),
-            Self::List(items) => Part::gather(items.iter().enumerate().map(|(index, item)| item.write(&place.at(index))), Value::Array),
-            Self::Map(rows) => Part::record(rows.iter().map(|(name, row)| (name.as_str(), row)), place),
-            Self::Tagged(tag, value) => value.write(&place.at(*tag)).tagged(tag),
+            Self::Address(address) | Self::Recorded(address) => Value::from(address.as_str()).into(),
+            Self::List(items) => Part::list(items, place),
+            Self::Map(_) => Part::record(self.rows(), place),
+            Self::Tagged(tag, content) => content.write(&place.at(*tag)).tagged(tag),
+            Self::Join(parts) => Part::list(parts, &place.at("join").at("parts")).tagged("parts").tagged("join"),
             Self::Declared(declaration) => declaration.write(place),
-            Self::Given(declaration) => declaration.refer(place),
-            Self::Only(declaration) => declaration.only_child().map_or_else(|reason| place.refuse(&reason), |address| Value::String(address).into()),
-            Self::Copied(source, dropped) =>
-                Part::record(source.fields.iter().filter(|(name, _)| !dropped.contains(&name.as_str())).map(|(name, field)| (name.as_str(), field)), &place.within(source)),
-            Self::Output(producer, field) => producer.address(field, place).map_or_else(|reason| place.refuse(&reason), |from| json!({ "output": { "from": from, "field": field } }).into()),
-            Self::Assigned(setting) => setting.content.0.write(&Place { site: Some(setting.site), ..place.clone() }).located(place, setting.site),
-            Self::Unwritable(text) => place.refuse(text),
+            Self::Handle(declaration) => declaration.refer(place),
+            Self::Child(child) => place.written(child.address().map(Value::from)),
+            Self::Output(producer, field) => place.output(producer.address(field, place), field),
+            Self::Setting(declaration) => place.output(declaration.requested(&declaration.name(), place), "value"),
+            Self::Invalid(text) => place.refuse(text),
         }
     }
 }
@@ -94,37 +100,42 @@ impl Content {
 impl Declaration {
     fn write<'backend>(&'backend self, place: &Place<'backend>) -> Part {
         let place = place.within(self);
-        let fields = |place: &Place<'backend>| Part::record(self.fields.iter().map(|(name, field)| (name.as_str(), field)), place);
-        self.kind.tag.map_or_else(|| fields(&place), |tag| fields(&place.at(tag)).tagged(tag)).located(&place, self.site)
+        self.kind.tag.map_or_else(|| self.content.write(&place), |tag| self.content.write(&place.at(tag)).tagged(tag)).located(&place, self.site)
     }
 
     fn refer<'backend>(&'backend self, place: &Place<'backend>) -> Part {
         let app = place.above.iter().rev().find(|declaration| declaration.has_rows());
-        let address = match (self.holder.as_deref(), self.reference(), self.kind.segment, app) {
-            (_, Some(reference), ..) => Ok(reference),
-            (Some(holder), None, ..) => requested(&self.name(), self.identity, self.kind.segment, &[holder]),
+        let address = match (self.reference(), self.owner.as_deref(), self.kind.segment, app) {
+            (Some(reference), ..) => Ok(reference),
+            (None, None, None, _) => return self.write(place),
             (None, None, Some(_), Some(app)) => match app.keys(self.identity).as_slice() {
                 [key] => Ok((*key).to_owned()),
                 keys => Err(format!("{}, which {} declares {}", self.name(), app.name(), under(keys, "State one of these keys"))),
             },
-            (None, None, Some(_), None) => requested(&self.name(), self.identity, self.kind.segment, &place.holders(self.identity)),
-            (None, None, None, _) => return self.write(place),
+            (None, Some(_), ..) | (None, None, Some(_), None) => self.requested(&self.name(), place),
         };
-        address.map_or_else(|reason| place.refuse(&reason), |text| Value::String(text).into())
+        let part = place.written(address.map(Value::from));
+        if self.is_recorded() { part.located(place, self.site) } else { part }
+    }
+
+    fn requested(&self, name: &str, place: &Place<'_>) -> Result<String, String> {
+        let owners = self.owner.as_deref().map_or_else(|| place.owners(self.identity), |owner| vec![owner]);
+        let segment = self.kind.segment.unwrap_or_default();
+        let addresses = owners.iter().flat_map(|owner| owner.keys(self.identity).into_iter().map(|key| format!("{}/{segment}:{key}", owner.name()))).collect::<Vec<_>>();
+        match (addresses.as_slice(), owners.as_slice()) {
+            ([address], _) => Ok(address.clone()),
+            (_, [owner]) => Err(format!("{name}, which {} declares {}", owner.name(), under(&owner.keys(self.identity), "Declare one for each key"))),
+            ([], _) => Err(format!("{name}, which no app declares")),
+            (several, _) => Err(format!("{name}, which is {}. Take it from one app, as `api.select(&db)` does", several.join(" and "))),
+        }
     }
 }
-
-// --- [REFERENCES]
 
 impl Producer {
     fn address(&self, field: &str, place: &Place<'_>) -> Result<String, String> {
         match self {
-            Self::Child(address) => Ok(address.clone()),
-            Self::Declared(declaration) => match declaration.address() {
-                Some(address) => Ok(address.to_owned()),
-                None => within(&format!("{}.{field}", declaration.name()), declaration.identity, declaration.kind.segment, declaration.holder.as_deref(), place),
-            },
-            Self::Setting(Setting { identity, holder, .. }) => within("setting(...)", *identity, Some("setting"), holder.as_deref(), place),
+            Self::Child(child) => child.address(),
+            Self::Declared(declaration) => declaration.address().map_or_else(|| declaration.requested(&format!("{}.{field}", declaration.name()), place), |address| Ok(address.to_owned())),
         }
     }
 }
@@ -133,7 +144,7 @@ impl Termination for Backend {
     #[expect(clippy::print_stderr, reason = "The engine reads why a definition failed from standard error")]
     #[expect(clippy::disallowed_methods, reason = "The engine passes the folder for the document as the only argument")]
     fn report(self) -> ExitCode {
-        let Part { content, positions, refusals } = Content::declared(self.into_content()).write(&Place::default());
+        let Part { content, positions, refusals } = Content::declared(self).write(&Place::default());
         let written = if refusals.is_empty() { write(env::args_os().nth(1).map(PathBuf::from), &content, &positions) } else { Err(io::Error::other(refusals.join("\n"))) };
         written.map_or_else(
             |error| {
@@ -146,22 +157,6 @@ impl Termination for Backend {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn within(name: &str, identity: u64, segment: Option<&str>, holder: Option<&Declaration>, place: &Place<'_>) -> Result<String, String> {
-    let holders = holder.map_or_else(|| place.holders(identity), |holder| vec![holder]);
-    requested(name, identity, segment, &holders)
-}
-
-fn requested(name: &str, identity: u64, segment: Option<&str>, holders: &[&Declaration]) -> Result<String, String> {
-    let segment = segment.unwrap_or_default();
-    let addresses = holders.iter().flat_map(|holder| holder.keys(identity).into_iter().map(|key| format!("{}/{segment}:{key}", holder.name()))).collect::<Vec<_>>();
-    match (addresses.as_slice(), holders) {
-        ([address], _) => Ok(address.clone()),
-        (_, [holder]) => Err(format!("{name}, which {} declares {}", holder.name(), under(&holder.keys(identity), "Declare one for each key"))),
-        ([], _) => Err(format!("{name}, which no app declares")),
-        (several, _) => Err(format!("{name}, which is {}. Take it from one app, as `api.select(&db)` does", several.join(" and "))),
-    }
-}
 
 fn under(keys: &[&str], advice: &str) -> String { if keys.is_empty() { "under no key".to_owned() } else { format!("as {}. {advice}", keys.join(" and ")) } }
 

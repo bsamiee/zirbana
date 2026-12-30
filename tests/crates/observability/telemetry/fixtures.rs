@@ -1,4 +1,4 @@
-use core::{cell::OnceCell, error::Error};
+use core::{cell::OnceCell, error::Error, time::Duration};
 use std::io;
 
 use jiff::{SignedDuration, Timestamp};
@@ -15,18 +15,21 @@ use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use tempfile::TempDir;
-use zirbana_faults::unflushed;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
+use zirbana_telemetry::receive::Limits;
+use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
 use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, Protocol, TelemetryStore};
+use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Protocol, TelemetryServer, TelemetryStore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 
 pub(crate) const PROTOBUF: &str = "application/x-protobuf";
+
+pub(crate) const ACCEPTED: Acceptance = Acceptance { store: None, rejected: 0, message: None };
 
 pub(crate) const SECOND: u64 = 1_000_000_000;
 
@@ -35,7 +38,10 @@ pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
 pub(crate) const INSTRUMENTS: [Instrument; 5] = [Instrument::Counter, Instrument::UpDownCounter, Instrument::Gauge, Instrument::Delta, Instrument::UpDownDelta];
 
 pub(crate) fn temporary_store() -> io::Result<(TempDir, TelemetryStore)> {
-    let folder = unflushed()?;
+    let folder = cfg_select! {
+        target_os = "linux" => TempDir::new_in("/dev/shm"),
+        _ => TempDir::new(),
+    }?;
     let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
     Ok((folder, store))
 }
@@ -53,6 +59,10 @@ pub(crate) fn destinations(endpoint: &str, protocol: Protocol) -> Result<Destina
 
 pub(crate) fn exporter(endpoint: &str, protocol: Protocol, variables: &[(&str, &str)]) -> Result<OtlpExporter, Failure> {
     Ok(OtlpExporter::new(&destinations(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
+}
+
+pub(crate) fn server(store: &TelemetryStore, limits: Limits, destinations: impl IntoIterator<Item = (String, OtlpExporter)>) -> TelemetryServer {
+    TelemetryServer::new(store.clone(), limits, Forwarding { destinations: destinations.into_iter().collect(), interval: Duration::from_millis(10) })
 }
 
 pub(crate) fn everything<F>(filter: F) -> Query<F> { Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::from(filter) } }

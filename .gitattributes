@@ -27,6 +27,7 @@ sdks/python/zirbana/python/zirbana/jobs.py -linguist-generated
 sdks/python/zirbana/python/zirbana/testing.py -linguist-generated
 sdks/typescript/zirbana/connections.ts linguist-generated=true
 sdks/typescript/zirbana/definition.ts linguist-generated=true
+sdks/typescript/zirbana/granted.ts linguist-generated=true
 sdks/typescript/zirbana/operations.ts linguist-generated=true
 sdks/typescript/zirbana/protocol.ts linguist-generated=true
 sdks/typescript/zirbana/providers/*.ts linguist-generated=true

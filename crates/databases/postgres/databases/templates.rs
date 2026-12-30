@@ -5,11 +5,13 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use sqlx::PgConnection;
 
-use super::{Acquisition, DatabaseChange, DatabaseSpec, ServerPlan, ServerSpec};
+use super::{Acquisition, Creation, DatabasePlan, DatabaseSpec, LiveState, ServerPlan, ServerSpec};
 use crate::errors::PostgresError;
 use crate::installation::RoleNames;
 use crate::ownership::lock_names;
-use crate::roles::{self, RoleChange, connection_limits::Demand};
+use crate::replication;
+use crate::roles::connection_limits::{Capacity, ConnectionLimits, Demand};
+use crate::roles::{self, RoleChange, privileges::PrivilegeScope};
 use crate::schema::{Desired, digest};
 use crate::server::{Server, execute, execute_formatted, identifier, literal};
 
@@ -22,15 +24,28 @@ impl Server<'_> {
         let copying = stream::iter(spec.databases).map(async |database| {
             let DatabaseSpec { name, acquisition, roles, schema, .. } = *database;
             (acquisition == Acquisition::Create).ok_or_else(|| PostgresError::refused(format_args!("database `{name}`"), "can be a copy of a template only where this server creates it"))?;
-            let copy = DatabaseChange::Copy { template: self.template(database).await?, roles: roles.clone(), declared_schema: schema.is_some() };
-            Ok::<_, PostgresError>((name.to_owned(), vec![copy]))
+            let copy = Creation::Copy { template: self.template(database).await?, roles, declares_schema: schema.is_some() };
+            Ok::<_, PostgresError>((name, DatabasePlan { creation: Some(copy), ..DatabasePlan::default() }))
         });
-        let databases = copying.buffer_unordered(self.concurrency.get()).try_collect().await?;
-        let roles = spec.required_roles().map(|role| (role.to_owned(), vec![RoleChange::Create])).collect();
-        PostgresError::all(self.apply_all(spec, &ServerPlan { roles, databases, ..ServerPlan::default() }).await)
+        let creating = spec.required_roles().into_iter().map(|role| {
+            let password = spec.password(role).ok_or_else(|| PostgresError::refused(format_args!("role `{role}`"), "has no recorded password"))?;
+            Ok::<_, PostgresError>((role, vec![RoleChange::Create(password)]))
+        });
+        let plan = ServerPlan {
+            spec,
+            observed: LiveState::default(),
+            limits: ConnectionLimits::divide(spec, Capacity::default(), self.concurrency),
+            roles: creating.collect::<Result<_, _>>()?,
+            databases: copying.buffer_unordered(self.concurrency.get()).try_collect().await?,
+            logins: BTreeMap::new(),
+            retired_logins: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            defers: false,
+        };
+        self.apply_whole(&plan, []).await.map(drop)
     }
 
-    pub(super) async fn copy_database(&self, connection: &mut PgConnection, (template, database): (&str, &str), roles: &RoleNames, declared_schema: bool) -> Result<(), PostgresError> {
+    pub(super) async fn copy_database(&self, connection: &mut PgConnection, (template, database): (&str, &str), roles: &RoleNames, declares_schema: bool) -> Result<(), PostgresError> {
         const PROPERTIES: &str = "
             SELECT string_agg(statement, '; ') FROM (
                 SELECT format('COMMENT ON DATABASE %I IS %L', $2, shobj_description(oid, 'pg_database')) FROM pg_catalog.pg_database WHERE datname = $1
@@ -43,7 +58,7 @@ impl Server<'_> {
                     LEFT JOIN unnest($3, $4) successors(former, role) ON former = pg_get_userbyid(setrole)::text WHERE setrole = 0 OR role IS NOT NULL
             ) properties(statement)";
         let former = RoleNames::derived(template);
-        let [owner, former_owner] = [roles, &former].map(|roles| roles.database_owner(declared_schema));
+        let [owner, former_owner] = [roles, &former].map(|roles| roles.database_owner(declares_schema));
         roles::assume(&mut *connection, &[owner]).await?;
         execute(&mut *connection, format!("{}; SET file_copy_method = clone", lock_names([database]))).await?;
         execute(&mut *connection, format!("CREATE DATABASE {} OWNER {} TEMPLATE {} STRATEGY file_copy", identifier(database), identifier(owner), identifier(template))).await?;
@@ -53,7 +68,7 @@ impl Server<'_> {
             roles::assume(&mut *session, &[former_owner, owner]).await?;
             let reassigned = sqlx::query_scalar("SELECT format('REASSIGN OWNED BY %1$I TO %2$I; DROP OWNED BY %1$I', rolname, $2) FROM pg_catalog.pg_roles WHERE rolname = $1");
             execute_formatted(&mut *session, reassigned.bind(former_owner).bind(owner)).await?;
-            self.grant_privileges(session, database, roles, (declared_schema, false)).await
+            self.grant_privileges(session, database, roles, PrivilegeScope::Managed).await
         });
         taking.await
     }
@@ -62,12 +77,13 @@ impl Server<'_> {
 
     async fn template(&self, declared: &DatabaseSpec<'_>) -> Result<String, PostgresError> {
         const PUBLISHED: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $1 AND datistemplate)";
-        let DatabaseSpec { extensions, settings, schema, temp_file_percent, .. } = *declared;
-        let schema = schema.map(|desired| match desired {
-            Desired::Declared(declaration) => declaration.digest(),
-            Desired::Applied(applied) => applied.to_owned(),
+        let DatabaseSpec { extensions, settings, schema, temp_files, .. } = *declared;
+        let schema = schema.and_then(|desired| match desired {
+            Desired::Declared { declaration, .. } => Some(declaration.digest()),
+            Desired::Unchanged | Desired::Restored => None,
         });
-        let name = format!("template_{:.32}", digest([serde_json::json!([self.owner, extensions, settings, schema, temp_file_percent, self.reserved_schemas]).to_string()]));
+        let content = serde_json::json!([self.owner, extensions, settings, schema, temp_files, self.reserved_schemas, replication::SCHEMA.declaration]);
+        let name = format!("template_{:.32}", digest([content.to_string()]));
         let publishing = self.with_cluster(self.administrator.database, None, async |connection| {
             let is_published = async |session: &mut PgConnection| sqlx::query_scalar::<_, bool>(PUBLISHED).bind(&name).fetch_one(session).await;
             if is_published(&mut *connection).await? {
@@ -93,7 +109,7 @@ impl Server<'_> {
         let spec = ServerSpec { databases: &databases, credentials: &credentials, .. };
         server.drop_databases(&spec).await?;
         match Box::pin(server.reconcile(&spec)).await {
-            Ok(()) => {
+            Ok(_) => {
                 let owner = roles.database_owner(declared.schema.is_some());
                 let withdrawn = format!("DROP OWNED BY {}", roles.runtime().into_iter().filter(|role| *role != owner).map(identifier).join(", "));
                 server.with_cluster(name, None, async |session| Ok(execute(session, withdrawn).await?)).await

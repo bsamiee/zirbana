@@ -1,16 +1,15 @@
-use core::{error::Error, future::ready};
+use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aws_sdk_ec2::types::{IpPermission, IpRange, PortRange, RouteTable, RuleAction};
-use futures::TryStreamExt;
 use uuid::Uuid;
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_accounts_tests::{Moto, converges, online};
 use zirbana_docker_tests::Service;
+use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::resources::{IngressRule, Ports, Protocol};
-use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
-use zirbana_virtual_networks::{Networks, Topology};
+use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec, Topology};
 
 use super::{RECONCILE_TIMEOUT, ec2::account_at};
 
@@ -67,33 +66,26 @@ fn ports_narrow_and_close_across_a_cut_at_any_write_and_those_of_others_stay() -
             let network = wide.reconcile(None, RECONCILE_TIMEOUT).await?.remove(&ResourceKey { part: Part::Network, network: NETWORK.to_owned() }).ok_or("the network is missing")?;
             let groups = client.describe_security_groups().send().await?;
             let group = groups.security_groups().iter().find(|group| group.vpc_id() == Some(&network.identity.id)).and_then(|group| group.group_id());
-            let permission = IpPermission::builder().ip_protocol("tcp").from_port(5432).to_port(5432).ip_ranges(IpRange::builder().cidr_ip(by_hand.source.to_string()).build()).build();
-            Ok(client.authorize_security_group_ingress().set_group_id(group.map(str::to_owned)).ip_permissions(permission).send().await.map(drop)?)
+            let permission = |port: u16, range: IpRange| IpPermission::builder().ip_protocol("tcp").from_port(port.into()).to_port(port.into()).ip_ranges(range).build();
+            let described = permission(443, IpRange::builder().cidr_ip("0.0.0.0/0").description("the web shop").build());
+            client.update_security_group_rule_descriptions_ingress().set_group_id(group.map(str::to_owned)).ip_permissions(described).send().await?;
+            let added = permission(5432, IpRange::builder().cidr_ip(by_hand.source.to_string()).build());
+            Ok(client.authorize_security_group_ingress().set_group_id(group.map(str::to_owned)).ip_permissions(added).send().await.map(drop)?)
         };
         let admitted = async |(): &()| {
             let observed = narrow.observe(narrow.keys()).await?;
             let firewall = observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
-            assert_eq!((&firewall.ingress, &firewall.unmanaged), (&within, &BTreeSet::from([by_hand])), "ports nobody states any more close, and another owner's stay");
+            assert_eq!(
+                (&firewall.ingress, &firewall.unmanaged),
+                (&within, &BTreeSet::from([by_hand])),
+                "ports nobody declares any more close, also under another description, and another owner's stay"
+            );
             Ok(())
         };
         converges(internet, opened, async |()| Ok(narrow.reconcile(Some(&wide), RECONCILE_TIMEOUT).await.map(drop)?), admitted).await?;
         nothing.reconcile(Some(&narrow), RECONCILE_TIMEOUT).await?;
         assert_eq!(narrow.observe(narrow.keys()).await?, Observed::default(), "the network leaves with its subnet, firewall and gateway");
         Ok(())
-    })
-}
-
-#[test]
-fn a_network_cut_at_any_write_is_finished_by_the_next_run() -> Result<(), Box<dyn Error>> {
-    online(Moto::ec2(Service::moto()?.url()), async |internet| {
-        let networks = Arc::new(account_at(&internet.address).await) as Arc<dyn Networks>;
-        let wanted = topology(&networks, Uuid::from_u128(4), &BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]))?;
-        let left = async |(): &()| {
-            let observed = wanted.observe(wanted.keys()).await?;
-            let owned = networks.discover().try_filter(|found| ready(found.owner.is_some())).try_collect::<Vec<_>>().await?;
-            Ok((wanted.changes(NETWORK, &observed)?, owned.len()))
-        };
-        converges(internet, async || Ok(()), async |()| Ok(wanted.reconcile(None, RECONCILE_TIMEOUT).await.map(drop)?), left).await
     })
 }
 

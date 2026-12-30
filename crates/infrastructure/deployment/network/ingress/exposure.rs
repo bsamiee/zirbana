@@ -1,48 +1,71 @@
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::{Addressed, Ingress, Visibility};
 use zirbana::{environment::Environment, errors::Subject};
-use zirbana_accounts::Observation;
-use zirbana_compute::machines::Machine;
-use zirbana_docker::containers::ports::PublishedPort;
-use zirbana_placement::{network::private_address, placement::Placement};
-use zirbana_reverse_proxy::traefik::startup::EntryPoint;
+use zirbana_docker::ports::PublishedPort;
+use zirbana_reachability::networks::Host;
+use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Shutdown, Tls};
 
-use super::refused;
+use super::LedRoute;
 use crate::DeploymentError;
+use crate::errors::refused;
 use crate::state::claimed;
+use crate::state::work::routes::{Exposure, Proxy, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr, strum::VariantArray)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase", const_into_str)]
 pub(crate) enum Entry {
     Private,
+    PrivateTls,
     Edge,
     Public,
     Tls,
 }
 
 impl Entry {
-    pub(super) const VISITORS: [EntryPoint<'static>; 3] = [Self::Edge.point(), Self::Public.point(), Self::Tls.point()];
+    const SHUTDOWN: Shutdown = Shutdown { finishes_within: Duration::from_hours(24 * 365), .. };
+
+    pub(super) const VISITORS: [Self; 3] = [Self::Edge, Self::Public, Self::Tls];
 
     pub(crate) const fn port(self) -> u16 {
         match self {
             Self::Private => 8081,
+            Self::PrivateTls => Ingress::PRIVATE_HTTPS_PORT,
             Self::Edge => 8082,
             Self::Public => Ingress::HTTP_PORT,
             Self::Tls => Ingress::HTTPS_PORT,
         }
     }
 
-    pub(crate) const fn point(self) -> EntryPoint<'static> { EntryPoint { name: self.into_str(), port: self.port(), terminates_tls: matches!(self, Self::Tls), .. } }
+    pub(crate) const fn point(self) -> EntryPoint<'static> {
+        let entry_point = EntryPoint { name: self.into_str(), port: self.port(), removed_headers: &["CF-Connecting-IP", "Forwarded"], shutdown: Self::SHUTDOWN, .. };
+        match self {
+            Self::Private | Self::Public => entry_point,
+            Self::Edge => EntryPoint { appends_peer: false, requires_proxy: true, removed_headers: &["Forwarded"], ..entry_point },
+            Self::PrivateTls | Self::Tls => EntryPoint { tls: Tls::Terminated, ..entry_point },
+        }
+    }
+
+    pub(super) fn opened(self, ingress: Option<&Ingress>) -> EntryPoint<'_> {
+        let forwarded_headers = ingress.map_or_default(|ingress| ingress.trusted_proxies.as_slice());
+        let redirect = ingress.and_then(|ingress| ingress.certificates.as_ref()).map_or(Tls::Disabled, |_| Tls::Redirect { port: Self::Tls.port() });
+        match self {
+            Self::Private => EntryPoint { tls: Tls::Redirect { port: Self::PrivateTls.port() }, ..self.point() },
+            Self::PrivateTls | Self::Edge => self.point(),
+            Self::Public => EntryPoint { tls: redirect, forwarded_headers, ..self.point() },
+            Self::Tls => EntryPoint { forwarded_headers, ..self.point() },
+        }
+    }
 
     fn publish(self, address: IpAddr) -> Option<PublishedPort> {
         let port = NonZero::new(self.port())?;
@@ -50,62 +73,64 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct Exposure {
-    pub machine: Id<{ Kind::Machine }>,
-    pub public: BTreeSet<IpAddr>,
-    pub private: BTreeSet<IpAddr>,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Exposure {
     pub(crate) fn new(
-        (environment, placement): (&Environment, &Placement),
+        (environment, routes): (&Environment, &[Addressed]),
+        host: &Host<Address>,
         machine: &Id<{ Kind::Machine }>,
-        (active, mesh): (BTreeSet<IpAddr>, &BTreeSet<IpAddr>),
-        (server, connected): (Option<&Observation<Machine>>, &str),
+        own: BTreeSet<IpAddr>,
         reserved: Option<BTreeSet<IpAddr>>,
     ) -> Option<Self> {
-        let public = match environment.public_ingress(&placement.routes).map(|ingress| ingress.addresses.as_slice()) {
+        let public = match environment.public_ingress(routes).map(|ingress| Proxy::new(ingress, machine).addresses) {
             None => BTreeSet::new(),
-            Some([]) => {
+            Some(translated) if !translated.is_empty() => translated.into_iter().collect(),
+            Some(_) => {
                 let reserved = reserved?;
-                let supplied = server.map_or_else(|| connected.parse().into_iter().collect(), |server| server.observed.public.clone());
-                let own = active.iter().copied().chain(supplied).map(|address| address.to_canonical()).filter(IpAddr::is_global);
-                own.filter(|address| reserved.iter().all(|other| other.is_ipv4() != address.is_ipv4())).chain(reserved.iter().copied()).collect()
+                own.into_iter().filter(|address| reserved.iter().all(|other| other.is_ipv4() != address.is_ipv4())).chain(reserved.iter().copied()).collect()
             }
-            Some(declared) => declared.iter().copied().collect(),
         };
-        let subnets = environment.subnets_for(machine).map(|(_, subnet)| subnet.cidr).collect::<Vec<_>>();
-        let has_private = placement.routes.iter().any(|route| route.route.visibility == Visibility::Private);
-        let is_joined = |address: &IpAddr| private_address(*address) && (mesh.contains(address) || subnets.iter().any(|subnet| subnet.contains(address)));
-        Some(Self { machine: machine.clone(), public, private: active.into_iter().filter(|address| has_private && is_joined(address)).collect() })
+        let has_private = routes.iter().any(|routed| routed.route.visibility == Visibility::Private);
+        Some(Self { public, private: host.interfaces.iter().filter(|_| has_private).filter_map(|interface| interface.attachment.address).collect() })
     }
 
     pub(super) fn ports(&self, open: &[Entry]) -> impl Iterator<Item = PublishedPort> {
         let families = [Some(Ipv4Addr::UNSPECIFIED.into()), self.public.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];
         let public = open.iter().copied().cartesian_product(families.into_iter().flatten());
-        self.private.iter().map(|&address| (Entry::Private, address)).chain(public).filter_map(|(entry, address)| entry.publish(address))
+        let private = [Entry::Private, Entry::PrivateTls].into_iter().cartesian_product(self.private.iter().copied());
+        private.chain(public).filter_map(|(entry, address)| entry.publish(address))
     }
 
-    pub(super) fn refusal(&self, Addressed { address, route }: &Addressed) -> Option<DeploymentError> {
-        let reason = match (route.visibility, &route.edge) {
-            (Visibility::Private, _) if self.private.is_empty() => "is private, and its ingress machine holds no address in a declared subnet or in the mesh, so nobody could reach it",
-            (Visibility::Public, None) if self.public.is_empty() => "is public, and its ingress machine shows no public address. State the one that leads to it in `ingress.addresses`",
+    pub(crate) fn admits(&self, routes: &Routes) -> bool { routes.led().any(|led| self.refusal(led).is_none()) }
+
+    pub(super) fn refusal(&self, LedRoute { hostname, route, edge }: LedRoute<'_>) -> Option<DeploymentError> {
+        let reason = match (route.visibility, edge) {
+            (Visibility::Private, _) if self.private.is_empty() => "is private, and no entrance holds an address in a declared subnet or in the mesh, so nobody could reach it",
+            (Visibility::Public, None) if self.public.is_empty() => "is public, and no entrance shows a public address. State the one that leads to an entrance beside its machine in `ingress`",
             (Visibility::Private | Visibility::Public, _) => return None,
         };
-        Some(refused(self.machine.name(), format!("the route {} {reason}", address.fqdn)))
+        Some(refused(&Segment::Route(hostname.clone()).into(), reason))
     }
 
-    pub(crate) fn refusals(&self, placement: &Placement) -> impl Iterator<Item = (Subject, DeploymentError)> {
-        placement.routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?).into(), self.refusal(route)?)))
+    pub(crate) fn refusals<'routes>(&self, routes: impl Iterator<Item = &'routes Addressed>) -> impl Iterator<Item = (Subject, DeploymentError)> {
+        routes.filter_map(|routed| Some((claimed(routed.route.target.declared()?).into(), self.refusal(routed.into())?)))
+    }
+}
+
+impl<'exposure> FromIterator<&'exposure Self> for Exposure {
+    fn from_iter<Entrances: IntoIterator<Item = &'exposure Self>>(exposures: Entrances) -> Self {
+        exposures.into_iter().fold(Self::default(), |Self { public, private }, exposure| Self { public: &public | &exposure.public, private: &private | &exposure.private })
     }
 }
 
 impl fmt::Display for Exposure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { machine, public, private } = self;
-        write!(f, "routes enter at {machine}")?;
-        (!public.is_empty()).then(|| write!(f, ", for everyone at {}", public.iter().format(", "))).transpose()?;
-        (!private.is_empty()).then(|| write!(f, ", for its private networks at {} on port {}", private.iter().format(", "), Entry::Private.port())).transpose().map(drop)
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { public, private } = self;
+        let ways = [
+            (!public.is_empty()).then(|| format!("for everyone at {}", public.iter().format(", "))),
+            (!private.is_empty()).then(|| format!("for its private networks at {} on port {}", private.iter().format(", "), Entry::PrivateTls.port())),
+        ];
+        write!(out, "{}", ways.iter().flatten().format(", "))
     }
 }

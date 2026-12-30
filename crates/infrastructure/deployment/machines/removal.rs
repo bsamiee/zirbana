@@ -8,21 +8,20 @@ use bollard::models::{ContainerSummary, Volume};
 use futures::future::{OptionFuture, join, join_all};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use zirbana::daemon::{COLLECTOR, MONITOR};
 use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker;
 use zirbana_machine::files::Content;
 use zirbana_service_manager::ServiceManager;
+use zirbana_service_manager::plan::Plan;
 use zirbana_service_manager::supervision::Scope;
 
 use super::bootstrap::{cleanup_name, while_locked};
-use super::daemons::{service_prefix, settings_path};
-use crate::DeploymentError;
+use super::daemons::service_prefix;
 use crate::errors::both;
-use crate::host::ownership::labelled;
+use crate::host::ownership::{NAMESPACE, labelled};
 use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,7 +34,7 @@ impl Inventory {
     pub(crate) async fn read(docker: &Docker) -> Result<Self, DeploymentError> {
         let (containers, volumes) = join(docker.containers(HashMap::new()), docker.volume_inventory(HashMap::new())).await;
         let (containers, (volumes, complete)) = both(containers.map_err(DeploymentError::from), volumes.map_err(DeploymentError::from))?;
-        complete.ok_or_else(|| DeploymentError::Reported("Docker could not list every volume that might share the storage".to_owned()))?;
+        complete.ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, "Docker could not list every volume that might share the storage"))?;
         Ok(Self { containers, volumes })
     }
 }
@@ -77,13 +76,19 @@ impl fmt::Display for Uninstall {
 impl Uninstall {
     // --- [REVIEW]
 
-    pub(crate) async fn observe(services: &ServiceManager, project: &Project, docker: Option<&Docker>, (containers, volumes): (&BTreeSet<&str>, &BTreeSet<&str>)) -> Result<Self, DeploymentError> {
-        let inventory = OptionFuture::from(docker.map(Inventory::read)).await.transpose()?;
-        let staying = inventory.iter().flat_map(|inventory| &inventory.containers).filter(|container| container.id.as_deref().is_none_or(|id| id.is_empty() || !containers.contains(id)));
+    pub(crate) async fn observe(
+        services: &ServiceManager,
+        project: &Project,
+        inventory: Option<&Inventory>,
+        (containers, volumes): (&BTreeSet<&str>, &BTreeSet<&str>),
+    ) -> Result<Self, DeploymentError> {
+        let helper = Project::helper(NAMESPACE);
+        let is_leaving = |container: &ContainerSummary| helper.owns(container.labels.as_ref()) || container.id.as_deref().is_some_and(|id| containers.contains(id));
+        let staying = inventory.into_iter().flat_map(|inventory| &inventory.containers).filter(|container| !is_leaving(container));
         let expires =
             staying.clone().map(|container| container.labels.as_ref()).any(|labels| !project.owns(labels) && labelled(labels, Label::Time).is_some() && labelled(labels, Label::Session).is_none());
         let installed = services.observe(RESOURCE_PREFIX, &[]).await?;
-        let removal = services.plan(&service_prefix(project), &[], &installed)?;
+        let removal = Plan::new(services, &service_prefix(project), &[], &installed)?;
         let leaving = removal.stages().flatten().map(|change| &change.service).chain(removal.interrupted()).map(|id| id.name.clone()).collect::<BTreeSet<_>>();
         let reviewing = Scope::ALL.map(async |scope| {
             let files = installed.files.keys().filter_map(|path| services.identify(scope, path).map(|(id, _)| id.name));
@@ -94,14 +99,14 @@ impl Uninstall {
             Ok::<_, DeploymentError>(if is_needed { (BTreeSet::new(), &timer | &others, BTreeSet::new()) } else { (timer, others, present(services, scope).await?) })
         });
         let (timers, others, paths): (Vec<_>, Vec<_>, Vec<_>) = join_all(reviewing).await.into_iter().process_results(|scopes| scopes.multiunzip())?;
-        let is_ours = !services.machine.observe::<()>([EngineHome::System.path(Location::DockerReceipt).as_path()], Privilege::Root).await?.is_empty();
+        let is_ours = !services.machine.root().observe::<()>([EngineHome::System.path(Location::DockerReceipt).as_path()]).await?.is_empty();
         let consumers = staying.map(|container| {
             let name = names(container).chain(container.id.as_deref()).find(|name| !name.is_empty()).unwrap_or("without an ID or name");
             format!("container {name}")
         });
-        let retained = inventory.iter().flat_map(|inventory| &inventory.volumes).filter(|volume| !volumes.contains(volume.name.as_str()));
+        let retained = inventory.into_iter().flat_map(|inventory| &inventory.volumes).filter(|volume| !volumes.contains(volume.name.as_str()));
         let consumers = consumers.chain(retained.map(|volume| format!("volume {}", volume.name))).chain(others.into_iter().flatten().map(|name| format!("unit {name}")));
-        let docker = match (docker, is_ours.then(|| consumers.collect::<BTreeSet<_>>())) {
+        let docker = match (inventory, is_ours.then(|| consumers.collect::<BTreeSet<_>>())) {
             (_, Some(consumers)) if consumers.is_empty() => DockerCleanup::Removed,
             (_, Some(consumers)) => DockerCleanup::Needed(consumers),
             (Some(_), None) => DockerCleanup::Foreign,
@@ -129,22 +134,20 @@ impl Uninstall {
     ) -> Result<(), DeploymentError> {
         let machine = &services.machine;
         let removing = async {
-            let Self { units, paths, docker } =
-                Self::observe(services, project, docker, (&BTreeSet::new(), &BTreeSet::new())).await.and_then(|current| self.is_confirmed(&current).then_some(current).ok_or_else(changed))?;
-            services.reconcile(&service_prefix(project), &[], bound).await?;
-            let settings = [COLLECTOR, MONITOR].map(|duty| (settings_path(project, duty), Content::Absent));
-            machine.place(settings, Privilege::Root).await?;
-            for scope in Scope::ALL {
-                let cleanup = Some(cleanup_name(EngineHome::new(scope, &services.home))).filter(|name| units.contains(name));
-                OptionFuture::from(cleanup.as_ref().map(|name| services.reconcile(name, &[], bound))).await.transpose()?;
-                machine.place(owned(services, scope).into_iter().filter(|path| paths.contains(path)).map(|path| (path, Content::Absent)), scope.into()).await?;
-            }
+            let inventory = OptionFuture::from(docker.map(Inventory::read)).await.transpose()?;
+            let current = Self::observe(services, project, inventory.as_ref(), (&BTreeSet::new(), &BTreeSet::new())).await?;
+            let Self { units, paths, docker } = self.is_confirmed(&current).then_some(current).ok_or_else(changed)?;
+            services.reconcile(&service_prefix(project), &[], |_| true, bound).await?;
             let receipt = EngineHome::System.path(Location::DockerReceipt);
             OptionFuture::from((docker == DockerCleanup::Removed).then(|| docker::remove(machine, &receipt, within))).await.transpose()?;
             for scope in Scope::ALL {
+                let (home, owner) = (EngineHome::new(scope, &services.home), machine.with_privilege(scope.into()));
+                let cleanup = Some(cleanup_name(home)).filter(|name| units.contains(name));
+                OptionFuture::from(cleanup.as_ref().map(|name| services.reconcile(name, &[], |_| true, bound))).await.transpose()?;
+                owner.place(owned(services, scope).into_iter().filter(|path| paths.contains(path)).map(|path| (path, Content::Absent))).await?;
                 if present(services, scope).await?.is_empty() && !is_personal(services, scope).await? {
-                    let [engine, logs, data] = [Location::Engines, Location::Logs, Location::Data].map(|location| EngineHome::new(scope, &services.home).path(location));
-                    machine.remove_empty(engine.parent().into_iter().chain([logs.as_path(), &data]), scope.into()).await?;
+                    let [engine, logs, data] = [Location::Engines, Location::Logs, Location::Data].map(|location| home.path(location));
+                    owner.remove_empty(engine.parent().into_iter().chain([logs.as_path(), &data])).await?;
                 }
             }
             Ok(())
@@ -162,11 +165,11 @@ fn owned(services: &ServiceManager, scope: Scope) -> BTreeSet<PathBuf> {
 }
 
 async fn present(services: &ServiceManager, scope: Scope) -> Result<BTreeSet<PathBuf>, DeploymentError> {
-    Ok(services.machine.observe::<()>(owned(services, scope).iter().map(PathBuf::as_path), scope.into()).await?.into_keys().collect())
+    Ok(services.machine.with_privilege(scope.into()).observe::<()>(owned(services, scope).iter().map(PathBuf::as_path)).await?.into_keys().collect())
 }
 
 async fn is_personal(services: &ServiceManager, scope: Scope) -> Result<bool, DeploymentError> {
     let Scope::User = scope else { return Ok(false) };
     let folders = [Location::Store, Location::Checkouts].map(|location| EngineHome::User(&services.home).path(location));
-    Ok(!services.machine.observe::<()>(folders.iter().map(PathBuf::as_path), Privilege::User).await?.is_empty())
+    Ok(!services.machine.observe::<()>(folders.iter().map(PathBuf::as_path)).await?.is_empty())
 }

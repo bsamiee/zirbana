@@ -20,43 +20,55 @@ const INTERVAL: &str =
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
-#[schemars(with = "f64", description = "CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`.", extend("minimum" = 0.01, "multipleOf" = 0.001))]
-#[serde(try_from = "f64")]
-#[display("{}", f64::from(*self))]
-pub struct Cpus(NonZero<u32>);
+macro_rules! thousandths {
+    ($($(#[$attribute:meta])* $name:ident($range:expr, $expected:literal);)+) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+        $(#[$attribute])*
+        #[schemars(with = "f64", extend("multipleOf" = 0.001))]
+        #[serde(try_from = "f64")]
+        #[display("{}", f64::from(*self))]
+        pub struct $name(NonZero<u32>);
 
-impl Cpus {
-    #[must_use]
-    pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| count.get() >= 10).map(Self) }
+        impl $name {
+            #[must_use]
+            pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| $range.contains(&count.get())).map(Self) }
 
-    #[must_use]
-    pub const fn thousandths(self) -> NonZero<u32> { self.0 }
+            #[must_use]
+            pub const fn thousandths(self) -> NonZero<u32> { self.0 }
+        }
+
+        impl TryFrom<f64> for $name {
+            type Error = InvalidValue;
+
+            fn try_from(count: f64) -> Result<Self, Self::Error> {
+                let scaled = Decimal::try_from(count).ok().and_then(|count| count.checked_mul(Decimal::ONE_THOUSAND));
+                let thousandths = scaled.filter(Decimal::is_integer).and_then(|value| u32::try_from(value).ok());
+                thousandths.and_then(Self::from_thousandths).ok_or_else(|| InvalidValue::new($expected, count.to_string()))
+            }
+        }
+
+        impl From<$name> for f64 {
+            fn from(value: $name) -> Self { Self::from(value.0.get()) / 1000.0 }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let thousandths = self.0.get();
+                if thousandths.is_multiple_of(1000) { serializer.serialize_u32(thousandths / 1000) } else { serializer.serialize_f64((*self).into()) }
+            }
+        }
+    )+};
+}
+
+thousandths! {
+    #[schemars(description = "CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`.", extend("minimum" = 0.01))]
+    Cpus(10.., "a number of CPUs from 0.01 up with three decimals at most, such as `2` or `0.5`");
+    #[schemars(description = "Compute units of Neon from 0.25 up, such as `0.25` or `2`. A unit has about 4 GB of memory with the CPU that goes with it.", extend("minimum" = 0.25))]
+    ComputeUnits(250.., "a number of compute units from 0.25 up with three decimals at most, such as `0.25` or `2`");
 }
 
 impl From<NonZero<u16>> for Cpus {
     fn from(whole: NonZero<u16>) -> Self { Self(NonZero::<u32>::from(whole).saturating_mul(const { NonZero::new(1000).unwrap() })) }
-}
-
-impl TryFrom<f64> for Cpus {
-    type Error = InvalidValue;
-
-    fn try_from(count: f64) -> Result<Self, Self::Error> {
-        let scaled = Decimal::try_from(count).ok().and_then(|cpus| cpus.checked_mul(Decimal::ONE_THOUSAND));
-        let thousandths = scaled.filter(Decimal::is_integer).and_then(|value| u32::try_from(value).ok());
-        thousandths.and_then(Self::from_thousandths).ok_or_else(|| InvalidValue::new("a number of CPUs from 0.01 up with three decimals at most, such as `2` or `0.5`", count.to_string()))
-    }
-}
-
-impl From<Cpus> for f64 {
-    fn from(value: Cpus) -> Self { Self::from(value.0.get()) / 1000.0 }
-}
-
-impl Serialize for Cpus {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let thousandths = self.0.get();
-        if thousandths.is_multiple_of(1000) { serializer.serialize_u32(thousandths / 1000) } else { serializer.serialize_f64((*self).into()) }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
@@ -123,6 +135,10 @@ impl FromStr for Interval {
 #[schemars(with = "String")]
 #[display("{_0}d")]
 pub struct Days(pub NonZero<u16>);
+
+impl From<Days> for Duration {
+    fn from(Days(count): Days) -> Self { Self(SignedDuration::from_hours(24 * i64::from(count.get()))) }
+}
 
 impl FromStr for Days {
     type Err = InvalidValue;

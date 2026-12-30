@@ -17,27 +17,26 @@ bench = false
 [[test]]
 name = "managed-databases"
 path = "../../../tests/crates/databases/managed-databases/main.rs"
-required-features = ["aws", "azure", "digitalocean", "google"]
+required-features = ["aws", "azure", "digitalocean", "google", "neon"]
 
 [features]
 aws = [
     "dep:aws-sdk-rds",
-    "dep:aws-sdk-secretsmanager",
     "dep:aws-smithy-types-convert",
     "zirbana-accounts/aws-compute",
+    "zirbana-accounts/aws-secrets",
     "zirbana-costs/aws-prices",
 ]
-azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure", "zirbana-costs/azure"]
-digitalocean = ["dep:base64", "dep:rust_decimal", "dep:serde_json", "uuid/v5", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:google-cloud-gax", "dep:google-cloud-sql-v1", "dep:google-cloud-wkt", "dep:rust_decimal", "uuid/v5", "zirbana-accounts/google-sql", "zirbana-costs/google"]
+azure = ["dep:serde_json", "zirbana-accounts/azure", "zirbana-costs/azure"]
+digitalocean = ["dep:base64", "dep:rust_decimal", "dep:serde_json", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
+google = ["dep:google-cloud-gax", "dep:google-cloud-sql-v1", "dep:google-cloud-wkt", "dep:rust_decimal", "zirbana-accounts/google-sql", "zirbana-costs/google"]
+neon = ["dep:rust_decimal", "dep:serde_json", "zirbana-accounts/neon"]
 
 [dependencies]
 schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 async-trait.workspace = true
 aws-sdk-rds = { workspace = true, optional = true }
-aws-sdk-secretsmanager = { workspace = true, optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
-azure_core = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["display", "from"] }
@@ -54,15 +53,17 @@ secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
-tokio-util.workspace = true
-uuid = { workspace = true, features = ["serde"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 zirbana-accounts.workspace = true
-zirbana-costs.workspace = true
+zirbana-costs = { workspace = true, features = ["accounts"] }
 
 [dev-dependencies]
 rstest.workspace = true
 serde_json.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+serde_path_to_error.workspace = true
 zirbana-accounts-tests.workspace = true
 zirbana-docker-tests.workspace = true
 

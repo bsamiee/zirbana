@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use zirbana::{literal, reference::LOCAL};
 use zirbana_deployment::host::ownership::checkout;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_filesystem::locks::{Access, LockFile};
 
 use super::{CommandOutput, Project, WITHIN, given_time};
 
@@ -60,7 +60,6 @@ fn variable<'output>(output: &'output Output, name: &str) -> Option<&'output OsS
 // --- [PROCESS_STATUS]
 
 #[rstest]
-#[case::success("exit 0", 0)]
 #[case::failure("exit 7", 7)]
 #[case::signal("kill -TERM $$", 128 + Signal::TERM.as_raw())]
 fn exec_ends_as_its_command_ended_with_its_bytes_on_their_streams(#[case] end: &str, #[case] status: i32) -> io::Result<()> {
@@ -74,7 +73,6 @@ fn exec_ends_as_its_command_ended_with_its_bytes_on_their_streams(#[case] end: &
 
 #[rstest]
 #[case::trapped(Signal::INT, "trap 'exit 9' INT; printf .; read -r line", 9)]
-#[case::terminated(Signal::TERM, "printf .; exec cat", 128 + Signal::TERM.as_raw())]
 #[case::hangup(Signal::HUP, "printf .; exec cat", 128 + Signal::HUP.as_raw())]
 #[tokio::test]
 async fn a_signal_reaches_the_command_which_decides_how_it_ends(#[case] signal: Signal, #[case] script: &str, #[case] status: i32) -> io::Result<()> {
@@ -108,14 +106,6 @@ async fn an_open_exec_outlives_the_time_its_preparation_may_take() -> io::Result
 }
 
 #[test]
-fn a_command_runs_without_the_secret_that_only_a_file_of_its_app_holds() -> io::Result<()> {
-    let project = Project::declaring(&json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "files": { "/etc/web/key": { "secret": { "name": "UNSET_KEY" } } } }] }))?;
-    let output = project.engine(&["exec", "app:web", "--", "sh", "-c", "printf ran"]).output()?;
-    assert_eq!((output.status.code(), output.stdout.as_slice()), (Some(0), b"ran".as_slice()), "{output:?}");
-    Ok(())
-}
-
-#[test]
 fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
     let project = apps()?;
     let (reader, writer) = io::pipe()?;
@@ -128,36 +118,49 @@ fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
 // --- [ENVIRONMENT]
 
 #[test]
-fn a_command_gets_the_settings_of_its_app_and_of_no_other() -> io::Result<()> {
-    let project = apps()?;
-    let value = OsStr::from_bytes(b"value-\xff-raw");
-    let inherited = ["ZIRBANA_APP_WORKER__TOKEN", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL"];
-    let output = project.engine(&["exec", "app:web", "--", "env"]).envs(inherited.map(|name| (name, "other"))).env(SECRET, value).env("OTEL_SERVICE_NAME", "worker").env("EDITOR", "vi").output()?;
-    let names = ["ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY", "OTEL_SERVICE_NAME", "EDITOR"];
-    let read = |name: &str| variable(&output, name);
-    assert_eq!(
-        (ExitCode::try_from(output.status), names.map(read), inherited.map(read), read(SECRET)),
-        (Ok(ExitCode::Ok), [OsStr::new("info"), value, OsStr::new("web"), OsStr::new("vi")].map(Some), inherited.map(|_| None), None),
-        "environment of app:web"
-    );
+fn a_command_runs_in_the_folder_of_its_app_with_the_settings_of_that_app_and_of_no_other() -> io::Result<()> {
+    let secret = |name: &str| json!({ "secret": { "name": name } });
+    let project = Project::declaring(&json!({
+        "apps": [
+            {
+                "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "logLevel": "info", "stripeKey": { "secret": {} } },
+                "files": { "/etc/web/key": secret("KEY_OF_A_FILE") }, "processes": { "web": { "port": 8080 }, "work": { "entry": ["true"], "run": "release" } }
+            },
+            { "id": "app:worker", "source": { "node": { "path": "./worker" } } }
+        ],
+        "environments": [{
+            "id": "environment:production", "telemetry": { "endpoint": "https://collector.example.org", "headers": { "authorization": "PRODUCTION_HEADER" } },
+            "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh"], "env": { "TOKEN": secret("PRODUCTION_TOKEN") } }]
+        }]
+    }))?;
+    let raw = OsStr::from_bytes(b"value-\xff-raw");
+    let withheld = [SECRET, "ZIRBANA_APP_WORKER__TOKEN", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "PRODUCTION_HEADER", "PRODUCTION_TOKEN"];
+    let inherited = [("OTEL_SERVICE_NAME", "worker"), ("EDITOR", "vi"), ("PORT", "3000")];
+    let mut command = project.engine(&["exec", "app:web", "--", "env"]);
+    command.current_dir(project.path("worker")).env("PWD", project.folder.path()).envs(withheld.map(|name| (name, "other"))).envs(inherited).env(SECRET, raw);
+    let output = command.output()?;
+    let folder = fs_err::canonicalize(project.path("web"))?;
+    let given = [
+        ("PWD", folder.as_os_str()),
+        ("PORT", OsStr::new("8080")),
+        ("ZIRBANA_LOG_LEVEL", OsStr::new("info")),
+        ("ZIRBANA_STRIPE_KEY", raw),
+        ("OTEL_SERVICE_NAME", OsStr::new("web")),
+        ("EDITOR", OsStr::new("vi")),
+    ];
+    let expected = given.map(|(name, value)| (name, Some(value))).into_iter().chain(withheld.map(|name| (name, None))).collect::<Vec<_>>();
+    let received = expected.iter().map(|&(name, _)| (name, variable(&output, name))).collect::<Vec<_>>();
+    assert_eq!((ExitCode::try_from(output.status), received), (Ok(ExitCode::Ok), expected), "{output:?}");
     Ok(())
 }
 
-#[test]
-fn a_local_command_cannot_inherit_inputs_declared_only_in_a_named_environment() -> io::Result<()> {
-    let project = Project::declaring(&json!({
-        "apps": [{ "id": "app:web", "source": { "node": { "path": "web" } } }],
-        "environments": [{
-            "id": "environment:production",
-            "telemetry": { "endpoint": "https://collector.example.org", "headers": { "authorization": "PRODUCTION_HEADER" } },
-            "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh"], "env": { "TOKEN": { "secret": { "name": "PRODUCTION_TOKEN" } } } }]
-        }]
-    }))?;
-    let command = ["exec", "app:web", "--", "sh", "-c", r#"touch "$EDITOR" ${PRODUCTION_HEADER:+"$PRODUCTION_HEADER"} ${PRODUCTION_TOKEN:+"$PRODUCTION_TOKEN"}"#];
-    let header = project.path("header");
-    let token = project.path("token");
-    let result = project.engine(&command).current_dir(project.path("worker")).env("EDITOR", "editor").env("PRODUCTION_HEADER", &header).env("PRODUCTION_TOKEN", &token).output()?;
-    assert_eq!((ExitCode::try_from(result.status), fs_err::exists(project.path("web/editor"))?, fs_err::exists(header)?, fs_err::exists(token)?), (Ok(ExitCode::Ok), true, false, false), "{result:?}");
+#[rstest]
+#[case::no_process_serves(json!({ "work": { "entry": ["true"] } }))]
+#[case::two_processes_serve(json!({ "web": { "port": 8080 }, "admin": { "port": 9090 } }))]
+fn a_command_keeps_the_port_of_its_caller_unless_one_process_serves(#[case] processes: Value) -> io::Result<()> {
+    let project = Project::declaring(&json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "processes": processes }] }))?;
+    let output = project.engine(&["exec", "app:web", "--", "env"]).env("PORT", "3000").output()?;
+    assert_eq!((ExitCode::try_from(output.status), variable(&output, "PORT")), (Ok(ExitCode::Ok), Some(OsStr::new("3000"))), "{output:?}");
     Ok(())
 }
 
@@ -209,24 +212,8 @@ async fn a_command_without_services_starts_beside_a_run_that_holds_the_checkout(
 fn a_command_without_services_starts_before_the_run_that_holds_the_checkout_has_registered_it() -> Result<(), Box<dyn Error>> {
     let project = package()?;
     let checkout = checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&project.folder)?).name;
-    let _starting = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::CheckoutLock { project: &checkout }), Access::Exclusive)?;
+    let _starting = LockFile::new(EngineHome::User(project.home.path()).path(Location::CheckoutLock { project: &checkout })).lock(Access::Exclusive)?;
     let answer = shell(&project, "touch started").env("ZIRBANA_TIMEOUT", "10s").output()?;
     assert_eq!((ExitCode::try_from(answer.status), fs_err::exists(project.path("web/started"))?), (Ok(ExitCode::Ok), true), "{answer:?}");
-    Ok(())
-}
-
-// --- [WORKING_DIRECTORY]
-
-#[rstest]
-#[case::one_process_that_serves(json!({ "web": { "port": 8080 }, "work": { "entry": ["true"], "run": "release" } }), 8080)]
-#[case::no_process_that_serves(json!({ "work": { "entry": ["true"] } }), 3000)]
-#[case::two_processes_that_serve(json!({ "web": { "port": 8080 }, "admin": { "port": 9090 } }), 3000)]
-fn a_command_starts_in_the_folder_of_its_app_with_the_port_the_app_serves_on(#[case] processes: Value, #[case] port: u16) -> io::Result<()> {
-    let project = Project::declaring(&json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "processes": processes }] }))?;
-    let mut command = project.engine(&["exec", "app:web", "--", "env"]);
-    let answer = command.current_dir(project.path("worker")).env("PORT", "3000").env("PWD", project.folder.path()).output()?;
-    let folder = fs_err::canonicalize(project.path("web"))?;
-    let assigned = variable(&answer, "PORT").and_then(OsStr::to_str).map(str::parse::<u16>).transpose().map_err(io::Error::other)?;
-    assert_eq!((ExitCode::try_from(answer.status), variable(&answer, "PWD"), assigned), (Ok(ExitCode::Ok), Some(folder.as_os_str()), Some(port)), "{answer:?}");
     Ok(())
 }

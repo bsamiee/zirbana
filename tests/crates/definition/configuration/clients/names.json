@@ -1,0 +1,142 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Clients", "version": "1" },
+  "servers": [{ "url": "/api" }],
+  "paths": {
+    "/clients": {
+      "get": {
+        "operationId": "list",
+        "parameters": [
+          { "name": "clients", "in": "query", "explode": false, "schema": { "type": "array", "items": { "type": "string" } } },
+          { "name": "self", "in": "query", "schema": { "type": "integer" } },
+          { "name": "class", "in": "query", "schema": { "type": "string" } },
+          { "name": "filter", "in": "query", "content": { "application/json": { "schema": { "type": "object", "properties": { "states": { "type": "array", "items": { "type": "string" } } } } } } }
+        ],
+        "responses": { "200": { "description": "All", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Sequence" } } } } } }
+      },
+      "post": {
+        "operationId": "import",
+        "description": "Imports a \"client\" from C:\\data.\n\nEnds with a quote\"",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["layout"],
+                "properties": {
+                  "layout": { "anyOf": [{ "type": "array", "items": { "type": "integer" } }, { "type": "object", "properties": { "rows": { "type": "integer" } } }] },
+                  "photo": { "type": "string", "format": "binary" },
+                  "tags": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "201": { "description": "Stored" }, "202": { "description": "Queued" } }
+      }
+    },
+    "/clients/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "patch": {
+        "operationId": "replace",
+        "requestBody": { "content": { "application/json": { "schema": { "anyOf": [{ "$ref": "#/components/schemas/Sequence" }, { "type": "null" }] } } } },
+        "responses": {
+          "204": { "description": "Replaced" },
+          "409": { "description": "Taken" },
+          "4XX": { "description": "Refused", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Zone" } } } }
+        }
+      },
+      "put": {
+        "operationId": "deprecated",
+        "deprecated": true,
+        "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Zone" } } } },
+        "responses": { "200": { "description": "Count", "content": { "application/json": { "schema": { "type": "integer" } } } } }
+      },
+      "delete": { "operationId": "close", "deprecated": true, "responses": { "204": { "description": "Closed" } } }
+    },
+    "/clients/{body}/zones": {
+      "get": {
+        "operationId": "clients",
+        "parameters": [{ "name": "body", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": {
+            "description": "Zones",
+            "content": { "text/event-stream": { "itemSchema": { "type": "object", "properties": { "data": { "type": "string", "contentMediaType": "application/json", "contentSchema": { "$ref": "#/components/schemas/Zone" } } } } } }
+          }
+        }
+      }
+    },
+    "/ends": {
+      "get": {
+        "operationId": "watch",
+        "responses": {
+          "200": {
+            "description": "Ends",
+            "content": { "text/event-stream": { "itemSchema": { "type": "object", "properties": { "event": { "const": "end" }, "data": { "type": "string" } } } } }
+          }
+        }
+      }
+    },
+    "/tasks/{task-id}": {
+      "parameters": [{ "name": "task-id", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "get": { "operationId": "readTask", "responses": { "200": { "description": "Task", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Task" } } } } } },
+      "delete": { "operationId": "dropTask", "responses": { "204": { "description": "Dropped" } } }
+    },
+    "/tokens": {
+      "post": {
+        "operationId": "exchange",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": ["grant", "proof"],
+                "properties": {
+                  "audience": { "type": "string" },
+                  "claims": { "type": "object", "properties": { "sub": { "type": "string" } } },
+                  "grant": { "type": "string" },
+                  "proof": { "type": "string", "format": "binary" },
+                  "scopes": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Token", "content": { "text/plain": { "schema": { "type": "string" } } } } }
+      }
+    },
+    "/files": {
+      "get": { "operationId": "download", "responses": { "200": { "description": "Archive", "content": { "application/octet-stream": {} } } } },
+      "put": {
+        "operationId": "upload",
+        "requestBody": { "required": true, "content": { "application/octet-stream": {} } },
+        "responses": { "200": { "description": "Size", "content": { "application/json": { "schema": { "type": "integer" } } } } }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Sequence": {
+        "type": "object",
+        "required": ["name"],
+        "properties": { "name": { "type": "string", "description": "Such as \"\\d\"" }, "next": { "$ref": "#/components/schemas/Sequence" }, "zone": { "$ref": "#/components/schemas/Zone" } }
+      },
+      "Zone": { "type": "object", "properties": { "owner": { "$ref": "#/components/schemas/Sequence" } } },
+      "Task": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "options": { "$ref": "#/components/schemas/Options" },
+          "place": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "string" }], "minItems": 2, "maxItems": 2 },
+          "marks": { "anyOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "array", "items": { "type": "integer" } }] },
+          "stream": { "$ref": "#/components/schemas/Stream" }
+        }
+      },
+      "Options": { "type": "object", "properties": { "depth": { "type": "integer" } } },
+      "Stream": { "type": "object", "properties": { "url": { "type": "string" } }, "additionalProperties": { "type": "integer" } }
+    }
+  }
+}

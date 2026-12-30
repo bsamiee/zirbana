@@ -1,12 +1,12 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod discovery;
 pub mod dotnet;
-pub mod evaluation;
 mod node;
 mod python;
+pub(crate) mod recipe;
 mod rust;
 
+use core::error::Error;
 use core::fmt;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -17,24 +17,22 @@ use std::sync::LazyLock;
 use itertools::Itertools;
 use nodejs_semver::{Range, Version};
 use nonempty_collections::NEVec;
-use nutype::nutype;
+use oci_spec::image::{Digest, Platform};
 use serde::Deserialize;
-use serde_with::{As, DeserializeFromStr, DisplayFromStr, SerializeDisplay};
-use zirbana_registry::PinnedImage;
+use serde_with::{As, DisplayFromStr};
+use zirbana_registry::{PinnedImage, sha256};
 
 use self::dotnet::RollForward;
-use self::evaluation::Evaluation;
-use crate::image::dockerfile::{Command, FileCopy, Instruction, Selection};
-use crate::image::recipe::{Purpose, Recipe, Toolchain};
+use self::recipe::{Purpose, Reaction, Recipe, Step};
+use crate::dockerfile::{Command, FileCopy, Instruction, Selection, identity};
+use crate::variables::{VariableError, VariableName};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const AUTOMATIC: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
 
 const REPOSITORY: &str = "/app";
 
 #[expect(clippy::expect_used, reason = "The bundled TOML names each image by digest")]
-pub(crate) static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("pinned base images"));
+static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("pinned base images"));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,9 +47,9 @@ pub enum Ecosystem {
 impl Ecosystem {
     pub(crate) fn is_compiler_input(&self, path: &Path) -> bool {
         match self {
-            Self::Node { .. } => node::is_source(path),
-            Self::Rust { .. } => rust::is_input(path),
-            Self::Dotnet { project } => path.parent().is_some_and(|parent| project.strip_prefix(".").unwrap_or(project).starts_with(parent)) || dotnet::is_input(path),
+            Self::Node { .. } => node::role(path).is_some(),
+            Self::Rust { .. } => rust::role(path).is_some(),
+            Self::Dotnet { project } => path.parent().is_some_and(|parent| project.strip_prefix(".").unwrap_or(project).starts_with(parent)) || dotnet::role(path).is_some(),
             Self::Python { .. } => false,
         }
     }
@@ -62,21 +60,25 @@ impl Ecosystem {
             Self::Dotnet { project } => project.parent().unwrap_or_else(|| Path::new("")),
         }
     }
-
-    pub(crate) fn place(&self) -> Result<String, EcosystemError> { join_within("", self.folder()).map(|folder| in_repository(&folder)) }
 }
 
-#[nutype(
-    validate(with = VariableName::check, error = EcosystemError),
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Borrow, Display, FromStr),
-    derive_unchecked(DeserializeFromStr, SerializeDisplay)
-)]
-pub struct VariableName(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Dependency,
+    Configuration,
+    Source,
+}
 
-impl VariableName {
-    fn check(name: &str) -> Result<(), EcosystemError> {
-        let is_name = !name.is_empty() && !name.starts_with(|first: char| first.is_ascii_digit()) && name.bytes().all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
-        (is_name && !AUTOMATIC.contains(&name)).ok_or_else(|| EcosystemError::Variable { name: name.to_owned() })
+impl Role {
+    #[must_use]
+    pub fn of(path: &Path) -> Option<Self> { [node::role, python::role, rust::role, dotnet::role].into_iter().filter_map(|role| role(path)).min() }
+
+    #[must_use]
+    pub const fn is_manifest(self) -> bool {
+        match self {
+            Self::Dependency | Self::Configuration => true,
+            Self::Source => false,
+        }
     }
 }
 
@@ -85,6 +87,7 @@ pub struct Application {
     pub project: String,
     pub ecosystem: Ecosystem,
     pub command: Option<NEVec<String>> = None,
+    pub inputs: Option<BTreeSet<PathBuf>> = None,
     pub cache: Vec<PathBuf> = Vec::new(),
     pub arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
     pub secrets: BTreeSet<VariableName> = BTreeSet::new(),
@@ -93,18 +96,37 @@ pub struct Application {
 }
 
 impl Application {
-    pub async fn inputs<E>(&self, purpose: Purpose, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
-    where E: From<EcosystemError> {
-        match &self.ecosystem {
-            Ecosystem::Node { folder, include_workspace_root } => Ok(node::read(self, purpose, folder, *include_workspace_root, manifests)?),
-            Ecosystem::Python { folder } => Ok(python::read(self, purpose, folder, manifests)?),
-            Ecosystem::Rust { folder, binary } => rust::read(self, purpose, folder, binary.as_deref(), manifests, run).await,
-            Ecosystem::Dotnet { project } => dotnet::read(self, purpose, project, manifests, run).await,
+    pub async fn recipe<E: From<EcosystemError>>(&self, purpose: Purpose, files: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Recipe, E> {
+        let recipe = match self.read(purpose, files)? {
+            Reading::Recipe(recipe) => *recipe,
+            Reading::Evaluation(evaluation, read) => read(&run(evaluation).await?)?,
+        };
+        let whole = || self.command.as_ref().map(|_| BTreeSet::from([PathBuf::new()]));
+        let read = self.inputs.clone().or_else(whole).unwrap_or_default().iter().map(|path| join_within("", path)).collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(Recipe { build: Step { inputs: recipe.build.inputs.with(&read), ..recipe.build }, ..recipe })
+    }
+
+    pub(crate) fn evaluation<'files>(&'files self, purpose: Purpose, files: &'files BTreeMap<String, Vec<u8>>) -> Option<Evaluation<'files>> {
+        match self.read(purpose, files) {
+            Ok(Reading::Evaluation(evaluation, _)) => Some(evaluation),
+            Ok(Reading::Recipe(_)) | Err(_) => None,
         }
     }
 
-    fn images(&self, select: impl FnOnce() -> Result<[&'static PinnedImage; 2], EcosystemError>) -> Result<BaseImages, EcosystemError> {
-        self.images.clone().map_or_else(|| select().map(|[builder, runtime]| BaseImages { builder: builder.clone(), runtime: runtime.clone() }), Ok)
+    fn read<'files>(&'files self, purpose: Purpose, files: &'files BTreeMap<String, Vec<u8>>) -> Result<Reading<'files>, EcosystemError> {
+        match &self.ecosystem {
+            Ecosystem::Node { folder, include_workspace_root } => node::read(self, purpose, folder, *include_workspace_root, files).map(Reading::from),
+            Ecosystem::Python { folder } => python::read(self, purpose, folder, files).map(Reading::from),
+            Ecosystem::Rust { folder, binary } => rust::read(self, purpose, folder, binary.as_deref(), files),
+            Ecosystem::Dotnet { project } => dotnet::read(self, purpose, project, files),
+        }
+    }
+
+    fn images(&self, select: impl FnOnce() -> Result<[&'static PinnedImage; 2], EcosystemError>) -> Result<[&PinnedImage; 2], EcosystemError> {
+        match &self.images {
+            Some(BaseImages { builder, runtime }) => Ok([builder, runtime]),
+            None => select(),
+        }
     }
 
     fn authorities(&self, bundle: &str) -> Option<Instruction> {
@@ -112,7 +134,12 @@ impl Application {
         self.images.is_none().then(certificates).map(Instruction::Copy)
     }
 
-    fn custom(&self) -> Option<Command> { self.command.as_ref().map(|words| Command::Words(words.iter().cloned().collect())) }
+    fn custom(&self, purpose: Purpose) -> Option<Command> {
+        match purpose {
+            Purpose::Release | Purpose::Development(Reaction::Restart) => self.command.as_ref().map(|words| Command::Words(words.iter().cloned().collect())),
+            Purpose::Development(Reaction::Reload) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,63 +164,62 @@ pub(crate) fn install_packages(packages: &BTreeSet<String>) -> Result<Option<Str
 
 #[serde_with::apply(PinnedImage => #[serde(with = "As::<DisplayFromStr>")], Vec<PinnedImage> => #[serde(with = "As::<Vec<DisplayFromStr>>")])]
 #[derive(Deserialize)]
-pub(crate) struct Images {
-    pub(crate) certificates: PinnedImage,
-    pub(crate) debian: PinnedImage,
-    pub(crate) dotnet_runtime: Vec<PinnedImage>,
-    pub(crate) dotnet_sdk: Vec<PinnedImage>,
-    pub(crate) dotnet_sdk_aot: Vec<PinnedImage>,
-    pub(crate) node: Vec<PinnedImage>,
-    pub(crate) rust: PinnedImage,
-    pub(crate) static_web_server: PinnedImage,
-    pub(crate) uv: PinnedImage,
+struct Images {
+    certificates: PinnedImage,
+    debian: PinnedImage,
+    dotnet_runtime: Vec<PinnedImage>,
+    dotnet_sdk: Vec<PinnedImage>,
+    dotnet_sdk_aot: Vec<PinnedImage>,
+    node: Vec<PinnedImage>,
+    rust: PinnedImage,
+    static_web_server: PinnedImage,
+    uv: PinnedImage,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Inputs {
-    pub paths: BTreeSet<String> = BTreeSet::new(),
-    pub texts: BTreeMap<String, Vec<u8>> = BTreeMap::new(),
+// --- [READINGS]
+
+#[derive(Debug)]
+pub struct Evaluation<'files> {
+    pub image: &'files PinnedImage,
+    pub files: BTreeMap<&'files str, &'files [u8]>,
+    pub folder: String,
+    pub command: Vec<String>,
+    pub network: bool = false,
+    pub secrets: &'files BTreeSet<VariableName> = &BTreeSet::new(),
+    pub packages: &'files BTreeSet<String> = &BTreeSet::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildInputs {
-    pub root: String,
-    pub toolchain: Toolchain,
-    pub dependencies: Inputs,
-    pub installation: Inputs = Inputs { .. },
-    pub build: Inputs = Inputs { .. },
-    pub sources: BTreeSet<String>,
-    pub(crate) omitted: BTreeSet<PathBuf> = BTreeSet::new(),
-    pub(crate) recipe: Recipe,
-}
-
-impl BuildInputs {
-    fn omitted<'member>(members: impl IntoIterator<Item = &'member str>, sources: &BTreeSet<String>) -> BTreeSet<PathBuf> {
-        let nested = |at: &&Path| at.ancestors().skip(1).filter_map(Path::to_str).any(|parent| sources.contains(parent));
-        members.into_iter().filter(|at| !sources.contains(*at)).map(Path::new).filter(nested).map(Path::to_owned).collect()
-    }
-
+impl Evaluation<'_> {
     #[must_use]
-    pub fn source_paths<'path>(&self, paths: impl IntoIterator<Item = &'path Path>) -> BTreeSet<PathBuf> {
-        let shared = self.omitted.iter().flat_map(|at| at.ancestors().skip(1)).collect::<BTreeSet<_>>();
-        let whole = self.sources.iter().map(Path::new).filter(|at| !shared.contains(at)).map(Path::to_owned);
-        let owned = |path: &'path Path| {
-            let owner = path.ancestors().find(|at| self.omitted.contains(*at) || at.to_str().is_some_and(|at| self.sources.contains(at)))?;
-            (shared.contains(owner) && !self.omitted.contains(owner)).then_some(())?;
-            Some(path.ancestors().take_while(|at| !shared.contains(at)).last().unwrap_or(path).to_owned())
-        };
-        let partial = (!shared.is_empty()).then(|| paths.into_iter().filter_map(owned));
-        whole.chain(partial.into_iter().flatten()).collect()
+    pub fn key(&self, platform: &Platform) -> Digest {
+        let Self { image, files, folder, command, network, secrets, packages } = self;
+        identity(&(image.reference.whole(), files.iter().map(|(path, bytes)| (path, sha256(bytes))).collect::<BTreeMap<_, _>>(), folder, command, network, platform, secrets, packages))
     }
+
+    pub(crate) fn scope(&self, platform: &Platform) -> Digest { identity(&(&self.folder, &self.command, platform)) }
 }
+
+enum Reading<'files> {
+    Recipe(Box<Recipe>),
+    Evaluation(Evaluation<'files>, Box<dyn FnOnce(&[u8]) -> Result<Recipe, EcosystemError> + Send + 'files>),
+}
+
+impl From<Recipe> for Reading<'_> {
+    fn from(recipe: Recipe) -> Self { Self::Recipe(Box::new(recipe)) }
+}
+
+pub(crate) struct Runnable {
+    pub(crate) application: Application,
+    pub(crate) entry: Option<NEVec<String>>,
+}
+
+// --- [FAILURES]
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EcosystemError {
-    #[error("`{name}` cannot name a variable of a build. Use ASCII letters, digits and `_` with no digit first, and none of {}, which BuildKit sets", AUTOMATIC.iter().format(", "))]
-    Variable { name: String },
-    #[error("the build secret `{name}` is also a public build argument")]
-    PublicSecret { name: VariableName },
+    #[error(transparent)]
+    Variable(#[from] VariableError),
     #[error(transparent)]
     Argument(#[from] shlex::QuoteError),
     #[error("the source holds no {} at or above `{}`. Write one with the package manager, and do not ignore it in version control", lockfiles.iter().format(" or "), named(folder))]
@@ -209,21 +235,25 @@ pub enum EcosystemError {
     #[error("runtime system packages need a Debian-based static file server image. Set `images.runtime` or remove `packages.runtime`")]
     StaticPackages,
     #[error("could not read {input}")]
-    Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
+    Malformed { input: String, source: Box<dyn Error + Send + Sync> },
     #[error("`{}` states Node {range}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
     Unsatisfied { path: PathBuf, range: Box<Range>, offered: Vec<Version> },
     #[error("`{}` pins no exact release of {manager} at `{field}`", path.display())]
     Unmanaged { path: PathBuf, manager: PackageManager, field: &'static str },
+    #[error("uv installs the packages and does not read `{setting}`, which is for pip. State an index in `uv.toml`, and its login as `UV_INDEX_<NAME>_USERNAME` and `UV_INDEX_<NAME>_PASSWORD`")]
+    PipSetting { setting: String },
     #[error("`{}` states SDK {version} under `rollForward` {roll}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward, offered: Vec<semver::Version> },
 }
 
 impl EcosystemError {
-    fn malformed<S: Into<Box<dyn core::error::Error + Send + Sync>>>(input: impl Into<String>) -> impl FnOnce(S) -> Self {
+    pub(crate) fn malformed<S: Into<Box<dyn Error + Send + Sync>>>(input: impl Into<String>) -> impl FnOnce(S) -> Self {
         let input = input.into();
         move |source| Self::Malformed { input, source: source.into() }
     }
 }
+
+// --- [PROJECTS]
 
 struct Marker<'files, T> {
     tool: T,
@@ -232,7 +262,7 @@ struct Marker<'files, T> {
 }
 
 impl<'files, T> Marker<'files, T> {
-    fn read<V, F: Into<Box<dyn core::error::Error + Send + Sync>>>(&self, parse: impl FnOnce(&'files str) -> Result<V, F>) -> Result<V, EcosystemError> {
+    fn read<V, F: Into<Box<dyn Error + Send + Sync>>>(&self, parse: impl FnOnce(&'files str) -> Result<V, F>) -> Result<V, EcosystemError> {
         parse(self.text).map_err(EcosystemError::malformed(self.path))
     }
 }
@@ -257,8 +287,11 @@ impl<'files> Project<'files> {
         Ok((Self { root, path, files }, marker.transpose()?))
     }
 
-    fn unlocked<T>(&self, ranks: &[&[(&'static str, T)]]) -> EcosystemError {
-        EcosystemError::Unlocked { folder: PathBuf::from(&self.path), lockfiles: ranks.iter().flat_map(|rank| rank.iter().map(|&(lockfile, _)| lockfile)).collect() }
+    fn locked<T: Copy>(path: &Path, ranks: &[&[(&'static str, T)]], files: &'files BTreeMap<String, Vec<u8>>) -> Result<(Self, Marker<'files, T>), EcosystemError> {
+        match Self::locate(path, ranks, files)? {
+            (project, Some(marker)) => Ok((project, marker)),
+            (Self { path, .. }, None) => Err(EcosystemError::Unlocked { folder: PathBuf::from(path), lockfiles: ranks.iter().flat_map(|rank| rank.iter().map(|&(lockfile, _)| lockfile)).collect() }),
+        }
     }
 
     fn unlisted(&self) -> EcosystemError { EcosystemError::Unlisted { folder: PathBuf::from(&self.path), root: PathBuf::from(&self.root) } }
@@ -273,8 +306,8 @@ impl<'files> Project<'files> {
 
     fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(self.member().unwrap_or(".")) }
 
-    fn evaluation<'image>(&'image self, image: &'image PinnedImage, reads: impl Fn(&str) -> bool, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'image> {
-        let files = self.files.iter().filter(|(path, _)| reads(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+    fn evaluation(&self, image: &'files PinnedImage, is_read: impl Fn(&str) -> bool, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'files> {
+        let files = self.files.iter().filter(|(path, _)| is_read(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
         let command = ["sh", "-ec", script, "sh"].map(str::to_owned).into_iter().chain(arguments).collect();
         Evaluation { image, files, folder: in_repository(&self.root), command, .. }
     }
@@ -282,19 +315,27 @@ impl<'files> Project<'files> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [PATHS]
+// --- [DISCOVERY]
 
-#[must_use]
-pub fn is_manifest(path: &Path) -> bool { !rust::is_source(path) && (node::is_input(path) || python::is_input(path) || rust::is_input(path) || dotnet::is_input(path)) }
+pub(crate) fn reader(path: &Path) -> Option<fn(&str, &BTreeMap<String, Vec<u8>>) -> Result<Option<Runnable>, EcosystemError>> {
+    match path.file_name()?.to_str()? {
+        node::MANIFEST => Some(node::runnable),
+        rust::MANIFEST => Some(rust::runnable),
+        name if name == python::MANIFEST || python::is_pip_lock(name) => Some(python::runnable),
+        _ if dotnet::is_project(path) => Some(dotnet::runnable),
+        _ => None,
+    }
+}
 
-#[must_use]
-pub fn is_dependency_input(path: &Path) -> bool { node::is_dependency_input(path) || python::is_input(path) || dotnet::is_dependency_input(path) || !rust::is_source(path) && rust::is_input(path) }
+pub(crate) fn owning_manifest(lockfile: &str) -> Option<&'static str> { python::is_pip_lock(lockfile).then_some(python::MANIFEST) }
 
 fn uncontested<T>(folder: &Path, found: impl IntoIterator<Item = (&'static str, T)>) -> Result<Option<T>, EcosystemError> {
     let only = found.into_iter().at_most_one();
     let only = only.map_err(|several| EcosystemError::Contested { folder: folder.to_owned(), lockfiles: several.map(|(lockfile, _)| lockfile).collect() })?;
     Ok(only.map(|(_, marker)| marker))
 }
+
+// --- [PATHS]
 
 fn named(path: &Path) -> impl fmt::Display { if path.as_os_str().is_empty() { Path::new(".") } else { path }.display() }
 
@@ -306,6 +347,8 @@ pub(crate) fn join_within(from: &str, relative: impl AsRef<Path>) -> Result<Stri
     let path = Path::new(from).join(relative);
     within(&path).map(|path| path.display().to_string()).ok_or(EcosystemError::Outside { path })
 }
+
+fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).unwrap_or_default() }
 
 pub(crate) fn in_repository(path: &str) -> String { if path.is_empty() { REPOSITORY.to_owned() } else { format!("{REPOSITORY}/{path}") } }
 
@@ -343,4 +386,4 @@ pub(crate) fn reachable_from<N: Ord + Clone, E>(start: impl IntoIterator<Item = 
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::node::lockfile::PackageManager;
+pub use self::node::package_manager::PackageManager;

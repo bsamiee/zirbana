@@ -75,7 +75,7 @@ Use functional Python for the form to give code, and [architecture](../architect
 
 - Constraints (`[T: (str, bytes)]`) return the listed type, so a subclass such as a secret comes back as `str`. A bound (`[T: str]`) keeps it
 - `TypeForm[T]` takes any type expression, unions included, and `type[T]` a class
-- Checkers infer variance from the members that use a parameter. One that no member uses is covariant, also where it stands for an input
+- Checkers infer variance from the members that use a parameter. One without a use is covariant, and under `ty` takes every type, also for an input
 - Give such an input a member that takes it, or state it with `TypeVar`. A member that takes and returns it makes it exact
 - `str` is a `Sequence[str]`. To refuse a lone string, take a `Protocol` whose `__contains__` accepts any `object`, as lists and tuples have it
 - `type Port = int` is `int` to a checker and an object of its own at run time, so a table of parsers can have a row for each

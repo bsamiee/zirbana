@@ -1,8 +1,7 @@
 use core::num::NonZero;
 
-use crate::machine::{Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
-use crate::provider::ProviderName;
+use crate::provider::{Login, Offering, ProviderLocation, ProviderName, ProviderScope};
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------

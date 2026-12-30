@@ -6,7 +6,7 @@ use futures::{TryStreamExt, future::join};
 use serde::Deserialize;
 use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
-use zirbana_costs::prices::{Estimate, Price, PriceList, Product, Query};
+use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
 
 use super::{Catalog, Offer, Restriction, Terms};
 
@@ -66,9 +66,7 @@ fn estimate(size: &str, cores: Option<u32>, products: &Result<Arc<[Product]>, Pr
     let Some(cores) = cores.filter(|_| whole.prices.is_empty()) else { return whole };
     let series = shape.split_once('_').map_or_else(|| shape.to_owned(), |(family, version)| format!("{}{version}", family.replace(|letter: char| letter.is_ascii_digit(), "")));
     let is_of_series = |product: &Product| product.attribute("productName").is_some_and(|name| name.split(' ').any(|word| word.eq_ignore_ascii_case(&series)));
-    let core = Estimate::new(size, products, |product| product.has("skuName", "1 vCore") && is_of_series(product));
-    let prices = core.prices.into_iter().filter_map(|price| Some(Price { amount: price.amount.checked_mul(cores.into())?, ..price }));
-    Estimate { prices: prices.collect(), ..core }
+    Estimate::new(size, products, |product| product.has("skuName", "1 vCore") && is_of_series(product)).times(cores.into())
 }
 
 fn available(capabilities: &[Capability]) -> impl Iterator<Item = &Capability> { capabilities.iter().filter(|capability| matches!(capability.status.as_deref(), None | Some("Available" | "Default"))) }
@@ -86,7 +84,7 @@ fn offering<'locations>(locations: &'locations [Capability], size: &str, tier: O
 async fn capabilities(subscription: &Subscription, region: &str) -> Result<Arc<[Capability]>, ProviderError> {
     let read = async || {
         let url = subscription.resource_url(["providers", SERVERS.namespace, "locations", region, "capabilities"], SERVERS.version)?;
-        subscription.client.list::<Capability>(url).try_collect::<Vec<_>>().await.map(Arc::from)
+        subscription.client.rows::<Capability>(url).try_collect::<Vec<_>>().await.map(Arc::from)
     };
     subscription.client.cache.get(&format!("{}/{region}", subscription.id), read).await
 }

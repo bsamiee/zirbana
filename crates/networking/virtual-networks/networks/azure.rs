@@ -1,17 +1,20 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use azure_core::{http::Method, http::poller::PollerStatus};
+use azure_core::http::poller::PollerStatus;
 use futures::{StreamExt, TryStreamExt, future::join_all, stream, stream::BoxStream};
 use ipnet::IpNet;
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_API, NETWORK_INTERFACES, Reference, ResourceType, Revision, Subscription, VIRTUAL_MACHINES, is_pending};
-use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, azure, http::omit_nulls};
+use zirbana_accounts::{
+    Guarantees, Idempotency, Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Submission, Supplier, azure, http::omit_nulls,
+};
 
 use super::{Claim, NAME, Networks, named};
-use crate::resources::{Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Protocol, State, Subnet, SubnetRequest};
+use crate::resources::{FirewallEffects, Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Protocol, State, Subnet, SubnetRequest};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -97,8 +100,7 @@ impl Networks for Subscription {
         Some(match claim {
             Claim::Network(ranges) if !ranges.iter().any(|range| range.addr().is_ipv4()) => "creating it needs an IPv4 address range".into(),
             Claim::Subnet(range, _) if !(range.addr().is_ipv4() && (2..=29).contains(&range.prefix_len())) => Refusal::Unsupported("a subnet needs an IPv4 range between /2 and /29"),
-            Claim::NatGateway(range, nat) if !nat_gateway::is_supported(range, nat) =>
-                Refusal::Unsupported("it takes no size and no uplink, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes"),
+            Claim::NatGateway(_, nat) if !nat_gateway::is_supported(nat) => Refusal::Unsupported("it takes no size, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes"),
             Claim::Ingress(rule) if rule.protocol == Protocol::Icmp && rule.source.addr().is_ipv6() => Refusal::Unsupported("a network security group filters no ICMPv6"),
             _ => return None,
         })
@@ -125,8 +127,9 @@ impl Kind<Subscription> for Network {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = NETWORKS;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
-    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { routes: &[], .. } }
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { firewall: FirewallEffects { denies_unlisted: true, ends_connections: false }, .. } }
 
     fn id(account: &Subscription, _: &&NetworkSpec, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, NETWORKS, owner).map(Some) }
 
@@ -164,14 +167,14 @@ impl Kind<Subscription> for Subnet {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = SUBNETS;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<Value>, ProviderError>> { children(account, |network| network.subnets) }
 
     fn id(_: &Subscription, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(child_resource_id(wanted.network, SUBNETS, owner))) }
 
     async fn observe(_: &Subscription, native: azure::Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let subnet = Self { network: parent_resource_id(native.path()?), prefixes: native.decode::<NativeSubnet>()?.prefixes(), assigns_ipv6: false, location: None, default: false };
+        let subnet = Self { network: parent_resource_id(native.path()?), prefixes: native.decode::<NativeSubnet>()?.prefixes(), ipv6: None, location: None, default: false };
         observed(native, subnet)
     }
 
@@ -185,7 +188,7 @@ impl Kind<Subscription> for Peering {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = PEERINGS;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<Value>, ProviderError>> { children(account, |network| network.peerings) }
 
@@ -217,7 +220,7 @@ impl Kind<Subscription> for Peering {
             State::Stale => {
                 let mut url = account.url(PEERINGS, id)?;
                 url.query_pairs_mut().append_pair("syncRemoteAddressSpace", "true");
-                account.client.change(Method::Put, &url, native.etag.as_deref().map(Revision::Match), attempt, Some(&omit_nulls(json!(native)))).await
+                account.client.change(Method::PUT, &url, native.etag.as_deref().map(Revision::Match), attempt, Some(&omit_nulls(json!(native)))).await
             }
             State::Pending | State::Active | State::Deleting => Ok(None),
         }
@@ -279,7 +282,7 @@ fn observed<T: Kind<Subscription, Native = azure::Resource<Value>>>(native: azur
     let id = native.path()?.to_ascii_lowercase();
     let guid = native.properties.as_ref().and_then(|properties| properties.get("resourceGuid")?.as_str()).unwrap_or(&id).to_owned();
     let found = azure::Resource { id: Some(id), ..native }.observe(Some(guid), observed)?;
-    Ok(Observation { owner: found.owner.or_else(|| owner_of(&found.identity.id).filter(|_| !T::MARKS)), ..found })
+    Ok(Observation { owner: found.owner.or_else(|| owner_of(&found.identity.id).filter(|_| T::GUARANTEES.ownership == Ownership::ReadOnly)), ..found })
 }
 
 fn owned<P>(native: &azure::Resource<P>, owner: Uuid) -> Result<(), ProviderError> {

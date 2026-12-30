@@ -45,7 +45,7 @@ Rust types own every shape that crosses into Python. `cargo xtask generate` writ
 |  [02]   | Inputs, results and progress of operations | Rust types under each operation's name     | [Bindings](../../crates/definition/bindings/) |
 |  [03]   | Connection types and their decoder         | Interfaces of the [project model][project] | [Configuration][configuration]                |
 |  [04]   | Resources, messages and queries of an app  | Its definition and SQL files               | [Configuration][configuration]                |
-|  [05]   | Identity of the worker protocol            | [Messages of the worker][worker]           | `cargo xtask generate`                        |
+|  [05]   | Messages between SDK and worker            | [Messages of the worker][worker]           | [Bindings](../../crates/definition/bindings/) |
 
 Name the source and the command in the first line of each output. Writers recognize by it a file they may replace or delete.
 
@@ -57,7 +57,7 @@ Writers know names, types and values. Behavior belongs in Python that people edi
 - Copy a template as a file of its own beside the generated one. Cutting it up by blank lines or import text ties the writer to its layout
 - Emit one call per operation, with everything that varies as arguments (`_read(<form>, values, "<PREFIX>")`)
 - Lower a schema once into named declarations, and let each language render those. Names, order and conflicts are then the same in every language
-- Build Python from tokens, with imports registered where a name is used. Text joined by hand forgets the import or keeps one without a use
+- Derive the imports from what the module uses, by tokens or from its finished text. A list kept by hand forgets one or keeps one without a use
 - Write a JSON object or array as one `loads(r"""...""")`. The last quote of a lone text would close the literal
 - JSON is no Python literal, as `true`, `null` and `"\ud83d\ude00"` mean something else there
 - Order declarations so that each stands after what it needs. Sort what has no order of its own, so a second run writes the same bytes

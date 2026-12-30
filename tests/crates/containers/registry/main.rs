@@ -6,3 +6,4 @@ mod client;
 mod credentials;
 mod host;
 mod platforms;
+mod repository;

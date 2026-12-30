@@ -3,10 +3,10 @@ with desired as (
 ), files as materialized (
     select lower(name) as name, setting, applied, error, sourcefile, sourceline from pg_file_settings
 ), parameters as materialized (
-    select lower(name) as name, context, source, pending_restart from pg_settings where exists (select from files)
+    select lower(name) as name, context, source, pending_restart, setting as running from pg_settings where exists (select from files)
 ), changed as (
     select name, value is not null as is_wanted, strpos(name, '.') > 0 as is_custom, context,
-           coalesce(context = 'postmaster' or name in ('pg_net.database_name', 'pg_net.username'), false) as restarts,
+           coalesce((context = 'postmaster' or name in ('pg_net.database_name', 'pg_net.username')) and value is distinct from running, false) as restarts,
            context in ('backend', 'superuser-backend') or name in ('session_preload_libraries', 'local_preload_libraries') as reconnects
     from desired full join (select name, setting from files where sourcefile = current_setting('config_file') and name <> $2) held using (name)
     left join parameters using (name)

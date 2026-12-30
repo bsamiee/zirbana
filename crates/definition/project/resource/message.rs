@@ -1,281 +1,456 @@
-use core::{fmt, iter, mem, str::FromStr};
+use core::{iter, ops::RangeInclusive, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
-use schemars::{JsonSchema, Schema};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use jsonschema::json::SerdeJson;
+use jsonschema::{Draft, ReferencingError, Registry, ValidationError, uri};
+use jsonschema_graph::{Node, Position, SchemaGraph};
+use percent_encoding::percent_decode_str;
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+use serde_json::{Map, Number, Value, json};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
+use serde_with::{DeserializeAs, OneOrMany, Same};
 
-use crate::errors::InvalidValue;
-use crate::project::cycles;
-use crate::schema::{record, words};
-use crate::values::SettingValue;
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ROOT: &str = "json-schema:///message";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(try_from = "Keywords")]
-#[schemars(with = "Keywords", description = "JSON Schema of a message. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf`, `oneOf`, or a `$ref` to one of its `$defs`.")]
+// --- [DOCUMENTS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(try_from = "Value")]
+#[schemars(
+    with = "Map<String, Value>",
+    extend("type" = ["object", "boolean"]),
+    description = "JSON Schema of a message, as `schemars`, Pydantic, Zod or `JsonSchemaExporter` writes it. Draft 2020-12, with every `$ref` inside the schema itself."
+)]
 pub struct Message {
-    #[serde(rename = "$defs", skip_serializing_if = "BTreeMap::is_empty")]
-    pub definitions: BTreeMap<String, Subschema>,
-    #[serde(flatten)]
-    pub schema: Subschema,
+    document: Value,
+    schemas: BTreeMap<Reference, Subschema>,
 }
+
+crate::Rewrite! { Message }
 
 impl Message {
-    pub fn schemas(&self) -> impl Iterator<Item = (Option<&str>, &Subschema)> { iter::chain([(None, &self.schema)], self.definitions.iter().map(|(name, schema)| (Some(name.as_str()), schema))) }
+    #[must_use]
+    pub const fn document(&self) -> &Value { &self.document }
 
-    pub fn references(&self) -> impl Iterator<Item = &Reference> { self.schemas().flat_map(|(_, schema)| schema.references()) }
+    #[must_use]
+    pub const fn schemas(&self) -> &BTreeMap<Reference, Subschema> { &self.schemas }
 }
 
-impl TryFrom<Keywords> for Message {
-    type Error = String;
+impl Serialize for Message {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { self.document.serialize(serializer) }
+}
 
-    fn try_from(mut keywords: Keywords) -> Result<Self, Self::Error> {
-        let definitions = mem::take(&mut keywords.definitions);
-        let message = Self { definitions, schema: keywords.try_into()? };
-        let undefined = message.references().filter_map(Reference::definition).find(|name| !message.definitions.contains_key(*name));
-        undefined.map_or(Ok(()), |name| Err(format!("refers to `{name}`, which its `$defs` lack")))?;
-        let aliases = message.schemas().flat_map(|(name, schema)| schema.alternatives().into_iter().filter_map(Subschema::reference).map(move |target| (name, target.definition())));
-        cycles(aliases).is_empty().ok_or("refers to itself without an object or array in between, so it describes no value")?;
-        Ok(message)
+impl TryFrom<Value> for Message {
+    type Error = MessageError;
+
+    fn try_from(document: Value) -> Result<Self, Self::Error> {
+        let document = if document == Value::Bool(true) { json!({}) } else { document };
+        let named = references(&document)?;
+        let schemas = named.iter().filter_map(|reference| Some((reference.clone(), reference.schema(&document, &named)?))).collect::<BTreeMap<_, _>>();
+        let is_satisfiable = schemas.get(&Reference::default()).is_some_and(|whole| whole.form != Form::Never);
+        is_satisfiable.then_some(Self { document, schemas }).ok_or(MessageError::Unsatisfiable)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(try_from = "Keywords")]
-#[schemars(with = "Keywords", transform = without_definitions, description = "JSON Schema of a part of a message. State one type, as for the message itself.")]
+#[expect(clippy::module_name_repetitions, reason = "`Error` alone names no source where readers import it")]
+#[derive(Debug, thiserror::Error)]
+pub enum MessageError {
+    #[error("admits no message. Write the schema as an object, or `true` for any value")]
+    Unsatisfiable,
+    #[error("states another dialect at `{at}`. Write Draft 2020-12, or leave `$schema` out")]
+    Dialect { at: String },
+    #[error("is no schema of Draft 2020-12 at `#{at}`: {0}", at = .0.instance_path())]
+    Invalid(#[from] Box<ValidationError<'static>>),
+    #[error("refers to itself at `{at}` without an object or array in between, so it describes no value")]
+    Circular { at: String },
+    #[error(transparent)]
+    Reference(#[from] ReferencingError),
+}
+
+// --- [REFERENCES]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
+#[display("#{}", _0.replace('%', "%25"))]
+pub struct Reference(String);
+
+impl Reference {
+    pub fn new<'token>(tokens: impl IntoIterator<Item = &'token str>) -> Self { tokens.into_iter().fold(Self::default(), |place, token| place.below(token)) }
+
+    #[must_use]
+    pub fn definition(name: &str) -> Self { Self::new(["$defs", name]) }
+
+    #[must_use]
+    pub fn local(reference: &str) -> Option<Self> {
+        let pointer = percent_decode_str(reference.strip_prefix('#')?).decode_utf8().ok()?;
+        (pointer.is_empty() || pointer.starts_with('/')).then(|| Self(pointer.into_owned()))
+    }
+
+    #[must_use]
+    pub const fn is_whole(&self) -> bool { self.0.is_empty() }
+
+    #[must_use]
+    pub fn is_definition(&self) -> bool { self.0.strip_prefix("/$defs/").is_some_and(|name| !name.contains('/')) }
+
+    pub fn names(&self) -> impl Iterator<Item = String> {
+        let mut tokens = self.0.split('/').skip(1).map(|token| token.replace("~1", "/").replace("~0", "~"));
+        let names = iter::from_fn(move || {
+            let token = tokens.next()?;
+            Some(match token.as_str() {
+                "$defs" | "definitions" | "properties" => tokens.next(),
+                "allOf" | "anyOf" | "oneOf" => tokens.next().and(None),
+                "prefixItems" => tokens.next().and_then(|index| Some(format!("item{}", index.parse::<usize>().ok()? + 1))),
+                "items" => Some("item".to_owned()),
+                "additionalProperties" => Some("value".to_owned()),
+                _ => Some(token),
+            })
+        });
+        names.flatten()
+    }
+
+    fn below(&self, token: &str) -> Self { Self(format!("{}/{}", self.0, token.replace('~', "~0").replace('/', "~1"))) }
+
+    fn schema(&self, document: &Value, named: &BTreeSet<Self>) -> Option<Subschema> { Some(Subschema::deserialize(self.apart(document.pointer(&self.0)?, named)).unwrap_or_default()) }
+
+    fn apart(&self, value: &Value, named: &BTreeSet<Self>) -> Value {
+        let part = |token: &str, inner: &Value| {
+            let place = self.below(token);
+            if named.contains(&place) { place.referring(inner) } else { place.apart(inner, named) }
+        };
+        match value {
+            Value::Object(fields) => fields.iter().filter(|(key, _)| !self.is_whole() || *key != "$id").map(|(key, field)| (key.clone(), part(key, field))).collect(),
+            Value::Array(items) => iter::zip(0_usize.., items).map(|(index, item)| part(&index.to_string(), item)).collect(),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value.clone(),
+        }
+    }
+
+    fn referring(&self, schema: &Value) -> Value {
+        let annotations = ["default", "deprecated", "description"].into_iter().filter_map(|keyword| Some((keyword, schema.get(keyword)?.clone())));
+        annotations.chain([("$ref", self.to_string().into())]).collect()
+    }
+}
+
+// --- [SCHEMAS]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Subschema {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(flatten)]
+    pub default: Option<Value>,
+    pub is_deprecated: bool,
     pub form: Form,
 }
 
 impl Subschema {
+    pub fn all_of(parts: impl IntoIterator<Item = Self>) -> Self {
+        let parts = parts.into_iter().collect_vec();
+        Self {
+            description: parts.iter().find_map(|part| part.description.clone()),
+            default: parts.iter().find_map(|part| part.default.clone()),
+            is_deprecated: parts.iter().any(|part| part.is_deprecated),
+            form: Form::all_of(parts),
+        }
+    }
+
     #[must_use]
-    pub fn alternatives(&self) -> Vec<&Self> {
-        match &self.form {
-            Form::AnyOf { any_of: schemas } | Form::OneOf { one_of: schemas } => schemas.iter().flat_map(Self::alternatives).collect(),
-            Form::Object { .. } | Form::Array { .. } | Form::Scalar { .. } | Form::Constant { .. } | Form::Reference { .. } => vec![self],
-        }
-    }
+    pub const fn reference(&self) -> Option<&Reference> { if let Form::Reference(reference) = &self.form { Some(reference) } else { None } }
 
-    fn parts(&self) -> Vec<&Self> {
-        match &self.form {
-            Form::Object { properties, additional_properties, .. } => properties.values().chain(additional_properties.schema()).collect(),
-            Form::Array { items } => vec![items],
-            Form::AnyOf { any_of: schemas } | Form::OneOf { one_of: schemas } => schemas.iter().collect(),
-            Form::Scalar { .. } | Form::Constant { .. } | Form::Reference { .. } => Vec::new(),
-        }
-    }
-
-    const fn reference(&self) -> Option<&Reference> { if let Form::Reference { target } = &self.form { Some(target) } else { None } }
-
-    fn references(&self) -> Vec<&Reference> { iter::chain(self.reference(), self.parts().into_iter().flat_map(Self::references)).collect() }
+    #[must_use]
+    pub fn references(&self) -> Vec<&Reference> { iter::chain(self.reference(), self.form.parts().into_iter().flat_map(Self::references)).collect() }
 }
 
-impl TryFrom<Keywords> for Subschema {
-    type Error = &'static str;
-
-    fn try_from(keywords: Keywords) -> Result<Self, Self::Error> {
-        let Keywords { definitions, reference, description, r#type, properties, required, additional_properties, items, r#enum, r#const, any_of, one_of } = keywords;
-        definitions.is_empty().ok_or("states `$defs` inside a schema. State them at the top of the message")?;
-        let is_declared = required.iter().all(|name| properties.as_ref().is_some_and(|fields| fields.contains_key(name)));
-        is_declared.ok_or("lists a name under `required` that its `properties` lack")?;
-        let additional_properties = additional_properties.unwrap_or_default();
-        let is_object = properties.is_some() || !additional_properties.is_any();
-        let object = is_object.then(|| Form::Object { properties: properties.unwrap_or_default(), required, additional_properties });
-        let constants = iter::chain(r#enum, r#const.map(NEVec::new)).map(|r#enum| Form::Constant { r#enum });
-        let unions = iter::chain(any_of.map(|any_of| Form::AnyOf { any_of }), one_of.map(|one_of| Form::OneOf { one_of }));
-        let forms = iter::chain(object, items.map(|items| Form::Array { items })).chain(reference.map(|target| Form::Reference { target })).chain(constants).chain(unions);
-        let form = match (r#type, forms.at_most_one().map_err(|_| "states more than one type. Give each its own schema under `anyOf`")?) {
-            (word, Some(form)) => word.is_none_or(|word| word.admits(&form)).ok_or("states a `type` that its other keywords contradict").map(|()| form),
-            (Some(word), None) => word.scalar().map(|r#type| Form::Scalar { r#type }),
-            (None, None) => Err("states no type. State `type`, `enum`, `const`, `anyOf`, `oneOf` or `$ref`"),
-        };
-        Ok(Self { description, form: form? })
-    }
+impl From<Form> for Subschema {
+    fn from(form: Form) -> Self { Self { form, ..Self::default() } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
-pub enum Form {
-    Object {
-        properties: BTreeMap<String, Subschema>,
-        required: BTreeSet<String>,
-        #[serde(skip_serializing_if = "AdditionalProperties::is_any")]
-        additional_properties: AdditionalProperties,
-    },
-    Array {
-        items: Box<Subschema>,
-    },
-    #[serde(untagged)]
-    Scalar {
-        r#type: Scalar,
-    },
-    #[serde(untagged)]
-    Constant {
-        r#enum: NEVec<SettingValue>,
-    },
-    #[serde(untagged)]
-    AnyOf {
-        any_of: NEVec<Subschema>,
-    },
-    #[serde(untagged)]
-    OneOf {
-        one_of: NEVec<Subschema>,
-    },
-    #[serde(untagged)]
-    Reference {
-        #[serde(rename = "$ref")]
-        target: Reference,
-    },
-}
-
-#[words]
-pub enum Scalar {
-    String,
-    Number,
-    Integer,
-    Boolean,
-    Null,
-}
-
-impl From<&SettingValue> for Scalar {
-    fn from(value: &SettingValue) -> Self {
-        match value {
-            SettingValue::Text(_) => Self::String,
-            SettingValue::Integer(_) => Self::Integer,
-            SettingValue::Boolean(_) => Self::Boolean,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(untagged)]
-#[schemars(inline)]
-pub enum AdditionalProperties {
-    Allowed(bool),
-    Typed(Box<Subschema>),
-}
-
-impl AdditionalProperties {
-    const fn is_any(&self) -> bool { matches!(self, Self::Allowed(true)) }
-
-    fn schema(&self) -> Option<&Subschema> { if let Self::Typed(schema) = self { Some(schema) } else { None } }
-}
-
-impl Default for AdditionalProperties {
-    fn default() -> Self { Self::Allowed(true) }
-}
-
-impl<'de> Deserialize<'de> for AdditionalProperties {
+impl<'de> Deserialize<'de> for Subschema {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         UntaggedEnumVisitor::new()
-            .expecting("`true`, `false`, or the schema of each field that `properties` does not name")
-            .bool(|allowed| Ok(Self::Allowed(allowed)))
-            .map(|schema| schema.deserialize().map(Self::Typed))
+            .expecting("a schema: an object of keywords, `true` or `false`")
+            .bool(|admits| Ok(Self::from(if admits { Form::Any } else { Form::Never })))
+            .map(|keywords| keywords.deserialize::<Keywords>().map(Self::from))
             .deserialize(deserializer)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay)]
-pub struct Reference(Option<String>);
-
-impl Reference {
-    #[must_use]
-    pub fn definition(&self) -> Option<&str> { self.0.as_deref() }
-}
-
-impl FromStr for Reference {
-    type Err = InvalidValue;
-
-    fn from_str(pointer: &str) -> Result<Self, Self::Err> {
-        let name = pointer.strip_prefix("#/$defs/").filter(|name| !name.is_empty() && !name.contains('/'));
-        let definition = name.map(|name| name.replace("~1", "/").replace("~0", "~"));
-        (definition.is_some() || pointer == "#").ok_or_else(|| InvalidValue::new("`#` for the whole message, or one of its definitions such as `#/$defs/Line`", pointer))?;
-        Ok(Self(definition))
+impl From<Keywords> for Subschema {
+    fn from(keywords: Keywords) -> Self {
+        let own = keywords.form();
+        let Keywords { id, reference, description, default, deprecated, not, all_of, any_of, one_of, discriminator, .. } = keywords;
+        let is_refused = not.is_some_and(|refused| refused == Value::Bool(true) || refused.as_object().is_some_and(Map::is_empty));
+        let reference = reference.and_then(|reference| Reference::local(&reference)).map(Form::Reference);
+        let tag = discriminator.as_ref().and_then(|discriminator| discriminator.get("propertyName")?.as_str()).map(str::to_owned);
+        let unions = [any_of, one_of].into_iter().filter(|members| !members.is_empty()).map(|members| Form::any_of(members, tag.clone()));
+        let own = iter::once(own).chain(is_refused.then_some(Form::Never)).chain(reference).chain(unions).map(Self::from);
+        let form = Form::all_of(own.chain(all_of));
+        Self { description, default, is_deprecated: deprecated, form: id.map_or(form, |_| Form::Any) }
     }
 }
 
-impl fmt::Display for Reference {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.definition() {
-            Some(name) => write!(out, "#/$defs/{}", name.replace('~', "~0").replace('/', "~1")),
-            None => out.write_str("#"),
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum Form {
+    #[default]
+    Any,
+    Never,
+    Scalar(Scalar),
+    Constants(Vec<Value>),
+    Object(Object),
+    Array(Box<Subschema>),
+    Tuple(Vec<Subschema>),
+    AnyOf {
+        members: Vec<Subschema>,
+        tag: Option<String>,
+    },
+    AllOf(Vec<Subschema>),
+    Reference(Reference),
+}
+
+impl Form {
+    #[must_use]
+    pub fn constants(values: Vec<Value>) -> Self { if values.is_empty() { Self::Never } else { Self::Constants(values) } }
+
+    #[must_use]
+    pub fn any_of(members: Vec<Subschema>, tag: Option<String>) -> Self {
+        let members = members.into_iter().filter(|member| member.form != Self::Never).unique().collect_vec();
+        match <[Subschema; 1]>::try_from(members) {
+            Ok([only]) => only.form,
+            Err(members) if members.is_empty() => Self::Never,
+            Err(members) if members.iter().any(|member| member.form == Self::Any || matches!(&member.form, Self::Object(object) if object.has_only_demands())) => Self::Any,
+            Err(members) => Self::AnyOf { members, tag },
+        }
+    }
+
+    pub fn all_of(parts: impl IntoIterator<Item = Subschema>) -> Self {
+        match <[Subschema; 1]>::try_from(parts.into_iter().filter(|part| part.form != Self::Any).unique().collect_vec()) {
+            Ok([only]) => only.form,
+            Err(parts) if parts.is_empty() => Self::Any,
+            Err(parts) if parts.iter().any(|part| part.form == Self::Never) => Self::Never,
+            Err(parts) => Self::AllOf(parts),
+        }
+    }
+
+    #[must_use]
+    pub fn types(&self) -> JsonTypeSet {
+        match self {
+            Self::Any | Self::AnyOf { .. } | Self::AllOf(_) | Self::Reference(_) => JsonTypeSet::all(),
+            Self::Never => JsonTypeSet::empty(),
+            Self::Scalar(scalar) => JsonType::from(*scalar).into(),
+            Self::Constants(values) => values.iter().map(json_type).fold(JsonTypeSet::empty(), JsonTypeSet::insert),
+            Self::Object(_) => JsonType::Object.into(),
+            Self::Array(_) | Self::Tuple(_) => JsonType::Array.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn admits(&self, value: &Value) -> bool {
+        match self {
+            Self::Constants(values) => values.contains(value),
+            form => form.types().contains_value_type::<SerdeJson>(&value),
+        }
+    }
+
+    fn parts(&self) -> Vec<&Subschema> {
+        match self {
+            Self::Object(Object { properties, names, others, .. }) => properties.values().chain(names.as_deref()).chain([&**others]).collect(),
+            Self::Array(items) => vec![items],
+            Self::Tuple(parts) | Self::AnyOf { members: parts, .. } | Self::AllOf(parts) => parts.iter().collect(),
+            Self::Any | Self::Never | Self::Scalar(_) | Self::Constants(_) | Self::Reference(_) => Vec::new(),
         }
     }
 }
 
-#[record(Default)]
-struct Keywords {
-    #[serde(rename = "$defs")]
-    #[schemars(description = "Schemas by name, which a `$ref` such as `#/$defs/Line` stands for. Each becomes a type of its own.")]
-    definitions: BTreeMap<String, Subschema> = BTreeMap::new(),
-    #[serde(rename = "$ref")]
-    #[schemars(description = "Schema it stands for: `#/$defs/<name>` for a definition, or `#` for the whole message. A schema can refer to itself.", with = "Option<String>")]
-    reference: Option<Reference> = None,
-    #[schemars(description = "Comment that the generated type carries.")]
-    description: Option<String> = None,
-    r#type: Option<JsonType> = None,
-    #[schemars(description = "Fields of an object by name.")]
-    properties: Option<BTreeMap<String, Subschema>> = None,
-    #[schemars(description = "Names of the fields that every object has. The others can be absent.")]
-    required: BTreeSet<String> = BTreeSet::new(),
-    #[schemars(description = "Fields that `properties` does not name: `false` to refuse them, or a schema for their values. Without it they pass and have no type.")]
-    additional_properties: Option<AdditionalProperties> = None,
-    #[schemars(description = "Type of each item of an array.")]
-    items: Option<Box<Subschema>> = None,
-    #[schemars(description = "Every value it can have.", with = "Option<Vec<SettingValue>>", length(min = 1))]
-    r#enum: Option<NEVec<SettingValue>> = None,
-    #[schemars(description = "The one value it can have.")]
-    r#const: Option<SettingValue> = None,
-    #[schemars(description = "Types it can have.", with = "Option<Vec<Subschema>>", length(min = 1))]
-    any_of: Option<NEVec<Subschema>> = None,
-    #[schemars(description = "Types it can have, exactly one at a time.", with = "Option<Vec<Subschema>>", length(min = 1))]
-    one_of: Option<NEVec<Subschema>> = None,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Object {
+    pub properties: BTreeMap<String, Subschema>,
+    pub required: BTreeSet<String>,
+    pub names: Option<Box<Subschema>>,
+    pub others: Box<Subschema>,
+    pub is_typed: bool,
 }
 
-#[words]
-#[schemars(description = "Type of a JSON value.")]
-enum JsonType {
-    Object,
-    Array,
+impl Object {
+    fn has_only_demands(&self) -> bool { !self.is_typed && self.properties.is_empty() && self.names.is_none() && self.others.form == Form::Any }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scalar {
     String,
     Number,
-    Integer,
+    Integer(Integer),
     Boolean,
     Null,
 }
 
-impl JsonType {
-    const fn scalar(self) -> Result<Scalar, &'static str> {
-        match self {
-            Self::Object => Err("is an object of any fields. State its `properties`, or one type for all of them as `additionalProperties`"),
-            Self::Array => Err("is an array of any items. State its `items`"),
-            Self::String => Ok(Scalar::String),
-            Self::Number => Ok(Scalar::Number),
-            Self::Integer => Ok(Scalar::Integer),
-            Self::Boolean => Ok(Scalar::Boolean),
-            Self::Null => Ok(Scalar::Null),
+impl From<Scalar> for JsonType {
+    fn from(scalar: Scalar) -> Self {
+        match scalar {
+            Scalar::String => Self::String,
+            Scalar::Number => Self::Number,
+            Scalar::Integer(_) => Self::Integer,
+            Scalar::Boolean => Self::Boolean,
+            Scalar::Null => Self::Null,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Integer {
+    pub minimum: Option<i128>,
+    pub maximum: Option<i128>,
+}
+
+impl Integer {
+    #[must_use]
+    pub fn is_within(self, range: &RangeInclusive<i128>) -> bool { [self.minimum, self.maximum].iter().all(|bound| bound.is_some_and(|bound| range.contains(&bound))) }
+
+    #[must_use]
+    pub fn is_unsigned(self) -> bool { self.minimum.is_some_and(|minimum| minimum >= 0) }
+}
+
+// --- [KEYWORDS]
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Keywords {
+    #[serde(rename = "$id")]
+    id: Option<Value>,
+    #[serde(rename = "$ref")]
+    reference: Option<String>,
+    description: Option<String>,
+    #[serde(deserialize_with = "stated")]
+    default: Option<Value>,
+    deprecated: bool,
+
+    #[serde(rename = "type", deserialize_with = "types")]
+    types: JsonTypeSet,
+    r#enum: Option<Vec<Value>>,
+    #[serde(deserialize_with = "stated")]
+    r#const: Option<Value>,
+    not: Option<Value>,
+    minimum: Option<Number>,
+    exclusive_minimum: Option<Number>,
+    maximum: Option<Number>,
+    exclusive_maximum: Option<Number>,
+
+    properties: Option<BTreeMap<String, Subschema>>,
+    required: BTreeSet<String>,
+    additional_properties: Option<Box<Subschema>>,
+    unevaluated_properties: Option<Box<Subschema>>,
+    pattern_properties: BTreeMap<String, Subschema>,
+    property_names: Option<Box<Subschema>>,
+
+    items: Option<Box<Subschema>>,
+    prefix_items: Option<Vec<Subschema>>,
+    min_items: Option<Number>,
+    max_items: Option<Number>,
+
+    all_of: Vec<Subschema>,
+    any_of: Vec<Subschema>,
+    one_of: Vec<Subschema>,
+    discriminator: Option<Value>,
+}
+
+impl Keywords {
+    fn form(&self) -> Form {
+        let constants = self.r#const.as_ref().map(slice::from_ref).or(self.r#enum.as_deref());
+        match (constants, self.types.is_empty()) {
+            (Some(constants), true) => Form::constants(constants.to_vec()),
+            (Some(constants), false) => Form::constants(constants.iter().filter(|constant| self.types.contains_value_type::<SerdeJson>(constant)).cloned().collect()),
+            (None, true) => {
+                let has_fields = self.properties.is_some() || !self.required.is_empty() || !self.pattern_properties.is_empty() || self.property_names.is_some() || self.others().is_some();
+                let has_items = self.items.is_some() || self.prefix_items.is_some();
+                let forms = iter::chain(has_fields.then(|| self.object(false)), has_items.then(|| self.array())).map(Subschema::from).collect_vec();
+                if forms.is_empty() { Form::Any } else { Form::any_of(forms, None) }
+            }
+            (None, false) => Form::any_of(self.types.iter().map(|word| self.typed(word).into()).collect(), None),
         }
     }
 
-    fn admits(self, form: &Form) -> bool {
-        match form {
-            Form::Object { .. } => self == Self::Object,
-            Form::Array { .. } => self == Self::Array,
-            Form::Constant { r#enum } => self.scalar().is_ok_and(|scalar| r#enum.iter().map(Scalar::from).all(|kind| kind == scalar || (scalar, kind) == (Scalar::Number, Scalar::Integer))),
-            Form::Scalar { .. } | Form::AnyOf { .. } | Form::OneOf { .. } | Form::Reference { .. } => false,
+    fn typed(&self, word: JsonType) -> Form {
+        match word {
+            JsonType::Object => self.object(true),
+            JsonType::Array => self.array(),
+            JsonType::String => Form::Scalar(Scalar::String),
+            JsonType::Number => Form::Scalar(Scalar::Number),
+            JsonType::Integer => Form::Scalar(Scalar::Integer(self.integer())),
+            JsonType::Boolean => Form::Scalar(Scalar::Boolean),
+            JsonType::Null => Form::Scalar(Scalar::Null),
+        }
+    }
+
+    fn integer(&self) -> Integer {
+        let bound = |bound: &Option<Number>| bound.as_ref().and_then(Number::as_i128);
+        Integer {
+            minimum: iter::chain(bound(&self.minimum), bound(&self.exclusive_minimum).map(|bound| bound + 1)).max(),
+            maximum: iter::chain(bound(&self.maximum), bound(&self.exclusive_maximum).map(|bound| bound - 1)).min(),
+        }
+    }
+
+    fn object(&self, is_typed: bool) -> Form {
+        let others = self.pattern_properties.values().cloned().chain([self.others().cloned().unwrap_or_default()]);
+        Form::Object(Object {
+            properties: self.properties.clone().unwrap_or_default(),
+            required: self.required.clone(),
+            names: self.property_names.clone(),
+            others: Box::new(Form::any_of(others.collect(), None).into()),
+            is_typed,
+        })
+    }
+
+    fn others(&self) -> Option<&Subschema> { self.additional_properties.as_deref().or(self.unevaluated_properties.as_deref()) }
+
+    fn array(&self) -> Form {
+        let count = |limit: &Option<Number>| limit.as_ref().and_then(Number::as_u64).and_then(|count| usize::try_from(count).ok());
+        let leading = self.prefix_items.clone().unwrap_or_default();
+        let rest = match count(&self.max_items) {
+            Some(most) if most <= leading.len() => Form::Never.into(),
+            Some(_) | None => self.items.as_deref().cloned().unwrap_or_default(),
+        };
+        match rest.form {
+            Form::Never if !leading.is_empty() && count(&self.min_items).is_some_and(|least| least >= leading.len()) => Form::Tuple(leading),
+            _ => Form::Array(Box::new(Form::any_of(leading.into_iter().chain([rest]).collect(), None).into())),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn without_definitions(schema: &mut Schema) { drop(schema.get_mut("properties").and_then(Value::as_object_mut).and_then(|properties| properties.remove("$defs"))); }
+#[must_use]
+pub fn json_type(value: &Value) -> JsonType { if value.is_i64() || value.is_u64() { JsonType::Integer } else { value.into() } }
+
+fn references(document: &Value) -> Result<BTreeSet<Reference>, MessageError> {
+    let is_current = |schema: &Value| Draft::default().detect(schema) == Draft::Draft202012;
+    is_current(document).ok_or_else(|| MessageError::Dialect { at: "#/$schema".to_owned() })?;
+    drop(jsonschema::options().with_draft(Draft::Draft202012).offline().build(document).map_err(Box::new)?);
+
+    let registry = Registry::new().draft(Draft::Draft202012).add(ROOT, document)?.prepare()?;
+    let graph = SchemaGraph::build(registry.resolver(uri::from_str(ROOT)?).lookup("")?)?;
+    let own = graph.node(graph.root()).resource();
+    let schemas = graph.nodes().map(|node| graph.node(node)).collect_vec();
+    let at = |schema: &Node<'_>| if schema.resource() == own { format!("#{}", schema.pointer()) } else { format!("{}#{}", schema.resource(), schema.pointer()) };
+    let foreign = schemas.iter().find(|schema| !is_current(schema.contents()));
+    foreign.map_or(Ok(()), |schema| Err(MessageError::Dialect { at: at(schema) }))?;
+    let in_place = graph.components_by(|edge| edge.position == Position::Instance);
+    let circular = graph.nodes().find(|&node| in_place.is_cyclic(in_place.of(node)));
+    circular.map_or(Ok(()), |node| Err(MessageError::Circular { at: at(graph.node(node)) }))?;
+
+    let referenced = schemas.iter().filter(|schema| schema.resource() == own).filter_map(|schema| Reference::local(schema.contents().get("$ref")?.as_str()?));
+    Ok(iter::once(Reference::default()).chain(referenced).collect())
+}
+
+fn stated<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> { Value::deserialize(deserializer).map(Some) }
+
+fn types<'de, D: Deserializer<'de>>(deserializer: D) -> Result<JsonTypeSet, D::Error> {
+    let words = <OneOrMany<Same> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
+    words
+        .iter()
+        .try_fold(JsonTypeSet::empty(), |types, word| word.parse::<JsonType>().map(|word| types.insert(word)).map_err(|()| D::Error::custom(format_args!("`{word}` is no type of JSON Schema"))))
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use jsonschema::{JsonType, JsonTypeSet};

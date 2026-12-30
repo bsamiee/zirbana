@@ -1,0 +1,45 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Orders", "version": "1" },
+  "paths": {
+    "/orders/{status}": {
+      "post": {
+        "operationId": "placeOrder",
+        "parameters": [
+          { "name": "status", "in": "path", "required": true, "schema": { "type": "integer" } },
+          { "name": "x1", "in": "query", "schema": { "type": "string" } },
+          { "name": "x_1", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "201": { "description": "Placed", "content": { "application/json": { "schema": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } } } } },
+          "2XX": { "description": "Later", "content": { "application/json": { "schema": { "type": "object", "required": ["receipt"], "properties": { "receipt": { "type": "string" } } } } } },
+          "409": { "description": "Taken", "content": { "application/json": { "schema": { "type": "object", "required": ["holder"], "properties": { "holder": { "type": "string" } } } } } },
+          "503": { "description": "Closed" },
+          "5XX": { "description": "Broken", "content": { "application/json": { "schema": { "type": "object", "required": ["until"], "properties": { "until": { "type": "string" } } } } } },
+          "default": { "description": "Refused", "content": { "application/json": { "schema": { "type": "object", "required": ["title"], "properties": { "title": { "type": "string" } } } } } }
+        }
+      }
+    },
+    "/changes": {
+      "get": {
+        "operationId": "watchChanges",
+        "responses": {
+          "200": {
+            "description": "Changes",
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "oneOf": [
+                    { "properties": { "event": { "const": "change" }, "data": { "contentMediaType": "application/json", "contentSchema": { "type": "object", "required": ["added"], "properties": { "added": { "type": "integer" } } } } } },
+                    { "properties": { "event": { "const": "change" }, "data": { "contentMediaType": "application/json", "contentSchema": { "type": "object", "required": ["removed"], "properties": { "removed": { "type": "integer" } } } } } },
+                    { "properties": { "data": { "contentMediaType": "application/json", "contentSchema": { "type": "integer" } } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

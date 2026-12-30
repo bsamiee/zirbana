@@ -14,7 +14,7 @@ use super::StoreError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const RETENTION: &str = "CREATE TABLE IF NOT EXISTS retention (subject TEXT PRIMARY KEY, age INTEGER NOT NULL) STRICT, WITHOUT ROWID;\n";
+const RETENTION: &str = "CREATE TABLE IF NOT EXISTS retention (subject TEXT PRIMARY KEY, age INTEGER NOT NULL, bytes INTEGER, backlog INTEGER) STRICT, WITHOUT ROWID;\n";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,8 +23,16 @@ pub struct Database {
     path: PathBuf,
     persistent_schema: &'static str,
     derived_schema: &'static str,
+    schema: Arc<OnceCell<Schema>>,
     reader: Arc<OnceCell<SqlitePool>>,
     writer: Arc<OnceCell<SqlitePool>>,
+}
+
+#[derive(Debug)]
+struct Schema {
+    empty: SqlitePool,
+    persistent: Vec<SchemaObject>,
+    derived: Vec<SchemaObject>,
 }
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -100,18 +108,18 @@ impl From<UnixNanos> for Timestamp {
 impl Database {
     #[must_use]
     pub fn new(path: &Path, persistent_schema: &'static str) -> Self {
-        Self { path: std::path::absolute(path).unwrap_or_else(|_| path.to_owned()), persistent_schema, derived_schema: "", reader: Arc::default(), writer: Arc::default() }
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        Self { path, persistent_schema, derived_schema: "", schema: Arc::default(), reader: Arc::default(), writer: Arc::default() }
     }
 
-    #[must_use]
-    pub fn with_derived_schema(self, derived_schema: &'static str) -> Self { Self { derived_schema, ..self } }
+    pub(super) fn with_derived_schema(self, derived_schema: &'static str) -> Self { Self { derived_schema, ..self } }
 
     pub async fn reader(&self) -> Result<SqlitePool, StoreError> {
         let reader = match self.reader.get() {
-            None if !fs_err::tokio::try_exists(&self.path).await.map_err(|source| self.unopened(source.into()))? => self.schema_template().await.map(|(empty, ..)| empty),
-            _ => self.reader.get_or_try_init(|| self.open_reader()).await.cloned(),
+            None if !fs_err::tokio::try_exists(&self.path).await.map_err(|source| self.unopened(source.into()))? => self.schema().await.map(|schema| &schema.empty),
+            _ => self.reader.get_or_try_init(|| self.open_reader()).await,
         };
-        reader.map_err(|error| self.unopened(error))
+        reader.cloned().map_err(|error| self.unopened(error))
     }
 
     pub async fn writer(&self) -> Result<&SqlitePool, StoreError> { self.writer.get_or_try_init(|| self.create()).await.map_err(|error| self.unopened(error)) }
@@ -120,20 +128,23 @@ impl Database {
 
     async fn open_reader(&self) -> sqlx::Result<SqlitePool> {
         let pool = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&self.path).read_only(true)).await?;
-        let ((_, persistent, derived), stored) = (self.schema_template().await?, schema_objects(&pool).await?);
-        if !persistent.iter().chain(&derived).all(|object| stored.contains(object)) {
+        let (Schema { persistent, derived, .. }, stored) = (self.schema().await?, schema_objects(&pool).await?);
+        if !persistent.iter().chain(derived).all(|object| stored.contains(object)) {
             self.writer.get_or_try_init(|| self.create()).await?;
         }
         Ok(pool)
     }
 
-    async fn schema_template(&self) -> sqlx::Result<(SqlitePool, Vec<SchemaObject>, Vec<SchemaObject>)> {
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().in_memory(true)).await?;
-        pool.execute(AssertSqlSafe([RETENTION, self.persistent_schema].concat())).await?;
-        let persistent = schema_objects(&pool).await?;
-        pool.execute(self.derived_schema).await?;
-        let derived = schema_objects(&pool).await?.into_iter().filter(|object| !persistent.contains(object)).collect();
-        Ok((pool, persistent, derived))
+    async fn schema(&self) -> sqlx::Result<&Schema> {
+        let stated = async || {
+            let empty = SqlitePoolOptions::new().max_connections(1).idle_timeout(None).max_lifetime(None).connect_with(SqliteConnectOptions::new().in_memory(true)).await?;
+            empty.execute(AssertSqlSafe([RETENTION, self.persistent_schema].concat())).await?;
+            let persistent = schema_objects(&empty).await?;
+            empty.execute(self.derived_schema).await?;
+            let derived = schema_objects(&empty).await?.into_iter().filter(|object| !persistent.contains(object)).collect();
+            Ok::<_, sqlx::Error>(Schema { empty, persistent, derived })
+        };
+        self.schema.get_or_try_init(stated).await
     }
 
     async fn create(&self) -> sqlx::Result<SqlitePool> {
@@ -141,7 +152,7 @@ impl Database {
         let options = SqliteConnectOptions::new().filename(&self.path).create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal);
         let mut file = SqliteConnection::connect_with(&options.clone().foreign_keys(false).pragma("legacy_alter_table", "ON")).await?;
         let mut transaction = file.begin_with("BEGIN IMMEDIATE").await?;
-        let ((_, persistent, derived), stored) = (self.schema_template().await?, schema_objects(&mut *transaction).await?);
+        let (Schema { persistent, derived, .. }, stored) = (self.schema().await?, schema_objects(&mut *transaction).await?);
         let replaced =
             persistent.iter().filter(|table| table.kind == "table" && stored.iter().any(|object| object.kind == "table" && object.name == table.name && object.sql != table.sql)).collect::<Vec<_>>();
         let is_reset = derived.iter().any(|object| matches!(&*object.kind, "table" | "trigger") && !stored.contains(object));
@@ -159,7 +170,7 @@ impl Database {
         transaction.execute(AssertSqlSafe(schema)).await?;
         let attached = stored
             .iter()
-            .filter(|object| object.kind != "table" && replaced.iter().any(|table| object.owner == table.name) && !persistent.iter().chain(&derived).any(|declared| declared.name == object.name));
+            .filter(|object| object.kind != "table" && replaced.iter().any(|table| object.owner == table.name) && !persistent.iter().chain(derived).any(|declared| declared.name == object.name));
         for object in attached {
             transaction.execute(AssertSqlSafe(object.sql.as_str())).await?;
         }
@@ -174,8 +185,8 @@ impl Database {
     }
 
     pub async fn retain(&self, subject: &str, age: Duration) -> Result<(), StoreError> {
-        let stated = sqlx::query("INSERT INTO retention (subject, age) VALUES (?, ?) ON CONFLICT (subject) DO UPDATE SET age = excluded.age");
-        stated.bind(subject).bind(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)).execute(self.writer().await?).await?;
+        let upsert = sqlx::query("INSERT INTO retention (subject, age) VALUES (?, ?) ON CONFLICT (subject) DO UPDATE SET age = excluded.age");
+        upsert.bind(subject).bind(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)).execute(self.writer().await?).await?;
         Ok(())
     }
 }

@@ -12,17 +12,17 @@ use serde_json::Value;
 use serde_with::{DeserializeFromStr, FromInto, SerializeDisplay, SetPreventDuplicates};
 use zirbana_service_manager::supervision::{Check, Reload, Stop};
 
+use crate::app::api::Api;
 use crate::decoding::{read, variables};
 use crate::errors::{InvalidValue, Refusal, Site, prefixed};
-use crate::file::{ContentOrFile, FilePath, ProgramFile};
+use crate::file::{ContentOrFile, FilePath, MountPath, ProgramFile};
 use crate::literal;
-use crate::names::{Folder, Key, Name};
+use crate::names::{Folder, Key, Name, PATH, parse_path};
 use crate::quantities::{Cpus, Duration, Size};
 use crate::reference::{Address, Id, Kind};
 use crate::schedule::Schedule;
 use crate::schema::{Annotation, record};
 use crate::values::ProgramEnvironment;
-use crate::volume::MountPath;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,6 +48,8 @@ pub struct Process {
     pub files: BTreeMap<FilePath, ProgramFile> = BTreeMap::new(),
     #[schemars(description = "Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
+    #[schemars(description = "What the process answers on its port. Apps that name the process among their `resources` get a client with typed calls. By default they get its address alone.")]
+    pub api: Option<Api> = None,
     #[schemars(description = "Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.")]
     #[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
     #[serde_as(as = "SetPreventDuplicates<_>")]
@@ -73,14 +75,13 @@ pub struct Process {
         By default an edited version starts beside the running one and takes over once it is ready.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub develop: Option<NEVec<String>> = None,
-    #[schemars(description = "Readiness criteria and shutdown behavior.")]
+    #[schemars(description = "Readiness, liveness and shutdown behavior.")]
     pub keep: Lifecycle,
 }
 
-#[record(Default, derive_more::Display)]
+#[record(derive_more::Display)]
 #[schemars(inline)]
 pub enum Trigger {
-    #[default]
     #[display("continuously")]
     Continuous,
     #[display("once per release")]
@@ -102,15 +103,21 @@ impl Trigger {
 }
 
 #[record]
-#[schemars(description = "Readiness and shutdown settings for an application process or container.", rename = "Lifecycle", bound = "Ready<P>: JsonSchema")]
 #[serde(default)]
-#[serde(bound(deserialize = "Lifecycle<P>: Default, Ready<P>: Deserialize<'de>", serialize = "Ready<P>: Serialize"))]
+#[schemars(description = "Readiness, liveness and shutdown settings for an application process or container.", rename = "Lifecycle", bound = "Ready<P>: JsonSchema, Live<P>: JsonSchema")]
+#[serde(bound(deserialize = "Lifecycle<P>: Default, Ready<P>: Deserialize<'de>, Live<P>: Deserialize<'de>", serialize = "Ready<P>: Serialize, Live<P>: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Lifecycle<P = Option<NonZero<u16>>> {
     #[schemars(description = "Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs.")]
     pub ready: Option<Ready<P>> = None,
+    #[schemars(description = "Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. \
+        Ask the program alone. A probe that asks a database restarts the copies when the database is down, and belongs in `ready`. Local runs do not probe.")]
+    pub live: Option<Live<P>> = None,
     #[schemars(description = "How the program takes up a file whose `change` is `reload`. By default it gets the signal `HUP`.")]
     pub reload: Option<Reload> = None,
+    #[schemars(description = "Time that open connections, such as WebSockets, may go on after a copy gets no new requests and before it is told to stop. It ends early once none is left. \
+        Defaults to the grace period of `stop`.")]
+    pub drain: Option<Duration> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop<Duration>,
 }
@@ -121,36 +128,51 @@ impl<P> Default for Lifecycle<P> {
 
 impl Lifecycle {
     #[must_use]
-    pub fn at(self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: self.ready.and_then(|ready| ready.at(port)), reload: self.reload, stop: self.stop } }
+    pub fn at(self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> {
+        let Self { ready, live, reload, drain, stop } = self;
+        Lifecycle { ready: ready.and_then(|ready| ready.at(port)), live: live.and_then(|live| live.at(port)), reload, drain, stop }
+    }
 
     pub(crate) fn faults(&self, at: &Site, task: bool, port: Option<NonZero<u16>>, timeout: Option<Duration>) -> impl Iterator<Item = Refusal> + use<> {
-        let ready = match (&self.ready, task) {
+        let probed = |probe: Option<&Probe>| match (probe, task) {
             (None, _) => None,
-            (Some(_), true) => Some("a task runs to completion and has no readiness probe"),
-            (Some(ready), false) => ready.unanswered(port),
+            (Some(_), true) => Some("a task runs to completion and takes no probe".to_owned()),
+            (Some(probe), false) => probe.fault(port).map(str::to_owned),
         };
         at.faults([
             (&["port"], (task && port.is_some()).then(|| "a task listens on no port".to_owned())),
             (&["timeout"], (!task && timeout.is_some()).then(|| "only a task ends. State `run`, or drop the time limit".to_owned())),
-            (&["keep", "ready"], ready.map(str::to_owned)),
+            (&["keep", "ready"], probed(self.ready.as_ref().map(|ready| &ready.probe))),
+            (&["keep", "live"], probed(self.live.as_ref().map(|live| &live.probe))),
             (&["keep", "reload"], (task && self.reload.is_some()).then(|| "a task runs once and has nothing to reload".to_owned())),
+            (&["keep", "drain"], (self.drain.is_some() && port.is_none()).then(|| "nothing connects to a program without a `port`".to_owned())),
         ])
     }
 }
 
+impl<P> Lifecycle<P> {
+    #[must_use]
+    pub fn drains_within(&self) -> Duration { self.drain.unwrap_or(self.stop.within) }
+
+    #[must_use]
+    pub fn starts_within(&self) -> Duration { self.ready.as_ref().map_or(Ready::within(), |ready| ready.within) }
+}
+
 impl<P> fmt::Display for Lifecycle<P>
-where Ready<P>: fmt::Display
+where
+    Ready<P>: fmt::Display,
+    Live<P>: fmt::Display,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { ready, stop: Stop { signal, within }, .. } = self;
+        let Self { ready, live, drain, stop: Stop { signal, within }, .. } = self;
         let ready = ready.as_ref().map_or(Either::Left("ready by default"), Either::Right);
-        write!(f, "{ready}{}, stop within {within}", prefixed(", stop with ", *signal))
+        write!(f, "{ready}{}{}{}, stop within {within}", prefixed(", ", live.as_ref()), prefixed(", drain within ", *drain), prefixed(", stop with ", *signal))
     }
 }
 
-// --- [READINESS]
+// --- [PROBES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, crate::Rewrite)]
 #[serde(bound = "Probe<P>: Serialize")]
 #[expect(unevaluated_default_field_value, reason = "The default names no type parameter, so every instance evaluates it alike")]
 pub struct Ready<P = Option<NonZero<u16>>> {
@@ -164,22 +186,7 @@ impl Ready {
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
 
     #[must_use]
-    pub fn at(self, port: Option<NonZero<u16>>) -> Option<Ready<NonZero<u16>>> {
-        let probe = match self.probe {
-            Probe::Http(Http { port: stated, path }) => Probe::Http(Http { port: stated.or(port)?, path }),
-            Probe::Tcp(accepting) => Probe::Tcp(accepting),
-            Probe::Exec(command) => Probe::Exec(command),
-        };
-        Some(Ready { probe, within: self.within })
-    }
-
-    pub(crate) fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
-        match (&self.probe, port) {
-            (Probe::Http(Http { path, .. }), _) if !Http::is_target(path.as_str()) => Some(Http::EXPECTED),
-            (Probe::Http(Http { port: None, .. }), None) => Some("needs a port for HTTP readiness. State one before the path as in `:8080/health`"),
-            _ => None,
-        }
-    }
+    pub fn at(self, port: Option<NonZero<u16>>) -> Option<Ready<NonZero<u16>>> { Some(Ready { probe: self.probe.at(port)?, within: self.within }) }
 }
 
 impl<P> fmt::Display for Ready<P>
@@ -196,19 +203,18 @@ impl FromStr for Ready {
 
 impl<'de> Deserialize<'de> for Ready {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        const EXPECTED: &str = "one probe of `http`, `tcp` or `exec` beside an optional `within`, such as `{\"http\":\"/health\"}`";
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Stated {
+        struct Declared {
             http: Option<Http>,
+            grpc: Option<Grpc>,
             tcp: Option<NonZero<u16>>,
             exec: Option<NEVec<String>>,
             #[serde(default = "Ready::within")]
             within: Duration,
         }
-        let Stated { http, tcp, exec, within } = Stated::deserialize(deserializer)?;
-        let probe = [http.map(Probe::Http), tcp.map(Probe::Tcp), exec.map(Probe::Exec)].into_iter().flatten().exactly_one();
-        probe.map(|probe| Self { probe, within }).map_err(|_| Error::custom(InvalidValue::withheld(EXPECTED)))
+        let Declared { http, grpc, tcp, exec, within } = Declared::deserialize(deserializer)?;
+        Ok(Self { probe: Probe::one(http, grpc, tcp, exec).map_err(Error::custom)?, within })
     }
 }
 
@@ -218,45 +224,200 @@ where Probe<P>: JsonSchema
     fn schema_name() -> Cow<'static, str> { "Ready".into() }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut schema = Probe::<P>::json_schema(generator);
-        let within = Value::from(generator.subschema_for::<Duration>());
-        if let Some(Value::Array(forms)) = schema.get_mut("oneOf") {
-            forms.iter_mut().filter_map(|form| form.get_mut("properties")?.as_object_mut()).for_each(|fields| {
-                fields.insert("within".to_owned(), within.clone());
-            });
-        }
-        schema.insert("description".to_owned(), "The workload is ready once the probe answers.".into());
-        schema
+        let within = generator.subschema_for::<Duration>();
+        Probe::<P>::beside(generator, "The workload is ready once the probe answers.", [("within", "Time to become ready after a start. Defaults to `1m`.", within)])
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "lowercase", bound(serialize = "Http<P>: Serialize"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, crate::Rewrite)]
+#[serde(bound = "Probe<P>: Serialize")]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
+pub struct Live<P = Option<NonZero<u16>>> {
+    #[serde(flatten)]
+    pub probe: Probe<P>,
+    pub every: Duration = <Live>::EVERY,
+    pub within: Duration = <Live>::WITHIN,
+    pub failures: NonZero<u32> = <Live>::FAILURES,
+}
+
+impl Live {
+    pub const EVERY: Duration = Duration::from_secs(const { NonZero::new(10).unwrap() });
+    pub const WITHIN: Duration = Duration::from_secs(const { NonZero::new(2).unwrap() });
+    pub const FAILURES: NonZero<u32> = const { NonZero::new(3).unwrap() };
+
+    #[must_use]
+    pub fn at(self, port: Option<NonZero<u16>>) -> Option<Live<NonZero<u16>>> {
+        let Self { probe, every, within, failures } = self;
+        Some(Live { probe: probe.at(port)?, every, within, failures })
+    }
+}
+
+impl<P> fmt::Display for Live<P>
+where Probe<P>: fmt::Display
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { probe, every, within, failures } = self;
+        write!(f, "restart after {failures} failures of {probe} every {every}, each within {within}")
+    }
+}
+
+impl<'de> Deserialize<'de> for Live {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Liveness::deserialize(deserializer)? {
+            Liveness::Probe(live) => Ok(live),
+            Liveness::Notify(_) => Err(Error::custom("only a daemon notifies its service manager. State one probe of `http`, `grpc`, `tcp` or `exec`")),
+        }
+    }
+}
+
+impl<P> JsonSchema for Live<P>
+where Probe<P>: JsonSchema
+{
+    fn schema_name() -> Cow<'static, str> { "Live".into() }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let (time, count) = (generator.subschema_for::<Duration>(), generator.subschema_for::<NonZero<u32>>());
+        Probe::<P>::beside(generator, "The workload is restarted once the probe has failed this many times in a row.", [
+            ("every", "Time between two probes. Defaults to `10s`.", time.clone()),
+            ("within", "Time one probe has to pass. Defaults to `2s`.", time),
+            ("failures", "Failures in a row before the restart. Defaults to 3.", count),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display, crate::Rewrite)]
+#[serde(rename_all = "lowercase", bound(serialize = "Live<P>: Serialize"))]
+#[schemars(rename = "Liveness", bound = "Live<P>: JsonSchema")]
+pub enum Liveness<P = Option<NonZero<u16>>> {
+    #[schemars(description = "Longest time between two `WATCHDOG=1` messages of the daemon to systemd, which restarts it after a longer silence.")]
+    #[display("restart after {_0} without a notification")]
+    Notify(Duration),
+    #[serde(untagged)]
+    Probe(Live<P>),
+}
+
+impl Liveness {
+    #[must_use]
+    pub fn at(self, port: Option<NonZero<u16>>) -> Option<Liveness<NonZero<u16>>> {
+        match self {
+            Self::Notify(silence) => Some(Liveness::Notify(silence)),
+            Self::Probe(live) => live.at(port).map(Liveness::Probe),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Liveness {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Declared {
+            notify: Option<Duration>,
+            http: Option<Http>,
+            grpc: Option<Grpc>,
+            tcp: Option<NonZero<u16>>,
+            exec: Option<NEVec<String>>,
+            every: Option<Duration>,
+            within: Option<Duration>,
+            failures: Option<NonZero<u32>>,
+        }
+        match Declared::deserialize(deserializer)? {
+            Declared { notify: Some(silence), http: None, grpc: None, tcp: None, exec: None, every: None, within: None, failures: None } => Ok(Self::Notify(silence)),
+            Declared { notify: Some(_), .. } => Err(Error::custom("`notify` states its time alone, with no probe beside it")),
+            Declared { notify: None, http, grpc, tcp, exec, every, within, failures } => Ok(Self::Probe(Live {
+                probe: Probe::one(http, grpc, tcp, exec).map_err(Error::custom)?,
+                every: every.unwrap_or(<Live>::EVERY),
+                within: within.unwrap_or(<Live>::WITHIN),
+                failures: failures.unwrap_or(<Live>::FAILURES),
+            })),
+        }
+    }
+}
+
+macro_rules! resolved {
+    ($($probe:ident),+ $(,)?) => {$(
+        impl<'de> Deserialize<'de> for $probe<NonZero<u16>> {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                <$probe>::deserialize(deserializer)?.at(None).ok_or_else(|| Error::custom("the probe of a placed program states its port, as in `:8080/health`"))
+            }
+        }
+    )+};
+}
+
+resolved!(Ready, Live, Liveness);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display, crate::Rewrite)]
+#[serde(rename_all = "lowercase", bound(serialize = "Http<P>: Serialize, Grpc<P>: Serialize"))]
 pub enum Probe<P = Option<NonZero<u16>>> {
-    #[schemars(description = "Ready once an HTTP request answers.")]
+    #[schemars(description = "Passes once an HTTP request answers.")]
     #[display("HTTP {_0}")]
     Http(Http<P>),
-    #[schemars(description = "Ready once a port accepts a connection.")]
+    #[schemars(description = "Passes once the gRPC health service of the server answers `SERVING`.")]
+    #[display("gRPC {_0}")]
+    Grpc(Grpc<P>),
+    #[schemars(description = "Passes once a port accepts a connection.")]
     #[display("TCP {_0}")]
     Tcp(NonZero<u16>),
-    #[schemars(description = "Ready once a command exits with success.")]
+    #[schemars(description = "Passes once a command exits with success.")]
     #[display("exec [{}]", _0.iter().format(" "))]
     Exec(#[schemars(with = "Vec<String>", length(min = 1))] NEVec<String>),
+}
+
+impl Probe {
+    fn one(http: Option<Http>, grpc: Option<Grpc>, tcp: Option<NonZero<u16>>, exec: Option<NEVec<String>>) -> Result<Self, InvalidValue> {
+        let declared = [http.map(Self::Http), grpc.map(Self::Grpc), tcp.map(Self::Tcp), exec.map(Self::Exec)].into_iter().flatten().exactly_one();
+        declared.map_err(|_| InvalidValue::withheld("one probe of `http`, `grpc`, `tcp` or `exec` beside its times, such as `{\"http\":\"/health\"}`"))
+    }
+
+    fn at(self, port: Option<NonZero<u16>>) -> Option<Probe<NonZero<u16>>> {
+        Some(match self {
+            Self::Http(Http { port: declared, path }) => Probe::Http(Http { port: declared.or(port)?, path }),
+            Self::Grpc(Grpc { port: declared, service }) => Probe::Grpc(Grpc { port: declared.or(port)?, service }),
+            Self::Tcp(accepting) => Probe::Tcp(accepting),
+            Self::Exec(command) => Probe::Exec(command),
+        })
+    }
+
+    pub(crate) fn fault(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
+        match (self, port) {
+            (Self::Http(Http { path, .. }), _) if parse_path(path.as_str()).is_none() => Some(Http::EXPECTED),
+            (Self::Http(Http { port: None, .. }), None) => Some("needs a port for its HTTP probe. State one before the path as in `:8080/health`"),
+            (Self::Grpc(Grpc { port: None, .. }), None) => Some("needs a port for its gRPC probe. State one in front, such as `:9090/`"),
+            (Self::Http(_) | Self::Grpc(_) | Self::Tcp(_) | Self::Exec(_), _) => None,
+        }
+    }
+}
+
+impl<P> Probe<P>
+where Self: JsonSchema
+{
+    fn beside<const COUNT: usize>(generator: &mut SchemaGenerator, description: &str, fields: [(&str, &str, Schema); COUNT]) -> Schema {
+        let fields = fields.map(|(name, description, mut schema)| {
+            schema.insert("description".to_owned(), description.into());
+            (name.to_owned(), Value::from(schema))
+        });
+        let mut schema = Self::json_schema(generator);
+        if let Some(Value::Array(forms)) = schema.get_mut("oneOf") {
+            forms.iter_mut().filter_map(|form| form.get_mut("properties")?.as_object_mut()).for_each(|properties| properties.extend(fields.clone()));
+        }
+        schema.insert("description".to_owned(), description.into());
+        schema
+    }
 }
 
 impl From<&Probe<NonZero<u16>>> for Check {
     fn from(probe: &Probe<NonZero<u16>>) -> Self {
         match probe {
             Probe::Http(Http { port, path }) => Self::Http { port: *port, path: path.to_string() },
+            Probe::Grpc(Grpc { port, service }) => Self::Grpc { port: *port, service: service.clone() },
             Probe::Tcp(port) => Self::Tcp(*port),
             Probe::Exec(command) => Self::Command(command.clone()),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, crate::Rewrite)]
 #[schemars(description = "HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`.")]
-#[schemars(with = "String", rename = "HttpProbe", extend("pattern" = format!(r"^(?::[1-9][0-9]*)?{}(?:\?[^\s#]*)?$", Http::PATH)))]
+#[schemars(with = "String", rename = "HttpProbe", extend("pattern" = format!(r"^(?::[1-9][0-9]*)?{}(?:\?[^\s#]*)?$", PATH)))]
 pub struct Http<P = Option<NonZero<u16>>> {
     pub port: P,
     pub path: PathAndQuery,
@@ -264,26 +425,14 @@ pub struct Http<P = Option<NonZero<u16>>> {
 
 impl Http {
     const EXPECTED: &str = "a path starting with one slash, such as `/health`, with an optional port before it, as in `:9100/health`";
-    pub(crate) const PATH: &str = r"/(?:[^/?#\x00-\x20\x7f][^?#\x00-\x20\x7f]*)?";
-
-    fn is_target(text: &str) -> bool { text.strip_prefix('/').is_some_and(|rest| !rest.starts_with('/') && !rest.contains(char::is_whitespace)) }
-
-    pub(crate) fn parse_path(text: &str) -> Option<PathAndQuery> { text.parse::<PathAndQuery>().ok().filter(|path| path.as_str() == text && Self::is_target(text)) }
 }
 
 impl FromStr for Http {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let parsed = || {
-            let (head, path) = text.split_at(text.find('/')?);
-            let port = match head {
-                "" => None,
-                _ => Some(head.strip_prefix(':').filter(|digits| !digits.starts_with(['+', '0']))?.parse().ok()?),
-            };
-            Some(Self { port, path: Self::parse_path(path)? })
-        };
-        parsed().ok_or_else(|| InvalidValue::withheld(Self::EXPECTED))
+        let parsed = split_port(text).and_then(|(port, path)| Some(Self { port, path: parse_path(path)? }));
+        parsed.ok_or_else(|| InvalidValue::withheld(Self::EXPECTED))
     }
 }
 
@@ -291,4 +440,42 @@ impl<P> fmt::Display for Http<P>
 where P: Copy + Into<Option<NonZero<u16>>>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", prefixed(":", self.port.into()), self.path) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, crate::Rewrite)]
+#[schemars(
+    description = "Service to ask about after a slash, such as `/orders.v1.Orders`, with an optional port in front, as in `:9090/orders.v1.Orders`. A slash alone asks about the whole server. \
+    Without a slash, a server that has no health service passes too, once it answers."
+)]
+#[schemars(with = "String", rename = "GrpcProbe", extend("pattern" = "^(?::[1-9][0-9]*)?(?:/[A-Za-z0-9_.-]*)?$", "examples" = ["/orders.v1.Orders"]))]
+pub struct Grpc<P = Option<NonZero<u16>>> {
+    pub port: P,
+    pub service: Option<String>,
+}
+
+impl FromStr for Grpc {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const EXPECTED: &str = "a slash with the name of a gRPC service, such as `/orders.v1.Orders`, with an optional port before it, as in `:9090/`";
+        let is_name = |service: &str| service.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+        let parsed = split_port(text).map(|(port, rest)| (port, rest.strip_prefix('/'))).filter(|(_, service)| service.is_none_or(is_name));
+        parsed.map(|(port, service)| Self { port, service: service.map(str::to_owned) }).ok_or_else(|| InvalidValue::withheld(EXPECTED))
+    }
+}
+
+impl<P> fmt::Display for Grpc<P>
+where P: Copy + Into<Option<NonZero<u16>>>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", prefixed(":", self.port.into()), prefixed("/", self.service.as_deref())) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn split_port(text: &str) -> Option<(Option<NonZero<u16>>, &str)> {
+    let (head, rest) = text.split_at(text.find('/').unwrap_or(text.len()));
+    match head {
+        "" => Some((None, rest)),
+        _ => Some((Some(head.strip_prefix(':').filter(|digits| !digits.starts_with(['+', '0']))?.parse().ok()?), rest)),
+    }
 }

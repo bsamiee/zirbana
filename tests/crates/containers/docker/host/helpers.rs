@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::net::Ipv4Addr;
-use core::{assert_matches, pin::pin};
+use core::{assert_matches, future::pending, pin::pin};
 use std::{collections::HashMap, sync::Arc};
 
 use http::Method;
@@ -12,17 +12,18 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::time;
+use tokio::{sync::oneshot, time};
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::{is_running, relay::Relay, temporary};
-use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_docker::containers::{Container, temporary};
+use zirbana_docker::projects::plan::{Change, Plan, Policy};
 use zirbana_docker::projects::replacement::Member;
+use zirbana_docker::relay::Relay;
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Host, Label, NotReady, Project};
 use zirbana_docker_tests::engine_socket;
-use zirbana_faults::{Fault, Line, wire};
+use zirbana_faults::{Failpoint, Fault, Pause, wire};
 
-use super::{BOUND, ENDING, ORDERS, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, with_settings};
+use super::{BOUND, ENDING, ORDERS, Outcome, PORT, at_each_write, cut, echoing, engine, mounted_web, planned, printing, project, refusal, remove_expired, removed, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -67,8 +68,14 @@ impl Relayed {
             socket.write_all(&order).await?;
             Ok::<_, Box<dyn Error>>(())
         };
-        let (asked, answered) = tokio::join!(self.ask(), answering);
-        answered.and(asked)
+        let mut asking = pin!(self.ask());
+        tokio::select! {
+            asked = &mut asking => asked,
+            answered = answering => {
+                answered?;
+                asking.await
+            }
+        }
     }
 }
 
@@ -76,23 +83,23 @@ impl Relayed {
 
 #[rstest]
 #[tokio::test]
-async fn interrupted_readiness_probes_leave_no_helper_containers(#[values(Fault::KilledAfter, Fault::Dropped, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
-    let trial = async |line: &Arc<Line>| {
-        let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("helpers")?);
-        let plain = echoing(&project, "web");
-        let id = engine.converge(&plain).await.map_err(shown)?;
-        let (docker, wire) = cut(home.path(), line)?;
-        let probed = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..plain };
-        let readiness = Box::pin(line.until_killed(docker.wait_ready(&probed, &id))).await;
+async fn interrupted_readiness_probes_leave_no_helper_containers(#[values(Fault::CrashAfter, Fault::Cancellation, Fault::LostReply)] fault: Fault) -> Outcome<()> {
+    let (engine, web) = (engine()?, echoing(&project("probed")?, "web"));
+    let id = engine.converge(&web).await.map_err(shown)?;
+    let trial = async |point: &Arc<Failpoint>| {
+        let (home, project) = (TempDir::new_in("/tmp")?, project("helpers")?);
+        let (docker, wire) = cut(home.path(), point)?;
+        let probed = ContainerSpec { project: project.clone(), probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..web.clone() };
+        let readiness = Box::pin(point.run(docker.wait_ready(&probed, &id))).await;
         drop(docker);
         let helpers = async || engine.project_containers(&Project::helper(project.namespace.clone())).await;
         let left = helpers().await?;
-        let _dropped = (fault == Fault::Dropped).then_some(wire);
+        let _dropped = (fault == Fault::Cancellation).then_some(wire);
         remove_expired(&engine, &project, home.path(), Timestamp::now() + ENDING).await.map_err(shown)?;
         for helper in left.into_iter().chain(helpers().await?).filter_map(|held| held.id) {
             removed(&engine, &helper).await?;
         }
-        assert_matches!((line.intercepted(), readiness), (true, _) | (false, Some(Ok(()))), "readiness of {id} at {line}");
+        assert_matches!((point.is_reached(), readiness), (true, _) | (false, Some(Ok(()))), "readiness of {id} at {point}");
         Ok(())
     };
     at_each_write(fault, trial).await
@@ -104,12 +111,12 @@ async fn readiness_timeouts_remove_helpers_even_during_creation() -> Outcome<()>
     let spec = echoing(&project, "web");
     let id = engine.converge(&spec).await.map_err(shown)?;
     let socket = home.path().join("probe");
-    let attach = Arc::new(Line::new(Fault::Held, 0));
-    let _wire = wire::http(&socket, engine_socket()?, &attach, |method, uri| *method == Method::POST && uri.path().ends_with("/attach"))?;
+    let attach = Pause::before(0);
+    let _wire = wire::http(&socket, engine_socket()?, &attach.point, |method, uri| *method == Method::POST && uri.path().ends_with("/attach"))?;
     let docker = Docker::connect(Host::socket(&socket))?;
     let probed = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..spec };
     let mut waiting = pin!(docker.wait_ready(&probed, &id));
-    assert_matches!(time::timeout(ENDING, attach.until_killed(&mut waiting)).await?, None, "attach for {id}");
+    let attach = time::timeout(ENDING, attach.during(&mut waiting)).await??;
     let helpers = engine.project_containers(&Project::helper(project.namespace)).await?;
     let [created] = helpers.as_array::<1>().ok_or_else(|| format!("expected one helper for {id}, found {helpers:?}"))?;
     let helper = created.id.as_deref().ok_or("the probe helper has no ID")?;
@@ -117,7 +124,7 @@ async fn readiness_timeouts_remove_helpers_even_during_creation() -> Outcome<()>
     time::advance(probed.probe.within).await;
     time::resume();
     let refused = time::timeout(ENDING, waiting).await;
-    attach.release();
+    attach.resume();
     time::timeout(ENDING, docker.finished()).await?;
     removed(&engine, helper).await?;
     assert_matches!(refused?, Err(DockerError::NotReady { name, reason: NotReady::Unprobed }) if name == probed.name);
@@ -135,12 +142,37 @@ async fn dropping_a_helper_removes_it_even_when_its_command_ignores_signals() ->
 }
 
 #[tokio::test]
+async fn an_isolated_container_has_its_volume_alone_and_goes_also_when_its_caller_leaves() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("isolated")?);
+    let web = engine.converge(&mounted_web(&project)?).await.map_err(shown)?;
+    let alone = ContainerSpec { name: project.container_name("alone"), identity: "alone".to_owned(), ..mounted_web(&project)? };
+    let is_running = async |started: &Container| Ok::<_, DockerError>(started.is_running());
+    assert_matches!(engine.isolated(&alone, is_running).await, Err(DockerError::VolumeInUse { container, .. }) if container == web, "its volume is mounted by {web}");
+    engine.stop(&web).await?;
+    assert!(engine.isolated(&alone, is_running).await?, "the container serves its caller");
+    assert_eq!(engine.container(&alone.name).await?, None, "the container after its work");
+
+    let (sender, started) = oneshot::channel();
+    let working = engine.isolated(&alone, async |container: &Container| {
+        drop(sender.send(container.id.clone()));
+        pending::<Result<(), DockerError>>().await
+    });
+    tokio::select! {
+        ended = working => return Err(format!("the work ended first: {ended:?}").into()),
+        started = time::timeout(ENDING, started) => drop(started??),
+    }
+    time::timeout(ENDING, engine.finished()).await?;
+    assert_eq!(engine.container(&alone.name).await?, None, "the container of a caller that left");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_relay_outlasts_a_plan_of_its_project_and_the_loss_of_its_container() -> Outcome<()> {
     let relayed = Relayed::new().await?;
     let relay = relayed.open().await?;
     let container = relayed.container().await?.ok_or("the relay has no container")?;
     let observed = relayed.engine.observe_project(&relayed.project, BOUND).await.map_err(shown)?;
-    relayed.engine.apply_plan(&relayed.project, Plan::new(&relayed.project, &[], &[], &observed)?, BOUND).await.map_err(shown)?;
+    relayed.engine.apply_plan(Plan::new(&[], &[], &observed, &Policy::default())?, BOUND).await.map_err(shown)?;
     assert_eq!(relayed.container().await?.as_ref(), Some(&container), "a plan without containers leaves the relay alone");
 
     relayed.engine.remove(&container).await?;
@@ -156,14 +188,14 @@ async fn a_relay_stands_in_for_a_container_and_gives_its_name_back_when_it_is_re
     let Relayed { engine, project, listener } = &relayed;
     let named = json!({ "NetworkingConfig": { "EndpointsConfig": { (project.network().name): { "Aliases": ["orders"] } } } });
     let id = engine.converge(&with_settings(echoing(project, "web"), named)?).await.map_err(shown)?;
-    let is_served = async || Ok::<_, Box<dyn Error>>(engine.container(&id).await?.as_ref().is_some_and(is_running));
+    let is_served = async || Ok::<_, Box<dyn Error>>(engine.container(&id).await?.as_ref().is_some_and(Container::is_running));
 
     let relay = engine.relay(project, PORT, listener.local_addr()?).await?;
     relay.stand_in(&id).await?;
     assert_eq!((relayed.answer().await?.as_slice(), is_served().await?), (ORDERS, false), "the socket answers in place of {id}");
 
-    relay.step_back(&id).await?;
-    assert_eq!((relayed.ask().await?.as_slice(), is_served().await?, relayed.container().await?), (ORDERS, true, Some(id)), "the container answers again, alone");
+    let returned = relay.step_back(&id).await?.id;
+    assert_eq!((relayed.ask().await?.as_slice(), is_served().await?, relayed.container().await?), (ORDERS, true, Some(returned)), "the container answers again, alone");
     Ok(())
 }
 

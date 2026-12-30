@@ -2,13 +2,14 @@ use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use http::StatusCode;
-use itertools::{Either, Itertools};
 
-use super::configuration::{Health, Routes};
-use super::routes::{Endpoint, Route};
+use super::configuration::{Health, Mode, Routes, Section, Server};
+use super::routes::{Endpoint, Protocol};
 use super::{Host, Proxy, RouteError, poll_until};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [PROBES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expected {
@@ -36,32 +37,66 @@ impl Expected {
             Self::Success | Self::Status(_) => self,
         }
     }
+
+    const fn status(self) -> Option<u16> {
+        match self {
+            Self::Success | Self::Answer => None,
+            Self::Status(status) => Some(status.as_u16()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Probe {
-    pub path: String,
-    pub interval: Duration,
-    pub timeout: Duration,
-    pub expected: Expected = Expected::Success,
+pub enum Check {
+    Http { path: String, expected: Expected },
+    Grpc { service: Option<String> },
 }
 
-impl Probe {
-    fn confirmed(&self, health: &Health) -> Option<Expected> { Some(health.expected()).filter(|expected| self.path == health.path && self.expected.includes(*expected)) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe<Kind> {
+    pub check: Kind,
+    pub interval: Duration,
+    pub timeout: Duration,
+}
+
+impl Probe<Check> {
+    pub(super) fn inquiry(&self, hostname: Option<&str>) -> Inquiry {
+        let health = Health { interval: self.interval, timeout: self.timeout, follow_redirects: Some(false), ..Health::default() };
+        match &self.check {
+            Check::Http { path, expected } => {
+                let health = Health { mode: Some(Mode::Http), path: Some(path.clone()), hostname: hostname.map(str::to_owned), ..health };
+                Inquiry { health, expected: *expected, service: None }
+            }
+            Check::Grpc { service } => Inquiry { health: Health { mode: Some(Mode::Grpc), ..health }, expected: Expected::Success, service: service.clone() },
+        }
+    }
+}
+
+impl Probe<Connection> {
+    pub(super) fn inquiry(&self) -> Inquiry { Inquiry { health: Health { interval: self.interval, timeout: self.timeout, ..Health::default() }, expected: Expected::Success, service: None } }
+}
+
+// --- [REQUESTS]
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Question {
+    #[display(" at {}{path}", hostname.as_deref().unwrap_or_default())]
+    Http { protocol: Protocol, hostname: Option<String>, path: String },
+    #[display(" by gRPC, asked for {service:?}")]
+    Grpc { service: String },
+    #[display("")]
+    Connection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display("{endpoint} at {}{path}", hostname.as_deref().unwrap_or_default())]
+#[display("{endpoint}{question}")]
 pub struct HealthRequest {
     pub endpoint: Endpoint,
-    pub hostname: Option<String>,
-    pub path: String,
+    pub question: Question,
     pub timeout: Duration,
-}
-
-impl HealthRequest {
-    #[must_use]
-    pub fn url(&self) -> String { format!("http://{}{}", self.endpoint, self.path) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -81,65 +116,92 @@ pub enum Unreadiness {
     Reported(Option<String>),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug)]
+pub(super) struct Inquiry {
+    health: Health,
+    expected: Expected,
+    service: Option<String>,
+}
 
-impl<H: Host> Proxy<H> {
-    pub(super) async fn verify<'route>(&self, mut routes: Vec<Route<'route>>, verified: Option<&Routes>) -> Result<Vec<Route<'route>>, H::Error> {
-        let probes = routes.iter_mut().flat_map(|route| {
-            let (name, hostname) = (route.name(), route.hostname());
-            route.backends.iter_mut().filter_map(move |backend| Some((name.clone(), hostname.clone(), &backend.endpoint, backend.probe.as_mut()?)))
-        });
-        let known = |name: &str, endpoint: &Endpoint, probe: &Probe| verified?.health(name, endpoint).and_then(|health| probe.confirmed(health));
-        let (confirmed, open): (Vec<_>, Vec<_>) = probes.partition_map(|(name, hostname, endpoint, probe)| match known(&name, endpoint, probe) {
-            Some(expected) => Either::Left((probe, expected)),
-            None => {
-                let request = HealthRequest { endpoint: endpoint.clone(), hostname, path: probe.path.clone(), timeout: probe.timeout };
-                Either::Right((request, probe))
-            }
-        });
-        let answers = self.answers(open.iter().map(|(request, _)| request.clone())).await?;
-        let (answered, unready): (Vec<_>, Vec<_>) = open.into_iter().partition_map(|(request, probe)| match judged(probe.expected, answers.get(&request)) {
-            Ok(expected) => Either::Left((probe, expected)),
-            Err(reason) => Either::Right(UnreadyBackend { request, reason }),
-        });
-        unready.is_empty().ok_or(RouteError::Unready(unready))?;
-        iter::chain(confirmed, answered).for_each(|(probe, expected)| probe.expected = expected);
-        Ok(routes)
+impl Inquiry {
+    pub(super) fn requests(&self, server: &Server, endpoint: &Endpoint) -> impl Iterator<Item = HealthRequest> {
+        let own = self.health.request(server, endpoint.clone());
+        let named = self.service.clone().map(|service| HealthRequest { question: Question::Grpc { service }, ..own.clone() });
+        iter::once(own).chain(named)
     }
 
-    pub(super) async fn wait_healthy(&self, routes: &[&Routes], within: Duration) -> Result<(), H::Error> {
-        let targets = routes.iter().flat_map(|routes| routes.targets()).map(|(_, endpoint, health)| (health.request(endpoint), health.expected())).collect::<Vec<_>>();
-        let observe = async || {
-            let loaded = self.loaded().await?;
-            let unhealthy = routes.iter().flat_map(|routes| loaded.unhealthy(routes)).collect::<Vec<_>>();
-            match unhealthy.as_slice() {
-                [] => {
-                    let answers = self.answers(targets.iter().map(|(request, _)| request.clone())).await?;
-                    let judging = targets.iter().filter_map(|(request, expected)| Some(UnreadyBackend { request: request.clone(), reason: judged(*expected, answers.get(request)).err()? }));
-                    Ok::<_, H::Error>(judging.collect())
-                }
-                _ => Ok(unhealthy),
-            }
-        };
-        let unready = poll_until(within, observe, Vec::is_empty).await?;
-        Ok(unready.is_empty().ok_or(RouteError::Unready(unready))?)
+    pub(super) fn outcome(&self, mut requests: impl Iterator<Item = HealthRequest>, answers: &Answers) -> Result<Expected, Box<UnreadyBackend>> {
+        requests.try_fold(self.expected, |expected, request| answers.judged(request, expected))
     }
 
-    async fn answers(&self, requests: impl IntoIterator<Item = HealthRequest>) -> Result<BTreeMap<HealthRequest, Result<StatusCode, String>>, H::Error> {
-        let requests = requests.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-        if requests.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let answers = self.host.check(&requests).await?;
-        Ok(iter::zip(requests, answers).collect())
+    pub(super) fn health(&self, expected: Expected) -> Health { Health { status: expected.status(), ..self.health.clone() } }
+
+    pub(super) fn assumed(&self) -> Health { self.health(self.expected) }
+
+    pub(super) fn known<'health>(&self, former: Option<&'health Health>) -> Option<&'health Health> {
+        former.filter(|health| self.expected.includes(health.expected()) && self.health(health.expected()) == health.regular())
     }
 }
 
-fn judged(expected: Expected, answer: Option<&Result<StatusCode, String>>) -> Result<Expected, Unreadiness> {
-    match answer {
-        Some(Ok(status)) if expected.accepts(*status) => Ok(expected.after(*status)),
-        Some(Ok(status)) => Err(Unreadiness::Status(*status)),
-        Some(Err(reason)) => Err(Unreadiness::Unanswered(reason.clone())),
-        None => Err(Unreadiness::Unanswered("nobody asked it".to_owned())),
+#[derive(Debug, Default)]
+pub(super) struct Answers(BTreeMap<HealthRequest, Result<StatusCode, String>>);
+
+impl Answers {
+    pub(super) fn judged(&self, request: HealthRequest, expected: Expected) -> Result<Expected, Box<UnreadyBackend>> {
+        let reason = match self.0.get(&request) {
+            Some(Ok(status)) if expected.accepts(*status) => return Ok(expected.after(*status)),
+            Some(Ok(status)) => Unreadiness::Status(*status),
+            Some(Err(reason)) => Unreadiness::Unanswered(reason.clone()),
+            None => Unreadiness::Unanswered("the host of the proxy gave no answer about it".to_owned()),
+        };
+        Err(Box::new(UnreadyBackend { request, reason }))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Health {
+    pub(super) fn expected(&self) -> Expected { self.status.and_then(|status| StatusCode::from_u16(status).ok()).map_or(Expected::Success, Expected::Status) }
+
+    pub(super) fn request(&self, server: &Server, endpoint: Endpoint) -> HealthRequest {
+        let question = match (server, self.mode) {
+            (Server::Tcp { .. }, _) => Question::Connection,
+            (Server::Http { .. }, Some(Mode::Grpc)) => Question::Grpc { service: String::new() },
+            (Server::Http { url }, Some(Mode::Http) | None) => {
+                let protocol = match url.split_once(':') {
+                    Some(("h2c", _)) => Protocol::Http2,
+                    _ => Protocol::Http1,
+                };
+                Question::Http { protocol, hostname: self.hostname.clone(), path: self.path.clone().unwrap_or_default() }
+            }
+        };
+        HealthRequest { endpoint, question, timeout: self.timeout }
+    }
+}
+
+impl<H: Host> Proxy<H> {
+    pub(super) async fn ask(&self, requests: impl IntoIterator<Item = HealthRequest>) -> Result<Answers, RouteError> {
+        let requests = requests.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        if requests.is_empty() {
+            return Ok(Answers::default());
+        }
+        let answers = self.host.check(&requests).await?;
+        Ok(Answers(iter::zip(requests, answers).collect()))
+    }
+
+    pub(super) async fn wait_healthy(&self, routes: &[&Routes], within: Duration) -> Result<(), RouteError> {
+        let monitored = routes.iter().flat_map(|routes| [&routes.http, &routes.tcp]).flat_map(Section::monitored);
+        let targets = monitored.filter_map(|(_, server, health)| Some((health.request(server, server.endpoint()?), health.expected()))).collect::<Vec<_>>();
+        let observe = async || {
+            let loaded = self.loaded().await?;
+            let unhealthy = routes.iter().flat_map(|routes| loaded.unhealthy(routes)).collect::<Vec<_>>();
+            if !unhealthy.is_empty() {
+                return Ok(unhealthy);
+            }
+            let answers = self.ask(targets.iter().map(|(request, _)| request.clone())).await?;
+            Ok::<_, RouteError>(targets.iter().filter_map(|(request, expected)| answers.judged(request.clone(), *expected).err()).map(|unready| *unready).collect())
+        };
+        let unready = poll_until(within, observe, Vec::is_empty).await?;
+        unready.is_empty().ok_or(RouteError::Unready(unready))
     }
 }

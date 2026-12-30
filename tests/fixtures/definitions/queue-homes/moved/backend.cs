@@ -10,18 +10,11 @@ var server = Instance(ResourceKind.Postgres, "accounts",
     serves: [Parts.Accounts, Parts.Letters]);
 
 var live = Environment("production",
-    routes: [Route(Parts.Store.Processes["web"])],
-    place: [Place(Parts.Accounts, on: Parts.Host)],
-    instances: [server],
-    ingress: Ingress(Parts.Host),
-    containers: [Parts.Index],
-    machines: [Parts.Host],
+    [Route(Parts.Store.Processes["web"]), Place(Parts.Accounts, on: Parts.Host), server, Ingress(Parts.Host), Parts.Index, Parts.Host],
     apps: [Parts.Accounts, Parts.Store, Parts.Post],
     zone: Cloudflare.Zone("example.com"));
 
 return Backend("studio",
-    environments: [live],
-    apps: [Parts.Store, Parts.Accounts, Parts.Post],
-    local: Local(instances: [Parts.Shared(Parts.Accounts, Parts.Store)]),
+    [live, Parts.Store, Local([Parts.Shared(Parts.Accounts, Parts.Store)]), Parts.Accounts, Parts.Post],
     hosted: [Aws.ObjectStorage(region: "eu-west-1")],
     state: Cloudflare.R2("studio-state")).Write(args);

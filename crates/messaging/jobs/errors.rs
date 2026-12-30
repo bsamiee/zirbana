@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -10,11 +11,15 @@ use uuid::Uuid;
 #[cfg(feature = "postgres")]
 use zirbana_postgres::errors::Cause;
 
-use crate::job::{CancellationReason, Lease};
+use crate::job::{CancellationReason, Lease, Outcome};
 use crate::message::{MessageSchemaError, Mismatch};
-use crate::{schedule::Schedule, worker::workflow::Operation};
+#[cfg(feature = "postgres")]
+use crate::postgres::moves::Obstacle;
+use crate::{operation::Operation, schedule::Schedule};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [CODES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
@@ -61,6 +66,27 @@ impl From<&sqlx::Error> for ErrorCode {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Failure {
+    pub(crate) reason: Option<String>,
+    pub(crate) code: Option<ErrorCode>,
+}
+
+impl From<&JobsError> for Failure {
+    fn from(error: &JobsError) -> Self { Self { reason: Some(error.to_string()), code: error.code() } }
+}
+
+impl<E> From<&StepError<E>> for Failure {
+    fn from(error: &StepError<E>) -> Self {
+        match error {
+            StepError::Worker(error) => Self::from(error),
+            StepError::Handler(_) | StepError::Supplier { .. } => Self::default(),
+        }
+    }
+}
+
+// --- [ERRORS]
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum JobsError {
@@ -106,6 +132,12 @@ pub enum JobsError {
     #[error("{destination} stores no queue or stream {} of the kind its sender declares", queues.join(", "))]
     MissingQueues { destination: String, queues: Vec<String> },
     #[cfg(feature = "postgres")]
+    #[error("{destination} leads to another database than the one that receives {}", queues.join(", "))]
+    UnexpectedReceiver { destination: String, queues: Vec<String> },
+    #[cfg(feature = "postgres")]
+    #[error("{queue} cannot move, as {obstacle}")]
+    MoveRefused { queue: String, obstacle: Obstacle },
+    #[cfg(feature = "postgres")]
     #[error("the store answered {code}: {cause}")]
     Store { code: ErrorCode, cause: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
@@ -131,7 +163,7 @@ impl JobsError {
             | Self::RefusedSchedule { .. }
             | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
-            Self::UnknownDestination { .. } => Some(ErrorCode::Refused),
+            Self::UnknownDestination { .. } | Self::MoveRefused { .. } => Some(ErrorCode::Refused),
             #[cfg(feature = "postgres")]
             Self::MissingQueues { .. } => Some(ErrorCode::UnknownQueue),
             #[cfg(feature = "postgres")]
@@ -139,10 +171,26 @@ impl JobsError {
             #[cfg(feature = "postgres")]
             Self::Schema { source, .. } => Some(source.query().map_or(ErrorCode::Refused, ErrorCode::from)),
             #[cfg(feature = "postgres")]
-            Self::SchemaInUse { .. } => Some(ErrorCode::Unavailable),
+            Self::SchemaInUse { .. } | Self::UnexpectedReceiver { .. } => Some(ErrorCode::Unavailable),
             #[cfg(feature = "postgres")]
             Self::CommitUnknown { .. } => None,
             Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } | Self::ExternalUnknown { .. } | Self::ExternalAbsent { .. } | Self::Undispatched { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            #[cfg(feature = "postgres")]
+            Self::Schema { source, .. } | Self::SchemaInUse { source, .. } => source.kind(),
+            #[cfg(feature = "postgres")]
+            Self::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
+            #[cfg(feature = "postgres")]
+            Self::CommitUnknown { .. } => ErrorKind::ConnectionAborted,
+            Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } => ErrorKind::Other,
+            transient if transient.is_transient() => ErrorKind::HostUnreachable,
+            expired if expired.code() == Some(ErrorCode::LeaseExpired) => ErrorKind::Interrupted,
+            _ => ErrorKind::InvalidInput,
         }
     }
 
@@ -163,6 +211,23 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
     fn from(source: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Payload { source: Arc::new(source) } }
 }
 
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Pause {
+    #[error("the job is suspended until its sleep or wait is over")]
+    Suspended,
+    #[error(transparent)]
+    Failed(#[from] JobsError),
+}
+
+impl From<StepError<Self>> for Outcome {
+    fn from(error: StepError<Self>) -> Self {
+        match error {
+            StepError::Worker(error) => error.into(),
+            StepError::Handler(outcome) | StepError::Supplier { source: outcome, .. } => outcome,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StepError<E> {
@@ -181,4 +246,10 @@ impl From<StepError<Self>> for JobsError {
             StepError::Supplier { key, receipt, source } => Self::ExternalUnknown { key, receipt, source: Some(Arc::new(source)) },
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Lease {
+    pub(crate) const fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id, delivery: self.delivery } }
 }

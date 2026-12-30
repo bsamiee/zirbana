@@ -34,14 +34,14 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use zirbana_docker_tests::{docker, image, unique_name};
 use zirbana_faults::wire::served;
-use zirbana_telemetry::export::{Delivery, Destination, Destinations};
+use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Point, points};
 use zirbana_telemetry::signals::{log_record, resource_attributes, resource_logs, resource_metrics, resource_spans, text};
 use zirbana_telemetry::storage::BatchFilter;
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, ServiceIdentity, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpExporter, Payload, Protocol, ServiceIdentity, TelemetryStore};
 use zirbana_telemetry::{prometheus::Scraper, receive::Limits};
 
-use crate::fixtures::everything;
+use crate::fixtures::{ACCEPTED, everything, server};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -252,7 +252,7 @@ async fn deliver(addresses: &[String; 2], protocol: Protocol, compression: &str,
     let destinations = Destinations::from(Destination { endpoint, protocol: Some(protocol) });
     let exporter = OtlpExporter::new(&destinations, [("OTEL_EXPORTER_OTLP_COMPRESSION".into(), compression.into())])?;
     for batch in batches {
-        assert_eq!(exporter.send(batch).await?, Delivery::Accepted { warning: None }, "{protocol} {compression} {}", batch.signal());
+        assert_eq!(exporter.send(&Payload::from(batch)).await?, ACCEPTED, "{protocol} {compression} {}", batch.signal());
     }
     Ok(())
 }
@@ -301,7 +301,7 @@ async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failu
         let read = scraper.scrape(&format!("{endpoint}/{job}").parse()?, PATIENCE, NonZero::<u64>::MAX, Resource::default()).await?;
         let ours = read.batch.metrics().map(|(_, metric)| read_by_us(metric)).flatten_ok().collect::<Result<Vec<_>, _>>()?;
         let twice = ours.iter().map(|(named, _)| named).duplicates().take(4).collect::<Vec<_>>();
-        assert!(twice.is_empty() && read.refused.is_empty(), "{job}: read twice {twice:?}, refused {:?}", read.refused);
+        assert!(twice.is_empty() && read.errors.is_empty(), "{job}: read twice {twice:?}, refused {:?}", read.errors);
         let ours = ours.into_iter().collect::<BTreeMap<_, _>>();
         let apart = |one: &BTreeMap<String, String>, other: &BTreeMap<String, String>| {
             one.iter().filter(|(named, value)| other.get(*named) != Some(value)).map(|(named, value)| format!("{named} {value}")).take(6).collect::<Vec<_>>()
@@ -352,7 +352,7 @@ async fn what_a_collector_forwards_is_stored_though_the_first_answer_was_503() -
         let is_first = seen.lock().insert(way);
         async move { if is_first { StatusCode::SERVICE_UNAVAILABLE.into_response() } else { next.run(request).await } }
     });
-    let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), Limits::default(), []).router().layer(once)).await?;
+    let (endpoint, _serving) = served(server(&store, Limits::default(), []).router().layer(once)).await?;
     let retry = json!({ "initial_interval": "100ms" });
     let exporters = json!({
         "otlp": { "endpoint": endpoint.trim_start_matches("http://").parse::<SocketAddr>()?.to_string(), "tls": { "insecure": true }, "retry_on_failure": retry },

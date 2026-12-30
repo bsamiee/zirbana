@@ -109,7 +109,7 @@ let
         )
       ]
     );
-  pgbouncer = release pkgs.pgbouncer "1.26.2" (
+  pgbouncer = release (pkgs.pgbouncer.override { systemdSupport = false; }) "1.26.2" (
     _: previous: {
       src = previous.src.overrideAttrs {
         outputHash = "sha256-vDxyQRYM2hZI00qJvqMXsqC+XbCidrQjK0qIDWA5Vtc=";

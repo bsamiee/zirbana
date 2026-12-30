@@ -6,25 +6,24 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::project::Document;
-use zirbana::reference::Address;
-use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
+use zirbana::reference::Id;
 use zirbana_postgres::extensions::ExtensionChange;
-use zirbana_postgres::maintenance::ExtensionIndex;
+use zirbana_postgres::maintenance::OutdatedIndex;
 use zirbana_postgres::{PostgresError, Server};
 
 use crate::DeploymentError;
-use crate::continuity::{self, Database};
-use crate::definition::target::{Target, local_resources, placement};
+use crate::definition::target::Target;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::services::ServiceTarget;
+use crate::state::work::continuity::Database;
 use crate::state::{Basis, claimed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct OutdatedIndexes {
-    indexes: Vec<ExtensionIndex>,
+    indexes: Vec<OutdatedIndex>,
     uncovered: Vec<&'static str>,
 }
 
@@ -32,9 +31,7 @@ impl OutdatedIndexes {
     pub(crate) async fn read(server: &Server<'_>, database: &str, updates: &[ExtensionChange]) -> Result<Option<Self>, PostgresError> {
         const GEOGRAPHY: &str = "stored lines and areas with a vertex at ±180° or a pole, which need `UPDATE t SET g = g::geometry::geography` before the rebuild";
         const COMPUTED: &str = "generated columns and materialized views, which can hold values from before the update and appear in no list of indexes";
-        let is_updated = |name: &String| updates.iter().any(|change| change.installed.is_some() && change.name == *name);
-        let mut indexes = server.extension_indexes(database).await?;
-        indexes.retain(|index| index.is_outdated || index.extensions.iter().any(is_updated));
+        let indexes = server.outdated_indexes(database, updates).await?;
         let is_spatial = indexes.iter().flat_map(|index| &index.extensions).any(|name| name == "postgis");
         Ok((!indexes.is_empty()).then(|| Self { indexes, uncovered: is_spatial.then_some(GEOGRAPHY).into_iter().chain([COMPUTED]).collect() }))
     }
@@ -70,12 +67,10 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
     let environment = target.environment(document)?;
     let operator = Operator::connecting(run, document, environment, host);
     let state = run.bounded(async || operator.state().await).await?;
-    let databases = match environment {
-        None => owned(&local_resources(document, &state.native())?.instances, selected),
-        Some(named) => owned(&placement(document, named, &state.native())?.resources.instances, selected),
-    };
+    let databases = state.owned_databases().filter(|(database, _)| selected.is_none_or(|selected| selected == database));
+    let databases = databases.map(|(database, owner)| (database, owner.clone())).collect::<BTreeMap<_, _>>();
     if let Some(database) = selected.filter(|_| databases.is_empty()) {
-        return Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine runs a managed PostgreSQL database of this name for the definition".to_owned() });
+        return Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine of the environment runs a managed PostgreSQL database of this name".to_owned() });
     }
     let servers = databases.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let basis = Basis::of(&state, zirbana_state::Scope::write(databases.values()).reading(servers))?;
@@ -85,8 +80,9 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
         basis.require(&held, &name)?;
         let claim = review.accept().await?;
         let rebuild_one = async |database: &Database| {
-            let docker = operator.docker(operator.machine_of(&database.instance, &held)?, &held).await?;
-            let service = ServiceTarget { docker: &docker, project: &operator.project, stored: held.services.stored(&database.instance)?, bound: run.parallel };
+            let stored = held.writer(&database.instance)?;
+            let docker = operator.docker(stored.machine.map(Id::name), &held).await?;
+            let service = ServiceTarget { docker: &docker, project: &operator.project, stored, bound: run.parallel };
             let server = service.postgres()?;
             let Some(outdated) = OutdatedIndexes::read(&server, &database.name, &[]).await? else { return Ok(None) };
             let names = outdated.indexes.iter().map(|index| index.name.clone()).collect::<Vec<_>>();
@@ -102,10 +98,4 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
         Ok(Rebuilt { databases: rebuilt, failures })
     });
     rebuilding.await
-}
-
-fn owned(instances: &[Instance<impl ServicePlacement>], selected: Option<&Database>) -> BTreeMap<Database, Address> {
-    let held = continuity::databases(instances).filter(|(database, _)| selected.is_none_or(|selected| selected == database));
-    let owned = held.filter(|(_, share)| matches!(share.kind, ShareKind::Database { .. }) && !share.is_read());
-    owned.map(|(database, share)| (database, share.owner.clone())).collect()
 }

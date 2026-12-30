@@ -1,14 +1,8 @@
-#[cfg(target_os = "linux")]
-use core::net::Ipv4Addr;
-#[cfg(target_os = "linux")]
-use core::time::Duration;
 use std::env;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
-use tokio::{net::TcpStream, time};
-use zirbana_deployment::development::docker::LocalEngine;
+use zirbana_deployment::host::docker::LocalEngine;
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_docker::Docker;
 
@@ -28,21 +22,4 @@ pub(crate) fn docker_host() -> io::Result<String> {
 pub(crate) async fn local_docker() -> io::Result<Docker> {
     let home = user_home()?;
     LocalEngine::find(EngineHome::User(&home)).map_err(io::Error::other)?.connect().await.map_err(io::Error::other)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) async fn listening(address: Ipv4Addr, port: u16, within: Duration) -> io::Result<()> {
-    let mut attempts = time::interval(Duration::from_millis(20));
-    attempts.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    time::timeout(within, async {
-        loop {
-            attempts.tick().await;
-            match TcpStream::connect((address, port)).await {
-                Ok(_) => break Ok(()),
-                Err(error) if error.kind() == ErrorKind::ConnectionRefused => (),
-                Err(error) => break Err(error),
-            }
-        }
-    })
-    .await?
 }

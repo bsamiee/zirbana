@@ -4,23 +4,20 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-
-lazy from typing import NotRequired
+lazy from typing import NotRequired, TypedDict
 
 __all__ = ["Order", "Vps", "vps"]
 
 
-
-class Order(TypedDict):
+class Order(TypedDict, closed=True):
     """Purchase and set up a prepaid VPS in the selected data center."""
 
-    paymentMethod: NotRequired[int]
-    postInstallScript: NotRequired[int]
     price: str
     """The catalog price item ID including the selected currency and prepaid term."""
     template: int
+    paymentMethod: NotRequired[int]
+    postInstallScript: NotRequired[int]
 
 
 class Vps(Declaration):

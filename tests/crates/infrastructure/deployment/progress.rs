@@ -6,11 +6,9 @@ use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana::reference::{Address, Producer};
-use zirbana_deployment::FailureClass;
-use zirbana_deployment::host::progress::{Activity, Current, Exception, Phase, Progress, Serving, Session, Steps, Transfer};
-use zirbana_deployment::releases::runs::RunEvent;
-use zirbana_deployment::requests::Failure;
-use zirbana_docker::containers::output::Stream;
+use zirbana_deployment::host::progress::{Activity, Current, Exception, Phase, Progress, RunEvent, Serving, Session, Steps, Transfer};
+use zirbana_deployment::{Failure, FailureClass};
+use zirbana_docker::output::Stream;
 use zirbana_docker::progress::{Event, Step};
 use zirbana_provisioning::graph::Wait;
 
@@ -139,6 +137,17 @@ fn a_component_checked_again_speaks_only_of_a_successor(#[case] container: &str,
     Ok(())
 }
 
+#[test]
+fn an_edit_that_failed_as_a_whole_recovers_with_the_next_one_and_says_so_once() -> Result<(), Box<dyn Error>> {
+    let mut reader = Reader::new()?;
+    let captured = |name: &str| Progress::Revision { revision: Some(name.to_owned()) };
+    let broken = Progress::Failed { failure: Failure::diagnostic(FailureClass::Refused, "cannot find package `postgres`".to_owned()) };
+    let edits = [captured("one"), broken.clone(), Progress::Settled, captured("two"), broken, captured("three"), Progress::Settled, captured("four"), Progress::Settled];
+    let spoken = edits.iter().map(|event| reader.after(1, event)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(spoken, [false, true, false, false, true, false, true, false, false]);
+    Ok(())
+}
+
 // --- [RUNS]
 
 #[test]
@@ -155,13 +164,25 @@ fn a_followed_run_reports_each_end_with_the_time_of_its_events() -> Result<(), B
     Ok(())
 }
 
+#[test]
+fn a_followed_run_says_which_step_it_is_at_each_tenth_of_its_bytes_and_every_wait() -> Result<(), Box<dyn Error>> {
+    let mut reader = Reader::new()?;
+    let filling = |done_bytes| Phase::Advanced { activity: Activity { step: "2 of 3: fill".to_owned(), transfer: Some(transferred(done_bytes, 1_000)), since: Timestamp::UNIX_EPOCH } };
+    let held = || Phase::Waiting { needs: BTreeMap::new(), reason: Some("another session holds rows".to_owned()), retry_in: None };
+    let altering = Phase::Advanced { activity: Activity { step: "1 of 3: alter".to_owned(), transfer: None, since: Timestamp::UNIX_EPOCH } };
+    let phases = [started(), altering.clone(), altering, filling(10), filling(99), filling(100), held(), held(), filling(190), held(), filling(1_000), Phase::Completed];
+    let spoken = phases.into_iter().map(|phase| reader.change(1, phase)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(spoken, [false, true, false, true, false, true, true, false, false, true, true, true]);
+    Ok(())
+}
+
 // --- [ACTIVITIES]
 
 #[test]
 fn the_time_of_work_leaves_out_the_wait_and_follows_the_step() -> Result<(), Box<dyn Error>> {
     let mut reader = Reader::new()?;
     let needs = BTreeMap::from([(Producer::Declared("instance:primary".parse()?), Wait::Success)]);
-    reader.change(0, Phase::Waiting { needs: needs.clone(), retry_in: None })?;
+    reader.change(0, Phase::Waiting { needs: needs.clone(), reason: None, retry_in: None })?;
     reader.change(30, started())?;
     reader.change(5, Phase::Submitted { object: None })?;
     let submitted = reader.activities();
@@ -171,7 +192,7 @@ fn the_time_of_work_leaves_out_the_wait_and_follows_the_step() -> Result<(), Box
     let pulling = reader.activities();
     reader.after(1, &Progress::Activity { address: reader.web.clone(), activity: None })?;
     let resumed = reader.activities();
-    reader.change(0, Phase::Waiting { needs, retry_in: None })?;
+    reader.change(0, Phase::Waiting { needs, reason: None, retry_in: None })?;
     let waiting = reader.activities();
     let elapsed = [submitted, pulling, resumed, waiting].map(|activities| activities.iter().map(|(_, elapsed)| elapsed.as_secs()).collect::<Vec<_>>());
     assert_eq!(elapsed, [[5], [4], [10], [0]]);

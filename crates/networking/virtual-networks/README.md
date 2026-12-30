@@ -26,9 +26,9 @@ use ipnet::IpNet;
 use uuid::Uuid;
 use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
-use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec};
-use zirbana_virtual_networks::{Networks, Topology};
+use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec, Topology};
 
 pub async fn create_shop(owner: Uuid, office: IpNet) -> Result<Observed, Box<dyn Error>> {
     let config = connect(Credential::Environment, Some("us-west-2")).await;
@@ -59,38 +59,74 @@ Store `owner` before the first call. It marks the network and everything made in
 
 Change the declaration and call `reconcile` again. Pass the `Topology` of the last successful run as `previous`, or what you dropped stays and costs money. Before that run, `removals` returns what it removes, and `changes` what it creates or changes. `NetworkSpec` serializes: store the specifications, and replace them only after a run returned `Ok`.
 
-Use `Network::covers` to compare observed ranges with the prefixes and IPv6 choice of a saved declaration. AWS and Azure must report each declared block. DigitalOcean reports the default subnet range, which must lie inside a declared block. Google Cloud assigns ranges to subnets and reports none on the network. Read `Observation::ready` separately for changes still in progress.
+Use `Network::covers` to compare observed ranges with the prefixes and IPv6 choice of a saved declaration. AWS and Azure must report each declared block. DigitalOcean reports the default subnet range, which must lie inside a declared block. Google Cloud gives IPv4 ranges to subnets alone, so its network reports only the IPv6 range that Google picked. Read `Observation::ready` separately for changes still in progress.
 
 After an error, a lost reply or a stopped program, call it again with the same values. When one change fails, the others go on, and a single error is returned. Until the next run, old and new firewall rules can be open together, and at Azure and DigitalOcean a new network can stand without a firewall.
 
 Let one process at a time reconcile a network, as nothing here holds a lock. Runs at the same time can create an AWS network twice.
 
+### [02.1]-[OWN_SCHEDULE]
+
+Programs that keep a record of each request run the parts one by one.
+
+- `Topology::keys` lists the parts of all networks, and `dependencies` what each one needs first
+- `Topology::part` returns what is declared about a part. `PartSpec` serializes, so a record can keep the declaration a request had
+- `Topology::outline` answers the same without an account, from the capabilities of the supplier. Use it to plan before anybody signs in
+- `Group` is a `Supplier` over one part, or over both ends of a peering
+- `Group::settle` creates, adopts or reads a part by its `source`, in a step of [`zirbana-provisioning`](../../infrastructure/provisioning/README.md)
+- `settle` and `remove` take the reference that your record holds, or `None`
+- `Provenance::Recovered` marks a network or subnet that stood under your mark already, `Provenance::Default` one that came with its network
+- `Group::remove` deletes a part, or takes the mark off with `Goal::Released`
+- `Observed::next_hop` returns the native hop that a declared route leads to
+- `Goal::Declared` is met once a part is as declared, `Goal::Released` once it carries no mark and `Goal::Absent` once it is gone
+- `Topology::compare` gives the differences of each part, and `interruption` whether a change breaks connections
+
 ## [03]-[DECLARATION]
 
 - `prefixes`: ranges of the network. AWS and Azure can add one later, and none can be removed or changed
-- `ipv6`: at AWS alone, one more range that AWS picks. Subnets with an `ipv6` of their own get a part of it, and new machines there an address
+- `ipv6`: at AWS and Google Cloud, one more range that the supplier picks
+- `ipv6` of a subnet: `External` addresses are reached from the internet, and `Internal` ones from the network and its peers alone
 - `subnets`: each with its range, its zone or region, and the names of its `machines`
 - `routes` of a subnet: destination and the machine that leads there, or `None` to remove the route
+- Routes to gateways and peers follow from the rest of the declaration. `part` of a route table lists them all
 - `peers`: other networks of the `Topology` at the same supplier
-- `nat` of a subnet: [NAT gateway](#031-nat_gateways), through which its machines without a public address reach the internet
+- `nat` of a subnet: [NAT gateway](#033-nat_gateways), through which its machines without a public address reach the internet
 - `ingress`: traffic that can enter through the [firewall](#04-firewalls)
 
 Pass the identity of each machine in `routes` to `Topology::new`. A missing identity defers only the routes through that machine. Runs let that machine forward at its supplier, and you turn on forwarding in its operating system. At AWS, only subnets that name a machine get the routes of a peering, and runs return the reason of a failed peering for up to 2 hours.
 
+### [03.1]-[IPV6]
+
+| [INDEX] | [SUPPLIER]   | [EXTERNAL]                             | [INTERNAL]                             |
+| :-----: | :----------- | :------------------------------------- | :------------------------------------- |
+|  [01]   | AWS          | /64 of the network, which needs `ipv6` |                                        |
+|  [02]   | Google Cloud | /64 of Google, with or without `ipv6`  | /64 of the network, which needs `ipv6` |
+
+Subnets that are there already take an IPv6 range in a later run. When you drop `ipv6`, AWS keeps the range and gives new machines no address of it. Google Cloud neither takes the range back nor changes who reaches it, so a run refuses both. Subnets with `Read` as `source` keep what they have. Internal ranges at Google Cloud lie inside `fd20::/20`, which the firewall admits between machines of the network and its peers.
+
+### [03.2]-[SOURCES]
+
 `source` says how a network or subnet comes into the declaration. `Create` makes it. `Read` uses the one with a native ID and never deletes it, but writes the rules and routes you state. `Adopt` names the native `id` and the ownership `mark` you expect, if any. Once adopted, the resource is deleted when it leaves the declaration.
 
-### [03.1]-[NAT_GATEWAYS]
+### [03.3]-[NAT_GATEWAYS]
 
 `addresses` states the reserved public addresses of a gateway. Without them, it gets one that goes with it.
 
-| [INDEX] | [SUPPLIER]   | [GATEWAY]                                         | [TAKES]            |
-| :-----: | :----------- | :------------------------------------------------ | :----------------- |
-|  [01]   | AWS          | NAT gateway in the subnet you state as `uplink`   | `uplink`           |
-|  [02]   | Azure        | NAT Gateway                                       | `timeouts` for TCP |
-|  [03]   | DigitalOcean | NAT gateway                                       | `size`, `timeouts` |
-|  [04]   | Google Cloud | Cloud NAT on a Cloud Router for that subnet alone | `timeouts`         |
+| [INDEX] | [SUPPLIER]   | [GATEWAY]                                                    | [TAKES]            |
+| :-----: | :----------- | :----------------------------------------------------------- | :----------------- |
+|  [01]   | AWS          | Regional NAT gateway for the Availability Zone of the subnet | `uplink`           |
+|  [02]   | Azure        | NAT Gateway                                                  | `timeouts` for TCP |
+|  [03]   | DigitalOcean | NAT gateway                                                  | `size`, `timeouts` |
+|  [04]   | Google Cloud | Cloud NAT on a Cloud Router for that subnet alone            | `timeouts`         |
 
-- AWS: `uplink` has to lead to the internet itself, for which a new network needs `ingress`
+- AWS: no public subnet is needed. A new network needs `ingress`, even empty, which gives it the internet gateway the NAT gateway leads through
+- AWS: a constrained Availability Zone takes no NAT gateway. `Topology::check_gateways` refuses a new one there and names the zones that have one
+- AWS: name a subnet in one of these zones as `uplink`, and a zonal gateway stands there
+- AWS: the uplink is an IPv4 subnet of the network that leads to the internet by itself. The gateway waits for its route table, and leaves before it
+- AWS: a gateway never moves. `compare` names `uplink` and refuses another one, so remove `nat` in one run and state it in the next
+- AWS: with `Read` or `Adopt` as `source`, the gateway can be zonal and stand in any subnet of the network. State `uplink` to insist on one
+- AWS: a refused gateway leaves no Elastic IP behind
+- AWS: where that release fails, or a later run finds the address of a gateway that ended, the error names it. Removing `nat` releases it
 - AWS: subnets with `nat` get no IPv6 route to the internet
 - AWS: when a gateway fails, runs return the reason until AWS drops it, after about an hour
 - Azure: `timeouts` are 4 to 120 whole minutes
@@ -110,27 +146,35 @@ Pass the identity of each machine in `routes` to `Topology::new`. A missing iden
 |  [04]   | Google Cloud | Every instance in the network                     |
 
 You can lock yourself out or open too much:
-- Nothing compares the rules with your own address. Before a run, look for a rule in `Topology::ingress` that `covers` it
+- `reconcile` does not know your address. Pass what `observe` returned to `Topology::internet_access`, and ask `shuts_out` before a run
 - Azure and DigitalOcean refuse all other traffic once the firewall is attached, also to machines that already run
 - `0.0.0.0/0` admits IPv4 alone. Add `::/0` for IPv6
 - On AWS, `ingress`, even empty, routes each declared public subnet through the internet gateway using a separate table for each subnet
 - New instances in those public subnets then get a public IPv4 address
 
+`InternetAccess` compares what is open with what you declare. `admits_operators` tells whether the logins you name can enter now, and its text lists what a run keeps, opens and closes.
+
 `Firewall` lists other owners' rules in `unmanaged` and `undecoded`. When an unmanaged rule covers a request, `reconcile` leaves that rule with its owner and skips creating a duplicate. If the owner withdraws access, the next run opens the requested rule.
 
-Provider implementations pass the requested rules and a priority allocator to `Firewall::new`. Only missing rules need a priority. Azure keeps the priorities of existing rules and assigns free priorities in request order, including when a subnet needs to rejoin its security group.
+To read the packet filter of another supplier, state each native rule as a `NativeRule`:
+- `Firewall::read` tells which rules are open and which a denial closes. It asks you for the priority of each requested rule that is missing
+- `NativeRule::evaluated` leaves each rule the traffic that reaches it, where the first match decides, as in network ACLs and firewall policies
+- Traffic that a rule passes on for some machines alone, or sends to an inspection, counts as unread
+- `Firewall::across` joins the filters in front of parts of a network. Another owner's rule counts when every part has it
 
-`reconcile` refuses a rule that a denial blocks in full. At Azure, a denial from the service tag `Internet` counts for every address, including private ranges. Partial denials and denials for individual machines appear in `undecoded`. Reads exclude network ACLs of private subnets at AWS, firewall policies at Google Cloud and security groups of network interfaces at Azure.
+Azure keeps the priorities of existing rules and assigns free ones in request order, also when a subnet has to rejoin its security group.
+
+`reconcile` refuses a rule that a denial blocks in full. At Azure, a denial from the service tag `Internet` counts for every address, including private ranges. Partial denials and denials for individual machines appear in `undecoded`. At Google Cloud, firewall policies of the organization, the network and the regions of its subnets count in their order of evaluation, and what a policy admits before the rules of the network needs no rule. Reads exclude network ACLs of private subnets at AWS and security groups of network interfaces at Azure. `discover` lists Google Cloud firewalls without policies.
 
 ## [05]-[REMOVAL]
 
-Remove the machines first, as suppliers refuse to delete a network in use. Then drop the network from the declaration and pass the former one as `previous`. A network that holds a subnet, peering or gateway of somebody else, or anything in its default subnet, is refused with their names. `occupants` lists who is in one subnet, yours too: machines, NAT gateways and anything else by its ID. At Google Cloud it lists machines and NAT gateways alone.
+Remove the machines first, as suppliers refuse to delete a network in use. Then drop the network from the declaration and pass the former one as `previous`. A network that holds a subnet, peering or gateway of somebody else, or anything in its default subnet, is refused with their names. `contents` lists all of these in one network, and `occupants` who is in one subnet, yours too: machines, NAT gateways and anything else by its ID. At Google Cloud `occupants` lists machines and NAT gateways alone.
 
 To keep a network and stop managing it, leave it out of `previous` too.
 
-To move a subnet to another range, declare the new range and pass the former declaration as `previous`. Where the ranges overlap, the run opens your new rules and changes the routes of the other subnets, then removes the old subnet and creates the new one. If somebody still uses the old one, the run names them and writes nothing. DigitalOcean never removes the default subnet of a network, which has the lowest range you declared at first.
+To move a subnet to another range, declare the new range and pass the former declaration as `previous`. `NetworkSpec::takes_over` tells whether a former range has to leave for it. Where the ranges overlap, the run opens your new rules and changes the routes of the other subnets, then removes the old subnet and creates the new one. If somebody still uses the old one, the run names them and writes nothing. DigitalOcean never removes the default subnet of a network, which has the lowest range you declared at first.
 
-Keep the owner marks: tags on AWS and Azure, descriptions on Google Cloud, names on DigitalOcean. A resource without its mark counts as somebody else's.
+Keep the owner marks: tags on AWS, also on each firewall rule, and on Azure, descriptions on Google Cloud, names on DigitalOcean. The description of an AWS rule is yours to change. A resource without its mark counts as somebody else's.
 
 ## [06]-[PERMISSIONS]
 

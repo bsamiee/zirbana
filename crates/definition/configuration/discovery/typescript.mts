@@ -4,10 +4,16 @@ import { argv, cwd, stdout } from "node:process";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Reply = { Located: string } | { Refused: { project: string; reason: string } } | { Unavailable: string };
+type Reply = { Located: Located } | { Refused: { project: string; reason: string } } | { Unavailable: string };
+
+interface Located {
+    folder: string;
+    importsSource: boolean;
+}
 
 interface Project {
     config: string;
+    importsSource: boolean;
     composite: boolean;
     rootDir: string;
     folders: readonly string[];
@@ -63,12 +69,13 @@ function projectReader(entry: string): (config: string) => Project {
         },
     });
     return config => read.getOrInsertComputed(config, () => {
-        const { errors, fileNames, options: { composite = false, rootDir = "/" }, projectReferences = [], raw } = api.parseConfigFile(config);
+        const { errors, fileNames, options: { allowImportingTsExtensions, composite = false, rewriteRelativeImportExtensions, rootDir = "/" }, projectReferences = [], raw } = api.parseConfigFile(config);
         const faults = [api.readConfigFile(config).error ?? [], errors].flat().filter(({ code }) => code !== 18002 && code !== 18003);
         if (faults.length > 0) throw new Refusal(`is refused by TypeScript: ${formatDiagnostics(faults, api).trimEnd()}`, { cause: config });
         const { include } = (raw ?? {}) as { include?: readonly string[] | null };
         return {
             config,
+            importsSource: allowImportingTsExtensions === true || rewriteRelativeImportExtensions === true,
             composite,
             rootDir,
             folders: [rootDir, ...(include ?? []).map(pattern => resolve(dirname(config), pattern.replace("${configDir}", ".").replace(/[^/]*[*?].*/u, "")))],
@@ -93,7 +100,7 @@ function* projects(configs: readonly string[], readProject: (config: string) => 
     }
 }
 
-function locate(file: string, folder: string, configs: readonly string[], readProject: (config: string) => Project): string {
+function locate(file: string, folder: string, configs: readonly string[], readProject: (config: string) => Project): Located {
     const own = configs.map(config => readProject(config));
     const offers = [
         (known: Project) => known.including(file, [folder, ...[known, ...own].flatMap(({ folders }) => folders), ...known.sources].flatMap(path => lineage(folder, path))),
@@ -113,10 +120,11 @@ function locate(file: string, folder: string, configs: readonly string[], readPr
         const names = [...found.values()].join(", ");
         throw new Refusal(`has several projects that could compile \`${file}\`: ${names}. Reference them in a \`tsconfig.json\`, where the first one takes it`, { cause: folder });
     }
-    const [root] = found.keys();
+    const [[root, config] = []] = found;
     const outside = own.find(({ config, rootDir }) => root === undefined && dirname(config) === folder && !containsPath(rootDir, folder));
     if (outside !== undefined) throw new Refusal(`sets rootDir \`${outside.rootDir}\`, which holds no \`${join(folder, file)}\``, { cause: outside.config });
-    return root ?? folder;
+    const importsSource = config === undefined ? own.every(project => project.importsSource) : readProject(config).importsSource;
+    return { folder: root ?? folder, importsSource };
 }
 
 function answer([, workspace, file, folder, ...configs]: [string, string, string, string, ...string[]]): Reply {

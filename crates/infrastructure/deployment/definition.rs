@@ -1,93 +1,56 @@
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, nonpoison::Mutex};
 
 use clap::ValueEnum;
 use itertools::Itertools;
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use serde::Deserialize;
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::stderr;
-use tokio::process::Command;
 use tokio::task::spawn_blocking;
 use tokio_util::io::InspectWriter;
 use zirbana::decoding;
 use zirbana::diagnostics::{Diagnostic, Position, SourceMap};
-use zirbana::names::Name;
-use zirbana::project::{Document, DocumentError, Project};
+use zirbana::local::Local;
+use zirbana::overrides::{Binding, DataOwner, ExternalEndpoint, Override, SchemaAuthority};
+use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, Segment};
+use zirbana::resource::connection::Property;
+use zirbana::{Document, DocumentError, Project};
 use zirbana_build::Edit;
-use zirbana_build::ecosystems::is_manifest;
 use zirbana_filesystem::existing;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{self, ExitStatus, Streams};
 
-use crate::host::{Host, Run};
+use self::reads::Reads;
+use crate::errors::Recovery;
+use crate::host::ownership::checkout;
+use crate::host::paths::EngineHome;
+use crate::host::{DefinitionSource, Host, Run};
+use crate::state::checkouts::{BranchedDatabase, recorded};
 use crate::{DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod configuration;
 pub mod disclosure;
 mod language;
+mod reads;
+pub(crate) mod starter;
 pub mod target;
 pub(crate) mod values;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DOCUMENT]
+// --- [DEFINITIONS]
 
-#[derive(derive_more::Debug, Clone, Default)]
-pub enum Source {
-    #[default]
-    Project,
-    #[debug("Document")]
-    Document(Arc<[u8]>),
-}
-
-impl Source {
+impl DefinitionSource {
     pub(crate) async fn root(&self, folder: &Path) -> Result<Option<PathBuf>, DeploymentError> {
         match self {
             Self::Project => Language::project_at(folder).await.map(|(root, language)| language.map(|_| root)),
             Self::Document(_) => Ok(Some(folder.to_owned())),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Coverage {
-    Lookups,
-    Reads,
-    Partial,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reads {
-    paths: BTreeSet<PathBuf>,
-    coverage: Coverage,
-}
-
-impl Reads {
-    fn in_project(self, root: &Path) -> Self {
-        let is_repository = |folder: &&Path| [".git", ".jj"].iter().any(|store| fs_err::exists(folder.join(store)).unwrap_or(false));
-        let workspace = root.ancestors().find(is_repository).unwrap_or(root);
-        let entries = root.ancestors().take_while(|folder| folder.starts_with(workspace)).flat_map(fs_err::read_dir).flatten().flatten();
-        let manifests = entries.map(|entry| entry.path()).filter(|path| is_manifest(path));
-        let relative = |path: PathBuf| match path.strip_prefix(root) {
-            Ok(inside) => inside.to_owned(),
-            Err(_) => path,
-        };
-        Self { paths: self.paths.into_iter().chain(manifests).map(relative).collect(), ..self }
-    }
-
-    fn is_affected_by(&self, path: &Path, edit: Edit) -> bool {
-        match (self.coverage, edit) {
-            (Coverage::Partial, Edit::Created | Edit::Modified | Edit::Removed) | (Coverage::Reads, Edit::Created | Edit::Removed) => true,
-            (Coverage::Lookups | Coverage::Reads, Edit::Modified) => self.paths.contains(path),
-            (Coverage::Lookups, Edit::Created | Edit::Removed) => path.ancestors().any(|place| self.paths.contains(place)) || path.parent() == Some(Path::new("")) && is_manifest(path),
         }
     }
 }
@@ -105,8 +68,8 @@ impl Definition {
 
     pub async fn load(run: &Run, host: &Host) -> Result<Self, DeploymentError> {
         match &host.definition {
-            Source::Project => Self::evaluate(run, host).await,
-            Source::Document(bytes) => Ok(Self::compile(Arc::clone(bytes), SourceMap::default(), None)?),
+            DefinitionSource::Project => Self::evaluate(run, host).await,
+            DefinitionSource::Document(bytes) => Ok(Self::compile(Arc::clone(bytes), SourceMap::default(), None)?),
         }
     }
 
@@ -114,23 +77,23 @@ impl Definition {
         let language = run.bounded(async || Language::detect(&host.root).await).await?;
         let output = TempDir::new().map_err(|source| DeploymentError::from(source).during("create a folder for the definition's output"))?;
         let ended = Self::start(run, host, language, output.path()).await;
-        let root = host.root.clone();
+        let host = host.clone();
         let reading = spawn_blocking(move || {
-            let definition = ended.and_then(|()| Self::read(&root, language, output.path()));
+            let definition = ended.and_then(|()| Self::read(&host, language, output.path()));
             DeploymentError::cleaned(definition, output.close().map_err(|source| DeploymentError::from(source).during("remove the definition's output folder")))
         });
         reading.await.map_err(io::Error::from)?
     }
 
     async fn start(run: &Run, host: &Host, language: Language, output: &Path) -> Result<(), DeploymentError> {
-        let mut command = Command::new(language.runtime().program);
-        language.configure(command.current_dir(&host.root).env("PATH", &host.path), output);
-        let lock = async || (language.runtime().lock)(host.root.clone()).await.map_err(|source| DeploymentError::from(source).during("wait for another evaluation of the definition"));
-        let _evaluating = run.bounded(lock).await?;
+        let runtime = language.runtime();
+        let _building = run.bounded(async || runtime.ready(host).await).await?;
+        let mut evaluator = runtime.evaluator(output);
+        evaluator.current_dir(&host.root).env("PATH", &host.path);
         let faults = Mutex::new(Capture::default());
         let record = |bytes: &[u8]| faults.lock().push(bytes);
         let streams = Streams::Copied { input: None, stdout: &mut InspectWriter::new(stderr(), record), stderr: &mut InspectWriter::new(stderr(), record) };
-        let status = process::run(command, streams, Duration::ZERO, run.interrupted())
+        let status = process::run(evaluator, streams, Duration::ZERO, run.interrupted())
             .await
             .map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))?
             .map_err(|cancel| run.ended(cancel))?;
@@ -140,11 +103,11 @@ impl Definition {
         }
     }
 
-    fn read(root: &Path, language: Language, output: &Path) -> Result<Self, DeploymentError> {
+    fn read(host: &Host, language: Language, output: &Path) -> Result<Self, DeploymentError> {
         let document = read_output(language, output, "document.json", Ok)?;
         let positions = read_output(language, output, "positions.json", |bytes| decoding::read::<SourceMap>(&bytes))?;
         let reads = read_output(language, output, "reads.json", |bytes| decoding::read::<Reads>(&bytes))?;
-        Ok(Self::compile(document.into(), positions, Some(reads.in_project(root)))?)
+        Ok(Self::compile(document.into(), positions, Some(reads.with_packages(host, language)))?)
     }
 
     fn compile(bytes: Arc<[u8]>, positions: SourceMap, reads: Option<Reads>) -> Result<Self, EvaluationError> {
@@ -166,7 +129,37 @@ impl Definition {
     #[must_use]
     pub fn bytes(&self) -> &[u8] { &self.bytes }
 
-    pub fn value(&self) -> Result<serde_json::Value, DeploymentError> { Ok(decoding::read(&self.bytes)?) }
+    pub fn value(&self) -> Result<Value, DeploymentError> { Ok(decoding::read(&self.bytes)?) }
+
+    // --- [CHECKOUTS]
+
+    pub(crate) async fn bound(&self, host: &Host) -> Result<Option<Self>, DeploymentError> {
+        let backend = &self.document().backend;
+        let state = recorded(EngineHome::User(&host.home), &checkout(backend, &host.root).name).await?;
+        let now = Timestamp::now();
+        let (current, ended): (Vec<_>, Vec<_>) = state.branched_databases().partition(|(_, database)| database.expires.is_none_or(|expires| expires > now));
+        ended.into_iter().for_each(|(owner, BranchedDatabase { environment, .. })| {
+            tracing::warn!(%owner, "its branch has ended, so a server of this checkout holds it. `zirbana copy {environment} --replace` starts it from another");
+        });
+        (!current.is_empty()).then(|| self.binding(current)).transpose()
+    }
+
+    pub(crate) fn binding<'bound>(&self, databases: impl IntoIterator<Item = (&'bound Address, &'bound BranchedDatabase)>) -> Result<Self, DeploymentError> {
+        let document = self.document();
+        let bind = |overrides: Vec<Override>, (owner, BranchedDatabase { url, environment, .. }): (&Address, &BranchedDatabase)| {
+            let [Segment::App(app), Segment::Database(key)] = owner.segments() else { return Ok(overrides) };
+            let (app, environment) = (Id::<{ Kind::App }>::try_from(app.clone())?, Id::try_from(environment.0.clone())?);
+            let owner = DataOwner::Environment(EnvironmentAddress { backend: document.backend.clone(), environment });
+            let endpoint = ExternalEndpoint { fields: BTreeMap::from([(Property::Url, url.clone().into())]), owner, schema: SchemaAuthority::Reconcile, .. };
+            let (own, others) = overrides.into_iter().partition::<Vec<_>, _>(|stated| stated.app == app);
+            let own = own.into_iter().next().unwrap_or(Override { app, .. });
+            let resources = own.resources.into_iter().chain([(key.clone(), Binding::Endpoint(endpoint))]).collect();
+            Ok::<_, DeploymentError>(others.into_iter().chain([Override { resources, ..own }]).collect())
+        };
+        let overrides = databases.into_iter().try_fold(document.local.overrides.clone(), bind)?;
+        let bound = Document { local: Local { overrides, ..document.local.clone() }, ..document.clone() };
+        Ok(Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone())?)
+    }
 
     // --- [EDITS]
 
@@ -181,11 +174,6 @@ impl Definition {
     // --- [POSITIONS]
 
     pub(crate) const fn positions(&self) -> &SourceMap { &self.positions }
-
-    #[must_use]
-    pub fn with_source(&self, error: DeploymentError) -> DeploymentError { self.with_source_in(error, None) }
-
-    pub(crate) fn with_source_in(&self, error: DeploymentError, environment: Option<&Name>) -> DeploymentError { locate_error(error, self.document(), &self.positions, environment) }
 }
 
 // --- [FAILURES]
@@ -197,7 +185,7 @@ pub enum EvaluationError {
     Missing,
     #[error("`{}` holds both {}. Keep the definition in one file", folder.display(), languages.iter().format(" and "))]
     Ambiguous { folder: PathBuf, languages: Vec<Language> },
-    #[error("definition {language} failed: `{}` {status}", language.runtime().program)]
+    #[error("definition {language} failed: `{}` {status}", language.runtime().program())]
     Failed { language: Language, status: ExitStatus, stderr: String },
     #[error("definition {language} ended before its evaluator wrote `{file}`")]
     Unwritten { language: Language, file: &'static str },
@@ -209,6 +197,18 @@ pub enum EvaluationError {
     Refused(NEVec<Diagnostic>),
 }
 
+impl From<EvaluationError> for DeploymentError {
+    fn from(error: EvaluationError) -> Self {
+        let diagnostics = match &error {
+            EvaluationError::Failed { stderr, .. } if !stderr.is_empty() => vec![Diagnostic { message: stderr.trim_end().to_owned(), position: None, related: Vec::new() }],
+            EvaluationError::Malformed { source, position } => vec![Diagnostic { message: source.to_string(), position: position.clone(), related: Vec::new() }],
+            EvaluationError::Refused(refusals) => refusals.iter().map(|refusal| Diagnostic { message: refusal.message.to_string(), ..refusal.clone() }).collect(),
+            EvaluationError::Missing | EvaluationError::Ambiguous { .. } | EvaluationError::Failed { .. } | EvaluationError::Unwritten { .. } | EvaluationError::Unreadable { .. } => Vec::new(),
+        };
+        Self::raised(Recovery { class: FailureClass::Refused, diagnostics, .. }, error)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("read the definition") }
@@ -218,21 +218,7 @@ fn read_output<T>(language: Language, output: &Path, file: &'static str, decode:
     Ok(decode(bytes).map_err(|source| EvaluationError::Unreadable { language, file, source })?)
 }
 
-pub(crate) fn locate_error(error: DeploymentError, document: &Document, positions: &SourceMap, within: Option<&Name>) -> DeploymentError {
-    error.map_leaves(within, &|leaf, within| match leaf {
-        DeploymentError::Refused { refusals, environment } => {
-            let environment = environment.as_ref().or(within).and_then(|name| document.environment(name));
-            EvaluationError::Refused(positions.locate(document, environment, refusals)).into()
-        }
-        DeploymentError::PartialPlan(mut plan) => {
-            plan.map_failures(|failure, environment| locate_error(failure, document, positions, Some(environment)));
-            DeploymentError::PartialPlan(plan)
-        }
-        leaf => leaf,
-    })
-}
-
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use language::Language;
-pub(crate) use language::{Evaluator, install};
+pub(crate) use language::install;

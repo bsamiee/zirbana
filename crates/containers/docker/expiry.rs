@@ -1,10 +1,10 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{error::Report, io};
 
 use bollard::errors::Error;
-use bollard::models::{ContainerInspectResponse, ContainerSummary};
+use bollard::models::ContainerSummary;
 use bollard::query_parameters::RemoveContainerOptions;
 use futures::{future, future::OptionFuture};
 use itertools::Itertools;
@@ -13,11 +13,13 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use zirbana_filesystem::existing;
+use zirbana_machine::Machine;
 
-use crate::client::{Docker, joined};
-use crate::containers::{labels, name_of, summary_id};
+use crate::client::{Docker, filters, joined, run_bounded};
+use crate::containers::{specification::ContainerSpec, summary_id};
 use crate::errors::{DockerError, allow_missing, combine_failures, decode};
-use crate::projects::{Label, Namespace, Project, filters, run_bounded};
+use crate::ownership::{Label, Namespace, Project};
+use crate::projects::Observation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,37 +35,10 @@ pub struct Lifetime {
 impl Lifetime {
     pub fn new(time: SignedDuration, renews_on_activity: bool) -> Result<Self, DockerError> { time.is_positive().then_some(Self { time, renews_on_activity }).ok_or(DockerError::Lifetime { time }) }
 
-    fn of(namespace: &Namespace, container: &ContainerSummary) -> Result<Option<Self>, DockerError> {
-        let labels = container.labels.as_ref();
+    fn read(namespace: &Namespace, id: &str, labels: Option<&HashMap<String, String>>) -> Result<Option<Self>, DockerError> {
         let Some(time) = namespace.value(labels, Label::Time) else { return Ok(None) };
-        let time = time.parse::<SignedDuration>().map_err(|source| DockerError::malformed(format!("lifetime of container {}", container.id.as_deref().unwrap_or_default()), source))?;
+        let time = time.parse::<SignedDuration>().map_err(|source| DockerError::malformed(format!("lifetime of container {id}"), source))?;
         Self::new(time, namespace.value(labels, Label::Renew).is_some()).map(Some)
-    }
-
-    #[must_use]
-    pub fn labels(&self, namespace: &Namespace, deadline: Timestamp) -> HashMap<String, String> {
-        let renewal = self.renews_on_activity.then(|| (Label::Renew, "activity".to_owned()));
-        namespace.keyed([(Label::Time, self.time.to_string()), (Label::Deadline, deadline.to_string())].into_iter().chain(renewal)).collect()
-    }
-
-    #[must_use]
-    pub fn deadline<'name>(
-        &self,
-        project: &Project,
-        names: impl IntoIterator<Item = &'name str>,
-        observed: &[ContainerInspectResponse],
-        deadlines: &BTreeMap<String, Deadline>,
-        now: Timestamp,
-    ) -> Timestamp {
-        let namespace = &project.namespace;
-        let own = self.labels(namespace, now);
-        let has_this_lifetime = |held| [Label::Time, Label::Renew].into_iter().all(|label| namespace.value(labels(held), label) == namespace.value(Some(&own), label));
-        let predecessor = names.into_iter().find_map(|name| observed.iter().find(|&held| name_of(held) == Some(name) && project.owns(labels(held)) && has_this_lifetime(held)));
-        let standing = predecessor.and_then(|held| {
-            let recorded = held.id.as_ref().and_then(|id| deadlines.get(id));
-            recorded.map(|record| record.at).or_else(|| deadline_label(namespace, labels(held)))
-        });
-        standing.unwrap_or_else(|| self.after(now))
     }
 
     #[must_use]
@@ -77,9 +52,6 @@ impl Lifetime {
         let is_renewed = accepted > 0 && accepted != held.accepted;
         Deadline { at: if is_renewed { next.max(held.at) } else { held.at }, accepted }
     }
-
-    #[must_use]
-    pub fn has_ended(&self, record: &[u8]) -> bool { record == self.to_string().as_bytes() }
 }
 
 // --- [RECORDS]
@@ -93,7 +65,43 @@ pub struct Deadline {
 impl Deadline {
     pub async fn read(file: &Path) -> Result<Option<Self>, DockerError> { existing(fs_err::tokio::read(file).await)?.map(|bytes| Self::decode(file, &bytes)).transpose() }
 
-    pub fn decode(file: &Path, bytes: &[u8]) -> Result<Self, DockerError> { decode(&file.display().to_string(), bytes) }
+    fn decode(file: &Path, bytes: &[u8]) -> Result<Self, DockerError> { decode(&file.display().to_string(), bytes) }
+}
+
+#[derive(Debug)]
+pub struct Deadlines {
+    lifetimes: BTreeMap<String, Lifetime>,
+    ended: BTreeSet<String>,
+    current: BTreeMap<String, (Lifetime, Timestamp)>,
+}
+
+impl Deadlines {
+    pub async fn read(machine: &Machine, folder: &Path, Observation { project, containers, .. }: &Observation, lifetimes: BTreeMap<String, Lifetime>) -> Result<Self, DockerError> {
+        let namespace = &project.namespace;
+        let ended = lifetimes.iter().map(|(identity, lifetime)| (ended_lifetime(project, identity, folder), (identity, lifetime))).collect::<BTreeMap<_, _>>();
+        let current = containers.iter().filter_map(|container| Some((folder.join(&container.id), (container, Lifetime::read(namespace, &container.id, container.labels()).ok()??))));
+        let current = current.collect::<BTreeMap<_, _>>();
+        let records = machine.contents::<Vec<u8>>(ended.keys().chain(current.keys()).map(PathBuf::as_path)).await?;
+        let has_ended = |(file, (_, lifetime)): &(PathBuf, (&String, &Lifetime))| records.get(file).is_some_and(|record| *record == lifetime.to_string().into_bytes());
+        let ended = ended.into_iter().filter(has_ended).map(|(_, (identity, _))| identity.clone()).collect();
+        let current = current.into_iter().filter_map(|(file, (container, lifetime))| {
+            let unreadable =
+                |error: &DockerError| tracing::warn!(container = container.name, error = %Report::new(error), "its recorded deadline cannot be read, so the one it was created with counts");
+            let recorded = records.get(&file).and_then(|record| Deadline::decode(&file, record).inspect_err(unreadable).ok()).map(|record| record.at);
+            Some((container.name.clone(), (lifetime, recorded.or_else(|| deadline_label(namespace, container.labels()))?)))
+        });
+        Ok(Self { lifetimes, ended, current: current.collect() })
+    }
+
+    #[must_use]
+    pub fn has_ended(&self, identity: &str) -> bool { self.ended.contains(identity) }
+
+    #[must_use]
+    pub fn limit(&self, spec: ContainerSpec, now: Timestamp) -> ContainerSpec {
+        let Some(&lifetime) = self.lifetimes.get(&spec.identity) else { return spec };
+        let inherited = spec.names().filter_map(|name| self.current.get(name)).find_map(|&(held, at)| (held == lifetime).then_some(at));
+        spec.expiring(lifetime, inherited.unwrap_or_else(|| lifetime.after(now)))
+    }
 }
 
 // --- [SWEEP]
@@ -137,6 +145,16 @@ impl Sweep<'_> {
 
 // --- [CONTAINERS]
 
+impl ContainerSpec {
+    #[must_use]
+    pub fn expiring(mut self, lifetime: Lifetime, deadline: Timestamp) -> Self {
+        let renewal = lifetime.renews_on_activity.then(|| (Label::Renew, "activity".to_owned()));
+        let labels = [(Label::Time, lifetime.time.to_string()), (Label::Deadline, deadline.to_string())].into_iter().chain(renewal);
+        self.body.labels.get_or_insert_default().extend(self.project.namespace.keyed(labels));
+        self
+    }
+}
+
 impl Docker {
     async fn remove_ended_helpers(&self, sweep: &Sweep<'_>) -> Result<(), NEVec<DockerError>> {
         let helpers = self.project_containers(&Project::helper(sweep.namespace.clone())).await?;
@@ -152,7 +170,7 @@ impl Docker {
 
     async fn expire(&self, &Sweep { namespace, deadlines, now, .. }: &Sweep<'_>, container: &ContainerSummary) -> Result<(), DockerError> {
         let (id, labels) = (summary_id(container)?, container.labels.as_ref());
-        let Some(lifetime) = Lifetime::of(namespace, container)? else { return Ok(()) };
+        let Some(lifetime) = Lifetime::read(namespace, id, labels)? else { return Ok(()) };
         let (file, labelled) = (deadlines.join(id), deadline_label(namespace, labels));
         let held = match Deadline::read(&file).await {
             Err(unreadable @ DockerError::Malformed { .. }) => return discard(&file).await.and(Err(unreadable)),
@@ -185,8 +203,7 @@ fn deadline_label(namespace: &Namespace, labels: Option<&HashMap<String, String>
 
 // --- [FILES]
 
-#[must_use]
-pub fn ended_lifetime(project: &Project, identity: &str, deadlines: &Path) -> PathBuf { deadlines.join("ended").join(file_name(&format!("{}.{project}", project.namespace))).join(file_name(identity)) }
+fn ended_lifetime(project: &Project, identity: &str, deadlines: &Path) -> PathBuf { deadlines.join("ended").join(file_name(&format!("{}.{project}", project.namespace))).join(file_name(identity)) }
 
 fn file_name(text: &str) -> String { url::form_urlencoded::byte_serialize(text.as_bytes()).collect() }
 

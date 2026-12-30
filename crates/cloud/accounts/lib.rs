@@ -12,14 +12,10 @@ pub mod azure;
 #[cfg(feature = "cloudflare")]
 pub mod cloudflare;
 mod comparison;
-#[cfg(feature = "google-compute")]
-pub mod compute_engine;
 #[cfg(feature = "digitalocean")]
 pub mod digitalocean;
 #[cfg(feature = "doppler")]
 pub mod doppler;
-#[cfg(feature = "aws-compute")]
-pub mod ec2;
 mod errors;
 pub mod github;
 #[cfg(feature = "google")]
@@ -29,12 +25,19 @@ pub mod hostinger;
 pub mod http;
 #[cfg(feature = "incus")]
 pub mod incus;
+mod natives;
+#[cfg(feature = "neon")]
+pub mod neon;
 #[cfg(feature = "object-store")]
 pub mod object_store;
 #[cfg(feature = "openbao")]
 pub mod openbao;
+mod operations;
+mod orders;
 mod polling;
 mod provider;
+pub mod quotas;
+pub mod reconciliation;
 mod resource;
 mod supplier;
 mod survey;
@@ -43,9 +46,12 @@ mod survey;
 
 pub use comparison::{Comparison, Difference, SyncStatus};
 pub use errors::{Answer, Call, ProviderError, Refusal, present};
-pub use http::fail_fast;
-pub use polling::{Deadline, Pending, PollingBackoff, STEP_LIMIT, uncontended};
-pub use provider::{Company, MutationBatch, Operation, OperationReceipt, Progress, Provider, Replay, Submission};
-pub use resource::{Discovery, Identity, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, SecretVersion, is_same};
-pub use supplier::{CONCURRENT_READS, Cache, Fixed, Kind, Natives, Resource, Scope, Supplier, observed, observed_with};
-pub use survey::{Declaration, Holder, Records, Survey, Surveyed};
+pub use http::{Cache, fail_fast};
+pub use natives::{Kind, Natives, observed, observed_with};
+pub use operations::{MutationBatch, Operation, OperationReceipt, Progress};
+pub use orders::{Guarantees, Idempotency, Recovery, Submission};
+pub use polling::{Deadline, Limits, Pending, PollingBackoff, uncontended};
+pub use provider::{Company, Provider, is_same};
+pub use resource::{Discovery, Fixed, Holder, Identity, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, Ownership, Resource, SecretVersion};
+pub use supplier::{Scope, Supplier};
+pub use survey::{Declaration, Records, Survey, Surveyed};

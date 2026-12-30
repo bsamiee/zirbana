@@ -1,8 +1,8 @@
-import { addAbortListener } from 'node:events';
 import { realpathSync } from 'node:fs';
 import { connectionFields, read, type Reading, type Values } from '#connections';
 import { Engine } from '#engine';
-import { exchange } from '#exchange';
+import { createRequests, exchange, untilAborted } from '#exchange';
+import type { FailureClass } from '#operations';
 import { type Declared, declared, mapped, shown } from '#values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -82,17 +82,23 @@ interface Lease {
     readonly values: { readonly [Part in 'resources' | 'processes']?: Readonly<Record<string, Values>> } & { readonly variables: Readonly<Record<string, string>> };
 }
 
-type Reply = { readonly id: number; readonly result: unknown } | { readonly id: number | null; readonly error: Pick<FixtureError, 'code' | 'message' | 'data'> };
+interface Refusal {
+    readonly code: number;
+    readonly message: string;
+    readonly data?: string | { readonly class: FailureClass };
+}
+
+type Reply = { readonly id: number; readonly result: unknown } | { readonly id: number | null; readonly error: Refusal };
 
 /** The engine refused a fixture, an operation on it or its release. */
 class FixtureError extends Error {
     override readonly name = 'FixtureError';
     /** JSON-RPC error code. */
     readonly code: number;
-    /** What the refusal is about, such as the path of an invalid field. */
-    readonly data: unknown;
+    /** What a failure of the engine asks of the test, such as `retry`, or the path of an invalid field. */
+    readonly data: Refusal['data'] | undefined;
 
-    constructor({ code, message, data }: Pick<FixtureError, 'code' | 'message' | 'data'>) {
+    constructor({ code, message, data }: Refusal) {
         super(typeof data === 'string' ? `${message} (${data})` : message);
         this.code = code;
         this.data = data;
@@ -108,41 +114,34 @@ const openSession = async (engine: Engine, forget: () => void) => {
         forget();
         throw error;
     });
-    const pending = new Map<Reply['id'], PromiseWithResolvers<unknown>>();
     const end = new AbortController();
+    const requests = createRequests<unknown>(end.signal);
     const updateReferences = (): void => {
-        const refer = pending.size > 0 ? process.ref : process.unref;
+        const refer = requests.isWaiting() ? process.ref : process.unref;
         for (const handle of [child, child.stdout]) refer(handle);
     };
     updateReferences();
     const readReplies = async (): Promise<never> => {
         for await (const reply of messages as AsyncIterable<Reply>) {
-            const request = pending.get(reply.id);
-            if ('result' in reply) request?.resolve(reply.result);
-            else if (request === undefined) throw new FixtureError(reply.error);
-            else request.reject(new FixtureError(reply.error));
+            if ('result' in reply) requests.answer(reply.id, reply.result);
+            else {
+                const refusal = new FixtureError(reply.error);
+                if (!requests.refuse(reply.id, refusal)) throw refusal;
+            }
         }
         throw new Error(`The engine ended with ${await closed}. It wrote the cause to standard error`);
     };
     void readReplies().catch((cause: unknown) => {
         forget();
-        end.abort(cause);
         child.stdin.end();
-        for (const { reject } of pending.values()) reject(cause);
+        end.abort(cause);
     });
     let last = 0;
-    return async (method: 'acquire' | 'perform' | 'release', params: object): Promise<unknown> => {
-        end.signal.throwIfAborted();
-        const [id, reply] = [++last, Promise.withResolvers<unknown>()];
-        pending.set(id, reply);
+    return (method: 'acquire' | 'perform' | 'release', params: object): Promise<unknown> => {
+        const id = ++last;
+        const reply = requests.ask(id, () => { write({ jsonrpc: '2.0', id, method, params }); });
         updateReferences();
-        try {
-            write({ jsonrpc: '2.0', id, method, params });
-            return await reply.promise;
-        } finally {
-            pending.delete(id);
-            updateReferences();
-        }
+        return reply.finally(updateReferences);
     };
 };
 
@@ -152,15 +151,6 @@ const findSession = (engine: Engine): ReturnType<typeof openSession> => {
     const environment = Object.entries(engine.environment).toSorted(([left], [right]) => (left < right ? -1 : 1));
     const settings = JSON.stringify([engine.executable, realpathSync.native(engine.directory), environment]);
     return sessions.getOrInsertComputed(settings, () => openSession(engine, () => { sessions.delete(settings); }));
-};
-
-const waitUntil = async <Result>(signal: AbortSignal | undefined, reply: Promise<Result>): Promise<Result> => {
-    const { promise: aborted, resolve } = Promise.withResolvers<undefined>();
-    using _listening = signal && addAbortListener(signal, () => { resolve(undefined); });
-    return await Promise.race([reply, aborted.then(() => {
-        signal?.throwIfAborted();
-        return reply;
-    })]);
 };
 
 // --- [REQUESTS]
@@ -215,18 +205,18 @@ async function fixture<const Source extends FixtureSource, Instance extends 'sha
 async function fixture(source: FixtureSource, { engine = new Engine(), instance, signal }: FixtureOptions = {}): Promise<object> {
     signal?.throwIfAborted();
     const { request, resources, processes, arrange } = plan(source);
-    const ask = await waitUntil(signal, findSession(engine));
+    const ask = await untilAborted(signal, findSession(engine));
     const leasing = ask('acquire', { ...request, instance }) as Promise<Lease>;
     const release = async (): Promise<void> => {
         const { handle } = await leasing;
         await ask('release', { handle });
     };
     try {
-        const { handle, values } = await waitUntil(signal, leasing);
+        const { handle, values } = await untilAborted(signal, leasing);
         const connect = (part: 'resource' | 'process', readers: Readers, leased: Lease['values']['resources'] = {}): Readonly<Record<string, object>> =>
             Object.fromEntries(Object.entries(readers).map(([name, reader]) => {
                 const control = (operation: keyof Controls): { readonly value: Control } =>
-                    ({ value: async (options) => { await waitUntil(options?.signal, ask('perform', { handle, action: { [part]: reader.key, operation } })); } });
+                    ({ value: async (options) => { await untilAborted(options?.signal, ask('perform', { handle, action: { [part]: reader.key, operation } })); } });
                 const controls = part === 'process' || instance === 'own' ? { stop: control('stop'), crash: control('crash'), start: control('start') } : {};
                 return [name, extend(reader.read(leased[reader.key] ?? {}), controls)];
             }));

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Comparison, Difference, Observation, Provider, Refusal, Resource, SyncStatus, is_same};
 
-use crate::disks::{Attachment, Placement};
+use crate::attachments::{Attachment, Move, Placement, Position, Slot};
 use crate::machines::Machine;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -95,14 +95,57 @@ impl<'input> Change<'input> {
         };
         changes.into_iter().flatten()
     }
+
+    pub(crate) const fn place(&self) -> &Placement<'input> {
+        match self {
+            Self::Assign(place) | Self::Move { to: place, .. } | Self::Unassign(place) => place,
+        }
+    }
+
+    fn status(&self, address: &Address, provider: Provider, capabilities: Capabilities) -> SyncStatus {
+        let slot = self.place().slot();
+        let is_at = |interface| address.is_at(provider, Slot { interface, ..slot });
+        match (self, resolve_interface(self.place(), provider)) {
+            (Self::Unassign(_), _) if !is_at(None) => SyncStatus::Synced,
+            (_, Err(refusal)) => SyncStatus::Refused(refusal),
+            (Self::Unassign(_), Ok(interface)) if is_at(interface) => SyncStatus::OutOfSync,
+            (Self::Unassign(_), Ok(_)) => SyncStatus::Refused(Refusal::State("it is assigned at another interface")),
+            (Self::Assign(_) | Self::Move { .. }, Ok(interface)) if is_at(interface) && address.replaces.is_none() => SyncStatus::Synced,
+            (Self::Assign(_) | Self::Move { .. }, Ok(interface)) if is_at(interface) => SyncStatus::OutOfSync,
+            (Self::Assign(_) | Self::Move { .. }, Ok(_)) if address.assigned.is_empty() => SyncStatus::OutOfSync,
+            (Self::Move { from, .. }, Ok(_))
+                if capabilities.moves_directly
+                    && let [attachment] = address.assigned.as_slice()
+                    && attachment.is_at(provider, Slot { machine: from, .. }) =>
+                SyncStatus::OutOfSync,
+            (Self::Move { .. }, Ok(_)) if !capabilities.moves_directly => SyncStatus::Refused(Refusal::Unsupported("the provider moves an address only after it is unassigned")),
+            (Self::Assign(_) | Self::Move { .. }, Ok(_)) => SyncStatus::Refused(Refusal::State("it is assigned elsewhere")),
+        }
+    }
+
+    fn difference(&self, address: &Address, provider: Provider) -> Difference {
+        let place = Placement { interface: resolve_interface(self.place(), provider).ok().flatten().or(self.place().interface), ..*self.place() };
+        let desired = match self {
+            Self::Assign(_) | Self::Move { .. } => vec![place.requested(&address.assigned)],
+            Self::Unassign(_) => Vec::new(),
+        };
+        let occupied = place.occupied(&address.assigned);
+        match &address.replaces {
+            Some(former) if occupied == desired => Difference::new("replaces", None::<&str>, former),
+            Some(_) | None => Difference::new("assigned", desired, occupied),
+        }
+    }
 }
 
 impl Address {
     #[must_use]
-    pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
-        let is_within = |held: &Attachment| interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| is_interface_prefix(provider, wanted, held)));
-        self.assigned.iter().any(|held| held.is_at(provider, machine, None) && is_within(held))
+    pub fn is_at(&self, provider: Provider, slot: Slot<'_>) -> bool {
+        let is_within = |occupied: Option<&str>| slot.interface.is_none_or(|requested| occupied.is_some_and(|occupied| is_interface_prefix(provider, requested, occupied)));
+        self.assigned.iter().any(|attachment| attachment.slot().is_on(provider, slot) && is_within(attachment.interface.as_deref()))
     }
+
+    #[must_use]
+    pub fn position(&self, provider: Provider, change: Move<'_>) -> Position { change.position(&self.assigned, |slot| self.is_at(provider, slot)) }
 }
 
 impl Resource for Address {
@@ -110,41 +153,18 @@ impl Resource for Address {
     type Change<'input> = Change<'input>;
     type Capabilities = Capabilities;
 
+    const KIND: &'static str = "address";
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
-        let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
-        let is_at = |interface| found.observed.is_at(provider, &place.machine.identity.id, interface);
-        let resolved = resolve_interface(place, provider);
-        let status = match (change, found.observed.assigned.as_slice(), resolved) {
-            (Change::Unassign(_), ..) if !is_at(None) => SyncStatus::Synced,
-            (_, _, Err(refusal)) => SyncStatus::Refused(refusal),
-            (Change::Unassign(_), _, Ok(interface)) if is_at(interface) => SyncStatus::OutOfSync,
-            (Change::Unassign(_), ..) => SyncStatus::Refused(Refusal::State("it is assigned at another interface")),
-            (_, _, Ok(interface)) if is_at(interface) && found.observed.replaces.is_some() => SyncStatus::OutOfSync,
-            (_, _, Ok(interface)) if is_at(interface) => SyncStatus::Synced,
-            (_, [], _) => SyncStatus::OutOfSync,
-            (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) && capabilities.moves_directly => SyncStatus::OutOfSync,
-            (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) => SyncStatus::Refused(Refusal::Unsupported("the provider moves an address only after it is unassigned")),
-            _ => SyncStatus::Refused(Refusal::State("it is assigned elsewhere")),
-        };
-        let place = Placement { interface: resolved.ok().flatten().or(place.interface), ..*place };
-        let desired = match change {
-            Change::Assign(_) | Change::Move { .. } => vec![place.slot()],
-            Change::Unassign(_) => Vec::new(),
-        };
-        let occupied = place.occupied(&found.observed.assigned);
-        let difference = match &found.observed.replaces {
-            Some(former) if occupied == desired => Difference::new("replaces", None::<&str>, former),
-            Some(_) | None => Difference::new("assigned", desired, occupied),
-        };
-        Comparison { is_changing: found.is_pending(), ..Comparison::of(status, difference) }
+    fn compare(address: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
+        let comparison = Comparison::of(change.status(&address.observed, provider, capabilities), change.difference(&address.observed, provider));
+        Comparison { is_changing: address.is_pending(), ..comparison }
     }
 
-    fn removal(found: &Observation<Self>) -> SyncStatus {
-        match found.observed.assigned.as_slice() {
+    fn removal(address: &Observation<Self>) -> SyncStatus {
+        match address.observed.assigned.as_slice() {
             [_, ..] => SyncStatus::Refused(Refusal::State("it is still assigned")),
-            [] if found.is_pending() => SyncStatus::Progressing,
+            [] if address.is_pending() => SyncStatus::Progressing,
             [] => SyncStatus::OutOfSync,
         }
     }
@@ -152,27 +172,29 @@ impl Resource for Address {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_interface_prefix(provider: Provider, interface: &str, held: &str) -> bool {
-    let mut parts = held.split('/');
-    interface.split('/').all(|wanted| parts.next().is_some_and(|part| is_same(provider, wanted, part)))
+fn is_interface_prefix(provider: Provider, prefix: &str, interface: &str) -> bool {
+    let mut parts = interface.split('/');
+    prefix.split('/').all(|expected| parts.next().is_some_and(|part| is_same(provider, expected, part)))
 }
 
 fn is_same_interface(provider: Provider, former: &Placement<'_>, target: &Placement<'_>) -> bool {
     let [left, right] = [former, target].map(|place| resolve_interface(place, provider).ok().flatten());
-    is_same(provider, &former.machine.identity.id, &target.machine.identity.id) && left.xor(right).is_none() && left.zip(right).is_none_or(|(left, right)| is_same(provider, left, right))
+    former.slot().is_on(provider, target.slot()) && left.xor(right).is_none() && left.zip(right).is_none_or(|(left, right)| is_same(provider, left, right))
 }
 
 fn resolve_interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Option<&'input str>, Refusal> {
     match (place.interface, place.machine.observed.interfaces.as_slice()) {
         (None, []) => Ok(None),
         (None, [only]) => Ok(Some(&only.id)),
-        (None, several) if let Ok(primary) = several.iter().filter(|held| held.primary).exactly_one() => Ok(Some(&primary.id)),
-        (Some(requested), held) if held.iter().any(|held| is_interface_prefix(provider, &held.id, requested)) => Ok(Some(requested)),
+        (None, interfaces) if let Ok(primary) = interfaces.iter().filter(|interface| interface.primary).exactly_one() => Ok(Some(&primary.id)),
+        (Some(requested), interfaces) if interfaces.iter().any(|interface| is_interface_prefix(provider, &interface.id, requested)) => Ok(Some(requested)),
         _ => Err(Refusal::Invalid("select one of the machine's network interfaces")),
     }
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 fn require_interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<&'input str, ProviderError> {
-    resolve_interface(place, provider).and_then(|held| held.ok_or(Refusal::Unsupported("it has no network interface"))).map_err(|refusal| provider.refuse(&place.machine.identity.id, refusal))
+    resolve_interface(place, provider)
+        .and_then(|interface| interface.ok_or(Refusal::Unsupported("it has no network interface")))
+        .map_err(|refusal| provider.refuse(&place.machine.identity.id, refusal))
 }

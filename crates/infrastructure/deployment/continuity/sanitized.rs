@@ -1,12 +1,17 @@
 use core::convert::identity;
+use core::iter;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::OptionFuture;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
+use jiff::Timestamp;
+use oci_spec::distribution::Reference;
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64, serde_as};
 use tempfile::NamedTempFile;
@@ -15,35 +20,48 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::environment::Environment;
-use zirbana::errors::Site;
+use zirbana::errors::{Site, grouped};
+use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::quantities;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::{Copies, Request, postgres::Postgres};
+use zirbana::secrets;
 use zirbana::values::View;
-use zirbana_backup::{Archive, Capture, Expiry, Listing, Repository, RepositoryError, Subject, Versions};
+use zirbana_backup::{Archive, Capture, Expiry, Problem, Repository, RepositoryError, Selection, Subject, Versions};
 use zirbana_docker::{Docker, Project};
 use zirbana_jobs::postgres::schema::{History, Schema};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
-use zirbana_placement::{PlanError, postgres};
-use zirbana_postgres::Connection;
+use zirbana_placement::{catalog::postgres_image, postgres};
 use zirbana_postgres::docker::{Cleared, Preparation, sanitize};
-use zirbana_postgres::installation::Installation;
 use zirbana_registry::Client;
+use zirbana_state::Claim;
 use zirbana_valkey::Server;
 
-use super::data::{Captured, Contents, Data, Database};
+use super::data::{Captured, Contents};
 use super::rehearsal::image;
-use super::{Archives, Backups, Exclusion, ExclusionReason, Failure, Folder, ensure_idle, latest, refused, repository_as};
-use crate::DeploymentError;
+use super::server_copies::{self, HostedDatabase};
+use super::{Archives, Backups, Exclusion, ExclusionReason, Failure, branches, listed_in, recovery, refused, repository_as};
 use crate::accounts::Secrets;
+use crate::accounts::requirements::{Scope, sanitizing};
 use crate::containers::pinned;
+use crate::controller::duties::is_awaited;
 use crate::definition::target::{self, placement};
+use crate::errors::both;
 use crate::host::ownership::NAMESPACE;
+use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::services::hosted::{self, Opened};
+use crate::state::controllers::Fleet;
+use crate::state::work::continuity::{Data, Database};
+use crate::state::work::duties::ArchiveFolder;
 use crate::state::{Snapshot, claimed};
+use crate::{DeploymentError, FailureClass};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ATTEMPTS: &str = "sanitized-archives";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,14 +112,20 @@ pub(crate) struct Original {
 
 enum Source {
     Machine(Original),
-    Supplier { database: Database, installation: Installation, rows: Rows },
+    Supplier(HostedDatabase),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Attempt {
+    at: Timestamp,
+    failures: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Place<'run> {
     pub(super) docker: &'run Docker,
     pub(super) project: &'run Project,
-    pub(super) registry: &'run Client,
+    pub(super) registry: (&'run Client, Option<&'run Reference>),
     pub(super) state: &'run Snapshot,
     pub(super) originals: &'run Repository,
     pub(super) bound: NonZero<usize>,
@@ -111,7 +135,7 @@ impl Original {
     pub(super) async fn sanitize(&self, Place { docker, project, registry, state, originals, bound }: Place<'_>) -> Result<(Captured, Vec<Cleared>), DeploymentError> {
         let Self { data, changes } = self;
         if let Changes::Objects(copies) = changes {
-            let captured = data.open(docker, project, state, bound).await?.capture(|name| copies.omits(name), drop).await?;
+            let captured = data.open((docker, project, EngineHome::System), state, bound).await?.capture(|name| copies.omits(name), drop).await?;
             return Ok((captured, Vec::new()));
         }
         let (_, Captured { at, contents, file: archive }) =
@@ -121,8 +145,8 @@ impl Original {
         let (copy, file) = (File::from_std(archive.reopen()?), NamedTempFile::new()?);
         let mut output = File::from_std(file.reopen()?);
         let (contents, cleared) = match (contents, changes) {
-            (Contents::Postgres(snapshot), Changes::Rows(rows)) => {
-                let (snapshot, prepared) = Box::pin(sanitize(docker, &NAMESPACE, &image, (&snapshot, copy), &rows.preparation(), &mut output)).await?;
+            (Contents::Postgres(_), Changes::Rows(rows)) => {
+                let (snapshot, prepared) = Box::pin(sanitize(docker, &NAMESPACE, &image, copy, &rows.preparation(), &mut output)).await?;
                 (Contents::Postgres(snapshot), prepared.cleared)
             }
             (Contents::KeyValue(dataset), Changes::Keys { namespace, copies }) => {
@@ -139,60 +163,28 @@ impl Original {
 
 impl Source {
     async fn of(host: &Host, app: &App, request: &Request, (instance, share): (&Instance<impl ServicePlacement>, &Share)) -> Result<Option<Self>, DeploymentError> {
-        let database = |name: &str| Database { instance: instance.name().clone(), name: name.to_owned() };
-        let is_hosted = instance.placed.engine().is_none();
+        let is_hosted = instance.hosting.engine().is_none();
         Ok(match (request, &share.kind) {
             (Request::Postgres(declared), ShareKind::Database { extensions, .. }) => {
-                let (database, rows) = (database(share.object()), Rows::read(host, app, declared, &share.owner).await?);
+                let database = Database { instance: instance.name().clone().into(), name: share.object().to_owned() };
+                let rows = Rows::read(host, app, declared, &share.owner).await?;
                 Some(if is_hosted {
                     let installation = postgres::installation([(share.object(), extensions)]).map_err(|unusable| refused(&share.owner, unusable))?;
-                    Self::Supplier { database, installation, rows }
+                    Self::Supplier(HostedDatabase { database, image: pinned(postgres_image(&installation)), preparation: rows.preparation() })
                 } else {
                     Self::Machine(Original { data: Data::Database(database), changes: Changes::Rows(rows) })
                 })
             }
             (Request::Kv(declared), ShareKind::Prefix) if !is_hosted => {
                 let changes = Changes::Keys { namespace: share.native_name.clone(), copies: declared.copies.clone().unwrap_or_default() };
-                Some(Self::Machine(Original { data: Data::Database(database(Database::KEY_VALUE)), changes }))
+                Some(Self::Machine(Original { data: Data::KeyValue(instance.name().clone().into()), changes }))
             }
             (Request::Bucket(declared), ShareKind::Bucket(_)) if !is_hosted => {
-                let data = Data::Bucket { owner: share.owner.clone(), instance: instance.name().clone(), name: share.object().to_owned(), writable: !share.is_read() };
+                let data = Data::Bucket { owner: share.owner.clone(), instance: instance.name().clone().into(), name: share.object().to_owned(), writable: !share.is_read() };
                 Some(Self::Machine(Original { data, changes: Changes::Objects(declared.copies.clone().unwrap_or_default()) }))
             }
             _ => None,
         })
-    }
-
-    fn machine(&self, named: &Environment, state: &Snapshot) -> Result<Name, DeploymentError> {
-        match self {
-            Self::Machine(original) => original.data.machine(state).cloned(),
-            Self::Supplier { database, .. } => {
-                let configuration = hosted::configuration(state, &server(state, database))?.ok_or_else(|| PlanError::unrecorded(&database.instance))?;
-                let machine = configuration.collector(named).map(|machine| machine.name().clone());
-                machine.ok_or_else(|| refused(database, format_args!("needs a machine in {} that sanitizes a copy, as original rows stay in their environment", named.id)))
-            }
-        }
-    }
-
-    async fn sanitize(&self, run: &Run, operator: &Operator<'_>, place: Place<'_>) -> Result<(Captured, Vec<Cleared>), DeploymentError> {
-        match self {
-            Self::Machine(original) => original.sanitize(place).await,
-            Self::Supplier { database, installation, rows } => {
-                let Place { docker, state, bound, .. } = place;
-                let address = server(state, database);
-                let opened = Opened::of(operator.supplier_accounts().await?, state, &address, state.held(&address)?).await?;
-                let opened = opened.ok_or_else(|| refused(&address, "its server is gone at the supplier"))?;
-                let (image, file) = (pinned(&postgres::image(installation)), NamedTempFile::new()?);
-                let mut output = File::from_std(file.reopen()?);
-                let sanitizing = opened.administer(&address, state, bound, Some(run), async |server, _| {
-                    let login = Connection { database: &database.name, ..server.administrator };
-                    Ok(Box::pin(login.sanitize(docker, &NAMESPACE, &image, &rows.preparation(), &mut output)).await?)
-                });
-                let (snapshot, prepared) = Box::pin(sanitizing).await?;
-                output.flush().await?;
-                Ok((Captured { at: snapshot.captured, contents: Contents::Postgres(snapshot), file }, prepared.cleared))
-            }
-        }
     }
 }
 
@@ -204,8 +196,6 @@ pub(super) fn subjects(document: &Document, named: &Environment) -> BTreeSet<Sub
 }
 
 pub(super) fn subject(owner: &Address) -> Subject { Subject { service: owner.to_string(), name: owner.kind().to_string() } }
-
-fn server(state: &Snapshot, database: &Database) -> Address { state.services.address(&database.instance).child(Segment::Runtime) }
 
 // --- [MAKING]
 
@@ -232,14 +222,17 @@ async fn sources<'placed, P: ServicePlacement + 'placed>(
     reading.collect::<Vec<_>>().await.into_iter().partition_map(identity)
 }
 
-pub(crate) fn unscheduled<'placed, P: ServicePlacement + 'placed>(document: &Document, named: &Environment, instances: impl IntoIterator<Item = &'placed Instance<P>>) -> Option<DeploymentError> {
-    named.backup.as_ref()?.sanitized?;
+fn hosted<'placed, P: ServicePlacement>(
+    document: &Document,
+    named: &Environment,
+    instances: &'placed [Instance<P>],
+) -> impl Iterator<Item = (&'placed Instance<P>, &'placed HostedService, BTreeSet<Address>)> + use<'placed, P> {
     let copied = subjects(document, named);
-    let hosted = instances.into_iter().filter(|instance| instance.placed.provider().is_some()).flat_map(|instance| &instance.shares);
-    let database = hosted.filter(|share| matches!(share.kind, ShareKind::Database { .. })).find(|share| copied.contains(&subject(&share.owner)))?;
-    let reason =
-        format!("{} is on a server of a supplier, whose login no machine holds. Leave this out, and run `backup create {} --sanitized` from a schedule of your own", database.owner, named.id.name());
-    Some(Site::from(&named.id).keys(&["backup", "sanitized"]).refuse(reason).into())
+    instances.iter().filter_map(move |instance| {
+        let databases = instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Database { .. }) && copied.contains(&subject(&share.owner)));
+        let owners = databases.map(|share| share.owner.clone()).collect::<BTreeSet<_>>();
+        Some((instance, instance.hosting.provider()?, owners)).filter(|(.., owners)| !owners.is_empty())
+    })
 }
 
 pub(crate) async fn originals<'placed, P: ServicePlacement + 'placed>(
@@ -254,7 +247,7 @@ pub(crate) async fn originals<'placed, P: ServicePlacement + 'placed>(
     let (sources, _) = sources(host, document, named, instances, None).await;
     let originals = sources.into_iter().filter_map(|(owner, source)| match source {
         Ok(Source::Machine(original)) => Some(Ok((owner, original))),
-        Ok(Source::Supplier { .. }) => None,
+        Ok(Source::Supplier(_)) => None,
         Err(error) => Some(Err(error.at(owner))),
     });
     originals.collect()
@@ -276,8 +269,11 @@ pub(super) async fn collected(making: impl Stream<Item = (Address, Result<(Archi
 pub(crate) async fn create(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Address>) -> Result<Backups, DeploymentError> {
     let opened = Archives::open(run, document, environment, host).await?;
     let (operator, named) = (&opened.operator, opened.named);
+    recovery::go_on(run, operator).await?;
+    server_copies::settle(run, document, environment, host).await?;
     let recorded = run.bounded(async || operator.state().await).await?;
-    let (sources, excluded) = sources(host, document, named, &placement(document, named, &recorded.native())?.resources.instances, selected).await;
+    let instances = placement(document, named, &recorded.native())?.resources.instances;
+    let (sources, excluded) = sources(host, document, named, &instances, selected).await;
     (!sources.is_empty()).ok_or_else(|| match (selected, excluded.first()) {
         (_, Some(Exclusion { resource, reason, .. })) => refused(resource, format_args!("is outside the coverage of sanitized archives ({reason})")),
         (Some(owner), None) => refused(owner, "states no `copies`, so nothing may hold a copy of it"),
@@ -285,32 +281,45 @@ pub(crate) async fn create(run: &Run, document: &Document, environment: &Name, h
     })?;
     let registry = operator.registry()?;
     let (originals, sanitized) = run.bounded(async || Ok::<_, DeploymentError>((opened.repository().await?, opened.sanitized().await?))).await?;
-    let making = stream::iter(sources).then(async |(owner, source)| {
-        let make = async |source: &Source, state: &Snapshot| {
+    let (self_hosted, hosted): (Vec<_>, Vec<_>) = sources.into_iter().partition_map(|(owner, source)| match source {
+        Ok(Source::Machine(original)) => Either::Left((owner, Ok(original))),
+        Ok(Source::Supplier(hosted)) => Either::Right((recorded.services.address(&hosted.database.instance), [(owner, hosted)])),
+        Err(unread) => Either::Left((owner, Err(unread))),
+    });
+    let making = stream::iter(self_hosted).then(async |(owner, original)| {
+        let make = async |original: &Original, state: &Snapshot| {
             let sanitizing = run.bounded(async || {
-                let docker = operator.docker(Some(&source.machine(named, state)?), state).await?;
-                let place = Place { docker: &docker, project: &operator.project, registry: &registry, state, originals, bound: run.parallel };
-                let (captured, cleared) = Box::pin(source.sanitize(run, operator, place)).await?;
+                let docker = original.data.docker(operator, state).await?;
+                let place = Place { docker: &docker, project: &operator.project, registry: (&registry, operator.repository()), state, originals, bound: run.parallel };
+                let (captured, cleared) = Box::pin(original.sanitize(place)).await?;
                 Ok::<_, DeploymentError>((save(&sanitized, &owner, &captured, Expiry::Never).await?, cleared))
             });
             sanitizing.await
         };
         let made = async {
-            let source = source?;
-            let Source::Machine(Original { data: data @ Data::Bucket { .. }, .. }) = &source else { return make(&source, &recorded).await };
+            let original = original?;
+            let Original { data: data @ Data::Bucket { .. }, .. } = &original else { return make(&original, &recorded).await };
             let reads = data.server(&recorded).into_iter().chain([owner.clone()]).collect::<Vec<_>>();
             let scope = zirbana_state::Scope::default().reading(reads.iter().map(claimed));
             let reading = operator.claimed(run, scope, format!("backup create {environment} --sanitized"), async |claim| {
                 let current = claim.state();
-                ensure_idle(&current)?;
-                make(&source, &current).await
+                current.require_idle(environment, None)?;
+                make(&original, &current).await
             });
             reading.await
         };
         let made = made.await;
         (owner, made)
     });
-    Ok(Backups { excluded, ..Box::pin(collected(making)).await? })
+    let working = async {
+        let made = Box::pin(collected(making)).await?;
+        let servers = grouped::<_, _, Vec<(Address, HostedDatabase)>>(hosted);
+        let copying = stream::iter(servers).then(async |(server, databases)| server_copies::sanitize(run, operator, &server, &databases, (&sanitized, Expiry::Never)).await);
+        let copied = Box::pin(copying.try_collect::<Vec<_>>()).await?;
+        Ok::<_, DeploymentError>(iter::chain([made], copied).fold(Backups { excluded, ..Backups::default() }, Backups::beside))
+    };
+    let made = run.settling(working, sanitized.finished()).await?;
+    Box::pin(branches::renew(run, &opened, &instances, made)).await
 }
 
 pub(super) async fn save(repository: &Repository, owner: &Address, Captured { at, contents, file }: &Captured, expiry: Expiry) -> Result<Archive, DeploymentError> {
@@ -318,17 +327,124 @@ pub(super) async fn save(repository: &Repository, owner: &Address, Captured { at
     Ok(repository.save(capture).await?)
 }
 
+// --- [SCHEDULE]
+
+pub(crate) async fn require_controllers<P: ServicePlacement>(operator: &Operator<'_>, named: &Environment, instances: &[Instance<P>]) -> Result<(), DeploymentError> {
+    let document = operator.document;
+    let Some(policy) = named.backup.as_ref().filter(|policy| policy.sanitized.is_some()) else { return Ok(()) };
+    let branched = policy.branches.as_ref().into_iter().flat_map(|_| branches::copied(document, named, instances)).map(|(name, _)| (name, None));
+    let servers = branched.chain(hosted(document, named, instances).map(|(instance, offering, _)| (instance.name(), Some(offering)))).collect::<BTreeMap<_, _>>();
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let enrolled = document.state.as_ref().map(async |_| {
+        let fleet = Fleet::open(operator.store().await?.environment(named.id.name())).await?;
+        let enrollment = fleet.read().await?;
+        let members = fleet.members(&enrollment).filter(|(machine, _)| named.machines.iter().any(|declared| declared.id == **machine));
+        Ok::<_, DeploymentError>(members.map(|(machine, member)| (machine.clone(), member.settings.credentials.is_some())).collect::<Vec<_>>())
+    });
+    let enrolled = OptionFuture::from(enrolled).await.transpose()?.unwrap_or_default();
+    let shared = match document.secret_sources(Some(named)).suppliers {
+        secrets::Source::Environment(_) => None,
+        source => Some(Secrets::read(source, operator.host).await?),
+    };
+    let known = |has_file: bool| shared.clone().or_else(|| (!has_file).then(|| Secrets::new(BTreeMap::new(), true)));
+    let controllers = enrolled.into_iter().map(|(machine, has_file)| (machine, known(has_file))).collect();
+    sanitizing(named, servers, &controllers).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })
+}
+
+pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<(), DeploymentError> {
+    let named = target::environment(document, environment)?;
+    let Some(schedule) = named.backup.as_ref().and_then(|policy| policy.sanitized) else { return Ok(()) };
+    let limited = || run.unlimited().renewed().within(Some(schedule.limit()));
+    let run = &limited();
+    let archives = Archives::open(run, document, environment, host).await?;
+    let operator = &archives.operator;
+    let recorded = run.bounded(async || operator.state().await).await?;
+    let instances = placement(document, named, &recorded.native())?.resources.instances;
+    let servers = hosted(document, named, &instances).collect::<Vec<_>>();
+    let is_branched = archives.policy.branches.is_some() && branches::copied(document, named, &instances).next().is_some();
+    if servers.is_empty() && !is_branched {
+        return Ok(());
+    }
+    let sanitized = run.bounded(async || archives.sanitized().await).await?;
+    let attempts = operator.store().await?.environment(environment).child(ATTEMPTS);
+    let claim = attempts.claim::<Address, Attempt>(zirbana_state::Scope::everything(), &host.claimant("make sanitized archives on schedule")).await?;
+    let every = Duration::from(quantities::Duration::from(schedule.every));
+    let is_past = |at: Timestamp| Timestamp::now().duration_since(at).unsigned_abs() >= every;
+    let is_due = async |owner: &Address| match claim.found().get(owner) {
+        Some(attempt) if !is_past(attempt.at) => Ok(false),
+        _ => {
+            let kept = limited().bounded(async || Ok::<_, DeploymentError>(sanitized.list(Some(&subject(owner)), Versions::Current).await?)).await?;
+            Ok::<_, DeploymentError>(kept.archives.iter().filter(|archive| archive.expiry == Expiry::Scheduled).map(|archive| archive.captured).max().is_none_or(is_past))
+        }
+    };
+    let working = async {
+        let making = stream::iter(&servers).then(async |(instance, _, owners)| {
+            let due = stream::iter(owners).then(async |owner| is_due(owner).await).try_collect::<Vec<_>>().await?;
+            let copying = due.contains(&true).then(async || {
+                let run = &limited();
+                let copying = async || {
+                    let (read, _) = sources(host, document, named, [*instance], None).await;
+                    let read = read.into_iter().filter_map(|(owner, source)| match source {
+                        Ok(Source::Supplier(database)) => Some(Ok((owner, database))),
+                        Ok(Source::Machine(_)) => None,
+                        Err(unread) => Some(Err(Failure { subject: subject(&owner), reason: Report::new(unread).to_string() })),
+                    });
+                    let (databases, failures): (Vec<_>, Vec<_>) = read.partition_result();
+                    let server = recorded.services.address(instance.name());
+                    let copying = (!databases.is_empty()).then(async || Box::pin(server_copies::sanitize(run, operator, &server, &databases, (&sanitized, Expiry::Scheduled))).await);
+                    let made = OptionFuture::from(copying).await.transpose()?.unwrap_or_default();
+                    Ok::<_, DeploymentError>(made.beside(Backups { failures, ..Backups::default() }))
+                };
+                attempted(&claim, owners, copying).await
+            });
+            OptionFuture::from(copying).await.transpose().map(drop)
+        });
+        let made = making.collect::<Vec<_>>().await;
+        let (root, state) = (Address::from(Segment::Services).child(Segment::Backup), claim.state());
+        let is_renewable = is_branched && state.get(&root).is_none_or(|attempt| attempt.failures.is_empty() || is_past(attempt.at));
+        let renewing = is_renewable.then(async || {
+            let run = &limited();
+            let renew = async || Box::pin(branches::renew(run, &archives, &instances, Backups::default())).await;
+            if branches::are_behind(run, &archives, (&sanitized, &recorded), &instances, is_past).await? { attempted(&claim, &BTreeSet::from([root.clone()]), renew).await } else { Ok(()) }
+        });
+        let renewed = OptionFuture::from(renewing).await.transpose().map(drop);
+        let current = servers.iter().flat_map(|(.., owners)| owners).chain(is_branched.then_some(&root)).collect::<BTreeSet<_>>();
+        let (reported, former): (Vec<_>, Vec<_>) = claim.state().iter().map(|(subject, attempt)| (subject.clone(), attempt.failures.clone())).partition(|(subject, _)| current.contains(subject));
+        claim.update(|draft| former.into_iter().try_for_each(|(subject, _)| draft.set(subject, None))).await?;
+        let failures = reported.into_iter().flat_map(|(_, failures)| failures).collect::<BTreeSet<_>>();
+        let failures = failures.into_iter().map(|reason| DeploymentError::reported(FailureClass::Unavailable, reason));
+        DeploymentError::all(made.into_iter().chain([renewed]).filter_map(Result::err).chain(failures))
+    };
+    let worked = Box::pin(run.settling(working, sanitized.finished())).await;
+    both(worked, claim.release().await.map_err(DeploymentError::from)).map(drop)
+}
+
+async fn attempted(claim: &Claim<Address, Attempt>, subjects: &BTreeSet<Address>, work: impl AsyncFnOnce() -> Result<Backups, DeploymentError>) -> Result<(), DeploymentError> {
+    let at = Timestamp::now();
+    let record = async |attempt: Attempt| claim.update(|draft| subjects.iter().try_for_each(|subject| draft.set(subject.clone(), Some(attempt.clone())))).await;
+    record(Attempt { at, failures: BTreeSet::from(["the controller ended while it made sanitized archives".to_owned()]) }).await?;
+    let failures = match work().await {
+        Err(awaited) if is_awaited(&awaited) => {
+            let restoring = claim.update(|draft| subjects.iter().try_for_each(|subject| draft.set(subject.clone(), claim.found().get(subject).cloned()))).await;
+            return DeploymentError::cleaned(Err(awaited), restoring.map_err(DeploymentError::from));
+        }
+        Err(error) => BTreeSet::from([Report::new(error).to_string()]),
+        Ok(Backups { failures, .. }) => failures.into_iter().map(|Failure { subject, reason }| format!("{subject}: {reason}")).collect(),
+    };
+    Ok(record(Attempt { at, failures }).await?)
+}
+
 // --- [FINDING]
 
 pub(crate) async fn list(run: &Run, document: &Document, environment: &Name, host: &Host, owner: Option<&Address>, versions: Versions) -> Result<Backups, DeploymentError> {
-    let opened = Archives::open(run, document, environment, host).await?;
-    let listing = run.bounded(async || Ok::<_, DeploymentError>(opened.sanitized().await?.list(owner.map(subject).as_ref(), versions, run.parallel).await?));
-    let Listing { archives, unread } = listing.await?;
-    Ok(Backups { archives, unread, ..Backups::default() })
+    let stores = Archives::every(run, document, environment, host, &Scope::Backup).await?;
+    listed_in(run, &stores, async |archives| Ok(archives.sanitized().await?.list(owner.map(subject).as_ref(), versions).await?)).await
 }
 
 pub(crate) async fn find(run: &Run, document: &Document, environment: &Name, host: &Host, resources: &BTreeSet<Address>) -> Result<Vec<(Address, Archive)>, DeploymentError> {
-    each(run, document, environment, host, resources, latest).await
+    each(run, document, environment, host, resources, async |repository, subject| Ok(repository.select(subject, &Selection::Latest).await?)).await
 }
 
 pub(crate) async fn newest(run: &Run, document: &Document, environment: &Name, host: &Host, resources: &BTreeSet<Address>) -> Result<Vec<(Address, Uuid, Captured)>, DeploymentError> {
@@ -347,8 +463,8 @@ async fn each<T>(
     let named = target::environment(document, environment)?;
     let policy = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no `backup`, so it has no sanitized archives"))?;
     let finding = run.bounded(async || {
-        let accounts = Secrets::suppliers(document, None, host).await?.accounts();
-        let repository = repository_as(&document.backend, environment, Folder::Sanitized, &policy.store, policy.store.credential_scope(), &accounts).await?;
+        let accounts = Secrets::caller(host).await?.accounts();
+        let repository = repository_as(&document.backend, environment, ArchiveFolder::Sanitized, &policy.store, policy.store.credential_scope(), &accounts).await?;
         let reading = stream::iter(resources).map(async |owner| Ok::<_, DeploymentError>(read(&repository, &subject(owner)).await?.map(|found| (owner.clone(), found))));
         reading.buffered(run.parallel.get()).try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>().await
     });
@@ -358,9 +474,9 @@ async fn each<T>(
 
 async fn read(repository: &Repository, subject: &Subject) -> Result<Option<(Uuid, Captured)>, DeploymentError> {
     loop {
-        let Some(archive) = latest(repository, subject).await? else { return Ok(None) };
+        let Some(archive) = repository.select(subject, &Selection::Latest).await? else { return Ok(None) };
         match repository.download(&archive, NamedTempFile::new()?).await {
-            Err(RepositoryError::Missing { .. }) => {}
+            Err(RepositoryError::Archive { problem: Problem::Missing, .. }) => {}
             downloaded => return Ok(Some((archive.id, Captured { at: archive.captured, contents: archive.read_description()?, file: downloaded? }))),
         }
     }

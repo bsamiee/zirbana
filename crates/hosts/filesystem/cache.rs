@@ -1,15 +1,14 @@
-use core::mem::DropGuard;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
-use std::{collections::BTreeSet, ffi::OsStr};
+use std::{collections::BTreeSet, ffi::OsStr, fs::Metadata};
 
 use fs_err::os::unix::fs::symlink;
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
 
-use crate::locks::{Access, Condition, Lock};
-use crate::{blocking, existing, replace};
+use crate::locks::{Access, Lock, LockFile};
+use crate::{blocking, existing, list, replace};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,23 +31,25 @@ impl Cache {
             let (cache, entry, purpose) = (self.clone(), entry.clone(), purpose.clone());
             blocking(move || {
                 let _lock = lock_cache(&cache.folder, Access::Shared)?;
+                revalidate_names(&cache.folder);
                 existing(fs_err::read(&entry))?.map(|bytes| cache.link(&entry, &purpose).map(|()| bytes)).transpose()
             })
         };
         if let Some(bytes) = read().await? {
             return Ok(bytes);
         }
-        let path = locks(&self.folder).join(key);
-        let producer = DropGuard::new(Lock::acquire_async(&path, Access::Exclusive).await?, move |_lock| drop(fs_err::remove_file(path)));
+        let producer = LockFile::new(locks(&self.folder).join(key)).lock_async(Access::Exclusive).await?;
         if let Some(bytes) = read().await? {
+            drop(fs_err::remove_file(producer.path()));
             return Ok(bytes);
         }
         let (bytes, cache) = (produce().await?, self.clone());
         blocking(move || {
-            let _producer = producer;
             let _lock = lock_cache(&cache.folder, Access::Shared)?;
             replace(&entry, Some(0o644), bytes.as_slice())?;
-            cache.link(&entry, &purpose).map(|()| bytes)
+            cache.link(&entry, &purpose)?;
+            drop(fs_err::remove_file(producer.path()));
+            Ok(bytes)
         })
         .await
         .map_err(E::from)
@@ -81,7 +82,7 @@ impl Cache {
         blocking(move || {
             let _lock = lock_cache(&folder, Access::Exclusive)?;
             remove_entries(&links(&folder), |link| existing(fs_err::metadata(link.with_extension(""))).map(|owner| owner.is_none().then_some(())))?;
-            remove_entries(&locks(&folder), |path| Lock::acquire_if(path, Access::Exclusive, Condition::Free))?;
+            remove_entries(&locks(&folder), |path| LockFile::new(path).try_lock(Access::Exclusive))?;
             remove_entries(&folder, |entry| fs_err::symlink_metadata(entry).map(|metadata| (metadata.is_file() && metadata.nlink() == 1).then_some(())))
         })
         .await
@@ -96,16 +97,14 @@ fn links(folder: &Path) -> PathBuf { folder.with_added_extension("links") }
 
 fn locks(folder: &Path) -> PathBuf { folder.with_added_extension("locks") }
 
-fn lock_cache(folder: &Path, access: Access) -> io::Result<Lock> { Lock::acquire(&folder.with_added_extension("lock"), access) }
+fn lock_cache(folder: &Path, access: Access) -> io::Result<Lock> { LockFile::new(folder.with_added_extension("lock")).lock(access) }
+
+fn revalidate_names(folder: &Path) { drop(fs_err::File::open(folder)); }
 
 fn allow_existing(result: io::Result<()>) -> io::Result<()> { result.or_else(|error| (error.kind() == ErrorKind::AlreadyExists).ok_or(error)) }
 
 fn remove_entries<T>(folder: &Path, select: impl Fn(&Path) -> io::Result<Option<T>>) -> io::Result<usize> {
-    let entries = existing(fs_err::read_dir(folder))?.into_iter().flatten().collect::<io::Result<Vec<_>>>()?;
-    let remove = |entry: fs_err::DirEntry| {
-        let path = entry.path();
-        Ok(select(&path)?.map(|_guard| existing(fs_err::remove_file(path))).transpose()?.flatten().is_some())
-    };
-    let (removed, errors): (Vec<_>, Vec<io::Error>) = entries.into_iter().map(remove).partition_result();
+    let remove = |(path, _): (PathBuf, Metadata)| Ok(select(&path)?.map(|_guard| existing(fs_err::remove_file(path))).transpose()?.flatten().is_some());
+    let (removed, errors): (Vec<_>, Vec<io::Error>) = list(folder)?.into_iter().map(remove).partition_result();
     errors.into_iter().next().map_or_else(|| Ok(removed.into_iter().filter(|&deleted| deleted).count()), Err)
 }

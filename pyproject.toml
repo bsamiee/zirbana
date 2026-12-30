@@ -11,13 +11,15 @@ members = ["sdks/python/zirbana"]
 [tool.ruff]
 cache-dir      = ".cache/.build/ruff"
 extend         = ".cache/lint/ruff/ruff.toml"
-extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,_records,aws,azure,backblaze,cloudflare,connections,digitalocean,doppler,github,google,hostinger,incus,netbird,operations,tailscale}.py", "tests/crates/containers/build/host/fixtures", "tests/crates/definition/configuration/queries", "tests/host/fixtures"]
+extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,_protocol,_records,aws,azure,backblaze,clients,cloudflare,connections,digitalocean,doppler,github,google,granted,hostinger,incus,neon,netbird,operations,tailscale,wireguard}.py", "tests/crates/containers/build/host/fixtures", "tests/crates/definition/configuration/clients", "tests/crates/definition/configuration/queries", "tests/host/fixtures"]
 target-version = "py315"
 
 [tool.ruff.lint.isort]
 no-lines-before = ["third-party", "first-party"]
 
 [tool.ruff.lint.extend-per-file-ignores]
+"crates/definition/configuration/python/clients.py" = ["non-pep695-generic-class", "undocumented-magic-method", "undocumented-public-method", "undocumented-public-module"]
+"crates/definition/configuration/python/clients/_http.py" = ["private-member-access", "yield-in-context-manager-in-async-generator"]
 "crates/definition/configuration/python/queries.py" = ["undocumented-public-method", "undocumented-public-module"]
 "crates/definition/configuration/python/reading.py" = ["subclass-builtin", "undocumented-public-class", "undocumented-public-method", "undocumented-public-module", "unused-import"]
 "sdks/python/zirbana/python/zirbana/_values.py"     = ["private-member-access"]
@@ -33,7 +35,7 @@ include = ["sdks/python/zirbana/python/zirbana/_values.py"]
 rules   = { missing-override-decorator = "ignore" }
 
 [tool.ty.src]
-exclude = ["tests/crates/containers/build/host/fixtures", "tests/crates/definition/configuration/queries", "tests/host/fixtures"]
+exclude = ["tests/crates/containers/build/host/fixtures", "tests/crates/definition/configuration/clients", "tests/crates/definition/configuration/queries", "tests/host/fixtures"]
 
 # --- [TESTS] ----------------------------------------------------------------------------
 

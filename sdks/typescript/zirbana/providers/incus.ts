@@ -2,13 +2,10 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
+import type * as definition from "#definition";
 import { build, type Declared } from "#values";
 
-export type Endpoint = {
-    readonly unix: string;
-} | {
-    readonly https: string;
-};
+export type Endpoint = { readonly unix: string } | { readonly https: string };
 
 /** Image and network of an Incus VM to create. */
 export type Launch = {
@@ -23,16 +20,16 @@ export type Launch = {
 };
 
 export type MachineOptions = {
+    readonly endpoint: Endpoint;
+    readonly project: string;
     readonly cpus?: number;
     readonly credential?: string;
-    readonly endpoint: Endpoint;
     /** Image and network of the VM to create. */
     readonly launch?: Launch;
     /** Memory limit of the VM. */
-    readonly memory?: import("#definition").Size;
+    readonly memory?: definition.Size;
     /** Storage pool of the machine's independent disks. */
     readonly pool?: string;
-    readonly project: string;
 };
 
 /** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */

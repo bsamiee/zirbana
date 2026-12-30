@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipelines;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,8 +15,6 @@ namespace Zirbana;
 
 // --- [OPTIONS]
 
-public sealed record RetryPolicy(int? Attempts = null, TimeSpan? Initial = null, TimeSpan? Cap = null, bool Jitter = false);
-
 public abstract record WorkerOptions
 {
     public ushort Slots { get; init; } = 1;
@@ -24,7 +23,7 @@ public abstract record WorkerOptions
 
     public TimeSpan? GracePeriod { get; init; }
 
-    public RetryPolicy Retry { get; init; } = new();
+    public RetryPolicy? Retry { get; init; }
 
     public string? Version { get; init; }
 
@@ -34,47 +33,30 @@ public abstract record WorkerOptions
 
     private protected virtual IReadOnlyList<Schedule>? Scheduled => null;
 
-    internal WorkerOpening Open(WorkerSource source, string? message) =>
-        new(Protocol.Spoken, source, Slots, new(message is null ? null : JsonElement.Parse(message), Timeout, GracePeriod, Retry, Version, Scheduled));
+    internal Protocol.Initialize Open(Protocol.Source source, string? message, Protocol.WorkerOrigin? origin, string? replica) => new()
+    {
+        Protocol = Protocol.Spoken,
+        Source = source,
+        Slots = Slots,
+        Worker = new()
+        {
+            Message = message is null ? null : JsonElement.Parse(message),
+            Timeout = Timeout,
+            GracePeriod = GracePeriod,
+            Retry = Retry,
+            Version = Version,
+            Origin = origin,
+            Replica = replica,
+            Schedules = Scheduled,
+        },
+    };
 }
-
-[JsonConverter(typeof(JsonStringEnumConverter<MissedTimes>))]
-public enum MissedTimes
-{
-    [JsonStringEnumMemberName("newest")]
-    Newest,
-    [JsonStringEnumMemberName("all")]
-    All,
-    [JsonStringEnumMemberName("skip")]
-    Skip,
-}
-
-public sealed record Schedule(string Cron, string? Name = null, MissedTimes Missed = MissedTimes.Newest);
 
 public sealed record WorkOptions : WorkerOptions
 {
     public IReadOnlyList<Schedule> Schedules { get; init; } = [];
 
     private protected override IReadOnlyList<Schedule>? Scheduled => Schedules is [] ? null : Schedules;
-}
-
-public readonly record struct InitialPosition
-{
-    private readonly GroupPosition? _position;
-
-    private InitialPosition(GroupPosition position) => _position = position;
-
-    public static InitialPosition Start => default;
-
-    public static InitialPosition End { get; } = new(PositionWord.End);
-
-    internal GroupPosition Position => _position ?? PositionWord.Start;
-
-    public static InitialPosition At(long position)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(position);
-        return new(new PositionOffset(position));
-    }
 }
 
 public sealed record SubscribeOptions : WorkerOptions
@@ -93,37 +75,56 @@ internal closed record SessionEnd
     internal sealed record Unreadable(string Line, JsonException Cause) : SessionEnd;
 }
 
+// --- [ENCODING]
+
+internal sealed class MicrosecondsConverter : JsonConverter<TimeSpan>
+{
+    public override TimeSpan Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => throw new NotSupportedException();
+
+    public override void Write(Utf8JsonWriter writer, TimeSpan value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(string.Create(CultureInfo.InvariantCulture, $"{value.Ticks / TimeSpan.TicksPerMicrosecond}us"));
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 public sealed partial class Engine
 {
-    public Task WorkAsync(IJobReceiver queue, Func<Job<JsonElement>, CancellationToken, Task> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
-        WorkAsync(queue, CompleteAfter(handler), options, stopping);
+    private Protocol.WorkerOrigin? Origin => (Variable("ZIRBANA_PROCESS"), Variable("ZIRBANA_RELEASE")) is ({ } process, { } release) ? new() { Process = process, Release = release } : null;
 
-    public Task WorkAsync(IJobReceiver queue, Func<Job<JsonElement>, CancellationToken, Task<Outcome>> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
-        ServeAsync((queue.Store, queue.Name, queue.Url, queue.PoolUrl, null), null, handler, options ?? new(), stopping);
+    // --- [QUEUES]
 
     public Task WorkAsync<TMessage>(IJobReceiver<TMessage> queue, Func<Job<TMessage>, CancellationToken, Task> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
         WorkAsync(queue, CompleteAfter(handler), options, stopping);
 
+    public Task WorkAsync<TMessage>(IJobReceiver<TMessage> queue, Func<Job<TMessage>, CancellationToken, IAsyncEnumerable<JobCommand>> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
+        WorkAsync(queue, Follow(handler), options, stopping);
+
     public Task WorkAsync<TMessage>(IJobReceiver<TMessage> queue, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
-        ServeAsync((queue.Store, queue.Name, queue.Url, queue.PoolUrl, queue.Message), null, handler, options ?? new(), stopping);
+        ServeAsync(queue, null, handler, options ?? new(), stopping);
 
-    public Task SubscribeAsync(StreamConnection stream, string name, Func<Job<JsonElement>, CancellationToken, Task> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
-        SubscribeAsync<JsonElement>(new(stream), name, CompleteAfter(handler), options, stopping);
+    // --- [STREAMS]
 
-    public Task SubscribeAsync(StreamConnection stream, string name, Func<Job<JsonElement>, CancellationToken, Task<Outcome>> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
-        SubscribeAsync<JsonElement>(new(stream), name, handler, options, stopping);
-
-    public Task SubscribeAsync<TMessage>(StreamConnection<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
+    public Task SubscribeAsync<TMessage>(IStreamSubscriber<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
         SubscribeAsync(stream, name, CompleteAfter(handler), options, stopping);
 
     public Task SubscribeAsync<TMessage>(
-        StreamConnection<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, SubscribeOptions? options = null, CancellationToken stopping = default)
+        IStreamSubscriber<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, IAsyncEnumerable<JobCommand>> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
+        SubscribeAsync(stream, name, Follow(handler), options, stopping);
+
+    public Task SubscribeAsync<TMessage>(
+        IStreamSubscriber<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, SubscribeOptions? options = null, CancellationToken stopping = default)
     {
-        (StreamConnection source, SubscribeOptions stated) = (stream.Connection, options ?? new());
-        return ServeAsync((source.Store, source.Name, source.Url, source.PoolUrl, stream.Message), new($"{source.App}/{name}", stated.From.Position), handler, stated, stopping);
+        SubscribeOptions stated = options ?? new();
+        Protocol.InitialPosition from = stated.From switch
+        {
+            { Position: { } position } => new Protocol.InitialPositionAt { At = (ulong)position },
+            { IsEnd: true } => Protocol.InitialPositionName.End,
+            _ => Protocol.InitialPositionName.Start,
+        };
+        return ServeAsync(stream, new() { Name = $"{stream.App}/{name}", From = from }, handler, stated, stopping);
     }
+
+    // --- [HANDLERS]
 
     private static Func<Job<TMessage>, CancellationToken, Task<Outcome>> CompleteAfter<TMessage>(Func<Job<TMessage>, CancellationToken, Task> handler) => async (job, cancelled) =>
     {
@@ -131,25 +132,30 @@ public sealed partial class Engine
         return Outcome.Completed;
     };
 
+    private static Func<Job<TMessage>, CancellationToken, Task<Outcome>> Follow<TMessage>(Func<Job<TMessage>, CancellationToken, IAsyncEnumerable<JobCommand>> handler) =>
+        (job, cancelled) => job.FollowAsync(handler(job, cancelled));
+
+    // --- [SESSIONS]
+
     private async Task ServeAsync<TMessage>(
-        (string Store, string Name, Secret Url, Secret PoolUrl, string? Message) source, ConsumerGroup? group, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, WorkerOptions options, CancellationToken stopping)
+        IJobSource<TMessage> queue, Protocol.Group? group, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, WorkerOptions options, CancellationToken stopping)
     {
         if (stopping.IsCancellationRequested) return;
-        if (source.Store is not "postgres") throw new NotSupportedException($"{source.Name} is on {source.Store}, which has no worker");
-        Payloads payloads = new(options.Json);
-        Channel<WorkerRequest> requests = Channel.CreateUnbounded<WorkerRequest>();
-        requests.Writer.TryWrite(options.Open(new((string)source.Url, (string)source.PoolUrl, source.Name, group), source.Message));
-        Dictionary<string, (Task Handler, JobAttempt Attempt)> deliveries = new(StringComparer.Ordinal);
+        Protocol.Source source = new() { Url = (string)queue.Url, PoolUrl = (string)queue.PoolUrl, Name = queue.Stored, Group = group };
+        byte[] opening = [.. JsonSerializer.SerializeToUtf8Bytes(options.Open(source, queue.Message, Origin, Variable("ZIRBANA_REPLICA")), Protocol.Json.Default.Initialize), (byte)'\n'];
+        JsonSerializerOptions json = new(Payloads.Deepen(options.Json)) { AllowOutOfOrderMetadataProperties = true };
+        Channel<Protocol.Request> requests = Channel.CreateUnbounded<Protocol.Request>();
+        Dictionary<string, (Task Handling, JobAttempt Attempt)> deliveries = new(StringComparer.Ordinal);
         Process child = Attach("work");
         PipeReader output = PipeReader.Create(child.StandardOutput.BaseStream, new(leaveOpen: true));
-        Task sending = SendAsync(child.StandardInput.BaseStream, requests.Reader, WorkerJson.Default.WorkerRequest);
+        Task sending = SendAsync(child.StandardInput.BaseStream, opening, requests.Reader, Protocol.Json.Default.Request);
         SessionEnd end;
-        await using (stopping.Register(() => requests.Writer.TryWrite(WorkerSignal.Shutdown)))
+        await using (stopping.Register(() => requests.Writer.TryWrite(Protocol.RequestShutdown.Shutdown)))
             end = await ReadAsync(output, React).ConfigureAwait(false);
 
         if (end is SessionEnd.Unreadable) child.Signal(PosixSignal.SIGTERM);
-        foreach ((_, JobAttempt attempt) in deliveries.Values) attempt.Revoke();
-        await Task.WhenAll(deliveries.Values.Select(static entry => entry.Handler)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        foreach ((_, JobAttempt attempt) in deliveries.Values) attempt.Revoke(CancellationReason.Lost);
+        await Task.WhenAll(deliveries.Values.Select(static delivery => delivery.Handling)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         requests.Writer.TryComplete();
         await sending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         await output.CompleteAsync().ConfigureAwait(false);
@@ -163,36 +169,40 @@ public sealed partial class Engine
             SessionEnd.Acknowledged or SessionEnd.Lost => new EngineException($"The worker of {source.Name} ended with status {status.ExitCode}. The engine writes its own failures to standard error"),
         };
 
-        void React(WorkerEvent received)
+        void React(Protocol.Response received)
         {
             switch (received)
             {
-                case WorkEvent { Work: var delivered }:
-                    foreach ((string delivery, (Task running, _)) in deliveries)
-                        if (running.IsCompleted) deliveries.Remove(delivery);
+                case Protocol.ResponseWork { Work: var delivered }:
+                    foreach ((string delivery, (Task handling, _)) in deliveries)
+                        if (handling.IsCompleted) deliveries.Remove(delivery);
 
-                    JobAttempt attempt = new(delivered, payloads, requests.Writer);
-                    deliveries[delivered.Token] = (Task.Run(() => attempt.RunAsync(source.Name, handler, options.Failed, stopping), CancellationToken.None), attempt);
+                    JobAttempt attempt = new(delivered, json, requests.Writer);
+                    deliveries[delivered.Delivery] = (Task.Run(() => attempt.RunAsync(source.Name, handler, options.Failed, stopping), CancellationToken.None), attempt);
                     break;
-                case AnswerEvent { Answer: var reply }:
-                    deliveries.GetValueOrDefault(reply.Delivery).Attempt?.Pending(reply.Request)?.TrySetResult(reply.Value);
+                case Protocol.ResponseAnswer { Answer: var answered }:
+                    Find(answered.Delivery)?.Answer(answered.Request, answered.Value);
                     break;
-                case RefusedEvent { Refused: var refusal }:
-                    deliveries.GetValueOrDefault(refusal.Delivery).Attempt?.Pending(refusal.Request)?.TrySetException(new EngineException(refusal.Reason));
+                case Protocol.ResponseRefused { Refused: var refused }:
+                    Find(refused.Delivery)?.Refuse(refused.Request, refused.Reason);
                     break;
-                case CancelEvent { Cancel: var cancelled }:
-                    deliveries.GetValueOrDefault(cancelled.Delivery).Attempt?.Cancel();
+                case Protocol.ResponseCancel { Cancel: var cancelled }:
+                    Find(cancelled.Delivery)?.Cancel(cancelled.Reason);
                     break;
-                case RevokeEvent { Revoke: var revoked }:
-                    deliveries.GetValueOrDefault(revoked.Delivery).Attempt?.Revoke();
+                case Protocol.ResponseRevoke { Revoke: var revoked }:
+                    Find(revoked.Delivery)?.Revoke(revoked.Reason);
                     break;
                 default:
-                    throw new JsonException("The line holds no event of the worker protocol");
+                    throw new JsonException("The line holds no response of the worker protocol");
             }
         }
+
+        JobAttempt? Find(string delivery) => deliveries.GetValueOrDefault(delivery).Attempt;
     }
 
-    private static async Task<SessionEnd> ReadAsync(PipeReader output, Action<WorkerEvent> react)
+    private string? Variable(string name) => (Environment.GetValueOrDefault(name) ?? System.Environment.GetEnvironmentVariable(name)) is { Length: > 0 } value ? value : null;
+
+    private static async Task<SessionEnd> ReadAsync(PipeReader output, Action<Protocol.Response> react)
     {
         string line = "";
         try
@@ -200,8 +210,8 @@ public sealed partial class Engine
             await foreach (string read in LinesAsync(output).ConfigureAwait(false))
             {
                 line = read;
-                WorkerEvent received = JsonSerializer.Deserialize(line, WorkerJson.Default.WorkerEvent);
-                if (received is WorkerSignal) return new SessionEnd.Acknowledged();
+                Protocol.Response received = JsonSerializer.Deserialize(line, Protocol.Json.Default.Response);
+                if (received is Protocol.ResponseShutdown) return new SessionEnd.Acknowledged();
                 react(received);
             }
 
@@ -212,6 +222,8 @@ public sealed partial class Engine
             return new SessionEnd.Unreadable(line, cause);
         }
     }
+
+    // --- [LINES]
 
     private static async IAsyncEnumerable<string> LinesAsync(PipeReader reader)
     {
@@ -229,12 +241,14 @@ public sealed partial class Engine
         }
     }
 
-    private static async Task SendAsync<TRequest>(Stream input, ChannelReader<TRequest> requests, JsonTypeInfo<TRequest> contract)
+    private static async Task SendAsync<TRequest>(Stream input, ReadOnlyMemory<byte> opening, ChannelReader<TRequest> requests, JsonTypeInfo<TRequest> contract)
     {
         using (input)
         {
             try
             {
+                await input.WriteAsync(opening, CancellationToken.None).ConfigureAwait(false);
+                await input.FlushAsync(CancellationToken.None).ConfigureAwait(false);
                 await JsonSerializer.SerializeAsyncEnumerable(input, requests.ReadAllAsync(CancellationToken.None), contract, topLevelValues: true, CancellationToken.None).ConfigureAwait(false);
             }
             catch (IOException)

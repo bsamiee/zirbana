@@ -5,7 +5,12 @@
     default_field_values,
     deref_patterns,
     error_reporter,
+    gen_blocks,
+    impl_restriction,
     ip,
+    macro_attr,
+    macro_derive,
+    macro_metavar_expr,
     map_try_insert,
     negative_impls,
     nonpoison_mutex,
@@ -15,12 +20,14 @@
     sync_nonpoison,
     type_changing_struct_update
 )]
+#![recursion_limit = "256"]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod accounts;
 mod application;
 pub mod changes;
+mod clusters;
 pub mod containers;
 pub mod continuity;
 pub mod controller;
@@ -29,9 +36,10 @@ pub mod development;
 mod errors;
 mod grants;
 pub mod host;
+pub mod images;
 pub mod inspection;
 pub mod machines;
-pub mod network;
+mod network;
 pub mod observation;
 mod operator;
 pub mod plan;
@@ -44,8 +52,12 @@ pub mod state;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use application::process::Launch;
+pub use application::runtime::Launch;
 pub use errors::class::FailureClass;
-pub use errors::{Annotated, Cancel, DeploymentError, Exchange, RecordError};
-pub use grants::Permit;
+pub use errors::failure::{Failure, RunHandle, SuggestedArguments, SuggestedCall, SuggestedPlace, SuggestedRemoval, SuggestedRun};
+pub use errors::{Cancel, DeploymentError, ForeignError, RecordError, ScopedError};
 pub use grants::imports::{Absence, ImportReport, MissingImport};
+pub use network::certificates::Alias;
+pub use network::certificates::renewals::RenewalWindow;
+pub use network::connectivity::callers::CallerPath;
+pub use network::observation::Network;

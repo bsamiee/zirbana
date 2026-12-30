@@ -1,111 +1,150 @@
-use core::{cmp::Reverse, iter};
+use core::{iter, ops::RangeInclusive};
+use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use petgraph::algo::has_path_connecting;
 use petgraph::graphmap::DiGraphMap;
-use zirbana::resource::message::Scalar;
+use serde_json::Value;
+use zirbana::resource::message::{Integer, JsonType, Scalar};
 
-use super::{ATTRIBUTES, identifier};
-use crate::messages::{Body, Declaration, Field, Messages, Others, Type, Word, pascal, unique_names};
-use crate::variables::Variables;
+use super::{file, identifier};
+use crate::access::Access;
+use crate::messages::{Body, Case, Declaration, Field, Mark, Others, Tag, Type, Types, Union, Word, constant_type};
+use crate::names::{pascal, unique_names};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DERIVE: &str = "#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]";
+const DERIVE: &str = "#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]\n";
+
+const JSON: &str = "serde_json::Value";
+
+const UNRECOGNIZED: &str = "Unrecognized";
+
+const UNTAGGED: &str = "#[serde(untagged)]\n";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Module<'app> {
-    messages: &'app Messages<'app>,
-    contents: DiGraphMap<&'app str, ()>,
+struct Module<'types> {
+    types: &'types Types,
+    messages: BTreeSet<&'types str>,
+    contents: DiGraphMap<&'types str, ()>,
 }
 
-impl<'app> From<&'app Messages<'app>> for Module<'app> {
-    fn from(messages: &'app Messages<'app>) -> Self {
-        let contents = messages.declarations.iter().flat_map(|(name, declaration)| parts(messages, name, &declaration.body).into_iter().filter_map(content).map(move |part| (name.as_str(), part)));
-        Self { messages, contents: DiGraphMap::from_edges(contents) }
+impl<'types> Module<'types> {
+    fn new(types: &'types Types, messages: BTreeSet<&'types str>) -> Self {
+        let contents = types.declarations.iter().flat_map(|(name, declaration)| {
+            let parts = declaration.body.annotations().into_iter().flat_map(contents);
+            parts.map(move |part| (name.as_str(), part))
+        });
+        Self { types, messages, contents: DiGraphMap::from_edges(contents) }
     }
-}
 
-impl Module<'_> {
-    fn declaration(&self, name: &str, Declaration { description, body }: &Declaration<'_>) -> String {
+    fn tag(&self, case: &str) -> Option<&'types Tag> { self.types.union_of(case)?.1.tag.as_ref() }
+
+    fn fields(&self, record: &str, fields: &'types [Field]) -> Vec<&'types Field> {
+        let key = if let Some(Tag::Internal(key)) = self.tag(record) { Some(key) } else { None };
+        fields.iter().filter(|field| Some(&field.key) != key).collect()
+    }
+
+    fn annotations(&self) -> impl Iterator<Item = &'types Type> {
+        let written = self.types.declarations.iter().flat_map(move |(name, declaration)| match &declaration.body {
+            Body::Record { fields, others } => self.fields(name, fields).into_iter().map(|field| &field.annotation).chain(others.typed()).collect_vec(),
+            Body::Union(Union { tag: Some(Tag::External), .. }) => Vec::new(),
+            body @ (Body::Words { .. } | Body::Union(_) | Body::Alias(_)) => body.annotations(),
+        });
+        written.chain(&self.types.inline)
+    }
+
+    // --- [DECLARATIONS]
+
+    fn declaration(&self, name: &str, Declaration { description, body }: &'types Declaration) -> Option<String> {
         let declared = match body {
-            Body::Record { fields, others } => self.record(name, &self.messages.fields(name, fields), others),
-            Body::Words(words) => enumeration(name, words),
-            Body::Union { members, tag: Some(tag) } => {
-                let cases = iter::zip(&tag.words, members).map(|(word, member)| (format!("    #[serde(rename = {word:?})]\n"), (*word).to_owned(), member));
-                self.union(name, &format!("tag = {:?}", tag.key), &cases.collect_vec())
+            Body::Record { .. } | Body::Words { .. } if matches!(self.tag(name), Some(Tag::External)) => return None,
+            Body::Record { fields, others } => self.record(name, &self.fields(name, fields), others),
+            Body::Words { words, is_open } => enumeration(name, words, *is_open),
+            Body::Union(union) => self.union(name, union),
+            Body::Alias(target) => {
+                let contained = self.contained(name, target);
+                let is_nominal = self.messages.contains(name) || self.types.is_recursive(name);
+                if is_nominal { format!("{DERIVE}#[serde(transparent)]\npub struct {name}(pub {contained});\n") } else { format!("pub type {name} = {contained};\n") }
             }
-            Body::Union { members, tag: None } => match members.iter().unique_by(|member| annotated(member)).sorted_by_key(|member| self.breadth(member)).collect_vec().as_slice() {
-                [only] => newtype(name, &self.contained(name, only)),
-                several => self.union(name, "untagged", &several.iter().map(|member| (String::new(), label(name, member), *member)).collect_vec()),
-            },
-            Body::Alias(target) => self.alias(name, target),
         };
-        let constants = parts(self.messages, name, body).into_iter().filter_map(|part| if let Type::Word { name: constant, word } = part.leaf() { Some((constant, *word)) } else { None });
-        let constants = constants.map(|(constant, text)| format!("\n{}", enumeration(constant, &[Word { text, description: None }])));
-        format!("{}{declared}{}", documentation("", description.as_deref()), constants.format(""))
+        Some(format!("{}{declared}", documentation("", description.as_deref())))
     }
 
-    fn record(&self, name: &str, fields: &[&Field<'_>], others: &Others<'_>) -> String {
-        let members = unique_names([], fields.iter().map(|field| identifier(field.key)).chain(["others".to_owned()]));
-        let (refusal, rest) = match others {
-            Others::Allowed => ("", None),
-            Others::Refused => ("#[serde(deny_unknown_fields)]\n", None),
-            Others::Typed(value) => ("", members.last().map(|member| format!("    #[serde(flatten)]\n    pub {member}: std::collections::BTreeMap<String, {}>,\n", annotated(value)))),
-        };
-        let fields = iter::zip(fields, &members).map(|(Field { key, description, is_required, annotation }, member)| {
-            let rename = (member.trim_start_matches("r#") != *key).then(|| format!("rename = {key:?}"));
+    fn record(&self, name: &str, fields: &[&Field], others: &Others) -> String {
+        let members = unique_names([], fields.iter().map(|field| identifier(&field.key)).chain(["others".to_owned()]));
+        let refusal = if matches!(others, Others::Refused) { "#[serde(deny_unknown_fields)]\n" } else { "" };
+        let default = if fields.iter().any(|field| field.is_required) { "" } else { "Default, " };
+        let rest = others.typed().zip(members.last()).map(|(value, member)| format!("    #[serde(flatten)]\n    pub {member}: std::collections::BTreeMap<String, {}>,\n", annotated(value)));
+        let fields = iter::zip(fields, &members).map(|(Field { key, description, is_required, is_deprecated, annotation }, member)| {
+            let rename = (member.trim_start_matches("r#") != key).then(|| format!("rename = {key:?}"));
             let absence = (!is_required).then(|| r#"default, skip_serializing_if = "Option::is_none""#.to_owned());
             let attributes = iter::chain(rename, absence).join(", ");
             let attributes = if attributes.is_empty() { attributes } else { format!("    #[serde({attributes})]\n") };
+            let deprecation = if *is_deprecated { "    #[deprecated]\n" } else { "" };
             let annotation = match annotation {
-                Type::Nullable(value) if !is_required => self.contained(name, value),
-                annotation => self.contained(name, annotation),
+                annotation if *is_required => self.contained(name, annotation),
+                Type::Nullable(value) => format!("Option<{}>", self.contained(name, value)),
+                annotation => format!("Option<{}>", self.contained(name, annotation)),
             };
-            let annotation = if *is_required { annotation } else { format!("Option<{annotation}>") };
-            format!("{}{attributes}    pub {member}: {annotation},\n", documentation("    ", description.as_deref()))
+            format!("{}{deprecation}{attributes}    pub {member}: {annotation},\n", documentation("    ", description.as_deref()))
         });
-        format!("{DERIVE}\n{refusal}pub struct {name} {{\n{}}}\n", fields.chain(rest).format(""))
+        format!("#[derive(Debug, Clone, {default}PartialEq, serde::Deserialize, serde::Serialize)]\n{refusal}pub struct {name} {{\n{}}}\n", fields.chain(rest).format(""))
     }
 
-    fn union(&self, name: &str, representation: &str, cases: &[(String, String, &Type<'_>)]) -> String {
-        let variants = unique_names(["Self"], cases.iter().map(|(_, word, _)| pascal(word)));
-        let variants = iter::zip(cases, variants).map(|((rename, _, member), variant)| format!("{rename}    {variant}({}),\n", self.contained(name, member)));
-        format!("{DERIVE}\n#[serde({representation})]\npub enum {name} {{\n{}}}\n", variants.format(""))
-    }
+    // --- [UNIONS]
 
-    fn breadth(&self, member: &Type<'_>) -> (u8, Reverse<usize>) {
-        let rank = |group| (group, Reverse(0));
-        match member {
-            Type::Word { .. } => rank(0),
-            Type::Constant(_) | Type::Scalar(Scalar::Integer | Scalar::Boolean | Scalar::Null) => rank(1),
-            Type::Scalar(Scalar::Number | Scalar::String) | Type::Map(_) => rank(2),
-            Type::List(part) | Type::Nullable(part) if part.declaration().is_none() => self.breadth(part),
-            Type::List(_) | Type::Nullable(_) => rank(3),
-            Type::Named(name) => match self.messages.declarations.get(name).map(|declaration| &declaration.body) {
-                Some(Body::Words(_)) => rank(0),
-                Some(Body::Record { fields, others }) => {
-                    let required = fields.iter().filter(|field| field.is_required).count();
-                    let is_open = !matches!(others, Others::Refused);
-                    (if is_open && required == 0 { 3 } else { u8::from(is_open) }, Reverse(required))
+    fn union(&self, name: &str, union: &Union) -> String {
+        let Union { cases, tag, is_open } = union;
+        let names = unique_names(["Self", UNRECOGNIZED], cases.iter().map(|case| pascal(&case.label)));
+        let variants = iter::zip(cases, &names).map(|(case, variant)| (case, format!("    {variant}({}),\n", self.contained(name, &case.annotation))));
+        let other = is_open.then(|| format!("    {UNRECOGNIZED}({JSON}),\n"));
+        match tag {
+            Some(tag) => {
+                let other = other.map(|variant| format!("    {UNTAGGED}{variant}"));
+                match tag {
+                    Tag::Internal(key) => {
+                        let variants = variants.map(|(case, variant)| format!("    #[serde(rename = {:?})]\n{variant}", case.label));
+                        format!("{DERIVE}#[serde(tag = {key:?})]\npub enum {name} {{\n{}}}\n", variants.chain(other).format(""))
+                    }
+                    Tag::External => format!("{DERIVE}pub enum {name} {{\n{}}}\n", self.external(name, cases).into_iter().chain(other).format("")),
                 }
-                Some(Body::Alias(target)) if !self.messages.is_recursive(name) => self.breadth(target),
-                Some(Body::Alias(_) | Body::Union { .. }) | None => rank(3),
-            },
+            }
+            None if union.is_read_by_mark() => {
+                let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n";
+                let reading = reading(name, iter::zip(cases, &names), *is_open);
+                format!("{derive}{UNTAGGED}pub enum {name} {{\n{}}}\n\n{reading}", variants.map(|(_, variant)| variant).chain(other).format(""))
+            }
+            None => format!("{DERIVE}{UNTAGGED}pub enum {name} {{\n{}}}\n", variants.map(|(_, variant)| variant).chain(other).format("")),
         }
     }
 
-    fn alias(&self, name: &str, target: &Type<'_>) -> String {
-        let is_root = self.messages.names.values().any(|root| root == name);
-        let is_nominal = matches!(target, Type::Named(next) if self.messages.target(next).is_none());
-        let contained = self.contained(name, target);
-        if is_nominal || !is_root && !self.messages.is_recursive(name) { format!("pub type {name} = {contained};\n") } else { newtype(name, &contained) }
+    fn external(&self, name: &str, cases: &[Case]) -> Vec<String> {
+        let words = cases.iter().flat_map(|case| match &case.annotation {
+            Type::Word { word, .. } => vec![(word, None, None)],
+            Type::Named(declared) => self.types.declarations.get(declared).map_or_default(|Declaration { description, body }| match body {
+                Body::Record { fields, .. } => fields.iter().map(|field| (&field.key, Some(&field.annotation), description.as_deref())).collect_vec(),
+                Body::Words { words, .. } => words.iter().map(|word| (&word.text, None, word.description.as_deref())).collect_vec(),
+                Body::Union(_) | Body::Alias(_) => Vec::new(),
+            }),
+            Type::Any | Type::Scalar(_) | Type::Constants(_) | Type::List(_) | Type::Map { .. } | Type::Tuple { .. } | Type::Nullable(_) => Vec::new(),
+        });
+        let words = words.collect_vec();
+        let names = unique_names(["Self", UNRECOGNIZED], words.iter().map(|(word, ..)| pascal(word)));
+        let variants = iter::zip(words, names).map(|((word, content, description), variant)| {
+            let content = content.map_or_default(|content| format!("({})", self.contained(name, content)));
+            format!("{}    #[serde(rename = {word:?})]\n    {variant}{content},\n", documentation("    ", description))
+        });
+        variants.collect()
     }
 
-    fn contained(&self, owner: &str, annotation: &Type<'_>) -> String {
+    // --- [CONTENTS]
+
+    fn contained(&self, owner: &str, annotation: &Type) -> String {
         match annotation {
             Type::Nullable(value) => format!("Option<{}>", self.contained(owner, value)),
+            Type::Tuple { items, .. } => tuple(items, |item| self.contained(owner, item)),
             Type::Named(name) if name.as_str() <= owner && has_path_connecting(&self.contents, name.as_str(), owner, None) => format!("Box<{name}>"),
             annotation => annotated(annotation),
         }
@@ -114,76 +153,123 @@ impl Module<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn render(variables: &Variables<'_>) -> String {
-    let module = Module::from(&variables.messages);
-    let declarations = variables.messages.declarations.iter().map(|(name, declaration)| module.declaration(name, declaration)).join("\n");
-    format!("// {}\n{ATTRIBUTES}\n\n{declarations}", variables.heading("Messages"))
+pub(super) fn render(access: &Access<'_>) -> String { file(access, "Messages", &declarations(&access.messages.types, access.messages.names.values().map(String::as_str))) }
+
+pub(super) fn declarations<'types>(types: &'types Types, messages: impl IntoIterator<Item = &'types str>) -> String {
+    let module = Module::new(types, messages.into_iter().collect());
+    let declarations = types.declarations.iter().filter_map(|(name, declaration)| module.declaration(name, declaration));
+    declarations.chain(constants(module.annotations())).join("\n")
 }
 
 // --- [DECLARATIONS]
 
-fn enumeration(name: &str, words: &[Word<'_>]) -> String {
-    let variants = unique_names(["Self"], words.iter().map(|word| pascal(word.text)));
-    let variants =
-        iter::zip(words, variants).map(|(Word { text, description }, variant)| format!("{}    #[serde(rename = {text:?})]\n    {variant},\n", documentation("    ", description.as_deref())));
-    format!("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]\npub enum {name} {{\n{}}}\n", variants.format(""))
+fn constants<'types>(types: impl Iterator<Item = &'types Type>) -> impl Iterator<Item = String> {
+    let words = types.flat_map(Type::parts).filter_map(|part| if let Type::Word { name, word } = part { Some((name, word)) } else { None });
+    words.unique().map(|(name, word)| enumeration(name, &[Word { text: word.clone(), description: None }], false))
 }
 
-fn newtype(name: &str, contained: &str) -> String { format!("{DERIVE}\n#[serde(transparent)]\npub struct {name}(pub {contained});\n") }
+fn enumeration(name: &str, words: &[Word], is_open: bool) -> String {
+    let variants = unique_names(["Self", UNRECOGNIZED], words.iter().map(|word| pascal(&word.text)));
+    let variants =
+        iter::zip(words, variants).map(|(Word { text, description }, variant)| format!("{}    #[serde(rename = {text:?})]\n    {variant},\n", documentation("    ", description.as_deref())));
+    let (copy, other) = if is_open { ("", Some(format!("    {UNTAGGED}    {UNRECOGNIZED}(String),\n"))) } else { ("Copy, ", None) };
+    let derive = format!("#[derive(Debug, Clone, {copy}PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize)]\n");
+    format!("{derive}pub enum {name} {{\n{}}}\n", variants.chain(other).format(""))
+}
 
-fn documentation(indentation: &str, text: Option<&str>) -> String { text.map_or_default(|text| format!("{indentation}/// {text}\n")) }
+fn reading<'case>(name: &str, cases: impl Iterator<Item = (&'case Case, &'case String)>, is_open: bool) -> String {
+    let cases = cases.filter_map(|(case, variant)| Some(format!("if {} {{\n            serde_json::from_value(value).map(Self::{variant})\n        }} else ", condition(case.mark.as_ref()?))));
+    let other = if is_open { format!("Ok(Self::{UNRECOGNIZED}(value))") } else { format!("Err(serde::de::Error::custom(\"no case of `{name}` has this form\"))") };
+    format!(
+        "impl<'de> serde::Deserialize<'de> for {name} {{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {{
+        let value = <{JSON} as serde::Deserialize>::deserialize(deserializer)?;
+        let case: Result<Self, serde_json::Error> = {}{{
+            {other}
+        }};
+        case.map_err(serde::de::Error::custom)
+    }}
+}}
+",
+        cases.format("")
+    )
+}
+
+fn condition(mark: &Mark) -> String {
+    match mark {
+        Mark::Constant { key, values } => values.iter().map(|value| format!("value[{key:?}] == {}", literal(value))).join(" || "),
+        Mark::Property(keys) => keys.iter().map(|key| format!("value.get({key:?}).is_some()")).join(" || "),
+        Mark::Types(types) => types.iter().map(is_type).join(" || "),
+    }
+}
+
+const fn is_type(word: JsonType) -> &'static str {
+    match word {
+        JsonType::Null => "value.is_null()",
+        JsonType::Boolean => "value.is_boolean()",
+        JsonType::Integer => "value.is_i64() || value.is_u64()",
+        JsonType::Number => "value.is_number()",
+        JsonType::String => "value.is_string()",
+        JsonType::Array => "value.is_array()",
+        JsonType::Object => "value.is_object()",
+    }
+}
+
+fn literal(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("{text:?}"),
+        Value::Number(number) => format!("{number}_{}", if number.is_i64() { "i64" } else { "u64" }),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
+    }
+}
+
+pub(super) fn documentation(indentation: &str, text: Option<&str>) -> String { text.map_or_default(|text| format!("{indentation}/// {text}\n")) }
 
 // --- [ANNOTATIONS]
 
-fn annotated(annotation: &Type<'_>) -> String {
+pub(super) fn annotated(annotation: &Type) -> String {
     match annotation {
+        Type::Any => JSON.to_owned(),
         Type::Scalar(scalar) => scalar_name(*scalar).to_owned(),
-        Type::Constant(value) => scalar_name(Scalar::from(*value)).to_owned(),
+        Type::Constants(values) => scalar_name(constant_type(values)).to_owned(),
         Type::Word { name, .. } | Type::Named(name) => name.clone(),
         Type::List(item) => format!("Vec<{}>", annotated(item)),
-        Type::Map(value) => format!("std::collections::BTreeMap<String, {}>", annotated(value)),
+        Type::Map { names, values } => format!("std::collections::BTreeMap<{}, {}>", names.as_deref().unwrap_or("String"), annotated(values)),
+        Type::Tuple { items, .. } => tuple(items, annotated),
         Type::Nullable(value) => format!("Option<{}>", annotated(value)),
     }
 }
 
-fn parts<'part, 'app>(messages: &Messages<'app>, name: &str, body: &'part Body<'app>) -> Vec<&'part Type<'app>> {
-    match body {
-        Body::Record { fields, others } => {
-            let others = if let Others::Typed(value) = others { Some(value) } else { None };
-            messages.fields(name, fields).into_iter().map(|field| &field.annotation).chain(others).collect()
-        }
-        Body::Words(_) => Vec::new(),
-        Body::Union { members, .. } => members.iter().collect(),
-        Body::Alias(target) => vec![target],
-    }
-}
+fn tuple(items: &[Type], annotated: impl Fn(&Type) -> String) -> String { format!("({})", items.iter().map(|item| format!("{},", annotated(item))).join(" ")) }
 
-fn content<'part>(annotation: &'part Type<'_>) -> Option<&'part str> {
+fn contents(annotation: &Type) -> Vec<&str> {
     match annotation {
-        Type::Named(name) => Some(name),
-        Type::Nullable(value) => content(value),
-        Type::Scalar(_) | Type::Constant(_) | Type::Word { .. } | Type::List(_) | Type::Map(_) => None,
+        Type::Named(name) => vec![name],
+        Type::Nullable(value) => contents(value),
+        Type::Tuple { items, .. } => items.iter().flat_map(contents).collect(),
+        Type::Any | Type::Scalar(_) | Type::Constants(_) | Type::Word { .. } | Type::List(_) | Type::Map { .. } => Vec::new(),
     }
 }
 
-fn label(union: &str, member: &Type<'_>) -> String {
-    match member {
-        Type::Scalar(scalar) => scalar.to_string(),
-        Type::Constant(value) => Scalar::from(*value).to_string(),
-        Type::Word { word, .. } => (*word).to_owned(),
-        Type::List(_) => "list".to_owned(),
-        Type::Map(_) => "map".to_owned(),
-        Type::Nullable(value) => label(union, value),
-        Type::Named(name) => name.strip_prefix(union).unwrap_or(name).to_owned(),
-    }
-}
-
-const fn scalar_name(scalar: Scalar) -> &'static str {
+fn scalar_name(scalar: Scalar) -> &'static str {
     match scalar {
         Scalar::String => "String",
         Scalar::Number => "f64",
-        Scalar::Integer => "i64",
+        Scalar::Integer(integer) => integer_name(integer),
         Scalar::Boolean => "bool",
         Scalar::Null => "()",
     }
+}
+
+fn integer_name(integer: Integer) -> &'static str {
+    let widths: [(&str, RangeInclusive<i128>); 6] = [
+        ("u8", 0..=u8::MAX.into()),
+        ("i8", i8::MIN.into()..=i8::MAX.into()),
+        ("u16", 0..=u16::MAX.into()),
+        ("i16", i16::MIN.into()..=i16::MAX.into()),
+        ("u32", 0..=u32::MAX.into()),
+        ("i32", i32::MIN.into()..=i32::MAX.into()),
+    ];
+    let narrowest = widths.iter().find(|(_, range)| integer.is_within(range)).map(|(name, _)| *name);
+    narrowest.unwrap_or(if integer.is_unsigned() { "u64" } else { "i64" })
 }

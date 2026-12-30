@@ -1,6 +1,5 @@
-use core::{iter, mem, num::NonZero, ops::ControlFlow};
-use std::collections::{BTreeMap, btree_map::Entry};
-use std::sync::Arc;
+use core::{iter, mem, num::NonZero, ops::ControlFlow, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
@@ -8,41 +7,14 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::attempt::{Attempt, Call, Cancellation, Reply};
-use super::workflow::Answer;
-use super::{Draining, WorkerConfig};
+use super::{Command, Input, Revocation, attempt::Attempt};
+use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
 use crate::job::{CancellationReason, Envelope, Lease};
-use crate::schedule::{MissedTimes, Schedule};
-use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest};
+use crate::schedule::Schedule;
+use crate::store::{DeliveryChange, Draining, LeaseRequest, LeaseStatus, Leased, ScheduleState, WorkerActivity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [EXCHANGE]
-
-#[derive(Debug)]
-pub(crate) enum Input {
-    Tick,
-    Changed,
-    ShutdownRequested,
-    Abandoned,
-    Called { delivery: Uuid, call: Call },
-    Recorded { delivery: Uuid, request: u32, answer: Result<Answer, JobsError> },
-    Leased(Result<Leased, JobsError>),
-    Updated { changes: Vec<(Lease, DeliveryChange)>, result: Result<Vec<LeaseStatus>, JobsError> },
-    Scheduled { schedule: usize, result: Result<ScheduleState, JobsError> },
-}
-
-#[derive(Debug)]
-pub(crate) enum Command {
-    Ready,
-    Answer(Reply<Answer>, Result<Answer, JobsError>),
-    Completed(Reply<()>, Result<(), JobsError>),
-    Record { request: u32, step: StepRequest },
-    Lease(Arc<LeaseRequest>),
-    Update(Vec<(Lease, DeliveryChange)>),
-    EnqueueScheduled { schedule: usize, name: String, due: Option<Timestamp> },
-}
 
 // --- [LEASES]
 
@@ -81,13 +53,7 @@ impl ScheduleCursor {
     fn advance(&mut self, ScheduleState { last, clock }: ScheduleState, now: Instant) {
         let Schedule { cron, missed, .. } = &self.schedule;
         let opened = *self.opened.get_or_insert(clock);
-        let (newest, after) = match (missed, last) {
-            (MissedTimes::All, Some(last)) => (cron.following(last), Some(last)),
-            (MissedTimes::All, None) => (cron.newest(opened), None),
-            (MissedTimes::Newest, last) => (cron.newest(clock), last),
-            (MissedTimes::Skip, last) => (cron.newest(clock), last.max(Some(opened))),
-        };
-        let next = newest.filter(|&slot| slot <= clock && Some(slot) > after).or_else(|| cron.following(clock));
+        let next = cron.due(*missed, last, opened, clock).next().or_else(|| cron.following(clock));
         let wait = next.map_or(SignedDuration::MAX, |slot| slot.duration_since(clock)).clamp(SignedDuration::ZERO, SignedDuration::from_mins(1));
         self.due = next.filter(|&slot| slot <= clock + wait);
         self.next = Some(now + wait.unsigned_abs());
@@ -105,6 +71,9 @@ pub(super) struct WorkerState {
     attempts: BTreeMap<Uuid, Attempt> = BTreeMap::new(),
     batch: usize = usize::MAX,
     is_updating: bool = false,
+    slots: u16 = 0,
+    settled: u64 = 0,
+    handled: Duration = Duration::ZERO,
     shutdown: Option<Shutdown> = None,
     failure: Option<JobsError> = None,
 }
@@ -122,7 +91,7 @@ impl WorkerState {
     }
 
     pub(super) fn step(&mut self, input: Input, now: Instant, wall: Timestamp, slots: Option<u16>) -> (Vec<Command>, ControlFlow<Result<(), JobsError>, Option<Instant>>) {
-        let (handling_until, ending) = self.shutdown.map(|shutdown| (shutdown.handling_until, CancellationReason::Shutdown)).unzip();
+        let (handling_until, drain) = self.shutdown.map(|shutdown| (shutdown.handling_until, CancellationReason::Shutdown)).unzip();
         self.attempts.values_mut().for_each(|attempt| attempt.expire(now, handling_until, &self.config));
         let mut commands = Vec::new();
         match input {
@@ -130,14 +99,15 @@ impl WorkerState {
             Input::Changed => self.lease_by(Some(now)),
             Input::ShutdownRequested => self.drain(now),
             Input::Abandoned => self.abandon(now),
-            Input::Called { delivery, call } => commands.extend(self.advance(delivery, now, |attempt, config| attempt.call(call, ending, now, config))),
-            Input::Recorded { delivery, request, answer } => commands.extend(self.advance(delivery, now, |attempt, config| attempt.recorded(request, answer, now, config))),
+            Input::Called { delivery, call } => commands.extend(self.attempts.get_mut(&delivery).map_or_default(|attempt| attempt.call(call, drain, now, &self.config))),
+            Input::Recorded { delivery, request, record } => commands.extend(self.attempts.get_mut(&delivery).map_or_default(|attempt| attempt.recorded(request, record, drain, now, &self.config))),
             Input::Leased(leased) => self.leased(leased, now),
             Input::Updated { changes, result: Ok(statuses) } => commands.extend(self.updated(changes, statuses, now)),
             Input::Updated { changes, result: Err(failure) } => commands.extend(self.update_failed(&changes, failure, now)),
             Input::Scheduled { schedule, result } => self.scheduled(schedule, result, now, wall),
         }
-        let is_ready = slots.is_some_and(|count| self.failure.is_some() || count > 0 && self.attempts.values().any(Attempt::is_unread));
+        self.remove_ended(now);
+        let is_ready = slots.is_some_and(|count| self.failure.is_some() || count > 0 && self.attempts.values().any(|attempt| attempt.is_ready(now)));
         commands.extend(self.update(now));
         commands.extend(is_ready.then_some(Command::Ready));
         commands.extend(self.request_leases(now, slots.filter(|_| !is_ready)));
@@ -152,19 +122,21 @@ impl WorkerState {
             Some(Shutdown { until, .. }) if until <= now =>
                 ControlFlow::Break(Err(JobsError::IncompleteShutdown { leases: self.attempts.values().map(|attempt| attempt.lease).collect(), unconfirmed: submitted.unwrap_or_default().to_vec() })),
             shutdown => {
-                let updates = self.attempts.values().filter(|_| !self.is_updating).map(|attempt| attempt.next_update);
-                let handlers = self.attempts.values().flat_map(|attempt| attempt.deadlines(&self.config));
+                let updates = self.attempts.values().filter(|_| !self.is_updating).filter_map(Attempt::next_update);
+                let limits = self.attempts.values().flat_map(Attempt::limits);
                 let ends = shutdown.into_iter().flat_map(|shutdown| [shutdown.handling_until, shutdown.until]);
-                let times = iter::chain(self.next_lease, self.cursors.iter().filter_map(|cursor| cursor.next)).chain(updates).chain(handlers).chain(ends);
+                let times = iter::chain(self.next_lease, self.cursors.iter().filter_map(|cursor| cursor.next)).chain(updates).chain(limits).chain(ends);
                 ControlFlow::Continue(times.filter(|at| *at > now).min())
             }
         }
     }
 
-    pub(super) fn next_event(&mut self, now: Instant, available: Option<NonZero<u16>>) -> Option<Result<(Envelope, watch::Receiver<Option<Cancellation>>), JobsError>> {
-        let start = |_| self.attempts.values_mut().filter(|attempt| attempt.is_unread()).find_map(|attempt| attempt.start(now, &self.config));
+    pub(super) fn next_event(&mut self, now: Instant, available: Option<NonZero<u16>>) -> Option<Result<(Envelope, watch::Receiver<Option<Revocation>>), JobsError>> {
+        let start = |_| self.attempts.values_mut().filter(|attempt| attempt.is_ready(now)).find_map(|attempt| attempt.start(now, &self.config));
         self.failure.take().map(Err).or_else(|| available.and_then(start).map(Ok))
     }
+
+    pub(super) fn offer(&mut self, free: u16) { self.slots = free.saturating_add(u16::try_from(self.attempts.values().filter_map(Attempt::started).count()).unwrap_or(u16::MAX)); }
 
     fn fail(&mut self, failure: JobsError) { self.failure = self.failure.take().or((!failure.is_transient()).then_some(failure)); }
 
@@ -184,30 +156,25 @@ impl WorkerState {
         self.attempts.values_mut().for_each(|attempt| attempt.give_back(now.min(shutdown.handling_until), &self.config));
     }
 
-    pub(super) fn draining(&self) -> Option<Draining> {
-        let Shutdown { handling_until, until } = self.shutdown?;
-        let jobs = |running| self.attempts.values().filter(|attempt| attempt.is_running() == running).map(|attempt| attempt.lease.id).collect();
-        Some(Draining { handling: jobs(true), settling: jobs(false), leasing: self.leasing.submitted().is_some(), handling_until: handling_until.min(until), shutdown_until: until })
-    }
-
     // --- [ATTEMPTS]
 
-    fn advance(&mut self, delivery: Uuid, now: Instant, step: impl FnOnce(&mut Attempt, &WorkerConfig) -> ControlFlow<Vec<Command>, Vec<Command>>) -> Vec<Command> {
-        let Entry::Occupied(mut attempt) = self.attempts.entry(delivery) else { return Vec::new() };
-        match step(attempt.get_mut(), &self.config) {
-            ControlFlow::Continue(commands) => commands,
-            ControlFlow::Break(commands) => {
-                let next = attempt.remove().next_lease(now);
-                self.lease_by(next);
-                commands
-            }
-        }
+    fn remove_ended(&mut self, now: Instant) {
+        let ended = self.attempts.extract_if(.., |_, attempt| attempt.is_over()).map(|(_, attempt)| attempt).collect::<Vec<_>>();
+        self.handled += ended.iter().map(|attempt| attempt.handled).sum::<Duration>();
+        self.settled += ended.iter().map(|attempt| u64::from(attempt.is_recorded())).sum::<u64>();
+        self.lease_by(ended.iter().filter_map(|attempt| attempt.next_lease(now)).min());
     }
 
-    fn end(&mut self, lease: Lease, refusal: Option<JobsError>, now: Instant) -> Option<Command> {
-        let attempt = self.attempts.remove(&lease.delivery)?;
-        self.lease_by(attempt.next_lease(now));
-        attempt.end(refusal, now, &self.config)
+    pub(super) fn activity(&self) -> WorkerActivity {
+        WorkerActivity {
+            slots: self.slots,
+            settled: self.settled,
+            handled: self.handled + self.attempts.values().map(|attempt| attempt.handled).sum::<Duration>(),
+            handling: self.attempts.values().filter_map(|attempt| Some((attempt.lease.id, attempt.started()?))).collect(),
+            settling: self.attempts.values().filter(|attempt| attempt.is_settling()).map(|attempt| attempt.lease.id).collect(),
+            is_leasing: self.leasing.submitted().is_some(),
+            draining: self.shutdown.map(|Shutdown { handling_until, until }| Draining { handling_until: handling_until.min(until), until }),
+        }
     }
 
     // --- [LEASES]
@@ -228,12 +195,11 @@ impl WorkerState {
     fn leased(&mut self, leased: Result<Leased, JobsError>, now: Instant) {
         let Leasing::Asked { request, at } = mem::replace(&mut self.leasing, Leasing::Idle) else { return };
         match leased {
-            Ok(Leased { envelopes, next_visible }) => {
+            Ok(Leased { grants, next_visible }) => {
                 let renewal = self.config.lease.get() / 2;
-                let present = self.config.version.as_ref().map(|_| now + renewal);
-                self.lease_by(envelopes.first().map(|_| now).or_else(|| next_visible.into_iter().chain(present).min()));
-                self.attempts.extend(envelopes.into_iter().map(|envelope| (envelope.lease.delivery, Attempt::new(envelope, at + renewal, now, &self.config))));
-                self.attempts.values_mut().filter(|attempt| self.shutdown.is_some() && attempt.is_unread()).for_each(|attempt| attempt.give_back(now, &self.config));
+                self.lease_by(grants.first().map(|_| now).or(next_visible));
+                self.attempts.extend(grants.into_iter().map(|grant| (grant.envelope.lease.delivery, Attempt::new(grant, at + renewal, now, &self.config))));
+                self.attempts.values_mut().filter(|attempt| attempt.is_unread() && (self.shutdown.is_some() || !attempt.is_ready(now))).for_each(|attempt| attempt.give_back(now, &self.config));
             }
             Err(failure) => {
                 let is_unanswered = failure.is_transient() && request.submitted().is_some();
@@ -248,7 +214,7 @@ impl WorkerState {
 
     fn update(&mut self, now: Instant) -> Option<Command> {
         let renewal = now + self.config.lease.get() / 2;
-        let due = self.attempts.values_mut().filter(|attempt| !self.is_updating && attempt.next_update <= now).sorted_by_key(|attempt| attempt.next_update);
+        let due = self.attempts.values_mut().filter(|attempt| !self.is_updating && attempt.next_update().is_some_and(|at| at <= now)).sorted_by_key(|attempt| attempt.next_update());
         let changes = due.take(self.batch).map(|attempt| attempt.update(renewal)).collect::<Vec<_>>();
         self.is_updating |= !changes.is_empty();
         (!changes.is_empty()).then_some(Command::Update(changes))
@@ -256,16 +222,16 @@ impl WorkerState {
 
     fn updated(&mut self, changes: Vec<(Lease, DeliveryChange)>, statuses: Vec<LeaseStatus>, now: Instant) -> Vec<Command> {
         (self.is_updating, self.batch) = (false, self.batch.saturating_mul(2));
-        let answers = iter::zip(changes, statuses).filter_map(|((lease, change), status)| match status {
-            #[cfg(feature = "postgres")]
-            LeaseStatus::Busy => {
-                self.attempts.get_mut(&lease.delivery)?.postpone(now, &self.config);
-                None
+        let answers = iter::zip(changes, statuses).filter_map(|((lease, change), status)| {
+            let attempt = self.attempts.get_mut(&lease.delivery)?;
+            match (status, change) {
+                (LeaseStatus::Busy, _) => attempt.postpone(now, &self.config),
+                (LeaseStatus::Applied, DeliveryChange::Renew) => attempt.renewed(),
+                (LeaseStatus::Applied, _) => return attempt.applied(None),
+                (LeaseStatus::Diverged, _) => return attempt.applied(Some(JobsError::UnreadSteps { id: lease.id })),
+                (LeaseStatus::Lost, _) => return attempt.lost(lease.lost(), now, &self.config),
             }
-            LeaseStatus::Applied if change == DeliveryChange::Renew => None,
-            LeaseStatus::Applied => self.end(lease, None, now),
-            LeaseStatus::Diverged => self.end(lease, Some(JobsError::UnreadSteps { id: lease.id }), now),
-            LeaseStatus::Lost => self.end(lease, Some(lease.lost()), now),
+            None
         });
         answers.collect()
     }
@@ -274,13 +240,13 @@ impl WorkerState {
         (self.is_updating, self.batch) = (false, changes.len().div_ceil(2));
         match (failure.is_transient(), changes) {
             (false, [(lease, _)]) => {
-                let is_awaited = self.attempts.get(&lease.delivery).is_some_and(Attempt::is_awaited);
-                (!is_awaited).then(|| self.fail(failure.clone()));
-                self.end(*lease, Some(failure), now)
+                let answer = self.attempts.get_mut(&lease.delivery).and_then(|attempt| attempt.lost(failure.clone(), now, &self.config));
+                answer.is_none().then(|| self.fail(failure));
+                answer
             }
             (is_transient, changes) => {
                 let next = if is_transient { now + self.config.retry_interval() } else { now };
-                changes.iter().for_each(|(lease, _)| _ = self.attempts.entry(lease.delivery).and_modify(|attempt| attempt.next_update = next));
+                changes.iter().for_each(|(lease, _)| _ = self.attempts.entry(lease.delivery).and_modify(|attempt| attempt.update_again(next)));
                 None
             }
         }

@@ -6,7 +6,6 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc;
 use std::{fs::File, process::Stdio, thread};
 
-use futures::FutureExt;
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
@@ -15,7 +14,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use vt100::{Color, Parser};
 use zirbana_terminal::standard_streams::Reader;
-use zirbana_terminal::status_lines::{Amount, LineWriter, Status, StatusLines, Unit};
+use zirbana_terminal::status_lines::{Amount, Status, StatusLines, Unit};
 
 use super::process::{DEADLINE, caller};
 use super::pty;
@@ -171,7 +170,7 @@ async fn a_process_has_one_set_of_status_lines_and_writes_to_every_terminal() ->
     on_a_terminal(async {
         let ((mut screen, peer), (mut other, second)) = (Emulator::open(8, 40)?, Emulator::open(8, 40)?);
         let lines = StatusLines::open(peer.as_fd())?;
-        assert_eq!(StatusLines::open(second.as_fd()).map(drop).map_err(|failure| failure.source.kind()), Err(ErrorKind::ResourceBusy), "a second set of lines");
+        assert_eq!(StatusLines::open(second.as_fd()).map(drop).map_err(|failure| failure.kind()), Err(ErrorKind::ResourceBusy), "a second set of lines");
         lines.show([status("api", "builds", None)]);
         writeln!(lines.writer(second.as_fd(), "")?, "elsewhere")?;
         other.shows(&["elsewhere"]).await?;
@@ -207,10 +206,8 @@ fn without_a_terminal_output_stays_as_printed_and_status_lines_are_left_out() ->
     Ok(())
 }
 
-#[rstest]
-#[case::through_std(|program: &mut LineWriter, text: &[u8]| Write::write_all(program, text))]
-#[case::through_tokio(|program: &mut LineWriter, text: &[u8]| AsyncWriteExt::write_all(program, text).now_or_never().ok_or(ErrorKind::WouldBlock)?)]
-fn a_pipe_that_stands_still_stops_no_program_and_loses_nothing(#[case] write: fn(&mut LineWriter, &[u8]) -> io::Result<()>) -> Result<(), Box<dyn Error>> {
+#[test]
+fn a_pipe_that_stands_still_stops_no_program_and_loses_nothing() -> Result<(), Box<dyn Error>> {
     let text = "a line\n".repeat(1 << 15);
     let (reader, stream) = io::pipe()?;
     let lines = StatusLines::open(stream.as_fd())?;
@@ -218,7 +215,7 @@ fn a_pipe_that_stands_still_stops_no_program_and_loses_nothing(#[case] write: fn
     drop(stream);
     let (finished, outcome) = mpsc::channel();
     let output = text.clone();
-    thread::spawn(move || finished.send(write(&mut program, output.as_bytes())));
+    thread::spawn(move || finished.send(Write::write_all(&mut program, output.as_bytes())));
     outcome.recv_timeout(DEADLINE)??;
     let reading = thread::spawn(move || io::read_to_string(reader));
     drop(lines);

@@ -12,7 +12,7 @@ on:
                 type: boolean
                 default: true
 
-run-name: ${{ format('Release {0}{1}', github.ref_name, case(github.ref_type != 'tag' || inputs.dry-run, ' (artifacts)', '')) }}
+run-name: ${{ format('Release {0}{1}', github.ref_name, case(github.ref_type != 'tag' || inputs.dry-run == true, ' (artifacts)', '')) }}
 
 concurrency:
     group: ${{ github.workflow }}

@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::task::coop::poll_proceed;
 
-use crate::raw_mode::{TerminalError, during};
+use crate::errors::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

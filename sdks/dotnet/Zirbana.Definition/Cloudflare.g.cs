@@ -41,8 +41,8 @@ public static class Cloudflare
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
-    public static CloudflareTunnel Tunnel(string? @adopt = null, IEnumerable<string>? @aliases = null, bool? @cache = null, string? @credential = null, string? @existing = null, string? @mark = null, bool? @protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Cloudflare.Tunnel", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.tunnel", Fields = [("adopt", @adopt), ("aliases", @aliases), ("cache", @cache), ("credential", @credential), ("existing", @existing), ("mark", @mark), ("protect", @protect)] });
+    public static CloudflareTunnel Tunnel(string? adopt = null, IEnumerable<string>? aliases = null, bool? cache = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Cloudflare.Tunnel", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.tunnel", Fields = [("adopt", adopt), ("aliases", aliases), ("cache", cache), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
 
     /// <summary>Cloudflare R2 for app object storage. Provisioning is unavailable.</summary>
     public static CloudflareObjectStorage ObjectStorage([CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
@@ -51,8 +51,8 @@ public static class Cloudflare
     /// <summary>Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.</summary>
     /// <param name="bucket">Provider-assigned bucket name.</param>
     /// <param name="credential">Credential variable prefix for the bucket's account.</param>
-    public static CloudflareR2 R2(string @bucket, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Cloudflare.R2", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.r2", Fields = [("bucket", @bucket), ("credential", @credential)] });
+    public static CloudflareR2 R2(string bucket, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Cloudflare.R2", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.r2", Fields = [("bucket", bucket), ("credential", credential)] });
 
     /// <summary>Cloudflare zone located by exact domain and optional account.</summary>
     /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
@@ -62,6 +62,6 @@ public static class Cloudflare
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
-    public static CloudflareZone Zone(string @domain, string? @account = null, string? @adopt = null, IEnumerable<string>? @aliases = null, string? @credential = null, string? @existing = null, string? @mark = null, bool? @protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Cloudflare.Zone", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.zone", Fields = [("id", $"zone:{@domain}"), ("account", @account), ("adopt", @adopt), ("aliases", @aliases), ("credential", @credential), ("existing", @existing), ("mark", @mark), ("protect", @protect)] });
+    public static CloudflareZone Zone(string domain, string? account = null, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Cloudflare.Zone", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.zone", Fields = [("id", $"zone:{domain}"), ("account", account), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
 }

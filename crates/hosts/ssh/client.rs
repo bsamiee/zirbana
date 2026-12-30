@@ -1,213 +1,201 @@
-use core::{cmp::Reverse, fmt, iter, num::NonZero, time::Duration};
-use std::sync::{Arc, Weak, nonpoison};
-use std::{borrow::Cow, io, path::PathBuf};
+use core::{cmp::Reverse, fmt, iter, ops::Deref, time::Duration};
+use std::sync::{Arc, Weak, nonpoison::Mutex};
+use std::{collections::BTreeMap, ffi::OsStr};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures::future::join_all;
-use itertools::Itertools;
-use russh::client::{self, Handle};
-use russh::kex::{EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_SUPPORT_AS_CLIENT};
-use russh::{AlgorithmKind, Disconnect, Preferred, keys::PublicKey};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, Semaphore};
+use futures::future::{BoxFuture, OptionFuture, join_all};
+use tokio::sync::OnceCell;
 use tokio::time::{sleep, timeout};
-use tokio_io_timeout::TimeoutStream;
-use tokio_util::{either::Either, task::TaskTracker};
+use tokio_util::either::Either;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
+use zirbana_terminal::process::Process;
 
 use crate::authentication::Auth;
-use crate::connection::{CancellableStream, ConnectionState, Handler};
+use crate::connection::{ClientConfig, Connection, Established};
+use crate::endpoint::Endpoint;
 use crate::errors::SshError;
-use crate::forwarding::Target;
-use crate::host_keys::Trust;
+use crate::sessions::{Program, launch};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [CONFIGURATION]
-
-#[derive(Clone, Debug)]
-pub struct ClientConfig {
-    pub host: Arc<str>,
-    pub port: NonZero<u16> = const { NonZero::new(22).unwrap() },
-    pub user: Arc<str>,
-    pub auth: Auth,
-    pub trust: Trust = Trust::Known,
-    pub known_hosts: Vec<PathBuf> = Vec::new(),
-    pub jump: Option<Client> = None,
-    pub timeout: Duration = Duration::from_secs(30),
-    pub keepalive: Option<Duration> = Some(Duration::from_secs(15)),
-    pub unanswered: NonZero<u32> = const { NonZero::new(3).unwrap() },
-    pub max_sessions: NonZero<usize> = const { NonZero::new(10).unwrap() },
-    pub preferred: Preferred = Preferred::DEFAULT,
-}
-
-impl ClientConfig {
-    pub fn prefer(self, kind: &AlgorithmKind, names: impl IntoIterator<Item: AsRef<str>>) -> Result<Self, SshError> {
-        fn select<T: Clone>(names: impl IntoIterator<Item: AsRef<str>>, defaults: Cow<'static, [T]>, find: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, SshError> {
-            let algorithms = names.into_iter().map(|name| find(name.as_ref()).ok_or_else(|| SshError::Algorithm { name: name.as_ref().to_owned() }));
-            let selected = algorithms.collect::<Result<Vec<_>, _>>()?;
-            Ok(Some(selected).filter(|selected| !selected.is_empty()).map_or(defaults, Cow::Owned))
-        }
-        let Self { preferred, .. } = self;
-        let preferred = match kind {
-            AlgorithmKind::Kex => Preferred { kex: select(names, preferred.kex, |name| name.try_into().ok())?, ..preferred },
-            AlgorithmKind::Key => Preferred { key: select(names, preferred.key, |name| Preferred::DEFAULT.key.iter().find(|known| known.as_str() == name).cloned())?, ..preferred },
-            AlgorithmKind::Cipher => Preferred { cipher: select(names, preferred.cipher, |name| name.try_into().ok())?, ..preferred },
-            AlgorithmKind::Mac => Preferred { mac: select(names, preferred.mac, |name| name.try_into().ok())?, ..preferred },
-            AlgorithmKind::Compression => Preferred { compression: select(names, preferred.compression, |name| name.try_into().ok())?, ..preferred },
-        };
-        Ok(Self { preferred, ..self })
-    }
-
-    fn unreached(&self, source: io::Error) -> SshError { SshError::Unreached { host: self.host.to_string(), port: self.port, source } }
-
-    async fn within<T>(&self, connecting: impl Future<Output = Result<T, SshError>>) -> Result<T, SshError> {
-        timeout(self.timeout, connecting).await.map_err(|elapsed| self.unreached(elapsed.into()))?
-    }
-
-    async fn sign_in(&self, stream: impl AsyncRead + AsyncWrite + Send + 'static) -> Result<(Handle<Handler>, Arc<ConnectionState>), SshError> {
-        let host_keys = self.trust.resolve(self.known_hosts.iter().cloned(), self.host.clone(), self.port).await?;
-        let extensions = [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT].into_iter().filter(|name| !self.preferred.kex.contains(name));
-        let kex = iter::chain(self.preferred.kex.iter().copied(), extensions).collect();
-        let mut protocol = client::Config::default();
-        protocol.preferred = host_keys.preferred(Preferred { kex, ..self.preferred.clone() });
-        protocol.keepalive_interval = self.keepalive;
-        protocol.keepalive_max = self.unanswered.get() as usize;
-        let mut stream = TimeoutStream::new(stream);
-        stream.set_write_timeout(self.keepalive.and_then(|interval| interval.checked_mul(self.unanswered.get())));
-        let state = Arc::new(ConnectionState::new(self.host.clone(), self.trust.clone(), host_keys));
-        let abandoned = state.ended.clone().drop_guard();
-        let connected = client::connect_stream(Arc::new(protocol), CancellableStream::new(stream, state.clone()), Handler::new(state.clone())).await;
-        let mut handle = connected.map_err(|error| state.handshake_failure(error))?;
-        self.auth.login(&mut handle, &self.user, &state).await?;
-        drop(abandoned.disarm());
-        Ok((handle, state))
-    }
-}
 
 // --- [CLIENTS]
 
 #[derive(Clone, derive_more::Debug)]
-#[debug("Client({}@{}:{})", _0.config.user, _0.config.host, _0.config.port)]
-pub struct Client(pub(crate) Arc<Connection>);
+#[debug("Client({:?})", _0.connection)]
+pub struct Client(Arc<Login>);
+
+struct Login {
+    connection: Connection,
+    jump: Option<Client>,
+    host: Arc<Host>,
+}
+
+impl Deref for Client {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection { &self.0.connection }
+}
 
 impl Client {
-    pub async fn open(config: ClientConfig) -> Result<Self, SshError> { ConnectionGroup::default().open(config).await }
+    pub async fn open(config: ClientConfig) -> Result<Self, SshError> { Host::new(Arc::default()).open(Destination { config, .. }).await }
 
-    pub async fn open_stream(config: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static) -> Result<Self, SshError> {
-        let (handle, state) = config.within(Box::pin(config.sign_in(stream))).await?;
-        Self::new(ClientConfig { jump: None, ..config }, handle, state, ConnectionGroup::default(), None)
-    }
+    pub async fn jump(&self, config: ClientConfig) -> Result<Self, SshError> { self.neighbor().open(Destination { config, jump: Some(self.clone()) }).await }
 
-    pub async fn reconnect(&self) -> Result<Self, SshError> { Self::dial(self.0.config.clone(), self.0.group.clone(), self.replacement()?.clone()).await }
+    pub async fn current(&self) -> Result<Self, Arc<SshError>> { if self.is_closed() { self.successor().await } else { Ok(self.clone()) } }
+
+    pub async fn reconnect(&self) -> Result<Self, SshError> { self.0.host.open(self.destination()).await }
+
+    pub async fn duplicate(&self) -> Result<Self, SshError> { self.0.host.sign_in(self.destination()).await }
 
     pub async fn authenticate(&self, auth: Auth) -> Result<Self, SshError> {
-        self.replacement()?;
-        self.0.group.open(ClientConfig { auth, ..self.0.config.clone() }).await
+        let Destination { config, jump } = self.destination();
+        self.neighbor().open(Destination { config: ClientConfig { auth, ..config }, jump }).await
     }
 
-    async fn replace(&self) -> Result<Self, SshError> {
-        let mut replacement = self.replacement()?.lock().await;
-        match replacement.upgrade().map(Self).filter(|client| !client.is_closed()) {
-            Some(client) => Ok(client),
-            None => self.reconnect().await.inspect(|client| *replacement = Arc::downgrade(&client.0)),
-        }
-    }
+    pub fn background_task(&self) -> TaskTrackerToken { self.0.host.connections.background.token() }
 
-    fn replacement(&self) -> Result<&Arc<Mutex<Weak<Connection>>>, SshError> { self.0.replacement.as_ref().ok_or_else(|| SshError::CallerStream { host: self.host().to_owned() }) }
-
-    async fn dial(config: ClientConfig, group: ConnectionGroup, replacement: Arc<Mutex<Weak<Connection>>>) -> Result<Self, SshError> {
-        let target = Target::Tcp { host: config.host.clone(), port: config.port.get() };
-        let connecting = async {
-            let (stream, jump) = match &config.jump {
-                None => (Either::Left(target.connect().await.map_err(|source| config.unreached(source))?), None),
-                Some(jump) => match jump.direct(target.clone()).await {
-                    Err(_) if jump.is_closed() => {
-                        let jump = jump.replace().await?;
-                        (Either::Right(jump.direct(target).await?), Some(jump))
-                    }
-                    opened => (Either::Right(opened?), Some(jump.clone())),
-                },
-            };
-            config.sign_in(stream).await.map(|(handle, state)| (handle, state, jump))
+    pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
+        let program = Program::command(command)?;
+        let session = match self.spare_session() {
+            Some(slot) => self.open_session(slot).await?,
+            None => self.duplicate().await?.session().await?,
         };
-        let (handle, state, jump) = config.within(Box::pin(connecting)).await?;
-        Self::new(ClientConfig { jump, ..config }, handle, state, group, Some(replacement))
+        launch(session, program).await
     }
 
-    fn new(config: ClientConfig, handle: Handle<Handler>, state: Arc<ConnectionState>, group: ConnectionGroup, replacement: Option<Arc<Mutex<Weak<Connection>>>>) -> Result<Self, SshError> {
-        let key = state.host_key()?;
-        let trust = if config.trust.accepts_any(&state.host_keys) { Trust::Recorded(key.clone()) } else { config.trust };
-        let session_slots = Arc::new(Semaphore::new(config.max_sessions.get().min(Semaphore::MAX_PERMITS)));
-        let connection = Arc::new(Connection { config: ClientConfig { trust, ..config }, key, handle, state, session_slots, session_cleanup: TaskTracker::new(), group, replacement });
-        connection.group.add(&connection);
-        Ok(Self(connection))
+    fn destination(&self) -> Destination {
+        let config = self.0.host.latest.lock().as_ref().map_or_else(|| self.config().clone(), |latest| latest.config.clone());
+        Destination { config, jump: self.0.jump.clone() }
     }
 
-    #[must_use]
-    pub fn host(&self) -> &str { &self.0.config.host }
+    fn neighbor(&self) -> Arc<Host> { Host::new(self.0.host.connections.clone()) }
 
-    #[must_use]
-    pub fn port(&self) -> NonZero<u16> { self.0.config.port }
-
-    #[must_use]
-    pub fn user(&self) -> &str { &self.0.config.user }
-
-    #[must_use]
-    pub fn auth(&self) -> &Auth { &self.0.config.auth }
-
-    #[must_use]
-    pub fn host_key(&self) -> &PublicKey { &self.0.key }
-
-    #[must_use]
-    pub fn is_closed(&self) -> bool { self.0.state.ended.is_cancelled() || self.0.handle.is_closed() }
-
-    fn jump_count(&self) -> usize { iter::successors(self.0.config.jump.as_ref(), |jump| jump.0.config.jump.as_ref()).count() }
-
-    pub async fn disconnect(&self) {
-        let Connection { config, handle, state, session_slots, session_cleanup, .. } = self.0.as_ref();
-        let _ending = state.ended.drop_guard_ref();
-        let leaving = async {
-            session_slots.close();
-            session_cleanup.close();
-            session_cleanup.wait().await;
-            drop(handle.disconnect(Disconnect::ByApplication, "", "").await);
-            state.ended.cancelled().await;
-            state.forwards.close();
-            state.forwards.wait().await;
-        };
-        drop(timeout(config.timeout, leaving).await);
-    }
+    fn successor(&self) -> BoxFuture<'_, Result<Self, Arc<SshError>>> { Box::pin(self.0.host.share(async { Ok(self.destination()) })) }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ConnectionGroup(Arc<nonpoison::Mutex<Vec<Weak<Connection>>>>);
+// --- [HOSTS]
 
-impl ConnectionGroup {
-    pub async fn open(&self, config: ClientConfig) -> Result<Client, SshError> { Client::dial(config, self.clone(), Arc::default()).await }
-
-    fn add(&self, connection: &Arc<Connection>) {
-        let mut members = self.0.lock();
-        members.retain(|member| member.strong_count() > 0);
-        members.push(Arc::downgrade(connection));
-    }
-
-    pub async fn disconnect(&self) {
-        let clients = self.0.lock().iter().filter_map(Weak::upgrade).map(Client).sorted_by_key(|client| Reverse(client.jump_count())).collect::<Vec<_>>();
-        for level in clients.chunk_by(|left, right| left.jump_count() == right.jump_count()) {
-            join_all(level.iter().map(Client::disconnect)).await;
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct Destination {
+    pub config: ClientConfig,
+    pub jump: Option<Client> = None,
 }
 
-pub(crate) struct Connection {
+struct Host {
+    latest: Mutex<Option<Latest>>,
+    opening: Mutex<Weak<Opening>>,
+    connections: Arc<Connections>,
+}
+
+struct Latest {
     config: ClientConfig,
-    key: PublicKey,
-    pub(crate) handle: Handle<Handler>,
-    pub(crate) state: Arc<ConnectionState>,
-    pub(crate) session_slots: Arc<Semaphore>,
-    pub(crate) session_cleanup: TaskTracker,
-    group: ConnectionGroup,
-    replacement: Option<Arc<Mutex<Weak<Self>>>>,
+    login: Weak<Login>,
+}
+
+#[derive(Default)]
+struct Opening(OnceCell<Result<Client, Arc<SshError>>>);
+
+impl Host {
+    fn new(connections: Arc<Connections>) -> Arc<Self> { Arc::new(Self { latest: Mutex::default(), opening: Mutex::default(), connections }) }
+
+    fn client(&self) -> Option<Client> { self.latest.lock().as_ref().and_then(|latest| latest.login.upgrade()).map(Client).filter(|client| !client.is_closed()) }
+
+    async fn share<Failure: From<Arc<SshError>>>(self: &Arc<Self>, resolving: impl Future<Output = Result<Destination, Failure>>) -> Result<Client, Failure> {
+        let current = self.client();
+        if let Some(client) = &current
+            && client.answers().await
+        {
+            return Ok(client.clone());
+        }
+        let is_other = |client: &Client| current.as_ref().is_none_or(|silent| !Arc::ptr_eq(&silent.0, &client.0));
+        let opening = self.opening();
+        let opened = opening.0.get_or_try_init(async || match self.client().filter(is_other) {
+            Some(client) => Ok(Ok(client)),
+            None => {
+                let destination = resolving.await?;
+                Ok::<_, Failure>(self.open(destination).await.map_err(Arc::new))
+            }
+        });
+        Ok(opened.await?.clone()?)
+    }
+
+    fn opening(&self) -> Arc<Opening> {
+        let mut current = self.opening.lock();
+        current.upgrade().filter(|opening| !opening.0.initialized()).unwrap_or_else(|| {
+            let opening = Arc::default();
+            *current = Arc::downgrade(&opening);
+            opening
+        })
+    }
+
+    async fn open(self: &Arc<Self>, Destination { config, jump }: Destination) -> Result<Client, SshError> {
+        let former = self.latest.lock().as_ref().map(|latest| latest.config.trust.clone());
+        let client = self.sign_in(Destination { config: ClientConfig { trust: config.trust.succeeding(former), ..config }, jump }).await?;
+        *self.latest.lock() = Some(Latest { config: client.config().clone(), login: Arc::downgrade(&client.0) });
+        Ok(client)
+    }
+
+    async fn sign_in(self: &Arc<Self>, Destination { config, jump }: Destination) -> Result<Client, SshError> {
+        let jumps = iter::successors(jump.as_ref(), |jump| jump.0.jump.as_ref());
+        let limit = jumps.clone().map(|jump| jump.config().timeout).fold(config.timeout, Duration::saturating_add);
+        let (depth, passing) = (jumps.count(), OptionFuture::from(jump.as_ref().map(Client::successor)));
+        let passed = timeout(limit, passing).await.map_err(|elapsed| config.unreached(elapsed.into()))?.transpose();
+        let jump = passed.map_err(|source| SshError::Jump { host: config.host.to_string(), jump: jump.as_ref().map_or_default(|jump| jump.host().to_owned()), source })?;
+        let address = Endpoint::Tcp { host: config.host.clone(), port: config.port.get() };
+        let reaching = async {
+            match &jump {
+                None => address.connect().await.map(Either::Left).map_err(|source| config.unreached(source)),
+                Some(jump) => jump.direct(address).await.map(Either::Right),
+            }
+        };
+        let connection = Connection::establish(&config, reaching).await?;
+        self.connections.add(depth, &connection);
+        Ok(Client(Arc::new(Login { connection, jump, host: self.clone() })))
+    }
+}
+
+// --- [POOLS]
+
+#[derive(Clone, derive_more::Debug)]
+#[debug("Pool")]
+pub struct Pool<Key> {
+    hosts: Arc<Mutex<BTreeMap<Key, Arc<Host>>>>,
+    connections: Arc<Connections>,
+}
+
+impl<Key> Default for Pool<Key> {
+    fn default() -> Self { Self { hosts: Arc::default(), connections: Arc::default() } }
+}
+
+impl<Key: Ord> Pool<Key> {
+    pub async fn open<Failure: From<Arc<SshError>>>(&self, host: Key, resolving: impl Future<Output = Result<Destination, Failure>>) -> Result<Client, Failure> {
+        let host = self.hosts.lock().entry(host).or_insert_with(|| Host::new(self.connections.clone())).clone();
+        host.share(resolving).await
+    }
+
+    pub async fn disconnect(&self) {
+        self.connections.background.close();
+        self.connections.background.wait().await;
+        let levels = self.connections.levels.lock().clone();
+        for level in levels.into_values() {
+            join_all(level.iter().filter_map(Weak::upgrade).map(async |connection| Connection(connection).disconnect().await)).await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Connections {
+    levels: Mutex<BTreeMap<Reverse<usize>, Vec<Weak<Established>>>>,
+    background: TaskTracker,
+}
+
+impl Connections {
+    fn add(&self, jumps: usize, connection: &Connection) {
+        let mut levels = self.levels.lock();
+        let level = levels.entry(Reverse(jumps)).or_default();
+        level.retain(|connection| connection.strong_count() > 0);
+        level.push(Arc::downgrade(&connection.0));
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

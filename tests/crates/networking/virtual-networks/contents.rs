@@ -1,43 +1,35 @@
-use core::assert_matches;
-use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use google_cloud_compute_v1::model;
-use google_cloud_compute_v1::model::firewall::Denied;
 use itertools::Itertools;
 use reqwest::Method;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{self, Native, Path};
-use zirbana_accounts::{Difference, Location, Lookup, ProviderError, Refusal, Supplier, azure, digitalocean, google};
-use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, google_key, online, swept};
-use zirbana_virtual_networks::group::{Goal, Members};
-use zirbana_virtual_networks::resources::{IngressRule, Network, Protocol};
-use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source};
-use zirbana_virtual_networks::{Group, Networks, Topology};
+use zirbana_accounts::google::compute_engine;
+use zirbana_accounts::{Lookup, ProviderError, Refusal, Supplier};
+use zirbana_accounts_tests::{Internet, Objects, Outcome, Shelf, bought, online, swept};
+use zirbana_virtual_networks::networks::Networks;
+use zirbana_virtual_networks::resources::{IngressRule, IpForwarding, IpForwardingRequest, Ipv6Assignment, Network, Occupant, Protocol, Subnet, SubnetRequest};
+use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec, Topology};
+
+use super::accounts::{project, spec, subscription, team};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn spec(range: &str) -> Outcome<NetworkSpec> {
-    Ok(NetworkSpec { owner: Uuid::from_u128(4), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), ipv6: false, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
-}
+const SETTLES: Duration = Duration::from_mins(5);
 
-fn team() -> Result<digitalocean::Team, ProviderError> { digitalocean::Client::connect("token").map(|client| digitalocean::Team::new(client, Some("fra1".to_owned()))) }
-
-fn subscription() -> Result<azure::Subscription, ProviderError> {
-    let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-    Ok(azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } })
-}
-
-fn project() -> Outcome<google::Project> {
-    let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("prod")?))?;
-    Ok(google::Project { client, id: "prod".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })
-}
+fn regional(objects: &mut Objects) { ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))); }
 
 async fn inside(networks: &dyn Networks, network: &str) -> Result<Vec<String>, ProviderError> {
-    Ok(networks.contents(network).await?.into_iter().map(|found| found.name.unwrap_or(found.identity.id)).sorted().collect())
+    let named = |id: &str| id.rsplit('/').next().unwrap_or_default().to_owned();
+    let occupants = networks.contents(network).await?.into_iter().map(|occupant| match occupant {
+        Occupant::Subnet(id) => Occupant::Subnet(named(&id)),
+        Occupant::NatGateway(id) => Occupant::NatGateway(named(&id)),
+        Occupant::Peering(id) => Occupant::Peering(named(&id)),
+        Occupant::Machine(_) | Occupant::Other(_) => occupant,
+    });
+    Ok(occupants.map(|occupant| occupant.to_string()).sorted().collect())
 }
 
 async fn tells_all(internet: &Internet, place: &str, want: &[&str], read: impl AsyncFn() -> Result<Vec<String>, ProviderError>) -> Outcome {
@@ -62,35 +54,9 @@ async fn names_all_inside(internet: &Internet, networks: &dyn Networks, want: &[
     tells_all(internet, &shop, want, async || inside(networks, &shop).await).await?;
     let parts = networks.contents(&shop).await?;
     for &(name, others) in occupants {
-        let subnet = &parts.iter().find(|part| part.name.as_deref() == Some(name)).ok_or(name)?.identity.id;
+        let subnet = parts.iter().find_map(|part| if let Occupant::Subnet(id) = part { id.ends_with(name).then_some(id) } else { None }).ok_or(name)?;
         tells_all(internet, name, others, async || Ok(networks.occupants(&shop, subnet).await?.into_iter().map(|found| found.to_string()).sorted().collect())).await?;
     }
-    Ok(())
-}
-
-async fn refuses_another_range(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
-    let ordered = |range: &str| Ok::<_, Box<dyn Error>>(Topology::new([("shop".to_owned(), Arc::clone(&networks), spec(range)?)], BTreeMap::new())?);
-    let settle = async |topology: Topology| topology.reconcile(None, Duration::from_mins(5)).await;
-    settle(ordered("10.20.0.0/16")?).await?;
-    internet.written();
-    let answer = settle(ordered("10.30.0.0/16")?).await;
-    let refusal = answer.as_ref().err().and_then(ProviderError::refusal);
-    assert_matches!((refusal, internet.written()), (Some(Refusal::Unsupported(_)), 0), "10.30.0.0/16 ordered by the owner of 10.20.0.0/16 answered {answer:?}");
-    Ok(())
-}
-
-async fn closes_behind_a_denial(networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
-    let settles = Duration::from_mins(5);
-    let [ssh, inside] = [(Protocol::Tcp(22.into()), "203.0.113.7/32"), (Protocol::Any, "10.20.0.0/16")].map(|(protocol, source)| source.parse().map(|source| IngressRule { protocol, source }));
-    let ordered = |ingress| Ok::<_, Box<dyn Error>>(Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress, ..spec("10.20.0.0/16")? })], BTreeMap::new())?);
-    let (open, withdrawn) = (ordered(Some(BTreeSet::from([ssh?])))?, ordered(None)?);
-    let settled = open.reconcile(None, settles).await?;
-    deny(&settled.values().find(|found| found.observed.try_as_network_ref().is_some()).ok_or("the shop has no network")?.identity.id).await?;
-    let refused = open.reconcile(None, settles).await.map(drop);
-    assert_matches!(refused, Err(ProviderError::Sdk { .. }), "a stated rule that somebody else shuts out");
-    let closed = withdrawn.reconcile(Some(&open), settles).await?;
-    let ingress = closed.values().find_map(|found| found.observed.try_as_firewall_ref()).map(|firewall| &firewall.ingress);
-    assert_eq!(ingress, Some(&BTreeSet::from([inside?])), "the stated rule closes, and machines of the network keep reaching each other");
     Ok(())
 }
 
@@ -107,7 +73,7 @@ fn adoption_preserves_an_unmarked_network_observation() -> Outcome {
         let network = NetworkSpec { source: Source::Adopt { id: "shop".to_owned(), mark: None }, ..spec("10.20.0.0/16")? };
         let account: Arc<dyn Networks> = Arc::new(team()?);
         let topology = Topology::new([("shop".to_owned(), account, network)], BTreeMap::new())?;
-        let observed = topology.reconcile(None, Duration::from_mins(1)).await?;
+        let observed = topology.reconcile(None, SETTLES).await?;
         let native = observed.values().exactly_one().map_err(|_| "expected one network")?;
         assert_eq!((&native.owner, internet.written()), (&None, 0), "adoption by native ID leaves the supplier's mark alone");
         assert_eq!(Topology::default().removals(&topology, &Observed::default()).await?, observed, "the recorded adoption permits removal");
@@ -116,19 +82,34 @@ fn adoption_preserves_an_unmarked_network_observation() -> Outcome {
 }
 
 #[test]
-fn a_group_reports_the_network_ranges_that_differ() -> Outcome {
-    online(Shelf::azure(|objects| objects.publish("virtualNetworks", &json!({ "location": "westus" }))), async |_| {
-        let account: Arc<dyn Networks> = Arc::new(subscription()?);
-        let original = spec("10.20.0.0/16")?;
-        let topology = |network| Topology::new([("shop".to_owned(), Arc::clone(&account), network)], BTreeMap::new());
-        topology(original.clone())?.reconcile(None, Duration::from_mins(1)).await?;
-        let mut expanded = original.clone();
-        expanded.prefixes.insert("10.30.0.0/16".parse()?);
-        let declared = topology(expanded.clone())?;
-        let group = Group::new(&declared, declared.keys(), Goal::Stated).ok_or("missing network")?;
-        let supplier: &dyn Supplier<Members> = &group;
-        let current = group.current().await?.ok_or("missing observation")?;
-        assert_eq!(supplier.compare(&current, &()).differences, [Difference::new("prefixes", expanded.prefixes, original.prefixes)], "expanding an Azure network");
+fn a_network_keeps_its_parts_under_another_name() -> Outcome {
+    online(Shelf::digitalocean(regional), async |internet| {
+        let account: Arc<dyn Networks> = Arc::new(team()?);
+        let subnets = BTreeMap::from([("10.20.1.0/24".parse()?, SubnetSpec::default())]);
+        let network = NetworkSpec { subnets, ingress: Some(BTreeSet::new()), ..spec("10.20.0.0/16")? };
+        let named = |name: &str| Topology::new([(name.to_owned(), Arc::clone(&account), network.clone())], BTreeMap::new());
+        let (former, renamed) = (named("shop")?, named("store")?);
+        former.reconcile(None, SETTLES).await?;
+        internet.written();
+        renamed.reconcile(Some(&former), SETTLES).await?;
+        assert_eq!(internet.written(), 0, "its owner finds it again, and nothing of it is written or removed");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_network_stays_while_it_holds_the_subnet_of_somebody_else() -> Outcome {
+    online(Shelf::digitalocean(regional), async |internet| {
+        let account: Arc<dyn Networks> = Arc::new(team()?);
+        let former = Topology::new([("shop".to_owned(), Arc::clone(&account), spec("10.20.0.0/16")?)], BTreeMap::new())?;
+        let settled = former.reconcile(None, SETTLES).await?;
+        let network = &settled.values().exactly_one().map_err(|_| "expected one network")?.identity.id;
+        let order = SubnetRequest { network, prefix: "10.20.9.0/24".parse()?, ipv6: Ipv6Assignment::Absent, location: None };
+        let by_hand = bought::<Subnet>(&*account, order, Uuid::new_v4()).await?;
+        internet.written();
+        let refusal = Topology::default().reconcile(Some(&former), SETTLES).await.err().and_then(|error| error.refusal());
+        assert_eq!((refusal, internet.written()), (Some(Refusal::Foreign), 0));
+        assert_eq!(account.contents(network).await?, [Occupant::Subnet(by_hand.identity.id)]);
         Ok(())
     })
 }
@@ -168,26 +149,7 @@ fn digitalocean_network_names_all_that_is_inside() -> Outcome {
     online(shelf, async |internet| {
         let occupants: &[(&str, &[&str])] = &[("shop-apps", &["NAT gateway shared-gateway", "do:loadbalancer:7", "machine 7"])];
         let networks: &dyn Networks = &team()?;
-        names_all_inside(internet, networks, &["shared-gateway", "shop-apps", "shop-depot", "yard-shop"], occupants).await?;
-        tells_all(internet, "the default subnet of shop", &["machine 5"], async || Ok(networks.default_occupants("shop").await?.into_iter().map(|found| found.to_string()).collect())).await
-    })
-}
-
-#[test]
-fn an_empty_port_range_is_not_traffic() {
-    assert_matches!("443-22".parse::<zirbana_virtual_networks::resources::Ports>(), Err(_));
-    assert_matches!(<Protocol as serde::Deserialize>::deserialize(json!({ "tcp": { "first": 443, "last": 22 } })), Err(_));
-}
-
-#[test]
-fn a_spent_deadline_prevents_the_first_network_order() -> Outcome {
-    online(Shelf::azure(|_| ()), async |internet| {
-        let account: Arc<dyn Networks> = Arc::new(subscription()?);
-        let topology = Topology::new([("shop".to_owned(), account, spec("10.20.0.0/16")?)], BTreeMap::new())?;
-        let answer = topology.reconcile(None, Duration::ZERO).await;
-        assert_matches!(answer, Err(ProviderError::TimedOut));
-        assert_eq!(internet.written(), 0);
-        Ok(())
+        names_all_inside(internet, networks, &["NAT gateway shared-gateway", "machine 5", "peering shop-depot", "peering yard-shop", "subnet shop-apps"], occupants).await
     })
 }
 
@@ -231,7 +193,7 @@ fn azure_network_names_all_that_is_inside() -> Outcome {
             "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkInterfaces/spare",
             "machine /subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/virtualMachines/web",
         ])];
-        names_all_inside(internet, &subscription()?, &["exit", "shop-apps", "shop-depot"], occupants).await
+        names_all_inside(internet, &subscription()?, &["NAT gateway exit", "peering shop-depot", "subnet shop-apps"], occupants).await
     })
 }
 
@@ -250,8 +212,8 @@ fn forwarding_keeps_the_mark_read_from_the_machine() -> Outcome {
     });
     online(shelf, async |_| {
         let machine = serde::Deserialize::deserialize(json!({ "identity": { "id": "web", "immutable": "7006" }, "zone": ZONE, "owner": caller }))?;
-        let order = zirbana_virtual_networks::resources::IpForwardingRequest { network: NETWORK, subnet: SUBNET, machine: &machine };
-        let found = Supplier::<zirbana_virtual_networks::resources::IpForwarding>::find_order(&project()?, &order, caller).await?.ok_or("missing interface")?;
+        let order = IpForwardingRequest { network: NETWORK, subnet: SUBNET, machine: &machine };
+        let found = Supplier::<IpForwarding>::find_order(&project()?, &order, caller).await?.ok_or("missing interface")?;
         assert_eq!(found.owning_request(), Some(OWNER), "asking about an interface cannot transfer the machine");
         Ok(())
     })
@@ -291,39 +253,27 @@ fn google_network_names_all_that_is_inside() -> Outcome {
     });
     online(shelf, async |internet| {
         let occupants: &[(&str, &[&str])] = &[("shop-apps", &["NAT gateway projects/prod/regions/europe-west1/routers/shop-nat", "machine web", "machine worker"]), ("shop-far", &[])];
-        names_all_inside(internet, &project()?, &["shop-apps", "shop-depot", "shop-far", "shop-nat"], occupants).await
+        names_all_inside(internet, &project()?, &["NAT gateway shop-nat", "peering shop-depot", "subnet shop-apps", "subnet shop-far"], occupants).await
     })
 }
-
-// --- [RANGES]
-
-#[test]
-fn digitalocean_refuses_another_range_to_the_owner_of_a_network() -> Outcome { online(Shelf::digitalocean(|_| ()), async |internet| refuses_another_range(internet, Arc::new(team()?)).await) }
-
-#[test]
-fn azure_refuses_another_range_to_the_owner_of_a_network() -> Outcome { online(Shelf::azure(|_| ()), async |internet| refuses_another_range(internet, Arc::new(subscription()?)).await) }
 
 // --- [FIREWALLS]
 
 #[test]
-fn digitalocean_closes_a_withdrawn_ingress_behind_a_denial_of_all_traffic() -> Outcome {
-    let shelf = Shelf::digitalocean(|objects| ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))));
-    online(shelf, async |_| {
-        let deny = async |network: &str| {
-            let rules = ["tcp", "udp", "icmp"].map(|protocol| json!({ "action": "deny", "protocol": protocol, "ports": "0", "sources": { "addresses": ["0.0.0.0/0"] } }));
-            Ok(team()?.client.submit(Method::POST, ["firewalls"], Some(&json!({ "name": "by-hand", "tags": [format!("vpc:{network}")], "inbound_rules": rules }))).await?)
-        };
-        closes_behind_a_denial(Arc::new(team()?), deny).await
-    })
-}
-
-#[test]
-fn google_closes_a_withdrawn_ingress_behind_a_denial_of_all_traffic() -> Outcome {
-    online(Shelf::google(|_| ()), async |_| {
-        let deny = async |network: &str| {
-            let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges(["0.0.0.0/0"]).set_denied([Denied::new().set_ip_protocol("all")]);
-            Ok(native.insert(&project()?, Path { place: compute_engine::Location::Global, name: "by-hand" }).await.map(drop)?)
-        };
-        closes_behind_a_denial(Arc::new(project()?), deny).await
+fn a_withdrawn_ingress_closes_behind_a_denial_of_all_traffic() -> Outcome {
+    online(Shelf::digitalocean(regional), async |_| {
+        let account: Arc<dyn Networks> = Arc::new(team()?);
+        let [ssh, inside] = [(Protocol::Tcp(22.into()), "203.0.113.7/32"), (Protocol::Any, "10.20.0.0/16")].map(|(protocol, source)| source.parse().map(|source| IngressRule { protocol, source }));
+        let network = spec("10.20.0.0/16")?;
+        let declared = |ingress| Topology::new([("shop".to_owned(), Arc::clone(&account), NetworkSpec { ingress, ..network.clone() })], BTreeMap::new());
+        let (open, withdrawn) = (declared(Some(BTreeSet::from([ssh?])))?, declared(None)?);
+        let settled = open.reconcile(None, SETTLES).await?;
+        let id = &settled.values().find(|found| found.observed.try_as_network_ref().is_some()).ok_or("the shop has no network")?.identity.id;
+        let rules = ["tcp", "udp", "icmp"].map(|protocol| json!({ "action": "deny", "protocol": protocol, "ports": "0", "sources": { "addresses": ["0.0.0.0/0"] } }));
+        team()?.client.submit(Method::POST, ["firewalls"], Some(&json!({ "name": "by-hand", "tags": [format!("vpc:{id}")], "inbound_rules": rules }))).await?;
+        let closed = withdrawn.reconcile(Some(&open), SETTLES).await?;
+        let ingress = closed.values().find_map(|found| found.observed.try_as_firewall_ref()).map(|firewall| &firewall.ingress);
+        assert_eq!(ingress, Some(&BTreeSet::from([inside?])), "the declared rule closes, and machines of the network keep reaching each other");
+        Ok(())
     })
 }

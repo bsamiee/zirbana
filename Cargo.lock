@@ -142,7 +142,7 @@ checksum = "0258346f92c78dbc5b336b9a5b27c64447aa10643bc64e651db2edb145361564"
 dependencies = [
  "anstyle",
  "memchr",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -156,6 +156,15 @@ name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
+name = "ar_archive_writer"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
+dependencies = [
+ "object",
+]
 
 [[package]]
 name = "arc-swap"
@@ -200,6 +209,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -242,6 +257,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "async-broadcast"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
+dependencies = [
+ "event-listener",
+ "event-listener-strategy",
+ "futures-core",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -395,9 +422,9 @@ dependencies = [
 
 [[package]]
 name = "aws-runtime"
-version = "1.12.0"
+version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "730a879a9973a41ab3800ac7a163740dd8be0d67b4406e063b33b166a3a2d203"
+checksum = "5632f48a852a825a0831abdd907a3867d855f67d76bd173b14b76b4c7b2890aa"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -511,6 +538,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-efs"
+version = "1.134.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f208b4946dcbcaaa31d8ca3a60e67ac278df44ab538df431f6d4211edf67aba"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-iam"
 version = "1.146.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -587,9 +637,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-route53"
-version = "1.144.0"
+version = "1.145.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "805169e4172a034113afd702d5081ac7eb77ac61f713acc8dd456a40a58e5e26"
+checksum = "ff8fe753d4ec483b486a93273afb354b3e470cae7121acf7b64b4d296c7576af"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -788,9 +838,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.7.2"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61efaa25dde309361451c100d785fc8c5b432db28438f445f4ebc895c879ea1d"
+checksum = "35a4207439a4bad1f4bcdb02797ae6f216dfb1176f8e7613a67ac9e3a4cc3786"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-eventstream",
@@ -972,9 +1022,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.17.2"
+version = "1.17.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b33b3f1538b755fbba5df590e4c5ac1e06b8217cb50bc7d8e887a0ff3464c864"
+checksum = "5676927579a49db2609a418ce617edceab51c98c0edebb55a53ae8cd69fbf1bc"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http",
@@ -1263,6 +1313,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
 dependencies = [
  "fastrand",
+ "gloo-timers",
  "tokio",
 ]
 
@@ -2651,6 +2702,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "educe"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a00371d2607edea062396ef1ce6ade65c8e915ac7a1277daa198208420f682c6"
+dependencies = [
+ "enum-ordinalize",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2749,6 +2812,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enum-ordinalize"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89dd01549b09589510cf0647475075d12071456586d70f5c75c98ae2a5537677"
+dependencies = [
+ "enum-ordinalize-derive",
+]
+
+[[package]]
+name = "enum-ordinalize-derive"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a65863d15a4ce2888bd2f0f543cc963d3879c3a022c8ee43f6141d479a3ac815"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2816,12 +2899,6 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "fallible-iterator"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
 name = "fancy-regex"
@@ -3121,6 +3198,21 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gateway-api"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9913addfd2a7f3ee04a944b71bce8af5f4566bcca5f8506ecba340ca34a41a9b"
+dependencies = [
+ "delegate",
+ "k8s-openapi",
+ "kube",
+ "regex-lite",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4098,6 +4190,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "google-cloud-api"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4196,6 +4300,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "google-cloud-common"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "221952f4d1d3d4fb409f0b83d7624ccd9cdf4bb1c1a760560868c0796c8e4fcb"
+dependencies = [
+ "bytes",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+]
+
+[[package]]
 name = "google-cloud-compute-v1"
 version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4224,6 +4341,27 @@ dependencies = [
  "bytes",
  "google-cloud-gax",
  "google-cloud-gax-internal",
+ "google-cloud-lro",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tracing",
+]
+
+[[package]]
+name = "google-cloud-filestore-v1"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7aceb95355ff0bfd750a3888a781b0f601d545941d3dc4088e67cda14ded55e5"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "google-cloud-common",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-location",
+ "google-cloud-longrunning",
  "google-cloud-lro",
  "google-cloud-wkt",
  "serde",
@@ -4537,6 +4675,16 @@ dependencies = [
 
 [[package]]
 name = "granit-parser"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
+dependencies = [
+ "arraydeque",
+ "smallvec",
+]
+
+[[package]]
+name = "granit-parser"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
@@ -4774,6 +4922,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostname"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "hpke"
 version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4896,8 +5055,10 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "log",
  "rustls",
  "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -5122,6 +5283,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "intl-memoizer"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5186,6 +5371,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "iso_country"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20633e788d3948ea7336861fdb09ec247f5dae4267e8f0743fa97de26c28624d"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
+name = "iso_currency"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52d721074ff687a7ac523217a2bedb8277ac81d83dc10216ffc2a19128ca3dd5"
+dependencies = [
+ "iso_country",
+ "proc-macro2",
+ "quote",
 ]
 
 [[package]]
@@ -5398,12 +5603,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "json-patch"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7421438de105a0827e44fadd05377727847d717c80ce29a229f85fd04c427b72"
+dependencies = [
+ "jsonptr",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "jsonc-parser"
 version = "0.34.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jsonpath-rust"
+version = "1.0.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c83bc96c838e7a3de9dc89ea291363ac073371959637e3b2207556e9320547b8"
+dependencies = [
+ "pest",
+ "pest_derive",
+ "regex",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "jsonptr"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5a3cc660ba5d72bce0b3bb295bf20847ccbb40fd423f3f05b61273672e561fe"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5483,6 +5724,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "k8s-openapi"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab0d13801242174b1f3966907c3f32039f2d6b36c7ce82c61225d66ed5d1eb70"
+dependencies = [
+ "base64 0.22.1",
+ "jiff 0.2.46",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "keccak"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5557,6 +5811,118 @@ checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
+]
+
+[[package]]
+name = "kube"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80838aff27ae31537a5f7ace71cb4e1e775b204e47ecedda689430cf71064a7e"
+dependencies = [
+ "k8s-openapi",
+ "kube-client",
+ "kube-core",
+ "kube-derive",
+ "kube-runtime",
+]
+
+[[package]]
+name = "kube-client"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea04e294f96ee1e769da75b406c09876fa8d1308b92783ec41de0f0ad0bff3b5"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "either",
+ "futures",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-timeout",
+ "hyper-util",
+ "jiff 0.2.46",
+ "jsonpath-rust",
+ "k8s-openapi",
+ "kube-core",
+ "pem",
+ "percent-encoding",
+ "rustls",
+ "rustls-platform-verifier",
+ "secrecy",
+ "serde",
+ "serde-saphyr 2.2.0",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+]
+
+[[package]]
+name = "kube-core"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "219eef5af57a0a471a9d9ceb284210ecf6ad22136f65c6c856d28aeff8b57b84"
+dependencies = [
+ "derive_more",
+ "form_urlencoded",
+ "http",
+ "jiff 0.2.46",
+ "json-patch",
+ "k8s-openapi",
+ "percent-encoding",
+ "schemars 1.2.3",
+ "serde",
+ "serde-value",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "kube-derive"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e69d550b771dde254bc203cf5292fd0193f00abb4c325b37230d317b21a53af"
+dependencies = [
+ "darling 0.24.1",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "kube-runtime"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80227dbb25bc85a6e36d7f5c9ebb3dc2ef2003f94f8d803a1fbe41e5f223bd83"
+dependencies = [
+ "ahash",
+ "async-broadcast",
+ "async-stream",
+ "backon",
+ "educe",
+ "futures",
+ "hashbrown 0.16.1",
+ "hostname",
+ "json-patch",
+ "k8s-openapi",
+ "kube-client",
+ "parking_lot 0.13.0",
+ "pin-project",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -5647,6 +6013,38 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "logos"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43aa7fd33c3475f72ae40d32be4e4b317123328ccd0d82bc6e5d201255b43a2b"
+dependencies = [
+ "logos-derive",
+]
+
+[[package]]
+name = "logos-codegen"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b90b35c1a21797fd0906d863686fb868f7320207e4181c0806ed35492a8524a"
+dependencies = [
+ "fnv",
+ "proc-macro2",
+ "quote",
+ "regex-automata",
+ "regex-syntax",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "logos-derive"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b915f4c80ef3d8d1108ceb52f698129f02f7d9c1b30b82b2c57b7aa391b4735"
+dependencies = [
+ "logos-codegen",
+]
 
 [[package]]
 name = "lru"
@@ -5775,6 +6173,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
+name = "miette"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f98efec8807c63c752b5bd61f862c165c115b0a35685bdcfd9238c7aeb592b7"
+dependencies = [
+ "cfg-if",
+ "miette-derive",
+ "unicode-width 0.1.14",
+]
+
+[[package]]
+name = "miette-derive"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db5b29714e950dbb20d5e6f74f9dcec4edbcc1067bb7f8ed198c097b8c1a818b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5882,6 +6302,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "multimap"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5948,6 +6374,12 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.24",
 ]
+
+[[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nom"
@@ -6137,6 +6569,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7216bd11cbda54ccabcab84d523dc93b858ec75ecfb3a7d89513fa22464da396"
 dependencies = [
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -6347,6 +6788,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "ordered-stream"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6546,6 +6996,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pest"
+version = "2.9.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44cf434b793f79ab490e99ae3b2f9acce4ef02cdac3eee541a69de78c1aadd7c"
+dependencies = [
+ "memchr",
+ "pest_stack_guard",
+ "ucd-trie",
+]
+
+[[package]]
+name = "pest_derive"
+version = "2.9.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "082f5f21b49230a02b9ee78a8a39d5771fd0ed6dc4d88ecc9fd583cb781e5751"
+dependencies = [
+ "pest",
+ "pest_generator",
+]
+
+[[package]]
+name = "pest_generator"
+version = "2.9.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e4725db179c5bc5ea719d3312ce518f4b70d368139d630f4c9309d9117a3ac1"
+dependencies = [
+ "pest",
+ "pest_meta",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "pest_meta"
+version = "2.9.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8363b5d48f0960fc3db68b1c8aa0bdc1a370d465a8c74287172ed5093a4cf293"
+dependencies = [
+ "pest",
+]
+
+[[package]]
+name = "pest_stack_guard"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ac6154fd4418b8f0b82532c59c26f303f9ca59a64c883e8ce3971fd82733439"
+dependencies = [
+ "psm",
+ "stacker",
+]
+
+[[package]]
 name = "petgraph"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6690,24 +7193,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "postgres-protocol"
-version = "0.6.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
-dependencies = [
- "base64 0.23.1",
- "byteorder",
- "bytes",
- "fallible-iterator",
- "hmac 0.13.0",
- "md-5",
- "memchr",
- "rand 0.10.5",
- "sha2 0.11.3",
- "stringprep",
-]
-
-[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6733,6 +7218,26 @@ dependencies = [
  "ipnet",
  "num-traits",
  "smallvec",
+]
+
+[[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prettyplease"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8028fe432c062400a200c8de24e184a5ef286b7430d4405f5bbf99d03bb1d642"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -6897,6 +7402,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost-build"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
+dependencies = [
+ "heck",
+ "itertools 0.15.0",
+ "log",
+ "multimap",
+ "petgraph",
+ "prettyplease 0.3.1",
+ "prost",
+ "prost-types",
+ "regex",
+ "syn 3.0.10",
+ "tempfile",
+]
+
+[[package]]
 name = "prost-derive"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6910,12 +7434,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost-reflect"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
+dependencies = [
+ "logos",
+ "miette",
+ "prost",
+ "prost-types",
+]
+
+[[package]]
 name = "prost-types"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "protox"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f43240d7f22cf77d1625885e547acf874dd63cd2790f29f4a38e86256f41996f"
+dependencies = [
+ "bytes",
+ "miette",
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "protox-parse",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "protox-parse"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34efee6fad0cf6d71642d20a66bfe0c281919c9577e7c66d20360dfcb7549272"
+dependencies = [
+ "logos",
+ "miette",
+ "prost-types",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "psm"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
+dependencies = [
+ "ar_archive_writer",
+ "cc",
 ]
 
 [[package]]
@@ -7138,9 +7711,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "2.0.0-rc.6"
+version = "2.0.0-rc.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fad199d9b2b6a8d89059bd7616c790a7420012db79526550d8c7ec6c89c4284e"
+checksum = "c303e50bcfa8d95ab6c05c2f11128135e4b868698d25b6134ffe6333de7bd158"
 dependencies = [
  "arcstr",
  "bytes",
@@ -7150,12 +7723,9 @@ dependencies = [
  "itoa",
  "percent-encoding",
  "pin-project-lite",
- "rustls",
- "rustls-native-certs",
  "ryu",
  "socket2",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "url",
  "xxhash-rust",
@@ -7299,7 +7869,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http",
+ "tower-http 0.6.11",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -7807,6 +8377,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-notify"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae03f082d1a9918a0a28d0bd75295c5e0a875dc96dea7ed77e5a81ebc69a260e"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7881,16 +8460,36 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
+dependencies = [
+ "annotate-snippets",
+ "base64 0.23.1",
+ "encoding_rs_io",
+ "granit-parser 2.2.0",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij",
+]
+
+[[package]]
+name = "serde-saphyr"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
+ "base64 0.23.1",
  "encoding_rs_io",
- "granit-parser",
+ "granit-parser 3.1.1",
+ "nohash-hasher",
  "num-traits",
  "serde_core",
  "smallvec",
+ "zmij",
 ]
 
 [[package]]
@@ -7903,6 +8502,16 @@ dependencies = [
  "serde",
  "serde_core",
  "typeid",
+]
+
+[[package]]
+name = "serde-value"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
+dependencies = [
+ "ordered-float",
+ "serde",
 ]
 
 [[package]]
@@ -8180,6 +8789,15 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "slab"
@@ -8481,6 +9099,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stacker"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "707f49d46706bacf8a2b00d51dace3f9de527c13eec3778f570c411f89e69967"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "psm",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8775,6 +9406,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tokio"
 version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8834,6 +9486,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8843,8 +9507,10 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "hashbrown 0.15.5",
  "libc",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 
@@ -8942,6 +9608,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-build"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f4e7394dec76dde7ff659c98b3811284b3c5b9d07e93f1fc8b11e5bb8f85bd2"
+dependencies = [
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tonic-health"
 version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8963,6 +9641,22 @@ dependencies = [
  "bytes",
  "prost",
  "tonic",
+]
+
+[[package]]
+name = "tonic-prost-build"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ce20d800dbf14ee4f5df0483bc9021f538a38381bb4a19f64601f5bb2201fde"
+dependencies = [
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "prost-build",
+ "prost-types",
+ "quote",
+ "syn 2.0.119",
+ "tempfile",
+ "tonic-build",
 ]
 
 [[package]]
@@ -9016,6 +9710,26 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
+dependencies = [
+ "base64 0.22.1",
+ "bitflags 2.13.2",
+ "bytes",
+ "http",
+ "http-body",
+ "mime",
+ "percent-encoding",
+ "pin-project-lite",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -9104,6 +9818,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.5",
+ "sha1 0.11.0",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "turboshake"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9186,6 +9916,12 @@ dependencies = [
  "rustc_version",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "ucd-trie"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 
 [[package]]
 name = "uds_windows"
@@ -9297,8 +10033,14 @@ checksum = "f5dde200aa133f5b6d9cc616878815ffaa45ad9529ef4a2f04d86bab91d63984"
 dependencies = [
  "itertools 0.15.0",
  "unicode-segmentation",
- "unicode-width",
+ "unicode-width 0.2.3",
 ]
+
+[[package]]
+name = "unicode-width"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
 name = "unicode-width"
@@ -9431,7 +10173,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
 dependencies = [
  "itoa",
- "unicode-width",
+ "unicode-width 0.2.3",
  "vte",
 ]
 
@@ -9968,6 +10710,7 @@ dependencies = [
  "const-oid",
  "der",
  "spki",
+ "tls_codec",
 ]
 
 [[package]]
@@ -10028,9 +10771,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.8.0"
+version = "6.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
+checksum = "8be2b504253f0d71dd7b6ac3c8e192b8074715b8a1ab368be6701223a8f35788"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -10055,9 +10798,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.8.0"
+version = "6.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dfa059ddc1df07102fa4990cce0fa04b784ed11da0633e4ef77b0fdf088b9e8"
+checksum = "18e51f77d7cf7051b9b5857d3e9b96f441b6465aa7b32c50010ee87b67b9b404"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10077,9 +10820,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.0"
+version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+checksum = "a7e8e49bed430910cae6500b5908ba2ed2cecdcf7a1a545a28cf0b7b31bc7434"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10169,8 +10912,11 @@ dependencies = [
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "jsonschema",
+ "jsonschema-graph",
  "nonempty-collections",
  "oci-spec",
+ "pastey",
  "percent-encoding",
  "petgraph",
  "regex",
@@ -10189,9 +10935,11 @@ dependencies = [
  "url",
  "uuid",
  "validated",
+ "zirbana-costs",
  "zirbana-jobs",
  "zirbana-monitoring",
  "zirbana-postgres",
+ "zirbana-rollouts",
  "zirbana-service-manager",
  "zirbana-telemetry",
  "zirbana-valkey",
@@ -10209,6 +10957,7 @@ dependencies = [
  "aws-sdk-pricing",
  "aws-sdk-route53",
  "aws-sdk-secretsmanager",
+ "aws-sdk-servicequotas",
  "aws-sdk-sts",
  "aws-smithy-async",
  "aws-smithy-http-client",
@@ -10224,14 +10973,17 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
+ "google-cloud-api-cloudquotas-v1",
  "google-cloud-auth",
  "google-cloud-compute-v1",
  "google-cloud-dns-v1",
+ "google-cloud-filestore-v1",
  "google-cloud-gax",
  "google-cloud-secretmanager-v1",
  "google-cloud-sql-v1",
  "http",
  "hyper-util",
+ "iso_currency",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "object_store",
@@ -10289,7 +11041,9 @@ dependencies = [
  "flate2",
  "fs-err",
  "futures",
+ "google-cloud-gax",
  "google-cloud-storage",
+ "google-cloud-wkt",
  "hex",
  "http",
  "itertools 0.16.0",
@@ -10301,9 +11055,11 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "uuid",
  "walkdir 3.1.1",
  "zirbana-accounts",
@@ -10320,14 +11076,23 @@ dependencies = [
  "aws-smithy-http-client",
  "fs-err",
  "futures",
+ "google-cloud-gax",
+ "google-cloud-storage",
+ "google-cloud-wkt",
+ "http",
  "jiff 1.1.1",
  "object_store",
+ "percent-encoding",
  "proptest",
  "rstest",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-docker-tests",
  "zirbana-faults",
@@ -10338,7 +11103,6 @@ name = "zirbana-bindings"
 version = "0.0.0"
 dependencies = [
  "fs-err",
- "genco",
  "heck",
  "itertools 0.16.0",
  "nonempty-collections",
@@ -10360,6 +11124,8 @@ dependencies = [
 name = "zirbana-build"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
+ "base64 0.23.1",
  "bollard",
  "bollard-buildkit-proto",
  "bytes",
@@ -10382,15 +11148,20 @@ dependencies = [
  "nutype",
  "oci-spec",
  "parse-dockerfile",
+ "petgraph",
  "prost",
  "quick-xml 0.42.0",
+ "rcgen",
  "regex",
+ "regex-automata",
  "reqwest",
+ "rpds",
  "rstest",
+ "rustix",
  "secrecy",
  "semver",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_jcs",
  "serde_json",
  "serde_path_to_error",
@@ -10414,6 +11185,46 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-registry",
  "zirbana-terminal",
+ "zstd",
+]
+
+[[package]]
+name = "zirbana-certificates"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "backon",
+ "bytes",
+ "data-encoding",
+ "derive_more",
+ "hex",
+ "hex-literal",
+ "http",
+ "http-body-util",
+ "instant-acme",
+ "ipnet",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "rcgen",
+ "reqwest",
+ "rstest",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "strum 0.28.0",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+ "x509-cert",
+ "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -10422,7 +11233,6 @@ version = "0.0.0"
 dependencies = [
  "age",
  "async-trait",
- "aws-sdk-iam",
  "aws-sdk-s3",
  "axum",
  "base64 0.23.1",
@@ -10440,7 +11250,6 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "object_store",
- "oci-spec",
  "rand 0.10.5",
  "rcgen",
  "redis",
@@ -10462,6 +11271,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -10473,11 +11283,11 @@ dependencies = [
  "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-backup-tests",
- "zirbana-build",
  "zirbana-code-hosts",
  "zirbana-code-hosts-tests",
  "zirbana-configuration",
  "zirbana-deployment",
+ "zirbana-dns-tests",
  "zirbana-docker",
  "zirbana-docker-tests",
  "zirbana-faults",
@@ -10485,8 +11295,8 @@ dependencies = [
  "zirbana-fixtures",
  "zirbana-jobs",
  "zirbana-jobs-tests",
+ "zirbana-k3s-tests",
  "zirbana-leases",
- "zirbana-lima",
  "zirbana-machine",
  "zirbana-mcp",
  "zirbana-monitoring",
@@ -10496,10 +11306,11 @@ dependencies = [
  "zirbana-postgres-tests",
  "zirbana-project-tests",
  "zirbana-provisioning",
+ "zirbana-reachability",
  "zirbana-resources",
+ "zirbana-rollouts",
  "zirbana-service-manager",
  "zirbana-ssh",
- "zirbana-ssh-tests",
  "zirbana-state",
  "zirbana-state-tests",
  "zirbana-telemetry",
@@ -10511,14 +11322,16 @@ dependencies = [
 name = "zirbana-code-hosts"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "backon",
- "base64 0.23.1",
  "derive_more",
  "fs-err",
  "futures",
  "gix",
  "http",
+ "itertools 0.16.0",
  "jiff 1.1.1",
+ "nonempty-collections",
  "parse-net",
  "rstest",
  "secrecy",
@@ -10568,7 +11381,6 @@ dependencies = [
  "bytesize",
  "derive_more",
  "futures",
- "google-cloud-api-cloudquotas-v1",
  "google-cloud-compute-v1",
  "google-cloud-monitoring-v3",
  "google-cloud-oslogin-common",
@@ -10583,10 +11395,10 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "serde_with",
  "sha2 0.11.3",
  "strum 0.28.0",
+ "thiserror 2.0.24",
  "tokio",
  "uuid",
  "zirbana-accounts",
@@ -10606,12 +11418,20 @@ dependencies = [
  "globset",
  "heck",
  "hex",
+ "http",
  "itertools 0.16.0",
  "nonempty-collections",
+ "percent-encoding",
  "petgraph",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
+ "rcgen",
  "rstest",
  "schemars 1.2.3",
  "serde",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.3",
@@ -10622,6 +11442,9 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "tonic-prost-build",
+ "url",
+ "walkdir 3.1.1",
  "zirbana",
  "zirbana-filesystem",
  "zirbana-postgres",
@@ -10641,6 +11464,7 @@ dependencies = [
  "google-cloud-bigquery-v2",
  "google-cloud-billing-v1",
  "google-cloud-wkt",
+ "iso_currency",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
@@ -10650,6 +11474,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
+ "thiserror 2.0.24",
  "zirbana-accounts",
  "zirbana-accounts-tests",
 ]
@@ -10665,6 +11491,7 @@ dependencies = [
 name = "zirbana-deployment"
 version = "0.0.0"
 dependencies = [
+ "age",
  "async-trait",
  "aws-credential-types",
  "axum",
@@ -10685,8 +11512,8 @@ dependencies = [
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "microlp",
  "nonempty-collections",
+ "object",
  "object_store",
  "oci-spec",
  "opentelemetry",
@@ -10700,6 +11527,7 @@ dependencies = [
  "rust_decimal",
  "rustix",
  "schemars 1.2.3",
+ "sd-notify",
  "secrecy",
  "semver",
  "serde",
@@ -10715,6 +11543,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "url",
  "uuid",
@@ -10725,6 +11554,7 @@ dependencies = [
  "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-build",
+ "zirbana-certificates",
  "zirbana-code-hosts",
  "zirbana-compute",
  "zirbana-configuration",
@@ -10734,10 +11564,14 @@ dependencies = [
  "zirbana-docker-tests",
  "zirbana-edge",
  "zirbana-filesystem",
+ "zirbana-firewall",
  "zirbana-jobs",
+ "zirbana-k3s",
+ "zirbana-kubernetes",
  "zirbana-leases",
  "zirbana-lima",
  "zirbana-machine",
+ "zirbana-maintenance",
  "zirbana-managed-databases",
  "zirbana-mesh-networks",
  "zirbana-monitoring",
@@ -10747,8 +11581,10 @@ dependencies = [
  "zirbana-postgres",
  "zirbana-project-tests",
  "zirbana-provisioning",
+ "zirbana-reachability",
  "zirbana-registry",
  "zirbana-reverse-proxy",
+ "zirbana-rollouts",
  "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-ssh-tests",
@@ -10757,6 +11593,7 @@ dependencies = [
  "zirbana-terminal",
  "zirbana-valkey",
  "zirbana-virtual-networks",
+ "zirbana-volumes",
 ]
 
 [[package]]
@@ -10765,13 +11602,12 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-route53",
- "azure_core",
  "base64 0.23.1",
  "derive_more",
- "fs-err",
  "futures",
  "google-cloud-dns-v1",
  "google-cloud-gax",
+ "hex",
  "hickory-resolver",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -10782,12 +11618,23 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-dns-tests",
+ "zirbana-docker-tests",
+]
+
+[[package]]
+name = "zirbana-dns-tests"
+version = "0.0.0"
+dependencies = [
+ "fs-err",
+ "hickory-resolver",
+ "itertools 0.16.0",
+ "tempfile",
  "zirbana-docker-tests",
 ]
 
@@ -10854,8 +11701,13 @@ name = "zirbana-docker-tests"
 version = "0.0.0"
 dependencies = [
  "fs-err",
+ "hex",
  "http",
+ "ipnet",
+ "itertools 0.16.0",
  "object_store",
+ "sha2 0.11.3",
+ "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "uuid",
@@ -10866,10 +11718,12 @@ name = "zirbana-edge"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "derive_more",
  "futures",
- "http",
  "itertools 0.16.0",
  "proptest",
+ "rand 0.10.5",
  "reqwest",
  "rstest",
  "secrecy",
@@ -10879,6 +11733,7 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-certificates",
 ]
 
 [[package]]
@@ -10892,7 +11747,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "proptest",
- "tempfile",
+ "rstest",
  "tokio",
  "tokio-util",
 ]
@@ -10921,6 +11776,28 @@ dependencies = [
  "tokio",
  "walkdir 3.1.1",
  "zirbana-faults",
+]
+
+[[package]]
+name = "zirbana-firewall"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "ipnet",
+ "itertools 0.16.0",
+ "nonempty-collections",
+ "rstest",
+ "serde",
+ "serde_json",
+ "similar",
+ "thiserror 2.0.24",
+ "tokio",
+ "uuid",
+ "zirbana-docker-tests",
+ "zirbana-machine",
+ "zirbana-service-manager",
+ "zirbana-ssh",
+ "zirbana-ssh-tests",
 ]
 
 [[package]]
@@ -10980,9 +11857,9 @@ name = "zirbana-jobs-tests"
 version = "0.0.0"
 dependencies = [
  "futures",
- "itertools 0.16.0",
  "jiff 1.1.1",
  "opentelemetry",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
  "proptest",
  "rstest",
@@ -11003,6 +11880,125 @@ dependencies = [
  "zirbana-postgres",
  "zirbana-postgres-tests",
  "zirbana-resources",
+ "zirbana-telemetry",
+]
+
+[[package]]
+name = "zirbana-k3s"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytesize",
+ "derive_more",
+ "futures",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "k8s-openapi",
+ "kube",
+ "nonempty-collections",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "strum 0.28.0",
+ "thiserror 2.0.24",
+ "tokio",
+ "zirbana-accounts",
+ "zirbana-filesystem",
+ "zirbana-firewall",
+ "zirbana-kubernetes",
+ "zirbana-machine",
+ "zirbana-object-storage",
+ "zirbana-service-manager",
+]
+
+[[package]]
+name = "zirbana-k3s-tests"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "k8s-openapi",
+ "kube",
+ "nonempty-collections",
+ "proptest",
+ "rand 0.10.5",
+ "rstest",
+ "russh",
+ "serde_json",
+ "tokio",
+ "zirbana-accounts",
+ "zirbana-docker-tests",
+ "zirbana-k3s",
+ "zirbana-kubernetes",
+ "zirbana-kubernetes-tests",
+ "zirbana-machine",
+ "zirbana-object-storage",
+ "zirbana-registry",
+ "zirbana-ssh",
+]
+
+[[package]]
+name = "zirbana-kubernetes"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "futures",
+ "gateway-api",
+ "hex",
+ "http",
+ "hyper-util",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "k8s-openapi",
+ "kube",
+ "nonempty-collections",
+ "oci-spec",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "sha2 0.11.3",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "zirbana-registry",
+ "zirbana-service-manager",
+ "zirbana-terminal",
+]
+
+[[package]]
+name = "zirbana-kubernetes-tests"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "ipnet",
+ "jiff 1.1.1",
+ "k8s-openapi",
+ "kube",
+ "nonempty-collections",
+ "rstest",
+ "secrecy",
+ "serde_json",
+ "tar",
+ "tokio",
+ "uuid",
+ "zirbana-docker-tests",
+ "zirbana-kubernetes",
+ "zirbana-registry",
+ "zirbana-service-manager",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -11013,8 +12009,8 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
- "jiff 1.1.1",
  "jsonrpsee-types",
+ "rstest",
  "rustix",
  "serde",
  "serde_json",
@@ -11035,13 +12031,14 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytesize",
+ "derive_more",
  "fs-err",
+ "futures",
  "hex",
  "hex-literal",
- "proptest",
  "rstest",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "serde_path_to_error",
  "tempfile",
@@ -11058,6 +12055,7 @@ dependencies = [
  "backon",
  "base64 0.23.1",
  "bytesize",
+ "derive_more",
  "fs-err",
  "futures",
  "hex",
@@ -11065,6 +12063,7 @@ dependencies = [
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "nix 0.32.0",
  "oci-spec",
  "opentelemetry",
  "opentelemetry-proto",
@@ -11088,7 +12087,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "uuid",
+ "zirbana-compute",
  "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-ssh",
@@ -11098,14 +12099,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-maintenance"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "futures",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "rstest",
+ "serde",
+ "thiserror 2.0.24",
+ "tokio",
+ "uuid",
+ "zirbana-machine",
+ "zirbana-service-manager",
+ "zirbana-ssh-tests",
+ "zirbana-terminal",
+]
+
+[[package]]
 name = "zirbana-managed-databases"
 version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-rds",
- "aws-sdk-secretsmanager",
  "aws-smithy-types-convert",
- "azure_core",
  "base64 0.23.1",
  "bytesize",
  "derive_more",
@@ -11123,8 +12141,11 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tokio",
  "tokio-util",
+ "tracing",
+ "url",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
@@ -11144,7 +12165,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -11160,19 +12180,35 @@ name = "zirbana-mesh-networks"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "derive_more",
  "futures",
+ "hex-literal",
  "ipnet",
+ "itertools 0.16.0",
  "jiff 1.1.1",
+ "jsonc-parser",
+ "nonempty-collections",
  "reqwest",
+ "rstest",
  "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
  "serde_with",
+ "thiserror 2.0.24",
+ "tokio",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-docker-tests",
  "zirbana-faults",
+ "zirbana-filesystem",
+ "zirbana-firewall",
+ "zirbana-machine",
+ "zirbana-reachability",
+ "zirbana-service-manager",
+ "zirbana-ssh-tests",
 ]
 
 [[package]]
@@ -11181,12 +12217,16 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "derive_more",
- "fs-err",
  "futures",
  "hex",
+ "http",
+ "http-body-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "lettre",
+ "nonempty-collections",
+ "opentelemetry",
+ "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
  "proptest",
  "rcgen",
@@ -11206,8 +12246,12 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
+ "tonic",
+ "tonic-health",
+ "tower",
  "tracing",
  "url",
+ "uuid",
  "x509-cert",
  "zirbana-faults",
  "zirbana-telemetry",
@@ -11221,33 +12265,44 @@ dependencies = [
  "aws-s3-transfer",
  "aws-sdk-iam",
  "aws-sdk-s3",
+ "aws-smithy-checksums",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-types",
+ "base64 0.23.1",
  "bollard",
+ "bytesize",
  "fs-err",
  "futures",
  "http",
+ "http-body-util",
  "itertools 0.16.0",
+ "md-5",
  "nonempty-collections",
  "proptest",
+ "rcgen",
  "reqwest",
  "rstest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
  "sha2 0.11.3",
  "strum 0.28.0",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "url",
  "uuid",
  "validated",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-docker",
  "zirbana-docker-tests",
  "zirbana-faults",
@@ -11261,7 +12316,6 @@ version = "0.0.0"
 dependencies = [
  "bytesize",
  "derive_more",
- "ipnet",
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
@@ -11276,7 +12330,10 @@ dependencies = [
  "url",
  "validated",
  "zirbana",
+ "zirbana-costs",
+ "zirbana-object-storage",
  "zirbana-postgres",
+ "zirbana-reachability",
  "zirbana-service-manager",
  "zirbana-valkey",
 ]
@@ -11287,7 +12344,6 @@ version = "0.0.0"
 dependencies = [
  "http",
  "itertools 0.16.0",
- "microlp",
  "nonempty-collections",
  "proptest",
  "rstest",
@@ -11298,9 +12354,12 @@ dependencies = [
  "thiserror 2.0.24",
  "url",
  "zirbana",
+ "zirbana-costs",
+ "zirbana-object-storage",
  "zirbana-placement",
  "zirbana-postgres",
  "zirbana-project-tests",
+ "zirbana-reachability",
  "zirbana-service-manager",
 ]
 
@@ -11317,6 +12376,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac 0.13.0",
+ "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
@@ -11326,15 +12386,17 @@ dependencies = [
  "pbkdf2",
  "percent-encoding",
  "petgraph",
- "postgres-protocol",
  "proptest",
  "rand 0.10.5",
+ "rcgen",
  "rstest",
+ "rustix",
  "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
  "sha2 0.11.3",
  "sqlx",
  "sqlx-core",
@@ -11345,9 +12407,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tracing",
  "url",
+ "uuid",
  "walkdir 3.1.1",
  "zirbana-docker",
+ "zirbana-docker-tests",
  "zirbana-faults",
  "zirbana-postgres-tests",
  "zirbana-registry",
@@ -11379,6 +12444,7 @@ dependencies = [
  "itertools 0.16.0",
  "nonempty-collections",
  "proptest",
+ "regex",
  "rstest",
  "serde_json",
  "serde_path_to_error",
@@ -11401,7 +12467,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "serde_with",
  "thiserror 2.0.24",
  "tokio",
@@ -11425,7 +12490,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_path_to_error",
+ "strum 0.28.0",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -11438,11 +12503,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-reachability"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "ipnet",
+ "itertools 0.16.0",
+ "nonempty-collections",
+ "proptest",
+ "rstest",
+ "schemars 1.2.3",
+ "serde",
+ "url",
+]
+
+[[package]]
 name = "zirbana-registry"
 version = "0.0.0"
 dependencies = [
  "axum",
  "backon",
+ "base64 0.23.1",
  "bytes",
  "derive_more",
  "digest-io",
@@ -11453,6 +12534,7 @@ dependencies = [
  "hex",
  "http",
  "http-auth",
+ "http-body-util",
  "hyper",
  "itertools 0.16.0",
  "oci-client",
@@ -11473,6 +12555,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
+ "url",
  "uuid",
  "zirbana-docker-tests",
  "zirbana-faults",
@@ -11481,26 +12565,37 @@ dependencies = [
 [[package]]
 name = "zirbana-resources"
 version = "0.0.0"
+dependencies = [
+ "reqwest",
+]
 
 [[package]]
 name = "zirbana-reverse-proxy"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
  "backon",
+ "base64 0.23.1",
  "bollard",
  "derive_more",
  "futures",
+ "heck",
  "hex",
  "http",
+ "http-body-util",
+ "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
+ "opentelemetry",
  "opentelemetry-proto",
+ "opentelemetry-semantic-conventions",
  "rcgen",
  "rstest",
  "rustls-pki-types",
  "rustls-webpki",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -11508,12 +12603,35 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tonic-health",
  "tracing",
  "url",
+ "zirbana-certificates",
  "zirbana-docker",
  "zirbana-docker-tests",
  "zirbana-faults",
+ "zirbana-service-manager",
  "zirbana-telemetry",
+]
+
+[[package]]
+name = "zirbana-rollouts"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "proptest",
+ "rstest",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.24",
+ "zirbana-monitoring",
+ "zirbana-provisioning",
 ]
 
 [[package]]
@@ -11549,6 +12667,9 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tonic-health",
+ "tower",
  "tracing",
  "validated",
  "zbus",
@@ -11622,6 +12743,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "jiff-sqlx",
+ "notify",
  "object_store",
  "rpds",
  "schemars 1.2.3",
@@ -11656,8 +12778,10 @@ dependencies = [
  "rstest",
  "secrecy",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
  "zirbana-docker-tests",
  "zirbana-faults",
  "zirbana-postgres-tests",
@@ -11675,6 +12799,7 @@ dependencies = [
  "fs-err",
  "futures",
  "hex",
+ "http",
  "http-body-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -11704,7 +12829,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tonic",
- "tonic-prost",
  "tonic-types",
  "tracing",
  "uuid",
@@ -11738,7 +12862,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-truncate",
- "unicode-width",
+ "unicode-width 0.2.3",
  "vt100",
  "vte",
 ]
@@ -11749,6 +12873,7 @@ version = "0.0.0"
 dependencies = [
  "bollard",
  "derive_more",
+ "fs-err",
  "futures",
  "hex",
  "itertools 0.16.0",
@@ -11761,6 +12886,7 @@ dependencies = [
  "rcgen",
  "redis",
  "rstest",
+ "rustls-platform-verifier",
  "schemars 1.2.3",
  "secrecy",
  "serde",
@@ -11768,6 +12894,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-io-timeout",
  "tokio-rustls",
  "url",
  "uuid",
@@ -11775,6 +12902,7 @@ dependencies = [
  "zirbana-docker-tests",
  "zirbana-registry",
  "zirbana-telemetry",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -11790,12 +12918,15 @@ dependencies = [
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "proptest",
  "reqwest",
+ "rstest",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_with",
  "strum 0.28.0",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-util",
  "uuid",
@@ -11804,6 +12935,56 @@ dependencies = [
  "zirbana-docker-tests",
  "zirbana-faults",
  "zirbana-provisioning",
+]
+
+[[package]]
+name = "zirbana-volumes"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "aws-sdk-ec2",
+ "aws-sdk-efs",
+ "aws-sdk-servicequotas",
+ "aws-smithy-types-convert",
+ "bytesize",
+ "derive_more",
+ "digest-io",
+ "fs-err",
+ "futures",
+ "google-cloud-filestore-v1",
+ "google-cloud-gax",
+ "google-cloud-wkt",
+ "hex",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "reqwest",
+ "rstest",
+ "rust_decimal",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2 0.11.3",
+ "strum 0.28.0",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-accounts-tests",
+ "zirbana-certificates",
+ "zirbana-costs",
+ "zirbana-docker-tests",
+ "zirbana-machine",
+ "zirbana-service-manager",
+ "zirbana-ssh-tests",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -11820,20 +13001,48 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
+checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "zruntime"
-version = "0.2.5"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
 dependencies = [
  "futures-core",
  "futures-io",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d25f36787002b70aac879a442581115c6e081666bcb8c3ed9e84ce39d7808e7f"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]

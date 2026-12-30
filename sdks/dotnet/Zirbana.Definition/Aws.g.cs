@@ -27,13 +27,34 @@ public sealed record AwsLaunch : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("ami", Ami), ("publicIp", PublicIp), ("securityGroups", SecurityGroups), ("sshKey", SshKey), ("subnet", Subnet)];
 }
 
+/// <summary>Throughput mode of an EFS filesystem.</summary>
+public sealed class AwsThroughput : Choice
+{
+    private AwsThroughput(object value) : base(value) { }
+
+    /// <summary>Follow the load, and pay for each byte read or written.</summary>
+    public static AwsThroughput Elastic { get; } = new("elastic");
+
+    /// <summary>Follow the amount of stored data, with credits for bursts.</summary>
+    public static AwsThroughput Bursting { get; } = new("bursting");
+
+    /// <summary>Hold a fixed throughput in MiB per second.</summary>
+    public static AwsThroughput Provisioned(long provisioned) => new(new Fields(("provisioned", provisioned)));
+}
+
 /// <summary>An EC2 instance in an AWS region. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
 public sealed partial class AwsEc2 : Declaration
 {
     internal AwsEc2(Call call) : base(call) { }
 }
 
-/// <summary>Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams.</summary>
+/// <summary>Amazon EFS filesystem in an AWS region. It grows and shrinks with its files.</summary>
+public sealed partial class AwsEfs : Declaration
+{
+    internal AwsEfs(Call call) : base(call) { }
+}
+
+/// <summary>Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files.</summary>
 public sealed partial class AwsRds : Declaration
 {
     internal AwsRds(Call call) : base(call) { }
@@ -73,44 +94,58 @@ public sealed partial class AwsRoute53 : Declaration
 public static class Aws
 {
     /// <summary>An EC2 instance in an AWS region. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
-    /// <param name="credential">Credential variable prefix for the AWS account.</param>
     /// <param name="instanceType">The EC2 instance type, such as <c>c8g.large</c>.</param>
+    /// <param name="region">The AWS region.</param>
+    /// <param name="credential">Credential variable prefix for the AWS account.</param>
     /// <param name="launch">Image and network of the instance to create.</param>
-    /// <param name="region">The AWS region.</param>
     /// <param name="zone">An Availability Zone in that region. Omit it to discover all zone offerings.</param>
-    public static AwsEc2 Ec2(string @instanceType, string @region, string? @credential = null, AwsLaunch? @launch = null, string? @zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.Ec2", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.ec2", Fields = [("credential", @credential), ("instanceType", @instanceType), ("launch", @launch), ("region", @region), ("zone", @zone)] });
+    public static AwsEc2 Ec2(string instanceType, string region, string? credential = null, AwsLaunch? launch = null, string? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.Ec2", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.ec2", Fields = [("instanceType", instanceType), ("region", region), ("credential", credential), ("launch", launch), ("zone", zone)] });
 
-    /// <summary>Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams.</summary>
-    /// <param name="class">The RDS database instance class.</param>
+    /// <summary>Amazon EFS filesystem in an AWS region. It grows and shrinks with its files.</summary>
     /// <param name="region">The AWS region.</param>
+    /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
+    /// <param name="automaticBackups">Daily backups that AWS keeps and charges for. Omit to leave them to AWS, which makes them for a filesystem in a single <c>zone</c>. The <c>backup</c> of an environment is separate and writes archives of its own.</param>
+    /// <param name="credential">Credential variable prefix for the AWS account.</param>
+    /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
+    /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
+    /// <param name="securityGroups">IDs of existing security groups, whose rules decide who connects to the filesystem. Leave it out when declared subnets list the machines that mount it.</param>
+    /// <param name="subnets">IDs of existing subnets to mount the filesystem from, one per Availability Zone. Leave it out when declared subnets list the machines that mount it.</param>
+    /// <param name="throughput">Throughput of the filesystem. Defaults to <c>elastic</c>.</param>
+    /// <param name="zone">An Availability Zone in that region that alone keeps the files. Omit to keep them in several zones.</param>
+    public static AwsEfs Efs(string region, string? adopt = null, bool? automaticBackups = null, string? credential = null, string? existing = null, string? mark = null, IEnumerable<string>? securityGroups = null, IEnumerable<string>? subnets = null, AwsThroughput? throughput = null, string? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.Efs", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.efs", Fields = [("region", region), ("adopt", adopt), ("automaticBackups", automaticBackups), ("credential", credential), ("existing", existing), ("mark", mark), ("securityGroups", securityGroups), ("subnets", subnets), ("throughput", throughput), ("zone", zone)] });
+
+    /// <summary>Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files.</summary>
+    /// <param name="region">The AWS region.</param>
+    /// <param name="class">The RDS database instance class.</param>
     /// <param name="securityGroups">IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. Omit to use the default group of the VPC, which admits its own members alone.</param>
-    public static AwsRds Rds(string @class, string @region, string? @credential = null, IEnumerable<string>? @securityGroups = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.Rds", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.rds", Fields = [("class", @class), ("credential", @credential), ("region", @region), ("securityGroups", @securityGroups)] });
+    public static AwsRds Rds(string region, string @class, string? credential = null, IEnumerable<string>? securityGroups = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.Rds", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.rds", Fields = [("region", region), ("class", @class), ("credential", credential), ("securityGroups", securityGroups)] });
 
     /// <summary>Amazon S3 for app object storage. Provisioning is unavailable.</summary>
-    /// <param name="credential">Credential variable prefix for the provider account.</param>
     /// <param name="region">Provider region for the bucket.</param>
-    public static AwsObjectStorage ObjectStorage(string @region, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.ObjectStorage", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.objectStorage", Fields = [("credential", @credential), ("region", @region)] });
+    /// <param name="credential">Credential variable prefix for the provider account.</param>
+    public static AwsObjectStorage ObjectStorage(string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.ObjectStorage", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.objectStorage", Fields = [("region", region), ("credential", credential)] });
 
     /// <summary>Amazon VPC in one region.</summary>
-    public static AwsVpc Vpc(string @region, string? @credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.Vpc", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.vpc", Fields = [("region", @region), ("credential", @credential)] });
+    public static AwsVpc Vpc(string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.Vpc", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.vpc", Fields = [("region", region), ("credential", credential)] });
 
     /// <summary>An AWS Secrets Manager secret holding a JSON object of string values.</summary>
     /// <param name="secret">Secret name or ARN.</param>
     /// <param name="credential">Credential variable prefix. Omit to allow the machine's AWS identity.</param>
     /// <param name="region">AWS region. Omit to use the region of the active AWS configuration.</param>
     /// <param name="stage">Version stage. Omit to read AWSCURRENT.</param>
-    public static AwsSecretsManager SecretsManager(string @secret, string? @credential = null, string? @region = null, string? @stage = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.SecretsManager", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.secretsManager", Fields = [("secret", @secret), ("credential", @credential), ("region", @region), ("stage", @stage)] });
+    public static AwsSecretsManager SecretsManager(string secret, string? credential = null, string? region = null, string? stage = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.SecretsManager", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.secretsManager", Fields = [("secret", secret), ("credential", credential), ("region", region), ("stage", stage)] });
 
     /// <summary>An existing Amazon S3 bucket.</summary>
     /// <param name="credential">Prefix for this bucket's AWS credentials.</param>
     /// <param name="region">AWS region. When omitted the AWS SDK resolves the region.</param>
-    public static AwsS3 S3(string @bucket, string? @credential = null, string? @region = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.S3", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.s3", Fields = [("bucket", @bucket), ("credential", @credential), ("region", @region)] });
+    public static AwsS3 S3(string bucket, string? credential = null, string? region = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.S3", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.s3", Fields = [("bucket", bucket), ("credential", credential), ("region", region)] });
 
     /// <summary>Amazon Route 53 public hosted zone. State its hosted zone ID as <c>existing</c> or <c>adopt</c> when the account holds several zones of the domain.</summary>
     /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
@@ -120,6 +155,6 @@ public static class Aws
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="region">The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.</param>
-    public static AwsRoute53 Route53(string @domain, string? @adopt = null, IEnumerable<string>? @aliases = null, string? @credential = null, string? @existing = null, string? @mark = null, bool? @protect = null, string? @region = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Aws.Route53", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.route53", Fields = [("id", $"zone:{@domain}"), ("adopt", @adopt), ("aliases", @aliases), ("credential", @credential), ("existing", @existing), ("mark", @mark), ("protect", @protect), ("region", @region)] });
+    public static AwsRoute53 Route53(string domain, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, string? region = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Aws.Route53", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.route53", Fields = [("id", $"zone:{domain}"), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect), ("region", region)] });
 }

@@ -37,6 +37,7 @@
     "./evaluation": "./evaluation.ts",
     "./jobs": "./jobs.ts",
     "./operations": "./operations.ts",
+    "./replication": "./replication.ts",
     "./testing": "./testing.ts",
     "./*": "./providers/*.ts",
     "./package.json": "./package.json"
@@ -53,6 +54,7 @@
       "./evaluation": "./dist/evaluation.js",
       "./jobs": "./dist/jobs.js",
       "./operations": "./dist/operations.js",
+      "./replication": "./dist/replication.js",
       "./testing": "./dist/testing.js",
       "./*": "./dist/providers/*.js",
       "./package.json": "./package.json"
@@ -60,6 +62,9 @@
   },
   "scripts": {
     "prepack": "tsc"
+  },
+  "dependencies": {
+    "ata-validator": "^1.66.3"
   },
   "optionalDependencies": {
     "@zirbana/cli-darwin-arm64": "workspace:*",

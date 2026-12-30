@@ -34,7 +34,7 @@ Backend `secrets` selects a source for each scope. A named environment can overr
 |  [02]   | `suppliers`   | SSH keys, cloud and registry logins, archive and deletion credentials |
 |  [03]   | `state`       | State store credentials and `ZIRBANA_ROOT_KEY`                        |
 
-Operations open each source on demand and reuse the result across scopes that share it. Missing names in an external source stay missing even if the process environment supplies them. Empty and whitespace-only values count as absent.
+Operations open each source on demand and reuse the result across scopes that share it. When a read fails, everybody who waited for it gets that failure, and the next reader in the same run asks the source again. Missing names in an external source stay missing even if the process environment supplies them. Empty and whitespace-only values count as absent.
 
 `plan` follows the selected apps and their dependencies. It considers program variables after process overrides and skips build secrets for restored images. Missing inputs and unreadable sources appear against the resources that need them. A [partial plan](releases.md#01-plans) can still guide independent changes on direct `apply`.
 
@@ -65,9 +65,9 @@ zirbana controller install production machine:operations \
     --credentials /etc/shop/controller.env --workspace /srv/shop
 ```
 
-Reinstalling keeps the enrollment ID when the installed configuration names the same machine, environment and member, and the state store location and Linux engine asset still match. Otherwise installation creates a new ID. The former controller stops when it sees its enrollment has changed.
+Reinstalling keeps the enrollment ID when the configuration on the machine names the member enrolled for it at the current state store. Otherwise installation creates a new ID. The former controller stops when it sees its enrollment has changed.
 
-Changing the credentials file path or workspace can restart the controller under the same ID. Removing enrollment can leave files on an unreachable machine. Revoke its access separately.
+Changing the credentials file path or workspace can restart the controller under the same ID. Removing enrollment can leave files on an unreachable machine. Revoke its access separately. When a machine has a new server, the leader copies its own credential file and workspace there, so that controller works under the identity of the leader until you install it anew.
 
 ## [02]-[READERS]
 
@@ -94,7 +94,7 @@ Apps and collectors that export directly receive the external OTLP headers. File
 
 For [previews](releases.md#061-previews), `preview.applicationSecrets` overrides the template's application source. Prefix each application entry with the uppercase underscore form of the preview environment name and `__`. The engine discards unprefixed entries and strips the prefix before resolving program values, build inputs and OTLP headers.
 
-Self-hosted data services listen on loopback and use the private network for cross-machine access. Use an encrypting mesh for private transit when required. [Hosted PostgreSQL](postgresql.md#06-hosted_servers) uses provider-specific TLS modes and admission rules. Encryption at rest for volumes, buckets and archives depends on the storage system.
+Self-hosted data services listen on loopback and at private addresses. On a network that does not encrypt, PostgreSQL, PgBouncer, Valkey and Redis get a certificate of the environment and refuse connections without TLS. Object storage answers without it there, so use a [mesh](networks.md) for its traffic. [Hosted PostgreSQL](postgresql.md#06-hosted_servers) uses provider-specific TLS modes and admission rules. Encryption at rest for volumes, buckets and archives depends on the storage system.
 
 ## [03]-[STATE_KEYS]
 
@@ -106,7 +106,7 @@ Give each person and runner a separate identity. `state share readers.txt` repla
 
 If every identity is lost, running apps keep their values and encrypted state stays unreadable. [Adopting surviving objects](definition.md#032-lost_state) can recover ownership. The engine cannot reconstruct a generated password from an ownership mark.
 
-Service volumes can retain a separate access file with administrator credentials and encryption keys. At retirement, rotation updates this file on affected volumes. PostgreSQL keeps the active logins and their rotation IDs so recovery can reconnect through the replacement roles.
+Service volumes can retain a separate access file with administrator credentials and encryption keys. During `moving`, rotation updates this file on affected volumes, as soon as state names the new logins and before a former one ends. PostgreSQL keeps the active logins and their rotation IDs so recovery can reconnect through the replacement roles.
 
 If the file is missing, recovery looks for the matching project container and volume. For object storage it reads the encryption key from that container and uses its administrator file to recover the SeaweedFS login or issue a new RustFS service account.
 
@@ -127,17 +127,18 @@ zirbana rotate production app:shop/database:db --apply --interrupt
 zirbana rotate production --withdraw --apply
 ```
 
-Without `--apply`, `rotate` changes nothing. It shows the logins it would replace, the programs a release would replace and how each one is interrupted, the machines whose relay and collector restart, the runs that hold a former login, and what cannot rotate. The engine compares the running environment with its record as it stands once the new logins are issued, so a missing secret source or an unreachable machine appears here as well. A plan with a refusal ends with an error.
+Without `--apply`, `rotate` changes nothing. It shows the logins it would replace, the programs a release would replace and how each one is interrupted, the machines whose relay and monitor restart, the runs that hold a former login, and what cannot rotate. The engine compares the running environment with its record as it stands once the new logins are issued, so a missing secret source appears here as well, and so does a silent machine whose programs need a new login. A plan with a refusal ends with an error.
 
-Finish any pending release or restore first. Omit addresses to rotate all supported service and machine credentials.
+Finish any pending release or restore first. An app whose [rollout](releases.md#012-rollouts) is open would go back to its former version with new logins, so `rotate` refuses, names its step and what that waits for. Pass it with `release continue`, or take it back with `release abort`. Omit addresses to rotate all supported service and machine credentials, with the [keys of a WireGuard network](#044-mesh_keys).
 
 - App addresses select the app's resource logins and credentials it reads through connection fields in `env`
 - Instance addresses select the managed administrator and resource logins
+- `ingress/certificate` selects the key of the [account at the certificate authority](routes.md#022-orders_of_the_engine)
 - Selecting one consumer of a named bucket moves every recorded consumer of its shared key
 
 Rotation reports its ID, phase, affected addresses and unsupported operations. Use `--json` for the affected apps and workloads. Supported changes can finish even when another credential requires provider action and the command returns failure.
 
-Rotation holds a [claim on the whole environment](releases.md#04-claims_and_state) while it changes something, and renews it on shared storage. The engine records replacements before issuing them. Until rotation completes, ordinary `apply` refuses to deploy and the controller skips repair. This holds even after an interrupted command releases its claim.
+Rotation holds a [claim on the whole environment](releases.md#04-claims_and_state) while it changes something, and renews it on shared storage. The engine records replacements before issuing them, and each phase in one write with the logins and SSH keys that are current from it on. Until rotation completes, ordinary `apply` refuses to deploy and the controller skips repair. This holds even after an interrupted command releases its claim.
 
 - `issuing` adds replacements alongside the former credentials where they can overlap
 - `moving` activates replacements in state and redeploys affected apps from their running releases
@@ -145,28 +146,38 @@ Rotation holds a [claim on the whole environment](releases.md#04-claims_and_stat
 
 During `moving`, rotation also updates recorded containers and daemons that reference a credential in `env`. It uses the deployed environment, recorded images and current secret sources. Keep the runtime inputs for those releases available.
 
-If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs) or a running backup still needs a former login, rotation stays in `moving` and waits for its end. It releases the claim meanwhile, so runs and schedules go on, and what they start uses the new login. The former login ends only after rotation has claimed the environment again and found no program, run or backup that holds it. If the definition's `timeout` passes or you stop the command, repeat it later. Follow a run with `zirbana workload runs <address> production`.
+If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs), a running backup or a copy of an app still holds a former login, rotation stays in `moving` and waits for its end. A copy that leaves finishes its requests and the jobs it took with the login it started with. Rotation releases the claim meanwhile, so runs and schedules go on, and what they start uses the new login. The former login ends only after rotation has claimed the environment again and found no program, run, backup or copy that holds it. If the definition's `timeout` passes or you stop the command, repeat it later. Follow a run with `zirbana workload runs <address> production`.
+
+Rotation goes on without a [machine recorded as lost](backup-and-movement.md#054-machine_loss). A machine lost before `moving` keeps its former credentials, and the report names it. One lost later is the last thing a rotation waits for: everything else ends, the environment can be deployed again, and repeating the command ends the former credentials there once the machine answers or has a successor. Recording a loss and replacing a machine never wait for a rotation. A machine that is silent when the rotation begins, although nobody recorded it as lost, also keeps its credentials and is named. Once a machine or a server has left the environment for good, the rotation ends without it.
 
 Both credentials can remain valid after an interruption. Repeat `rotate production --apply` to continue, with the original addresses or without any. Other addresses are refused until the open rotation finishes. Without `--apply`, the same command shows its phase and what is left. After completion, `--id` retrieves the receipt until another rotation starts.
 
 `rotate production --withdraw` shows how to give an open rotation up, and `--apply` does it. This works in `issuing` and `moving`, also while the rotation waits for a run or a backup, as no former login has ended then. Once `retiring` has begun, only finishing it is possible.
 
-- `returning` makes the former logins current again and releases the programs that already took a new one. A program that stops for this needs `--interrupt` once more. Rotation then waits for the runs and backups that hold a new login
+- `returning` makes the former logins current again and releases the programs that already took a new one
 - `withdrawing` ends the new logins and removes the new SSH keys
 
-A program with a published port or a writable volume stops before its replacement starts, and so does a daemon without a schedule. The plan names each of them, and `--apply` refuses before it records or issues a login. Add `--interrupt` to let the named programs stop. The rotation records their addresses and refuses any other interruption it meets later. It never interrupts a container with `keepRunning` and never replaces the containers of a server. A retained older copy or a client outside the recorded deployment can still hold an old value and lose access at retirement. Update those consumers separately.
+Programs that stop for `returning` need `--interrupt` once more. Rotation then waits for the runs, backups and copies that hold a new login.
+
+Programs with a published port or a writable volume stop before their replacement starts, and so do daemons without a schedule. The plan names each of them, and `--apply` refuses before it records or issues a login. Add `--interrupt` to let the named programs stop. The rotation records their addresses and refuses any other interruption it meets later. It never interrupts a container with `keepRunning` and never replaces the containers of a server. A client outside the recorded deployment can still hold an old value and lose access at retirement. Update it separately.
 
 ### [04.2]-[SERVICE_CREDENTIALS]
 
-PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL and Azure Flexible Server instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions. For the separate schema migration role, rotation changes the password in place during `retiring`.
+PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL, Azure Flexible Server and Neon instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions. For the separate schema migration role, rotation changes the password in place during `retiring`.
 
-For [hosted PostgreSQL](postgresql.md#06-hosted_servers), DigitalOcean supplies the administrator login. RDS supplies one through AWS Secrets Manager when it manages the password. Rotation reports these administrator logins as unsupported. Replace them with the provider. On Cloud SQL and Azure Flexible Server, the engine records its generated administrator password in state. Rotating the instance changes that password in place during retirement and reconnects with the replacement.
+For [hosted PostgreSQL](postgresql.md#06-hosted_servers), DigitalOcean and Neon supply the administrator login. RDS supplies one through AWS Secrets Manager when it manages the password. Rotation reports these administrator logins as unsupported. Replace them with the provider. On Cloud SQL and Azure Flexible Server, the engine records its generated administrator password in state. Rotating the instance changes that password in place during `retiring`. State names the next password before the server takes it, and the rotation keeps both until the server has answered with the new one. After an interruption, repeating the command finishes the change from either side.
 
 [Managed restores](backup-and-movement.md#052-hosted_databases) require an administrator SQL session on the replacement before the engine switches servers. For RDS, the engine records a `ModifyDBInstance` request after restoring the snapshot to enable provider management of the administrator password. If Cloud SQL or Azure rejects the recorded password, the engine asks the provider to set it on the replacement and tries the session again. A failed connection leaves the original server selected.
 
 Self-hosted PostgreSQL, Valkey and Redis support overlapping administrators. PostgreSQL administrator rotation also moves active relay logins and updates PgBouncer, collectors and scheduled backups. It skips inactive relays and reports unmanaged ones. Valkey and Redis preserve each app's prefix. Active work can delay retirement.
 
+On a PostgreSQL server with standbys, rotation signs in to the member that writes, and the others replay each login. It asks for the writer again in each phase. After a failover it issues the next logins at the new writer once more and goes on there. The settings of backups, relays and monitoring change on every machine with a member, and those of a relay on each machine that delivers to the server. A lost member holds nothing up, as it gets the logins of the day it returns. The logins of replication and of routers stay as they are, and the plan names each server where that is so.
+
+Each PgBouncer of such a server gets a next login before an app starts with it. When one does not run on a machine in service, `issuing` and `retiring` stop with an error that names the machine. Start it and repeat the command. A PgBouncer on a lost machine holds nothing up, and giving the rotation up needs none.
+
 For a stopped persistent service, rotation needs the recorded data volume for an isolated start. It refuses a volume that belongs to another service or is in use. For a stopped cache without a volume, the replacement takes effect at the next start.
+
+Logins of [other backends](#051-other_backends) rotate with the object they belong to, or with its server. Each consumer gets a next login once `retiring` has begun, and the rotation finishes without waiting for its release. The report names the consumers that still use the former login, which works until they let go. When the exchange or a server does not answer, the report says so, and the next `apply` issues the login.
 
 SeaweedFS and RustFS rotate bucket keys and administrator credentials while serving requests. If a running container still takes its administrator login from startup variables, apply the service before rotating.
 
@@ -181,9 +192,26 @@ Rotation skips [shared logins](machines.md#012-shared_hosts) even when different
 
 Rotation enrolls an Ed25519 key for the user who connected. For a private key or plain agent key, it copies each matching entry's options and comment from `authorized_keys` or `authorized_keys2`. It leaves commented lines and `cert-authority` entries intact. The engine connects with the successor before activating it in state and removing matching old entries. When the engine holds the former private key, retirement fails if that key can still log in.
 
-On Google Cloud, rotation can also replace a key in instance metadata. It leaves OS Login, inherited project keys and expiring entries to the provider. A key outside the supported authorization sources appears in the report as unsupported.
+On Google Cloud, rotation can also replace a key in instance metadata. Retirement removes the former key from the metadata and from the user's files, then waits up to the machine's connection timeout for the guest agent. It fails if the host still accepts the key. OS Login, inherited project keys and expiring entries stay with the provider. A key outside the supported authorization sources appears in the report as unsupported.
 
 For a certificate login on the guest, including through an agent, rotation adds a plain key and leaves certificate revocation to the issuer. Existing SSH sessions can continue. The recorded private key takes precedence over supplier and agent credentials while the declared login user and identity remain unchanged.
+
+### [04.4]-[MESH_KEYS]
+
+Rotating a machine also exchanges its private key in a [WireGuard network](networks.md#042-meshes). Nothing but the machine holds that key, so all of it happens during `retiring`, one machine after the other. `machine:web` selects its SSH key and this one, and `machine:web/mesh:<id>` this one alone.
+
+- Each machine makes its next key itself, and every other member hears of it before it comes into use
+- Open connections stay, and the machine is unreachable for less than a second
+- State records each new public key right after its change
+- After an interruption, the same command finishes the key that was changing and goes on with the next machine
+- Rotation holds the whole environment, so no `apply` tells the members about each other meanwhile
+- Lost, switched-off and silent machines keep their key, and the report names them
+- When a silent member cannot hear of a next key, it would lose the connection, so the others keep their keys too and are named
+- Lost and switched-off members hold nobody up, as the first `apply` that reaches them tells them the keys
+- When SSH reaches such a member through the mesh alone, nothing could tell it later, and the others keep their keys
+- Giving a rotation up leaves every key of a mesh as it was
+
+At Tailscale and NetBird, the client changes this key itself. The plan names these machines among what cannot rotate, and the command does not fail because of them.
 
 ## [05]-[SERVICE_LOGINS]
 
@@ -203,17 +231,49 @@ Separate [cache logins](caches-and-key-value.md) share eviction and memory limit
 
 ### [05.1]-[OTHER_BACKENDS]
 
-`grants` of an environment lists the databases it offers to environments of other backends, each to `read` or to `write`. So far that covers PostgreSQL on a machine of the environment. Each consumer gets logins of its own there, apart from those of the apps and of other consumers. `apply` at the producer issues them once the consumer's own `apply` has stated its use.
+`grants` of an environment lists what it lends to environments of other backends, each to `read` or to `write`. Each consumer of a database, cache, key-value store or bucket gets a login of its own on the server, valid for that object alone. [Grants](definition.md#034-grants) says when it is issued. Grants of a process, container or machine give an address and no login. Machines with a reserved address give that one, also before it is attached.
 
-- `read` gives the rights of `shop_db_read`, in read-only transactions
-- `write` gives those of `shop_db_write`: rows, sequences and functions. `readUrl` then has a second login, for reading
-- Neither can create, change or drop a table, or read queues and streams
+| [INDEX] | [SERVER]          | [READ]                                                      | [WRITE]                                             |
+| :-----: | :---------------- | :---------------------------------------------------------- | :-------------------------------------------------- |
+|  [01]   | PostgreSQL        | Tables, sequences and `STABLE` functions, as `shop_db_view` | Rows, sequences and functions, as `shop_db_write`   |
+|  [02]   | Valkey, Redis     | Keys with the prefix of the object, and no channels         | Data commands on keys and channels with that prefix |
+|  [03]   | SeaweedFS, RustFS | Objects of the bucket, and their list                       | Objects too. With `lock`, new ones alone            |
 
-Row security policies that name the app's roles leave out consumers. Name `shop_db_read` or `shop_db_write` in such a policy, or write it for `PUBLIC`.
+- No login of another backend creates, changes or drops a table, or reads queues and streams
+- Nobody signs in as `shop_db_view` or `shop_db_write`. A login inherits their rights and cannot act as them
+- So it changes no password, reads no query and ends no session of the producer's apps or of another consumer
+- PostgreSQL shows everybody on a server the names of its databases and logins. Those of consumers are random
+- `INFO` of Valkey and Redis counts the clients and keys of the whole server, and names none
+- With `write`, `readUrl` has a second login that reads. In a cluster, `url` and `readUrl` both lead to the writer
+- `poolUrl` leads to the PgBouncer beside the server, with the same login and the same TLS as `url`. Each login has a limit of its own there
+- Where a supplier has pools for each login, a consumer gets one of its own for `poolUrl`
+- When a restore exchanges a server at a supplier, each consumer gets a next login with a pool on the new server
+- Until it ends on both servers, the consumer's present login leads to the [former server](backup-and-movement.md#052-hosted_databases) alone
+- Its end comes with the next `apply` of the consumer's environment, or once the controller there has released its programs
 
-One rule divides the server's [connections](postgresql.md#01-database_and_connections) among consumers and its own apps: copies, and the `limits.reservedConnections` of each request. Each consumer reports both with its use.
+Row security policies that name the app's roles leave out consumers. Name `shop_db_view` or `shop_db_write` in such a policy, or write it for `PUBLIC`.
 
-When the app or its request leaves the definition, the app's logins end. Those of a consumer stay with the data and the server until its last use ends. `zirbana rotate` replaces the logins of the producer's own apps and leaves these as they are. When none of the former readers of a consumer's state is left, the producer's next `apply` issues a new login. The former one works until the consumer's releases run with the new one.
+Each login goes with the address it was issued with. When the server gets its first [certificate](networks.md#04-private_paths), every consumer gets a next login with an address that asks for TLS. A program that still holds the former login goes on without TLS, from its own machine alone, until its environment applies. No later rotation goes back to an address without TLS.
+
+One rule divides the [connections](postgresql.md#01-database_and_connections) of a PostgreSQL server among consumers and its own apps: copies, and the `limits.reservedConnections` of each request. Each consumer reports both with its use.
+
+### [05.2]-[END_OF_ACCESS]
+
+Each next login works before the former one ends. That one ends once no program of the consumer holds it. Other consumers and the apps of the producer notice nothing.
+
+| [INDEX] | [SERVER]          | [WHAT_ENDS]                                                                                       |
+| :-----: | :---------------- | :------------------------------------------------------------------------------------------------ |
+|  [01]   | PostgreSQL        | New sessions are refused, open ones end, also through PgBouncer, and their transactions roll back |
+|  [02]   | Valkey, Redis     | Sessions and subscriptions end with the user                                                      |
+|  [03]   | SeaweedFS, RustFS | Key and every URL signed with it are refused. Downloads and uploads under way can still finish    |
+
+Large objects of an ended PostgreSQL login go to the database's owner.
+
+[`zirbana grant revoke`](definition.md#034-grants) ends the access of one consumer at once, while its programs still hold the login. No `apply` issues the next one by itself.
+
+Interrupted ends go on with the next `apply` or by a [controller](releases.md#041-controllers), also on a server that was stopped meanwhile.
+
+When the app or its request leaves the definition, the app's own logins end. Those of a consumer stay with the data and the server until its last use ends. When one of the former [readers](#06-departures) of a consumer's state is gone, the consumer gets a next login, as that reader could open the present one.
 
 ## [06]-[DEPARTURES]
 
@@ -222,7 +282,12 @@ Revoke the departing reader's machine, network, store and secret source access. 
 ## [07]-[NOT_BUILT]
 
 - Offer credential rotation when removing a state reader because a new data key leaves copied credentials valid
-- Coordinate rotation of provider-managed DigitalOcean and RDS administrator passwords so consumers can reconnect
+- Run a rotation like a release, as one procedure with recorded stages on the driver of all other changes. Its own driver goes on after a cut as well
+- Give copies of an app their next login without a release. Today a rotation releases each affected app again in its running version
+- Without these releases, a rotation can begin while an affected app changes its version, and adds nothing to the history of releases
+- Rotate the logins of routers
+- Rotate the logins of replication. Members ask each other with them before one writes after a power cut, so all take a new one or none
+- Coordinate rotation of provider-managed DigitalOcean, Neon and RDS administrator passwords so consumers can reconnect
 - Record who opens shells and database sessions so a team can attribute access after a session ends
 - Bind app users to issuer and subject to preserve identity across directory changes. A change of relying party can require passkey enrollment again
 - Keep compatible authorization models while rollback can restore a release that depends on them

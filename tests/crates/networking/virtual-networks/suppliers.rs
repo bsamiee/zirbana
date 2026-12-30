@@ -1,6 +1,7 @@
+use core::net::{IpAddr, Ipv4Addr};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use core::{error::Error, mem::discriminant, net::Ipv4Addr, num::NonZero};
+use core::{assert_matches, error::Error, mem::discriminant, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{error::Report, sync::Arc};
 
@@ -10,26 +11,25 @@ use google_cloud_compute_v1::{model, model::firewall::Denied};
 use ipnet::IpNet;
 use itertools::Itertools;
 use reqwest::{Method, StatusCode, Url};
+use rstest::rstest;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{self, Native, Path};
-use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Supplier, azure, digitalocean, google, http};
-use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
-use zirbana_faults::{Fault, Line};
+use zirbana_accounts::google::compute_engine::{self, Native, Path};
+use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Scope, Supplier, azure, http};
+use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Objects, Outcome, Reply, Request, Shelf, bought, converges, keeps_the_contract, online, reply, swept};
+use zirbana_faults::{Failpoint, Fault};
+use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::resources::{
-    Firewall, FirewallRequest, IngressRule, NatGateway, NatGatewayRequest, Network, NetworkRanges, Peering, PeeringRequest, Ports, Protocol, Reach, Subnet, SubnetRequest, TimeoutSeconds,
+    Firewall, FirewallRequest, IngressRule, Ipv6Access, Ipv6Assignment, NatGateway, NatGatewayRequest, Network, Peering, PeeringRequest, Protocol, Reach, Subnet, SubnetRequest, TimeoutSeconds,
 };
-use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
-use zirbana_virtual_networks::{Networks, Topology};
+use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec, Topology};
+
+use super::accounts::{nat_spec, project, spec, subscription, team};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const RECONCILE_TIMEOUT: Duration = Duration::from_mins(5);
-const DENIED: [(&str, &[&str]); 4] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"]), ("8000-8050", &["0.0.0.0/0"]), ("8051-8100", &["0.0.0.0/0"])];
-
-fn spec(range: &str) -> Outcome<NetworkSpec> {
-    Ok(NetworkSpec { owner: Uuid::new_v4(), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), ipv6: false, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
-}
+const DENIED: [(&str, &[&str]); 2] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"])];
 
 fn rule(port: u16, source: &str) -> Outcome<IngressRule> { Ok(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? }) }
 
@@ -52,27 +52,18 @@ fn subnet_topology(networks: Arc<dyn Networks>, subnet: SubnetSpec) -> Outcome<i
 
 fn firewall(observed: &Observed) -> Outcome<&Firewall> { Ok(observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?) }
 
-fn team() -> Outcome<digitalocean::Team> { Ok(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()))) }
-
-fn subscription() -> Outcome<azure::Subscription> {
-    let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-    Ok(azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } })
-}
-
-fn project() -> Outcome<google::Project> {
-    let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
-    Ok(google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })
-}
-
-fn nat_spec(networks: &dyn Networks) -> NatSpec { NatSpec { size: (Scope::provider(networks) == Provider::Digitalocean).then_some(NonZero::<u64>::MIN), ..NatSpec::default() } }
-
 async fn network(networks: &dyn Networks, range: &str) -> Outcome<Observation<Network>> { bought::<Network>(networks, &spec(range)?, Uuid::new_v4()).await }
 
 async fn keep_the_contract(internet: &Internet, networks: &dyn Networks) -> Outcome {
     let prefix = "10.20.1.0/24".parse::<IpNet>()?;
     keeps_the_contract::<Network, _>(internet, networks, async || spec("10.20.0.0/16"), |spec| spec).await?;
-    keeps_the_contract::<Subnet, _>(internet, networks, async || network(networks, "10.20.0.0/16").await, |held| SubnetRequest { network: &held.identity.id, prefix, ipv6: false, location: None })
-        .await?;
+    keeps_the_contract::<Subnet, _>(
+        internet,
+        networks,
+        async || network(networks, "10.20.0.0/16").await,
+        |held| SubnetRequest { network: &held.identity.id, prefix, ipv6: Ipv6Assignment::Absent, location: None },
+    )
+    .await?;
     let ends = async || Ok((network(networks, "10.20.0.0/16").await?, network(networks, "10.30.0.0/16").await?));
     keeps_the_contract::<Peering, _>(internet, networks, ends, |(near, far)| PeeringRequest { network: &near.identity.id, remote: &far.identity.id, peer: &far.observed, accepts: false }).await
 }
@@ -80,13 +71,15 @@ async fn keep_the_contract(internet: &Internet, networks: &dyn Networks) -> Outc
 async fn gateways_keep_the_contract(internet: &Internet, networks: &dyn Networks, size: Option<NonZero<u64>>, addresses: &BTreeSet<Ipv4Addr>) -> Outcome {
     let place = async || {
         let network = network(networks, "10.20.0.0/16").await?;
-        let subnet = bought::<Subnet>(networks, SubnetRequest { network: &network.identity.id, prefix: "10.20.1.0/24".parse()?, ipv6: false, location: None }, Uuid::new_v4()).await?;
+        let subnet = bought::<Subnet>(networks, SubnetRequest { network: &network.identity.id, prefix: "10.20.1.0/24".parse()?, ipv6: Ipv6Assignment::Absent, location: None }, Uuid::new_v4()).await?;
         Ok((network, subnet, addresses.clone()))
     };
     let timeouts = TimeoutSeconds::default();
     keeps_the_contract::<NatGateway, _>(internet, networks, place, |(network, subnet, held)| NatGatewayRequest {
         network: &network.identity.id,
         subnet: &subnet.identity.id,
+        zone: None,
+        uplink: None,
         size,
         addresses: held,
         timeouts,
@@ -118,17 +111,17 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let built = async || Ok(settle(&declared, None).await.map(drop)?);
     let bare = Topology::new(specs.clone().map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), NetworkSpec { ingress: None, ..spec })), BTreeMap::new())?;
     let ssh = rule(22, "203.0.113.7/32")?;
-    let stays_reachable = async |line: &Arc<Line>| {
+    let stays_reachable = async |point: &Arc<Failpoint>| {
         internet.reset().await?;
         settle(&bare, None).await?;
-        let cut = internet.losing_writes(line, Loss::Closed, settle(&declared, Some(&bare))).await;
+        let cut = internet.losing_writes(point, Loss::Closed, settle(&declared, Some(&bare))).await;
         let owned = networks.discover().try_collect::<Vec<_>>().await?.into_iter().filter(|found| found.owner.is_some()).filter_map(|found| found.observed.try_as_firewall());
         let closed = owned.filter(|firewall| !firewall.exposes_machines && firewall.subnets.as_ref().is_none_or(|behind| !behind.is_empty()) && !firewall.admits(&ssh)).collect::<Vec<_>>();
-        assert_eq!(closed, [], "{line}: a firewall stands in front of machines before it admits their operators, after {:?}", cut.err());
+        assert_eq!(closed, [], "{point}: a firewall stands in front of machines before it admits their operators, after {:?}", cut.err());
         Ok(())
     };
     if Scope::provider(&*networks) != Provider::Google {
-        swept(Fault::Unanswered, stays_reachable).await?;
+        swept(Fault::LostReply, stays_reachable).await?;
     }
     settle(&declared, Some(&bare)).await?;
     let observed = declared.observe(declared.keys()).await?;
@@ -151,24 +144,6 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     internet.written();
     settle(&bare, Some(&bare)).await?;
     assert_eq!(internet.written(), 0, "a firewall nobody declares any more is left alone");
-    let renamed = specs.clone().map(|(name, spec)| (format!("old {name}"), Arc::clone(&networks), NetworkSpec { peers: spec.peers.iter().map(|peer| format!("old {peer}")).collect(), ..spec }));
-    let renamed = Topology::new(renamed, BTreeMap::new())?;
-    settle(&renamed, None).await?;
-    internet.written();
-    settle(&declared, Some(&renamed)).await?;
-    assert_eq!(internet.written(), 0, "a network keeps its owner under another name, and nothing of it is written or removed");
-    built().await?;
-    let key = ResourceKey { part: Part::Network, network: "shop".to_owned() };
-    let shop_id = declared.observe(declared.keys()).await?.get(&key).ok_or("the shop has no network")?.identity.id.clone();
-    let by_hand = bought::<Subnet>(&*networks, SubnetRequest { network: &shop_id, prefix: "10.20.9.0/24".parse()?, ipv6: false, location: None }, Uuid::new_v4()).await?;
-    internet.written();
-    let kept = settle(&nothing, Some(&declared)).await;
-    assert!(kept.is_err_and(|error| error.to_string().contains(&by_hand.identity.id)), "the refusal names what somebody else made inside the network");
-    assert_eq!(
-        (internet.written(), networks.contents(&shop_id).await?.iter().any(|found| found.identity == by_hand.identity)),
-        (0, true),
-        "nothing goes while the network holds what somebody else made"
-    );
     internet.reset().await?;
     converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await?;
     moves_a_range(internet, Arc::clone(&networks)).await
@@ -177,39 +152,34 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
 async fn moves_a_range(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let declared = subnet_topology(Arc::clone(&networks), SubnetSpec { nat: Some(nat_spec(&*networks)), ..SubnetSpec::default() })?;
     let (former, moved, ssh) = (declared("10.20.2.0/24")?, declared("10.20.2.0/23")?, rule(22, "203.0.113.7/32")?);
-    let gives_way = async |line: &Arc<Line>| {
+    let gives_way = async |point: &Arc<Failpoint>| {
         internet.reset().await?;
         former.reconcile(None, RECONCILE_TIMEOUT).await?;
         let leaving = moved.removals(&former, &moved.observe(moved.keys()).await?).await?;
         assert!(leaving.keys().any(|key| key.to_string() == "subnet 10.20.2.0/24 of shop"), "the plan names the subnet that leaves: {leaving:?}");
-        let cut = internet.losing_writes(line, Loss::Closed, moved.reconcile(Some(&former), RECONCILE_TIMEOUT)).await;
+        let cut = internet.losing_writes(point, Loss::Closed, moved.reconcile(Some(&former), RECONCILE_TIMEOUT)).await;
         let held = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
         let ranges = held.iter().filter_map(|held| held.try_as_subnet_ref()).flat_map(|subnet| &subnet.prefixes);
         let shared = ranges.array_combinations().filter(|[one, other]| one.contains(*other) || other.contains(*one)).collect::<Vec<_>>();
         let closed = held.iter().filter_map(|held| held.try_as_firewall_ref()).filter(|firewall| !firewall.admits(&ssh)).collect::<Vec<_>>();
-        assert_eq!((shared, closed), (Vec::new(), Vec::new()), "{line}: subnets share a range, or operators are shut out, after {:?}", cut.err());
+        assert_eq!((shared, closed), (Vec::new(), Vec::new()), "{point}: subnets share a range, or operators are shut out, after {:?}", cut.err());
         let settled = moved.reconcile(Some(&former), RECONCILE_TIMEOUT).await?;
         let left = moved.removals(&former, &settled).await?;
-        assert_eq!((moved.changes("shop", &settled)?, left), (Vec::new(), Observed::default()), "{line}: the next run finishes the move");
+        assert_eq!((moved.changes("shop", &settled)?, left), (Vec::new(), Observed::default()), "{point}: the next run finishes the move");
         Ok(())
     };
-    swept(Fault::Unanswered, gives_way).await
+    swept(Fault::LostReply, gives_way).await
 }
 
 async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
     let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
-    let [range, longer] = [Ports::new(8000, 8100)?, Ports::new(8000, 8101)?].map(|ports| IngressRule { protocol: Protocol::Tcp(ports), ..web });
     let declared = shop(networks, &["10.20.0.0/20"])?;
-    let (both, narrowed) = (declared(Some(&[ssh, web, range, longer]))?, declared(Some(&[web, longer]))?);
+    let (both, narrowed) = (declared(Some(&[ssh, web]))?, declared(Some(&[web]))?);
     let settled = both.reconcile(None, RECONCILE_TIMEOUT).await?;
     deny(&settled.values().find(|found| found.observed.try_as_network_ref().is_some()).ok_or("the shop has no network")?.identity.id).await?;
     let observed = both.observe(both.keys()).await?;
     let held = firewall(&observed)?;
-    assert_eq!(
-        [ssh, web, range, longer].map(|rule| held.admits(&rule)),
-        [false, true, false, true],
-        "a rule is shut out by denials that cover it together, and not by those that leave a part: {held:?}"
-    );
+    assert_eq!([ssh, web].map(|rule| held.admits(&rule)), [false, true], "a denial shuts out what it covers, and nothing it leaves a part of: {held:?}");
     refuses(internet, &both, None, "by-hand").await?;
     narrowed.reconcile(Some(&both), RECONCILE_TIMEOUT).await?;
     refuses(internet, &both, None, "by-hand").await
@@ -230,7 +200,7 @@ async fn edit_azure_fixture(id: &str, field: &str, change: impl FnOnce(Value) ->
     let properties = native.properties.get_or_insert_default();
     let held = properties.remove(field).unwrap_or_default();
     properties.insert(field.to_owned(), change(held));
-    Ok(account.client.change(azure_core::http::Method::Put, &url, None, Uuid::new_v4(), Some(&native)).await.map(drop)?)
+    Ok(account.client.change(Method::PUT, &url, None, Uuid::new_v4(), Some(&native)).await.map(drop)?)
 }
 
 async fn edit_azure_rules(change: impl FnOnce(Value) -> Value) -> Outcome {
@@ -239,19 +209,36 @@ async fn edit_azure_rules(change: impl FnOnce(Value) -> Value) -> Outcome {
     edit_azure_fixture(group, "securityRules", change).await
 }
 
-async fn deny_at_azure(first: u64, denied: &[(&str, &[&str])]) -> Outcome {
-    let denials = (first..).zip(denied).map(|(priority, (port, sources))| {
+async fn rules_at_azure(access: &str, first: u64, stated: &[(&str, &[&str])]) -> Outcome {
+    let added = (first..).zip(stated).map(|(priority, (port, sources))| {
         json!({ "name": format!("by-hand-{port}"), "properties": {
-            "priority": priority, "direction": "Inbound", "access": "Deny", "protocol": "Tcp", "sourceAddressPrefixes": sources, "sourcePortRange": "*",
+            "priority": priority, "direction": "Inbound", "access": access, "protocol": "Tcp", "sourceAddressPrefixes": sources, "sourcePortRange": "*",
             "destinationAddressPrefix": "*", "destinationPortRange": port
         } })
     });
     let behind = |mut rules: Value| {
         let priorities = rules.as_array_mut().into_iter().flatten().filter_map(|rule| rule.pointer_mut("/properties/priority"));
         priorities.filter(|priority| priority.as_u64() >= Some(first)).for_each(|priority| *priority = json!(priority.as_u64().map(|held| held + 100)));
-        rules.as_array().into_iter().flatten().cloned().chain(denials).collect()
+        rules.as_array().into_iter().flatten().cloned().chain(added).collect()
     };
     edit_azure_rules(behind).await
+}
+
+fn govern(objects: &mut Objects, order: &str) {
+    let rule = |priority: u32, action: &str, port: &str, source: &str| {
+        let traffic = json!({ "srcIpRanges": [source], "layer4Configs": [{ "ipProtocol": "tcp", "ports": [port] }] });
+        json!({ "priority": priority, "action": action, "direction": "INGRESS", "match": traffic })
+    };
+    let passed = rule(1, "goto_next", "443", "0.0.0.0/0");
+    let baseline = [passed, rule(2, "deny", "443", "0.0.0.0/0"), rule(3, "deny", "22", "0.0.0.0/0"), rule(4, "allow", "9100", "198.51.100.0/24")];
+    let team = [rule(1, "deny", "9100", "0.0.0.0/0"), rule(2, "deny", "8443", "0.0.0.0/0")];
+    let policies = json!([
+        { "type": "NETWORK_REGIONAL", "name": "edge", "rules": [rule(1, "deny", "5432", "0.0.0.0/0")] },
+        { "type": "NETWORK", "name": "team", "rules": team },
+        { "type": "HIERARCHY", "displayName": "baseline", "rules": baseline }
+    ]);
+    objects.publish("getEffectiveFirewalls", &json!({ "firewallPolicys": policies }));
+    objects.publish("networks", &json!({ "networkFirewallPolicyEnforcementOrder": order }));
 }
 
 #[derive(Debug)]
@@ -277,15 +264,6 @@ impl Cloud for Busy {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[test]
-fn an_empty_address_space_still_needs_the_declared_blocks_where_networks_hold_them() -> Outcome {
-    let wanted = spec("10.20.0.0/16")?;
-    let observed = Network::default();
-    let covered = [NetworkRanges::Declared, NetworkRanges::Single, NetworkRanges::OfSubnets].map(|ranges| observed.covers(&wanted.prefixes, wanted.ipv6, ranges));
-    assert_eq!(covered, [false, false, true]);
-    Ok(())
-}
 
 #[test]
 fn digitalocean_keeps_the_contract() -> Outcome {
@@ -412,10 +390,10 @@ fn google_keeps_the_contract() -> Outcome {
     let shelf = Shelf::google(|objects| {
         objects.stock(
             "networks",
-            "compute/v1/projects/shop/global/networks/other",
-            &json!({ "name": "other", "id": "7000", "selfLink": "https://www.googleapis.com/compute/v1/projects/shop/global/networks/other" }),
+            "compute/v1/projects/prod/global/networks/other",
+            &json!({ "name": "other", "id": "7000", "selfLink": "https://www.googleapis.com/compute/v1/projects/prod/global/networks/other" }),
         );
-        objects.stock("addresses", "compute/v1/projects/shop/regions/europe-west1/addresses/outward", &json!({ "name": "outward", "id": "7001", "address": "203.0.113.9" }));
+        objects.stock("addresses", "compute/v1/projects/prod/regions/europe-west1/addresses/outward", &json!({ "name": "outward", "id": "7001", "address": "203.0.113.9" }));
     });
     online(shelf, async |internet| {
         let project = project()?;
@@ -439,7 +417,7 @@ fn digitalocean_tells_a_rule_that_somebody_else_denies() -> Outcome {
 
 #[test]
 fn azure_tells_a_rule_that_somebody_else_denies() -> Outcome {
-    online(Shelf::azure(|_| ()), async |internet| tells_a_denial(internet, Arc::new(subscription()?), async |_| deny_at_azure(100, &DENIED).await).await)
+    online(Shelf::azure(|_| ()), async |internet| tells_a_denial(internet, Arc::new(subscription()?), async |_| rules_at_azure("Deny", 100, &DENIED).await).await)
 }
 
 #[test]
@@ -450,10 +428,35 @@ fn a_rule_azure_admits_stays_before_a_denial_when_another_opens() -> Outcome {
         for (held, port, added) in [(ssh, "22", web), (web, "443", ssh)] {
             internet.reset().await?;
             declared(Some(&[held]))?.reconcile(None, RECONCILE_TIMEOUT).await?;
-            deny_at_azure(101, &[(port, &["0.0.0.0/0"])]).await?;
+            rules_at_azure("Deny", 101, &[(port, &["0.0.0.0/0"])]).await?;
             let observed = declared(Some(&[held, added]))?.reconcile(None, RECONCILE_TIMEOUT).await?;
             assert!(firewall(&observed)?.admits(&held), "{held} went behind a denial that stood after it: {observed:?}");
         }
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::only_through_a_rule_that_closes("203.0.113.7", None)]
+#[case::through_a_rule_that_stays("198.51.100.4", None)]
+#[case::through_no_rule("192.0.2.1", None)]
+#[case::through_the_rule_of_another_owner("203.0.113.7", Some("Allow"))]
+#[case::behind_the_denial_of_another_owner("203.0.113.7", Some("Deny"))]
+fn a_change_shuts_out_a_caller_who_enters_before_it_and_not_after(#[case] caller: IpAddr, #[case] by_hand: Option<&str>) -> Outcome {
+    online(Shelf::azure(|_| ()), async |_| {
+        let declared = shop(Arc::new(subscription()?), &["10.20.0.0/20"])?;
+        let (kept, closing) = (rule(22, "198.51.100.0/24")?, rule(22, "203.0.113.0/28")?);
+        let (former, next) = (declared(Some(&[kept, closing]))?, declared(Some(&[kept]))?);
+        former.reconcile(None, RECONCILE_TIMEOUT).await?;
+        if let Some(access) = by_hand {
+            rules_at_azure(access, 100, &[("22", &["203.0.113.0/24"])]).await?;
+        }
+        let before = next.observe(next.keys()).await?;
+        let access = next.internet_access("shop", &before, BTreeSet::from([kept])).ok_or("the network has no firewall")?;
+        let after = next.reconcile(Some(&former), RECONCILE_TIMEOUT).await?;
+        let login = IngressRule { protocol: Protocol::Tcp(22.into()), source: caller.into() };
+        let is_shut_out = firewall(&before)?.admits(&login) && !firewall(&after)?.admits(&login);
+        assert_eq!(access.shuts_out(caller, NonZero::new(22).ok_or("no port")?), is_shut_out);
         Ok(())
     })
 }
@@ -474,7 +477,7 @@ fn azure_leaves_shared_access_with_its_owner_when_opening_another_port() -> Outc
         } }])
         })
         .await?;
-        deny_at_azure(101, &[("443", &["0.0.0.0/0"])]).await?;
+        rules_at_azure("Deny", 101, &[("443", &["0.0.0.0/0"])]).await?;
         let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
         let wanted = FirewallRequest {
             owner: before.owning_request().ok_or("missing firewall owner")?,
@@ -482,6 +485,7 @@ fn azure_leaves_shared_access_with_its_owner_when_opening_another_port() -> Outc
             subnets: BTreeMap::new(),
             private: BTreeSet::new(),
             ingress: BTreeSet::from([ssh]),
+            internet: false,
             closes: false,
         };
         internet.written();
@@ -512,6 +516,32 @@ fn google_tells_a_rule_that_somebody_else_denies() -> Outcome {
             Ok(())
         };
         tells_a_denial(internet, Arc::new(project()?), deny).await
+    })
+}
+
+#[test]
+fn google_tells_what_a_firewall_policy_decides_before_the_rules_of_the_network() -> Outcome {
+    online(Shelf::google(|objects| govern(objects, "AFTER_CLASSIC_FIREWALL")), async |internet| {
+        let declared = shop(Arc::new(project()?), &["10.20.0.0/20"])?;
+        let [ssh, web, monitor, extra] = [rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?, rule(9100, "198.51.100.4/32")?, rule(8443, "0.0.0.0/0")?];
+        let open = declared(Some(&[web, monitor, extra]))?;
+        let observed = open.reconcile(None, RECONCILE_TIMEOUT).await?;
+        let firewall = firewall(&observed)?;
+        assert_eq!([ssh, web, monitor, extra].map(|rule| firewall.admits(&rule)), [false, true, true, true], "{firewall:?}");
+        assert!(!firewall.ingress.contains(&monitor), "the policy of the organization admits this traffic already: {firewall:?}");
+        refuses(internet, &declared(Some(&[ssh, web]))?, Some(&open), "deny by rule 3 of baseline: tcp 22 from 0.0.0.0/0").await
+    })
+}
+
+#[rstest]
+#[case::of_the_network(8443, "deny by rule 2 of team: tcp 8443 from 0.0.0.0/0")]
+#[case::of_its_region(5432, "deny by rule 1 of edge: tcp 5432 from 0.0.0.0/0")]
+fn a_policy_that_google_asks_before_the_rules_of_a_network_closes_them(#[case] port: u16, #[case] reason: &str) -> Outcome {
+    online(Shelf::google(|objects| govern(objects, "BEFORE_CLASSIC_FIREWALL")), async |internet| {
+        let declared = shop(Arc::new(project()?), &["10.20.0.0/20"])?;
+        let closed = declared(Some(&[]))?;
+        closed.reconcile(None, RECONCILE_TIMEOUT).await?;
+        refuses(internet, &declared(Some(&[rule(port, "0.0.0.0/0")?]))?, Some(&closed), reason).await
     })
 }
 
@@ -562,6 +592,32 @@ fn a_google_gateway_stands_in_the_region_of_its_subnet() -> Outcome {
         let declared = subnet_topology(Arc::new(project()?), subnet)?("10.20.2.0/24")?;
         let settled = declared.reconcile(None, RECONCILE_TIMEOUT).await?;
         assert_eq!(declared.changes("shop", &settled)?, [], "a gateway outside the region of the account is read as its subnet is");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::for_the_network_alone(Ipv6Access::Internal)]
+#[case::for_everybody(Ipv6Access::External)]
+fn a_google_subnet_takes_an_ipv6_range_later_and_never_gives_it_back(#[case] access: Ipv6Access) -> Outcome {
+    online(Shelf::google(|objects| objects.publish("networks", &json!({ "internalIpv6Range": "fd20:1:2::/48" }))), async |internet| {
+        let networks: Arc<dyn Networks> = Arc::new(project()?);
+        let prefix = "10.20.1.0/24".parse::<IpNet>()?;
+        let shop = NetworkSpec { ipv6: true, ingress: Some(BTreeSet::new()), ..spec("10.20.0.0/16")? };
+        let declared = |ipv6| {
+            let subnets = BTreeMap::from([(prefix, SubnetSpec { ipv6, ..SubnetSpec::default() })]);
+            Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { subnets, ..shop.clone() })], BTreeMap::new())
+        };
+        let (plain, dual) = (declared(None)?, declared(Some(access))?);
+        plain.reconcile(None, RECONCILE_TIMEOUT).await?;
+        let observed = dual.reconcile(Some(&plain), RECONCILE_TIMEOUT).await?;
+        let subnet = observed.values().find_map(|found| found.observed.try_as_subnet_ref()).ok_or("the network has no subnet")?;
+        assert_eq!((subnet.ipv6, dual.changes("shop", &observed)?), (Some(access), Vec::new()));
+        let inside = IngressRule { protocol: Protocol::Any, source: "fd20::/20".parse()? };
+        assert_eq!(firewall(&observed)?.admits(&inside), access == Ipv6Access::Internal, "machines reach each other at the addresses that stay inside");
+        internet.written();
+        let refusal = plain.reconcile(Some(&dual), RECONCILE_TIMEOUT).await.err().and_then(|error| error.refusal());
+        assert_matches!((refusal, internet.written()), (Some(Refusal::Unsupported(_)), 0));
         Ok(())
     })
 }

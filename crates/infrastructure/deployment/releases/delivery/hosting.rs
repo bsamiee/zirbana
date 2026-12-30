@@ -1,33 +1,32 @@
 use core::fmt::Display;
-use std::{collections::BTreeSet, env, path::PathBuf};
+use std::collections::BTreeSet;
+use std::env;
+use std::error::Report;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_with::{base64::Base64, serde_as};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_code_hosts::{Commit, GitHub, actions::Context};
+use zirbana_code_hosts::Commit;
+use zirbana_code_hosts::github::{GitHub, actions::Context};
+use zirbana_state::StateFailure;
 use zirbana_state::records::Fingerprint;
 
 use super::records::{Comment, Entry, Journal};
-use super::{Delivery, PLAN_BASIS, Prepared, Pull, ReconcileError, credential, preview::Active};
+use super::{Delivery, PLAN_BASIS, Phase, Prepared, Pull, ReconcileError, credential, preview::Active};
 use crate::DeploymentError;
 use crate::definition::target::{self, Apps};
-use crate::host::paths::{EngineHome, Location};
+use crate::errors::Surrounding;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::report::{Plan, Scope};
-use crate::plan::{Original, Proposal, Review, seal, unseal};
-use crate::requests::Reply;
+use crate::plan::report::{PartialPlan, Plan, Scope};
+use crate::plan::{Intended, Original, Proposal, Review};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Approval {
     pub digest: Fingerprint,
-    #[serde_as(as = "Option<Base64>")]
-    initial: Option<Vec<u8>>,
 }
 
 impl Approval {
@@ -45,26 +44,25 @@ pub(super) struct Reviewed {
 
 impl Reviewed {
     pub(super) async fn load(approval: Option<Approval>, run: &Run, document: &Document, name: &Name, host: &Host) -> Result<Option<Self>, DeploymentError> {
-        let Some(Approval { digest, initial }) = approval else { return Ok(None) };
-        let key = match initial {
-            None => None,
-            Some(_) if document.state.is_none() => {
-                let path = local(host, document, name, digest);
-                Some(run.bounded(async || Ok::<_, DeploymentError>(fs_err::tokio::read_to_string(path).await?.into())).await?)
-            }
-            Some(sealed) => {
-                let operator = Operator::connecting(run, document, Some(target::environment(document, name)?), host);
-                Some(unseal::<String>(run, &operator, &sealed).await?.into())
-            }
-        };
-        Ok(Some(Self { digest, key }))
+        let Some(Approval { digest }) = approval else { return Ok(None) };
+        let operator = Operator::connecting(run, document, Some(target::environment(document, name)?), host);
+        let key = run.bounded(async || Ok::<_, DeploymentError>(initial(&operator, digest).await?.read().await?)).await?;
+        Ok(Some(Self { digest, key: key.map(SecretString::from) }))
+    }
+
+    pub(super) async fn forget(reviewed: Option<&Self>, run: &Run, document: &Document, name: &Name, host: &Host) {
+        let Some(Self { digest, key: Some(_) }) = reviewed else { return };
+        let forgetting = run.bounded(async || {
+            let operator = Operator::connecting(run, document, Some(target::environment(document, name)?), host);
+            Ok::<_, DeploymentError>(initial(&operator, *digest).await?.remove().await?)
+        });
+        forgetting.await.unwrap_or_else(|error| tracing::warn!(environment = %name, error = %Report::new(error), "the key of the first plan is still in the store"));
     }
 
     pub(super) async fn proposal<'project>(
         reviewed: Option<&'project Self>,
         run: &Run,
-        document: &'project Document,
-        name: &Name,
+        intended: &'project Intended<'_>,
         host: &'project Host,
         (source, original): (&impl Serialize, Option<Original<'project>>),
     ) -> Result<Proposal<'project>, DeploymentError> {
@@ -73,7 +71,7 @@ impl Reviewed {
             (None, Some(original)) => Review::Preview(original),
             (None, None) => Review::Direct,
         };
-        let proposal = Proposal::planned(run, document, name, &Apps::new(), host, review).await?;
+        let proposal = Proposal::planned(run, intended, &Apps::new(), host, review).await?;
         if let Some(approval) = reviewed {
             (basis(source, proposal.report())? == approval.digest).ok_or(ReconcileError::PlanAdvanced)?;
         }
@@ -85,10 +83,8 @@ impl Reviewed {
 
 // --- [APPROVAL]
 
-fn local(host: &Host, document: &Document, name: &Name, digest: Fingerprint) -> PathBuf {
-    let store = EngineHome::User(&host.home).path(Location::Store).join(document.backend.as_ref());
-    let partition = document.environment(name).is_some_and(|named| named.preview).then_some(".previews");
-    store.join(partition.unwrap_or_default()).join(name.as_ref()).join(format!("delivery-{digest}"))
+async fn initial(operator: &Operator<'_>, digest: Fingerprint) -> Result<zirbana_state::Document<String>, DeploymentError> {
+    Ok(operator.store().await?.environment(&operator.name()).document(&format!("delivery-{digest}")))
 }
 
 fn basis(source: &impl Serialize, plan: &Plan) -> Result<Fingerprint, DeploymentError> {
@@ -101,9 +97,7 @@ fn basis(source: &impl Serialize, plan: &Plan) -> Result<Fingerprint, Deployment
 
 impl Active {
     pub(super) async fn deactivate(&self, run: &Run, delivery: Option<&Delivery<'_>>, journal: &Journal) -> Result<(), DeploymentError> {
-        if self.deployments.is_empty() {
-            return Ok(());
-        }
+        let Some(_) = self.deployment else { return Ok(()) };
         let recorded;
         let (github, log) = match delivery {
             Some(delivery) => (&delivery.github, delivery.recorded.as_ref().map(|job| &job.run.url)),
@@ -113,16 +107,30 @@ impl Active {
                 (&recorded, None)
             }
         };
-        journal.retire(run, github, &self.deployments, log).await
+        journal.retire(run, github, self.name(), log).await
     }
 }
 
 // --- [PLANS]
 
 impl Delivery<'_> {
-    pub(super) async fn plan(&self, reply: &mut dyn Reply<crate::requests::releases::Delivery>) -> Result<(), DeploymentError> {
+    pub(super) async fn check(&self, source: Commit, send: &mut dyn FnMut(&super::Report<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let Prepared { run, definition, host, .. } = &self.prepare(&self.run, source).await?;
+        let planned = Box::pin(crate::plan::inspect(run, definition.document(), &self.environment, &Apps::new(), host, false)).await;
+        let plan = planned.map_err(|error| definition.with_source(error).within(Some(Surrounding::of(definition.document(), &self.environment))))?;
+        let title = format!("### Plan for `{}` with the merge group at `{}`", plan.environment, source.id);
+        let written = self.summarize(run, &preformatted(&title, &plan, Context::SUMMARY_LIMIT)).await;
+        let sent = send(&super::Report::Plan(&plan));
+        let partial = plan.is_partial().then(|| PartialPlan(Box::new(plan)).into());
+        DeploymentError::all(sent.err().into_iter().chain(written.err()).chain(partial))
+    }
+
+    pub(super) async fn plan(&self, send: &mut dyn FnMut(&super::Report<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
         let pull = self.recorded.as_ref().and_then(|job| job.event.pull());
-        let trusted = self.trusted(self.recorded.as_ref().filter(|_| pull.is_none())).await?;
+        let trusted = match pull {
+            Some(_) => self.trusted(None).await?,
+            None => self.revision().await?,
+        };
         let Prepared { run, definition, host, .. } = &trusted;
         let records = match &self.recorded {
             Some(_) => Some(Journal::open(&trusted, &self.environment).await?),
@@ -133,58 +141,72 @@ impl Delivery<'_> {
             && let Some(entry) = journal.reviewed(run, job, pull, None).await?
         {
             let posting = journal.comment(run, &self.github, &entry);
-            if let Some(approval) = &entry.approval {
-                let summary = entry.summary();
-                let (posted, written) = tokio::join!(posting, self.summarize(run, &summary));
-                crate::errors::both(posted, written)?;
-                return self.approve(run, approval, record).await;
+            match &entry.approval {
+                Some(_) if entry.is_spent(job.run.attempt) => {
+                    posting.await?;
+                    if let (Phase::Waiting(reason), _) = journal.recover(self, &trusted, &entry).await? {
+                        return self.wait(run, &entry.target, &reason).await;
+                    }
+                }
+                Some(approval) => {
+                    let summary = entry.summary();
+                    let (posted, written) = tokio::join!(posting, self.summarize(run, &summary));
+                    crate::errors::both(posted, written)?;
+                    return self.approve(run, approval, record).await;
+                }
+                None => posting.await?,
             }
-            posting.await?;
         }
-        let (source, preview, supersedes, (plan, proposed_approval)) = match pull {
+        let (source, preview, (plan, proposed_approval)) = match pull {
             Some(number) => {
                 let Pull::Stage(template, preview) = self.pull(run, number).await? else { return Ok(()) };
                 let checkout = run.bounded(async || Ok::<_, DeploymentError>(self.checkout(preview.source).await?)).await?;
                 let host = host.staged(checkout.path().to_owned());
                 let state = self.state(&trusted).await?;
                 let (document, active) = state.stage(definition.document(), template, preview)?;
-                let original = state.original(definition.document(), template);
-                let proposed =
-                    Box::pin(self.propose(run, &document, active.name(), &host, (&state.subject(trusted.source, &active), original))).await.map_err(|error| definition.with_source(error))?;
+                let original = state.original(definition.document(), template, preview);
+                let proposing = async {
+                    let intended = Intended::read(run, &document, active.name(), &host).await?;
+                    self.propose(run, &intended, &host, (&state.subject(trusted.source, &active), original)).await
+                };
+                let proposed = Box::pin(proposing).await.map_err(|error| definition.with_source(error).within(Some(Surrounding::preview(active.name()))))?;
                 self.current(run, trusted.source, preview).await?;
-                (preview.source, Some(preview), active.deployments, proposed)
+                (preview.source, Some(preview), proposed)
             }
             None => {
                 let source = self.recorded.as_ref().map_or(trusted.source, |job| job.commit);
                 let proposing = async {
                     (trusted.source == source).ok_or(ReconcileError::RevisionAdvanced)?;
                     crate::releases::rollback::require_delivery(run, definition.document(), &self.environment, host).await?;
-                    let proposed = self.propose(run, definition.document(), &self.environment, host, (&source, None)).await?;
-                    (self.head(run).await? == source).ok_or(ReconcileError::RevisionAdvanced)?;
+                    self.require_current(&trusted, source).await?;
+                    let intended = self.intended(run, definition.document(), host).await?;
+                    let proposed = self.propose(run, &intended, host, (&source, None)).await?;
+                    self.require_current(&trusted, source).await?;
                     Ok::<_, DeploymentError>(proposed)
                 };
-                let proposed = Box::pin(proposing).await.map_err(|error| definition.with_source(error).within(Some(self.environment.clone())))?;
-                (source, None, BTreeSet::new(), proposed)
+                let proposed = Box::pin(proposing).await.map_err(|error| definition.with_source(error).within(Some(Surrounding::of(definition.document(), &self.environment))))?;
+                (source, None, proposed)
             }
         };
         let announce = async {
             let Some((journal, job)) = record else { return Ok(proposed_approval) };
             let title = format!("### Delivery plan for `{}` at `{}`\n\n[Workflow run]({})", plan.environment, source.id, job.run.url);
             let lookup = async {
+                let commits = job.event.commits().iter().copied().filter(|commit| *commit != source).chain([source]);
                 match pull {
-                    Some(pull) => Ok(Some(pull)),
-                    None => run.bounded(async || Ok::<_, DeploymentError>(self.github.merged_pull(source, &self.branch).await?)).await,
+                    Some(pull) => Ok(BTreeSet::from([pull])),
+                    None => run.bounded(async || Ok::<_, DeploymentError>(self.github.merged_pulls(commits, &self.branch).await?)).await,
                 }
             };
             let summary = preformatted(&title, &plan, Context::SUMMARY_LIMIT);
             let (found, written) = tokio::join!(lookup, self.summarize(run, &summary));
             let post = async {
-                let comment = match found? {
-                    Some(number) => Some((number, preformatted(&title, &plan, GitHub::COMMENT_LIMIT))),
-                    None if proposed_approval.is_some() && written.is_ok() => None,
-                    None => return Ok(None),
-                };
-                let entry = Entry::new(job.run.clone(), source, (&self.environment, plan.environment.clone()), preview, supersedes, proposed_approval, comment);
+                let pulls = found?;
+                if pulls.is_empty() && (proposed_approval.is_none() || written.is_err()) {
+                    return Ok(None);
+                }
+                let text = preformatted(&title, &plan, GitHub::COMMENT_LIMIT);
+                let entry = Entry::new(job.run.clone(), source, (&self.environment, plan.environment.clone()), preview, proposed_approval, (pulls, text));
                 let entry = journal.remember(run, entry).await?;
                 journal.comment(run, &self.github, &entry).await?;
                 Ok(entry.approval)
@@ -192,8 +214,8 @@ impl Delivery<'_> {
             crate::errors::both(post.await, written).map(|(approval, ())| approval)
         };
         let reported = announce.await;
-        let sent = reply.send(&super::Report::Plan(&plan));
-        let partial = plan.is_partial().then(|| DeploymentError::PartialPlan(Box::new(plan)));
+        let sent = send(&super::Report::Plan(&plan));
+        let partial = plan.is_partial().then(|| PartialPlan(Box::new(plan)).into());
         let ((), approval) = crate::errors::both(DeploymentError::all(sent.err().into_iter().chain(partial)), reported)?;
         match approval {
             Some(approval) => self.approve(run, &approval, record).await,
@@ -201,30 +223,21 @@ impl Delivery<'_> {
         }
     }
 
-    async fn propose(
-        &self,
-        run: &Run,
-        document: &Document,
-        name: &Name,
-        host: &Host,
-        (source, original): (&impl Serialize, Option<Original<'_>>),
-    ) -> Result<(Plan, Option<Approval>), DeploymentError> {
-        let plan = Proposal::planned(run, document, name, &Apps::new(), host, Review::Delivery { key: None, original }).await?.into_report();
+    async fn propose(&self, run: &Run, intended: &Intended<'_>, host: &Host, (source, original): (&impl Serialize, Option<Original<'_>>)) -> Result<(Plan, Option<Approval>), DeploymentError> {
+        let Intended { document, environment, .. } = intended;
+        let plan = Proposal::planned(run, intended, &Apps::new(), host, Review::Delivery { key: None, original }).await?.into_report();
         if plan.is_partial() || self.job.is_none() {
             return Ok((plan, None));
         }
-        let (digest, operator) = (basis(source, &plan)?, Operator::connecting(run, document, Some(target::environment(document, name)?), host));
-        let initial = match plan.executable.as_ref().and_then(|saved| saved.0.key.as_ref()) {
-            None => None,
-            Some(key) => match seal(run, &operator, &key.expose_secret()).await? {
-                Some(sealed) => Some(sealed),
-                None => {
-                    zirbana_filesystem::replace(&local(host, document, name, digest), Some(0o600), key.expose_secret().as_bytes())?;
-                    Some(Vec::new())
-                }
-            },
-        };
-        Ok((plan, Some(Approval { digest, initial })))
+        let (digest, operator) = (basis(source, &plan)?, Operator::connecting(run, document, Some(target::environment(document, environment)?), host));
+        if let Some(key) = plan.executable.as_ref().and_then(|saved| saved.0.key.as_ref()) {
+            let keeping = run.bounded(async || {
+                let kept = initial(&operator, digest).await?;
+                Ok::<_, DeploymentError>(kept.revise(|_| Ok::<_, StateFailure>((key.expose_secret().to_owned(), ()))).await?)
+            });
+            keeping.await?;
+        }
+        Ok((plan, Some(Approval { digest })))
     }
 
     async fn approve(&self, run: &Run, approval: &Approval, record: Option<(&Journal, &Context)>) -> Result<(), DeploymentError> {
@@ -252,12 +265,12 @@ impl Delivery<'_> {
 
 impl Entry {
     fn summary(&self) -> String {
-        let plan = match &self.comment {
-            Some(Comment::Pending { body, .. }) => return body.to_string(),
-            Some(Comment::Published { url, .. }) => url,
-            None => &self.plan,
-        };
-        format!("### Delivery plan for `{}` at `{}`\n\n[Original plan]({plan})\n", self.target, self.source.id)
+        let published = self.comments.values().find_map(|comment| match comment {
+            Comment::Published(url) => Some(url),
+            Comment::Pending(_) => None,
+        });
+        let linked = || format!("### Delivery plan for `{}` at `{}`\n\n[Original plan]({})\n", self.target, self.source.id, published.unwrap_or(&self.plan));
+        self.text.as_ref().map_or_else(linked, ToString::to_string)
     }
 }
 

@@ -1,232 +1,343 @@
-use core::{iter, ptr, str::FromStr};
-use std::collections::HashMap;
+use core::{iter, ptr};
+use std::collections::{HashMap, HashSet};
 
-use itertools::Itertools;
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::Value;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [TREE]
+// --- [DEFINITIONS]
 
-enum Node<'tree> {
-    Token(&'tree str),
-    List(Vec<Self>),
-    Record { kind: &'tree str, fields: HashMap<&'tree str, Self> },
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Nullability {
+    #[default]
+    Nullable,
+    Assumed,
+    Nonnullable,
 }
 
-impl<'tree> Node<'tree> {
-    fn parse(tokens: &mut iter::Peekable<impl Iterator<Item = &'tree str>>) -> Option<Self> {
-        Some(match tokens.next()? {
-            "(" => {
-                let items = iter::from_fn(|| tokens.peek().is_some_and(|&token| token != ")").then(|| Self::parse(tokens))?).collect();
-                tokens.next();
-                Self::List(items)
-            }
-            "{" => {
-                let kind = tokens.next()?;
-                let field = || {
-                    let name = tokens.find(|token| *token == "}" || token.starts_with(':'))?.strip_prefix(':')?;
-                    let value = Self::parse(tokens)?;
-                    let datum = tokens.next_if_eq(&"[").map(|_| Self::List(iter::from_fn(|| tokens.next_if(|token| *token != "]")).map(Self::Token).collect()));
-                    Some((name, datum.unwrap_or(value)))
-                };
-                Self::Record { kind, fields: iter::from_fn(field).collect() }
-            }
-            token => Self::Token(token),
-        })
-    }
+#[derive(Deserialize)]
+pub(super) struct Attribute {
+    pub(super) modifier: Option<i32>,
+    nullability: Nullability,
+}
 
-    fn field(&self, name: &str) -> Option<&Self> {
-        match self {
-            Self::Record { fields, .. } => fields.get(name),
-            Self::Token(_) | Self::List(_) => None,
+#[derive(Deserialize)]
+pub(super) struct Definitions {
+    attributes: HashMap<u32, HashMap<i16, Attribute>>,
+    nonnullable_functions: HashSet<u32>,
+}
+
+impl Definitions {
+    pub(super) fn attribute(&self, table: u32, number: i16) -> Option<&Attribute> { self.attributes.get(&table)?.get(&number) }
+}
+
+// --- [CODES]
+
+macro_rules! codes {
+    ($($name:ident { $($variant:ident),+ })+) => {$(
+        #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+        #[serde(try_from = "usize")]
+        enum $name {
+            $($variant),+
         }
-    }
 
-    fn items(&self, name: &str) -> &[Self] {
-        match self.field(name) {
-            Some(Self::List(items)) => items,
-            Some(Self::Token(_) | Self::Record { .. }) | None => &[],
+        impl TryFrom<usize> for $name {
+            type Error = String;
+
+            fn try_from(code: usize) -> Result<Self, String> { [$(Self::$variant),+].get(code).copied().ok_or_else(|| format!("PostgreSQL has no {} {code}", stringify!($name))) }
         }
-    }
+    )+};
+}
 
-    fn text(&self, name: &str) -> Option<&'tree str> {
-        match self.field(name)? {
-            Self::Token(text) => Some(text),
-            Self::List(_) | Self::Record { .. } => None,
-        }
-    }
+codes! {
+    CmdType { Unknown, Select, Update, Insert, Delete, Merge, Utility, Nothing }
+    CoercionForm { ExplicitCall, ExplicitCast, ImplicitCast, SqlSyntax }
+    MergeMatchKind { Matched, NotMatchedBySource, NotMatchedByTarget }
+    SetOperation { None, Union, Intersect, Except }
+    SubLinkType { Exists, All, Any, RowCompare, Expr, MultiExpr, Array, Cte }
+    VarReturningType { Default, Old, New }
+}
 
-    fn number<T: FromStr>(&self, name: &str) -> Option<T> { self.text(name)?.parse().ok() }
+// --- [QUERIES]
 
-    fn columns(&self) -> impl Iterator<Item = &Self> {
-        let targets = match self.items("returningList") {
-            [] => self.items("targetList"),
-            returned => returned,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Query {
+    command_type: CmdType,
+    result_relation: usize,
+    cte_list: Option<Vec<CommonTableExpr>>,
+    rtable: Option<Vec<RangeTableEntry>>,
+    merge_action_list: Option<Vec<MergeAction>>,
+    target_list: Option<Vec<TargetEntry>>,
+    returning_list: Option<Vec<TargetEntry>>,
+    set_operations: Option<SetOperand>,
+}
+
+#[derive(Deserialize)]
+struct CommonTableExpr {
+    ctename: Value,
+    ctequery: Query,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RangeTableEntry {
+    Subquery { subquery: Box<Query> },
+    CommonTable { ctename: Value, ctelevelsup: usize },
+    Group { groupexprs: Vec<Expression> },
+    Relation { relid: u32 },
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeAction {
+    match_kind: MergeMatchKind,
+}
+
+#[derive(Deserialize)]
+struct TargetEntry {
+    expr: Expression,
+    resno: i16,
+    resjunk: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "node", rename_all = "UPPERCASE")]
+enum SetOperand {
+    RangeTblRef { rtindex: usize },
+    SetOperationStmt { op: SetOperation, larg: Box<Self>, rarg: Box<Self> },
+}
+
+// --- [EXPRESSIONS]
+
+#[derive(Deserialize)]
+#[serde(tag = "node", rename_all = "UPPERCASE", rename_all_fields = "camelCase")]
+enum Expression {
+    Var(Var),
+    Const {
+        constisnull: bool,
+        constvalue: Option<Vec<i16>>,
+    },
+    SubLink {
+        sub_link_type: SubLinkType,
+    },
+    FuncExpr {
+        funcformat: CoercionForm,
+        args: Option<Vec<Self>>,
+    },
+    Aggref {
+        aggfnoid: u32,
+    },
+    WindowFunc {
+        winfnoid: u32,
+    },
+    CoalesceExpr {
+        args: Vec<Self>,
+    },
+    MinMaxExpr {
+        args: Vec<Self>,
+    },
+    CaseExpr {
+        args: Vec<CaseWhen>,
+        defresult: Box<Self>,
+    },
+    #[serde(alias = "ARRAYCOERCEEXPR", alias = "COERCETODOMAIN", alias = "COERCEVIAIO", alias = "COLLATEEXPR")]
+    RelabelType {
+        arg: Box<Self>,
+        resulttypmod: Option<i32>,
+    },
+    #[serde(alias = "ARRAYEXPR", alias = "BOOLEANTEST", alias = "DISTINCTEXPR", alias = "GROUPINGFUNC", alias = "MERGESUPPORTFUNC", alias = "ROWEXPR")]
+    NullTest,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Var {
+    varno: usize,
+    varattno: i16,
+    vartypmod: i32,
+    varnullingrels: Vec<usize>,
+    varlevelsup: usize,
+    varreturningtype: VarReturningType,
+}
+
+#[derive(Deserialize)]
+struct CaseWhen {
+    result: Expression,
+}
+
+impl Expression {
+    fn type_modifier(&self) -> Option<i32> {
+        let modifier = match self {
+            Self::Var(Var { vartypmod, .. }) => Some(*vartypmod),
+            Self::RelabelType { resulttypmod, .. } => *resulttypmod,
+            Self::FuncExpr { funcformat: CoercionForm::ExplicitCast | CoercionForm::ImplicitCast, args: Some(args) } => match &**args {
+                [_, Self::Const { constvalue: Some(datum), .. }] | [_, Self::Const { constvalue: Some(datum), .. }, _] =>
+                    datum.first_chunk().map(|bytes| i32::from_le_bytes(bytes.map(|byte: i16| byte.to_le_bytes()[0]))),
+                _ => None,
+            },
+            Self::Const { .. }
+            | Self::SubLink { .. }
+            | Self::FuncExpr { .. }
+            | Self::Aggref { .. }
+            | Self::WindowFunc { .. }
+            | Self::CoalesceExpr { .. }
+            | Self::MinMaxExpr { .. }
+            | Self::CaseExpr { .. }
+            | Self::NullTest
+            | Self::Other => None,
         };
-        targets.iter().filter(|target| target.text("resjunk") == Some("false"))
-    }
-
-    fn modifier(&self) -> Option<i32> { ["vartypmod", "resulttypmod"].into_iter().find_map(|name| self.number(name)).or_else(|| self.cast_modifier()).filter(|modifier| !modifier.is_negative()) }
-
-    fn cast_modifier(&self) -> Option<i32> {
-        const EXPLICIT: &str = "1";
-        const IMPLICIT: &str = "2";
-        const INT4: &str = "23";
-        let (Some(EXPLICIT | IMPLICIT), [_, length] | [_, length, _]) = (self.text("funcformat"), self.items("args")) else { return None };
-        let bytes = length.items("constvalue").iter().map(|byte| match byte {
-            Self::Token(byte) => byte.parse::<i16>().ok().map(|signed| signed.to_le_bytes()[0]),
-            Self::List(_) | Self::Record { .. } => None,
-        });
-        let bytes = bytes.collect::<Option<Vec<_>>>()?;
-        bytes.first_chunk().filter(|_| length.text("consttype") == Some(INT4)).map(|modifier| i32::from_le_bytes(*modifier))
+        modifier.filter(|modifier| !modifier.is_negative())
     }
 }
 
-// --- [PROOFS]
+// --- [SCOPES]
 
-struct Assumption<'scope> {
-    query: &'scope Node<'scope>,
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Target {
+    pub(super) type_modifier: Option<i32>,
+    pub(super) nullability: Nullability,
+}
+
+struct Visit<'scope> {
+    table: &'scope CommonTableExpr,
     column: i16,
-    prior: Option<&'scope Self>,
+    previous: Option<&'scope Self>,
 }
 
 #[derive(Clone, Copy)]
 struct Scope<'scope> {
-    query: &'scope Node<'scope>,
+    query: &'scope Query,
     outer: Option<&'scope Self>,
-    assumed: Option<&'scope Assumption<'scope>>,
-    is_enforced: &'scope dyn Fn(u32, i16) -> bool,
-    is_believed: &'scope dyn Fn(u32, i16) -> bool,
+    visit: Option<&'scope Visit<'scope>>,
+    definitions: &'scope Definitions,
 }
 
 impl Scope<'_> {
-    const fn nested<'scope>(&'scope self, query: &'scope Node<'scope>) -> Scope<'scope> { Scope { query, outer: Some(self), ..*self } }
+    const fn nested<'scope>(&'scope self, query: &'scope Query) -> Scope<'scope> { Scope { query, outer: Some(self), ..*self } }
 
     fn enclosing(&self, levels: usize) -> Option<&Self> { iter::successors(Some(self), |scope| scope.outer).nth(levels) }
 
-    fn relation(&self, number: usize) -> Option<&Node<'_>> { self.query.items("rtable").get(number.checked_sub(1)?) }
-
-    fn requires_column(&self, column: i16) -> bool {
-        match self.query.field("setOperations") {
-            Some(operation @ Node::Record { .. }) => self.requires_branch(operation, column),
-            _ => self.query.columns().find(|target| target.number("resno") == Some(column)).is_some_and(|target| self.requires(target, "expr")),
+    fn target(&self, column: i16) -> Nullability {
+        match &self.query.set_operations {
+            Some(operation) => self.set_operation(operation, column),
+            None => self.query.targets().find(|target| target.resno == column).map_or_default(|target| self.expression(&target.expr)),
         }
     }
 
-    fn requires_branch(&self, branch: &Node<'_>, column: i16) -> bool {
-        const INTERSECT: &str = "2";
-        const EXCEPT: &str = "3";
-        let is_required = |name| branch.field(name).is_some_and(|side| self.requires_branch(side, column));
-        match branch.text("op") {
-            Some(INTERSECT) => is_required("larg") || is_required("rarg"),
-            Some(EXCEPT) => is_required("larg"),
-            Some(_) => is_required("larg") && is_required("rarg"),
-            None => branch.number("rtindex").and_then(|number| self.relation(number)).is_some_and(|relation| self.requires_column_of(relation, column)),
-        }
-    }
-
-    fn requires(&self, parent: &Node<'_>, name: &str) -> bool { parent.field(name).is_some_and(|expression| self.requires_expression(expression)) }
-
-    fn requires_expression(&self, expression: &Node<'_>) -> bool {
-        const EXISTS: &str = "0";
-        const ARRAY: &str = "6";
-        const COUNTS: [&str; 2] = ["2147", "2803"];
-        let Node::Record { kind, .. } = expression else { return false };
-        match *kind {
-            "VAR" => expression
-                .number("varlevelsup")
-                .and_then(|levels| self.enclosing(levels))
-                .is_some_and(|scope| Scope { assumed: self.assumed, is_enforced: self.is_enforced, ..*scope }.requires_variable(expression)),
-            "CONST" => expression.text("constisnull") == Some("false"),
-            "RELABELTYPE" | "COERCEVIAIO" => self.requires(expression, "arg"),
-            "COALESCEEXPR" => {
-                let believing = Scope { is_enforced: self.is_believed, ..*self };
-                expression.items("args").iter().find(|argument| believing.requires_expression(argument)).is_some_and(|last| self.requires_expression(last))
+    fn set_operation(&self, operand: &SetOperand, column: i16) -> Nullability {
+        match operand {
+            SetOperand::RangeTblRef { rtindex } => self.relation(*rtindex, column),
+            SetOperand::SetOperationStmt { op, larg, rarg } => {
+                let [left, right] = [larg, rarg].map(|side| self.set_operation(side, column));
+                match op {
+                    SetOperation::Except => left,
+                    SetOperation::Intersect => left.max(right),
+                    SetOperation::None | SetOperation::Union => left.min(right),
+                }
             }
-            "MINMAXEXPR" => expression.items("args").iter().any(|argument| self.requires_expression(argument)),
-            "CASEEXPR" => self.requires(expression, "defresult") && expression.items("args").iter().all(|branch| self.requires(branch, "result")),
-            "ARRAYEXPR" | "BOOLEANTEST" | "NULLTEST" => true,
-            "SUBLINK" => matches!(expression.text("subLinkType"), Some(EXISTS | ARRAY)),
-            "AGGREF" => expression.text("aggfnoid").is_some_and(|function| COUNTS.contains(&function)),
-            "WINDOWFUNC" => expression.text("winfnoid").is_some_and(|function| COUNTS.contains(&function)),
-            _ => false,
         }
     }
 
-    fn requires_variable(&self, variable: &Node<'_>) -> bool {
-        const UPDATE: &str = "2";
-        const NOT_MATCHED_BY_SOURCE: &str = "1";
-        let (number, query) = (variable.number::<usize>("varno"), self.query);
-        let is_unnulled = matches!(variable.items("varnullingrels"), [_]) && (query.items("groupingSets").is_empty() || query.text("hasGroupRTE") == Some("true"));
-        let is_returned = variable.text("varreturningtype").is_none_or(|version| version == "0" || query.text("commandType") == Some(UPDATE));
-        let is_matched = number == query.number("resultRelation") || query.items("mergeActionList").iter().all(|action| action.text("matchKind") != Some(NOT_MATCHED_BY_SOURCE));
-        let relation = number.and_then(|number| self.relation(number)).zip(variable.number("varattno"));
-        is_unnulled && is_returned && is_matched && relation.is_some_and(|(relation, column)| self.requires_column_of(relation, column))
-    }
-
-    fn requires_cte(&self, reference: &Node<'_>, column: i16) -> bool {
-        let Some(scope) = reference.number("ctelevelsup").and_then(|levels| self.enclosing(levels)) else { return false };
-        let mut expressions = scope.query.items("cteList").iter();
-        let expression = expressions.find(|expression| expression.text("ctename") == reference.text("ctename"));
-        let Some(query) = expression.and_then(|expression| expression.field("ctequery")) else { return false };
-        let is_assumed = iter::successors(self.assumed, |assumption| assumption.prior).any(|assumption| ptr::eq(assumption.query, query) && assumption.column == column);
-        is_assumed || Scope { assumed: Some(&Assumption { query, column, prior: self.assumed }), is_enforced: self.is_enforced, ..scope.nested(query) }.requires_column(column)
-    }
-
-    fn requires_column_of(&self, relation: &Node<'_>, column: i16) -> bool {
-        const SOURCES: [&str; 4] = ["subquery", "ctename", "groupexprs", "relid"];
-        match SOURCES.into_iter().find_map(|name| Some((name, relation.field(name)?))) {
-            Some(("subquery", query)) => self.nested(query).requires_column(column),
-            Some(("ctename", _)) => self.requires_cte(relation, column),
-            Some(("groupexprs", Node::List(expressions))) => {
-                let expression = usize::try_from(column).ok().and_then(|number| expressions.get(number.checked_sub(1)?));
-                expression.is_some_and(|expression| self.requires_expression(expression))
-            }
-            Some(("relid", _)) => column < 0 || relation.number("relid").is_some_and(|table| (self.is_enforced)(table, column)),
-            _ => false,
+    fn relation(&self, number: usize, column: i16) -> Nullability {
+        match self.query.rtable.as_ref().and_then(|entries| entries.get(number.checked_sub(1)?)) {
+            Some(RangeTableEntry::Subquery { subquery }) => self.nested(subquery).target(column),
+            Some(RangeTableEntry::CommonTable { ctename, ctelevelsup }) => self.common_table(ctename, *ctelevelsup, column).unwrap_or_default(),
+            Some(RangeTableEntry::Group { groupexprs }) => iter::zip(1.., groupexprs).find(|(number, _)| *number == column).map_or_default(|(_, expression)| self.expression(expression)),
+            Some(RangeTableEntry::Relation { .. }) if column < 0 => Nullability::Nonnullable,
+            Some(RangeTableEntry::Relation { relid }) => self.definitions.attribute(*relid, column).map_or_default(|attribute| attribute.nullability),
+            Some(RangeTableEntry::Other(_)) | None => Nullability::Nullable,
         }
     }
-}
 
-// --- [COLUMNS]
+    fn common_table(&self, name: &Value, levels: usize, column: i16) -> Option<Nullability> {
+        let scope = self.enclosing(levels)?;
+        let table = scope.query.cte_list.iter().flatten().find(|table| table.ctename == *name)?;
+        let recursion = iter::successors(self.visit, |visit| visit.previous).find(|visit| ptr::eq(visit.table, table) && visit.column == column);
+        let visit = Visit { table, column, previous: self.visit };
+        Some(recursion.map_or_else(|| Scope { visit: Some(&visit), ..scope.nested(&table.ctequery) }.target(column), |_| Nullability::Nonnullable))
+    }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Target {
-    pub(super) modifier: Option<i32>,
-    pub(super) is_required: bool,
+    fn expression(&self, expression: &Expression) -> Nullability {
+        match expression {
+            Expression::Const { constisnull: false, .. } | Expression::SubLink { sub_link_type: SubLinkType::Exists | SubLinkType::Array } | Expression::NullTest => Nullability::Nonnullable,
+            Expression::Aggref { aggfnoid: function } | Expression::WindowFunc { winfnoid: function } if self.definitions.nonnullable_functions.contains(function) => Nullability::Nonnullable,
+            Expression::Var(variable) => self.variable(variable).unwrap_or_default(),
+            Expression::RelabelType { arg, .. } => self.expression(arg),
+            Expression::CoalesceExpr { args } => args.iter().map(|argument| self.expression(argument)).find(|nullability| *nullability != Nullability::Nullable).unwrap_or_default(),
+            Expression::MinMaxExpr { args } => args.iter().map(|argument| self.expression(argument)).max().unwrap_or_default(),
+            Expression::CaseExpr { args, defresult } => args.iter().map(|branch| self.expression(&branch.result)).fold(self.expression(defresult), Nullability::min),
+            Expression::Const { .. } | Expression::SubLink { .. } | Expression::FuncExpr { .. } | Expression::Aggref { .. } | Expression::WindowFunc { .. } | Expression::Other =>
+                Nullability::Nullable,
+        }
+    }
+
+    fn variable(&self, variable: &Var) -> Option<Nullability> {
+        let scope = Scope { visit: self.visit, ..*self.enclosing(variable.varlevelsup)? };
+        let Query { command_type, result_relation, merge_action_list, .. } = scope.query;
+        let has_version = variable.varreturningtype == VarReturningType::Default || *command_type == CmdType::Update;
+        let has_source = *result_relation == variable.varno || merge_action_list.iter().flatten().all(|action| action.match_kind != MergeMatchKind::NotMatchedBySource);
+        (variable.varnullingrels.is_empty() && has_version && has_source).then(|| scope.relation(variable.varno, variable.varattno))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn relations(tree: &str) -> impl Iterator<Item = u32> { tokens(tree).tuple_windows().filter(|(name, _)| *name == ":relid").filter_map(|(_, relation)| relation.parse().ok()) }
+impl Query {
+    pub(super) fn parse(tree: &str) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {
+        let [[query]] = serde_path_to_error::deserialize(node(&mut tokens(tree).peekable()).unwrap_or_default())?;
+        Ok(query)
+    }
 
-pub(super) fn targets(tree: &str, is_enforced: &dyn Fn(u32, i16) -> bool, is_believed: &dyn Fn(u32, i16) -> bool) -> Vec<Target> {
-    let body = Node::parse(&mut tokens(tree).peekable());
-    let nested = iter::successors(body.as_ref(), |node| match node {
-        Node::List(nodes) => nodes.first(),
-        Node::Record { .. } | Node::Token(_) => None,
-    });
-    let Some(query) = nested.last() else { return Vec::new() };
-    let scope = Scope { query, outer: None, assumed: None, is_enforced, is_believed };
-    let described = |target: &Node<'_>| Target { modifier: target.field("expr").and_then(Node::modifier), is_required: target.number("resno").is_some_and(|column| scope.requires_column(column)) };
-    query.columns().map(described).collect()
+    pub(super) fn relations(&self) -> Vec<u32> {
+        let entries = self.rtable.iter().flatten().flat_map(|entry| match entry {
+            RangeTableEntry::Relation { relid } => vec![*relid],
+            RangeTableEntry::Subquery { subquery } => subquery.relations(),
+            RangeTableEntry::CommonTable { .. } | RangeTableEntry::Group { .. } | RangeTableEntry::Other(_) => Vec::new(),
+        });
+        entries.chain(self.cte_list.iter().flatten().flat_map(|table| table.ctequery.relations())).collect()
+    }
+
+    pub(super) fn described<'query>(&'query self, definitions: &'query Definitions) -> impl Iterator<Item = Target> {
+        let scope = Scope { query: self, outer: None, visit: None, definitions };
+        self.targets().map(move |target| Target { type_modifier: target.expr.type_modifier(), nullability: scope.target(target.resno) })
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &TargetEntry> { self.returning_list.as_ref().or(self.target_list.as_ref()).into_iter().flatten().filter(|target| !target.resjunk) }
+}
+
+fn node<'tree>(tokens: &mut iter::Peekable<impl Iterator<Item = &'tree str>>) -> Option<Value> {
+    Some(match tokens.next()? {
+        "<>" => Value::Null,
+        "(" => {
+            tokens.next_if(|token| matches!(*token, "b" | "i" | "o" | "x"));
+            Value::Array(iter::from_fn(|| tokens.next_if_eq(&")").is_none().then(|| node(tokens))?).collect())
+        }
+        "{" => {
+            let kind = ("node".to_owned(), Value::from(tokens.next()?));
+            let field = || {
+                let name = tokens.next()?.strip_prefix(':')?;
+                let value = node(tokens)?;
+                let datum = tokens.next_if_eq(&"[").map(|_| tokens.by_ref().map_while(|token| token.parse::<i16>().ok()).collect());
+                Some((name.to_owned(), datum.unwrap_or(value)))
+            };
+            Value::Object(iter::once(kind).chain(iter::from_fn(field)).collect())
+        }
+        token => token.parse().unwrap_or_else(|_| Value::from(token)),
+    })
 }
 
 fn tokens(tree: &str) -> impl Iterator<Item = &str> {
     let mut rest = tree;
     iter::from_fn(move || {
-        rest = rest.trim_start_matches([' ', '\n', '\t']);
-        let mut is_escaped = false;
-        let ends = |character: char| {
-            let is_delimiter = !is_escaped && matches!(character, ' ' | '\n' | '\t' | '(' | ')' | '{' | '}');
-            is_escaped = !is_escaped && character == '\\';
-            is_delimiter
-        };
-        let length = match rest.chars().next()? {
-            '(' | ')' | '{' | '}' => 1,
-            _ => rest.find(ends).unwrap_or(rest.len()),
-        };
-        let (token, following) = rest.split_at(length);
+        let unread = rest.trim_start_matches([' ', '\n', '\t']);
+        let ends = unread.match_indices([' ', '\n', '\t', '(', ')', '{', '}']).map(|(at, _)| unread.split_at(at).0);
+        let end = ends.map(|token| (token.len(), token.trim_end_matches('\\').len())).find(|(length, unescaped)| (length - unescaped).is_multiple_of(2));
+        let (token, following) = unread.split_at_checked(end.map_or(unread.len(), |(length, _)| length).max(1))?;
         rest = following;
         Some(token)
     })

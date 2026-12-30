@@ -1,24 +1,26 @@
 use core::error::Error;
 use core::net::{IpAddr, SocketAddr};
 use core::{num::NonZero, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::{net::TcpStream, sync::Arc};
 
 use async_trait::async_trait;
 use http::StatusCode;
+use secrecy::SecretSlice;
 use zirbana_docker::{Docker, DockerError, Namespace};
 use zirbana_docker_tests::{docker, engine_socket, image, unique_name};
-use zirbana_faults::Line;
+use zirbana_faults::Failpoint;
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, HealthRequest, Host, Proxy, Route, RouteError};
+use zirbana_reverse_proxy::traefik::{Administration, HealthRequest, Host, HttpBackend, HttpRoute, Proxies, Proxy, Revision, Route, RouteError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const DIRECTORY: &str = "/routes";
 pub(crate) const WITHIN: Duration = Duration::from_secs(30);
-const HTTP: EntryPoint<'static> = EntryPoint { name: "web", port: 80, read_timeout: Some(Duration::from_secs(3)), .. };
+pub(crate) const HTTP: EntryPoint<'static> = EntryPoint { name: "web", port: 80, read_timeout: Some(Duration::from_secs(3)), .. };
+pub(crate) const CALLS: EntryPoint<'static> = EntryPoint { name: "calls", port: 9000, .. };
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -28,15 +30,15 @@ const HTTP: EntryPoint<'static> = EntryPoint { name: "web", port: 80, read_timeo
 pub(crate) struct Interruptible<'docker> {
     pub container: Container<'docker>,
     pub address: String,
-    pub line: Option<Arc<Line>>,
+    pub point: Option<Arc<Failpoint>>,
 }
 
 impl Interruptible<'_> {
     pub(crate) fn exec(&self, script: &str) -> io::Result<String> { docker(&["exec", &self.container.id, "sh", "-c", script], "") }
 
     async fn call<T>(&self, effect: impl Future<Output = Result<T, RouteError>> + Send) -> Result<T, RouteError> {
-        match &self.line {
-            Some(line) => line.call(effect, || RouteError::Unanswered { within: Duration::ZERO }).await,
+        match &self.point {
+            Some(point) => point.call(effect, || RouteError::Unanswered { within: Duration::ZERO }).await,
             None => effect.await,
         }
     }
@@ -44,23 +46,19 @@ impl Interruptible<'_> {
 
 #[async_trait]
 impl Host for Interruptible<'_> {
-    type Error = RouteError;
-
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { self.call(self.container.read(path)).await }
 
-    async fn write(&self, files: &BTreeMap<String, Option<Vec<u8>>>) -> Result<(), RouteError> { self.call(self.container.write(files)).await }
+    async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { self.call(self.container.write(files)).await }
 
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { self.call(self.container.get(url)).await }
 
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> { self.call(self.container.check(requests)).await }
 
-    async fn peers(&self) -> Result<BTreeSet<SocketAddr>, RouteError> { self.call(self.container.peers()).await }
-
     async fn log(&self) -> Result<Vec<u8>, RouteError> { self.call(self.container.log()).await }
 }
 
-pub(crate) fn interrupted<'docker>(proxy: &Proxy<Interruptible<'docker>>, line: &Arc<Line>) -> Proxy<Interruptible<'docker>> {
-    Proxy { host: Interruptible { line: Some(Arc::clone(line)), ..proxy.host.clone() }, ..proxy.clone() }
+pub(crate) fn interrupted<'docker>(proxy: &Proxy<Interruptible<'docker>>, point: &Arc<Failpoint>) -> Proxy<Interruptible<'docker>> {
+    Proxy { host: Interruptible { point: Some(Arc::clone(point)), ..proxy.host.clone() }, ..proxy.clone() }
 }
 
 // --- [CONTAINERS]
@@ -85,30 +83,48 @@ pub(crate) async fn start_proxy<'docker>(docker: &'docker Docker, network: &str,
     let command = ["--entrypoint", "sh", &image, "-c", &start, "traefik"].into_iter().chain(arguments.iter().map(String::as_str));
     let (id, address) = start_container(network, &options.iter().copied().chain(command).collect::<Vec<_>>())?;
     let container = Container { docker, namespace: Namespace::new(env!("CARGO_PKG_NAME")), id, concurrency: NonZero::<usize>::MIN };
-    let proxy = Proxy { host: Interruptible { container, address, line: None }, administration: Administration { .. }, directory: DIRECTORY.to_owned() };
+    let proxy = Proxy { host: Interruptible { container, address, point: None }, administration: Administration { .. }, directory: DIRECTORY.to_owned() };
     proxy.answering(WITHIN).await?;
     Ok(proxy)
 }
 
-pub(crate) async fn start_proxy_with_backends(engine: &Docker) -> Result<(Proxy<Interruptible<'_>>, String, [SocketAddr; 6]), Box<dyn Error>> {
+pub(crate) async fn start_published_proxy<'docker>(engine: &'docker Docker, network: &str) -> Result<(Proxy<Interruptible<'docker>>, String), Box<dyn Error>> {
+    let startup = Startup { directory: DIRECTORY, entry_points: &[HTTP, CALLS], .. };
+    let proxy = start_proxy(engine, network, &["--publish", "127.0.0.1::80"], startup.arguments()).await?;
+    let address = docker(&["port", &proxy.host.container.id, "80/tcp"], "")?;
+    Ok((proxy, address))
+}
+
+pub(crate) fn start_backends(network: &str) -> Result<(String, [SocketAddr; 6]), Box<dyn Error>> {
     const LISTEN: &str = r#"for port in $(seq 8001 8006); do nc -lk -p "$port" -e sh -c "$ANSWER" sh "$(hostname -i):$port" & done; wait"#;
     const ANSWER: &str = r#"ANSWER=read -r method _
         while read -r line && [ ${#line} -gt 1 ]; do :; done
         [ "$method" = GET ] || read -r line
         printf "HTTP/1.1 200 OK\r\ncontent-length: ${#1}\r\nconnection: close\r\n\r\n$1""#;
+    let (container, address) = start_container(network, &["--env", ANSWER, "--entrypoint", "sh", &image("traefik")?, "-c", LISTEN])?;
+    let address = address.parse::<IpAddr>()?;
+    Ok((container, [8001, 8002, 8003, 8004, 8005, 8006].map(|port| (address, port).into())))
+}
+
+pub(crate) async fn start_proxy_with_backends(engine: &Docker) -> Result<(Proxies<'static, String, Interruptible<'_>>, String, [SocketAddr; 6]), Box<dyn Error>> {
     let network = create_network()?;
-    let backends: IpAddr = start_container(&network, &["--env", ANSWER, "--entrypoint", "sh", &image("traefik")?, "-c", LISTEN])?.1.parse()?;
-    let startup = Startup { routes: DIRECTORY, entry_points: &[HTTP], .. };
-    let proxy = start_proxy(engine, &network, &["--publish", "127.0.0.1::80"], startup.arguments()).await?;
-    let address = docker(&["port", &proxy.host.container.id, "80/tcp"], "")?;
-    Ok((proxy, address, [8001, 8002, 8003, 8004, 8005, 8006].map(|port| (backends, port).into())))
+    let (_, backends) = start_backends(&network)?;
+    let (proxy, address) = start_published_proxy(engine, &network).await?;
+    Ok((grouped([("web", proxy)]), address, backends))
+}
+
+pub(crate) fn grouped<'docker, const COUNT: usize>(proxies: [(&str, Proxy<Interruptible<'docker>>); COUNT]) -> Proxies<'static, String, Interruptible<'docker>> {
+    Proxies { members: proxies.map(|(name, proxy)| (name.to_owned(), proxy)).into(), loads_within: WITHIN, .. }
 }
 
 // --- [REQUESTS]
 
 pub(crate) fn route_to<'route>(host: &'route str, path: &'route str, backend: SocketAddr) -> Route<'route> {
-    Route { entry_point: HTTP, host: Some(host), path: Some(path), backends: vec![backend.into()], .. }
+    let backends = vec![HttpBackend { endpoint: backend.into(), .. }];
+    HttpRoute { entry_point: HTTP, host: Some(host), path: Some(path), revisions: BTreeMap::from([("v1", Revision { backends, .. })]), .. }.into()
 }
+
+pub(crate) fn exchange(peer: &str, port: u16, request: &str) -> String { format!(r#"nc "{peer}" {port} -e sh -c "printf '{request}'; cat >&9" 9>&1"#) }
 
 pub(crate) fn get_backend(proxy: &str, host: &str, path: &str) -> io::Result<Option<SocketAddr>> {
     let mut stream = TcpStream::connect(proxy)?;

@@ -31,7 +31,7 @@ async fn launchd_tells_how_each_job_of_an_owner_runs_or_ended() -> Result<(), Bo
     };
     let read = with_host(reply, async |host| {
         let services = launchd(host.into());
-        Ok((services.observe(PREFIX, &[]).await.map_err(first)?.services, services.status(Scope::User, "example.we").await?))
+        Ok((services.observe(PREFIX, &[]).await.map_err(first)?.services, services.status(&ServiceId::new("example.we".to_owned(), Scope::User)).await?))
     });
     let want = [
         ("api", ProcessState::Ended(ExitStatus::Exited(3)), None),
@@ -46,7 +46,7 @@ async fn launchd_tells_how_each_job_of_an_owner_runs_or_ended() -> Result<(), Bo
 #[tokio::test]
 async fn a_listing_nobody_can_read_is_never_an_absent_service() -> Result<(), Box<dyn Error>> {
     let listing = "PID\tStatus\tLabel\n-\tunknown\texample.web\n";
-    let read = with_host(move |_| (0, listing.into()), async |host| Ok(launchd(host.into()).status(Scope::System, "example.web").await)).await?;
+    let read = with_host(move |_| (0, listing.into()), async |host| Ok(launchd(host.into()).status(&ServiceId::new("example.web".to_owned(), Scope::System)).await)).await?;
     assert_matches!(read, Err(ServiceError::Machine(MachineError::Malformed { .. })));
     Ok(())
 }

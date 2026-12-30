@@ -1,4 +1,5 @@
 use core::{fmt, iter};
+use std::io;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -6,8 +7,10 @@ use reqwest::StatusCode;
 use zirbana::{names::VariableName, provider::incus::Endpoint};
 use zirbana_accounts::{Cache, Location, ProviderError, aws, incus};
 use zirbana_dns::DnsError;
+use zirbana_state::StateFailure;
 
 use self::credentials::{Aws, Incus, Login, Secret, Variables};
+use crate::{DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -18,7 +21,6 @@ pub(crate) mod object_storage;
 pub(crate) mod providers;
 pub mod requirements;
 mod secrets;
-pub(crate) mod suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,6 +52,33 @@ impl AccountError {
             Self::Provider(source) => source.status(),
             Self::Unissued { source, .. } | Self::Unusable { source, .. } => source.downcast_ref::<ProviderError>().and_then(ProviderError::status),
             Self::MissingCredential { .. } | Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+impl From<&AccountError> for FailureClass {
+    fn from(error: &AccountError) -> Self {
+        match error {
+            AccountError::Source(source) => source.as_ref().into(),
+            AccountError::MissingCredential { .. } => Self::Forbidden,
+            AccountError::Unissued { .. } => error.status().into(),
+            AccountError::Unusable { source, .. } => match error.status() {
+                None => source.downcast_ref::<StateFailure>().map(Self::from).or_else(|| source.downcast_ref::<io::Error>().map(Self::from)).unwrap_or(Self::Refused),
+                status => status.into(),
+            },
+            AccountError::Unavailable { .. } => Self::Refused,
+            AccountError::Provider(source) => source.into(),
+            AccountError::Dns(source) => source.into(),
+        }
+    }
+}
+
+impl From<AccountError> for DeploymentError {
+    fn from(error: AccountError) -> Self {
+        match error {
+            AccountError::Provider(source) => source.into(),
+            AccountError::Dns(source) => source.into(),
+            error => Self::foreign(FailureClass::from(&error), error),
         }
     }
 }

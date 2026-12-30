@@ -1,7 +1,9 @@
-use crate::hosting::Admission;
-use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
+use core::num::NonZero;
+
 use crate::names::VariableName;
-use crate::provider::ProviderName;
+use crate::provider::{Admission, AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::quantities::Size;
+use crate::reference::Origin;
 use crate::schema::{record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,7 +66,10 @@ pub enum Image {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "azure.FlexibleServer", description = "Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams.")]
+#[schemars(
+    rename = "azure.FlexibleServer",
+    description = "Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."
+)]
 pub struct FlexibleServer {
     #[schemars(description = "The Azure subscription ID.")]
     pub subscription: ProviderName,
@@ -80,6 +85,46 @@ pub struct FlexibleServer {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub admits: Vec<Admission> = Vec::new(),
     pub credential: Option<VariableName> = None,
+}
+
+#[record]
+#[schemars(rename = "azure.Files", description = "Azure Files share with NFS in a subscription and location.")]
+pub struct Files {
+    #[schemars(description = "The Azure subscription ID.")]
+    pub subscription: ProviderName,
+    #[schemars(description = "The Azure location name.")]
+    pub region: ProviderName,
+    #[schemars(description = "Resource group of the share.")]
+    pub resource_group: ProviderName,
+    #[schemars(description = "Capacity. Required for a new share. A larger size grows it.")]
+    pub size: Option<Size> = None,
+    #[schemars(description = "Where Azure keeps copies of the files. Defaults to `zone`.")]
+    pub redundancy: Redundancy = Redundancy::Zone,
+    #[schemars(description = "Provisioned IOPS. Omit to use what Azure recommends for the size.")]
+    pub iops: Option<NonZero<u32>> = None,
+    #[schemars(description = "Provisioned throughput in MiB per second. Omit to use what Azure recommends for the size.")]
+    pub throughput: Option<NonZero<u32>> = None,
+    #[schemars(description = "The ARM resource ID of an existing subnet for the private endpoint of the share. Leave it out when a declared subnet lists the machines that mount it.")]
+    pub subnet: Option<ProviderName> = None,
+    #[schemars(description = "Credential variable prefix for Azure.")]
+    pub credential: Option<VariableName> = None,
+    #[serde(flatten)]
+    pub origin: Origin = Origin::Create,
+}
+
+impl Files {
+    pub(crate) fn scope(&self) -> ProviderScope<'_> {
+        ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Azure { subscription: &self.subscription, region: &self.region, zone: None } }
+    }
+}
+
+#[words]
+#[schemars(rename = "azure.Redundancy", description = "Copies of an Azure share within its region.")]
+pub enum Redundancy {
+    #[schemars(description = "Keep copies in several availability zones.")]
+    Zone,
+    #[schemars(description = "Keep copies in one datacenter.")]
+    Local,
 }
 
 #[record(PartialOrd, Ord)]

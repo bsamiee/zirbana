@@ -9,10 +9,9 @@ pub use zirbana_monitoring::alerts::Severity;
 use zirbana_monitoring::thresholds::Threshold;
 use zirbana_telemetry::Protocol;
 
-use crate::names::{Endpoint, HeaderName, Name, VariableName};
+use crate::names::{Email, Endpoint, HeaderName, Name, VariableName};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind};
-use crate::route::Email;
 use crate::schema::{builder, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,10 +21,11 @@ use crate::schema::{builder, record};
 pub struct Collection {
     #[schemars(description = "Time between samples on each machine.")]
     pub every: Duration = Duration::from_secs(const { NonZero::new(60).unwrap() }),
-    #[schemars(description = "Receiver and query store on a machine of the environment. Omit when an external telemetry receiver stores the team's history.")]
-    pub store: Option<ObservationStore> = None,
-    #[schemars(description = "Retention for observations on each collecting machine and at the team's store.")]
-    pub retention: SignalRetention = SignalRetention { .. },
+    #[schemars(description = "Receivers on machines of the environment that each hold the whole history. Commands and apps use the first one that answers. Omit when an external telemetry receiver \
+        stores the team's history.")]
+    pub stores: Vec<ObservationStore> = Vec::new(),
+    #[schemars(description = "How long each collecting machine and the team's stores keep observations, and how many bytes of them.")]
+    pub keep: SignalRetention = SignalRetention { .. },
 }
 
 #[record]
@@ -144,8 +144,7 @@ pub struct AlertReceiver {
     pub name: Name,
     pub transport: AlertTransport,
     #[schemars(description = "Lowest severity to send to this receiver. Defaults to info.")]
-    #[serde(default = "minimum_severity")]
-    pub minimum: Severity,
+    pub minimum: Severity = Severity::Info,
     #[schemars(description = "Time allowed for one delivery attempt. Defaults to the monitoring timeout.")]
     pub timeout: Option<Duration> = None,
 }
@@ -196,7 +195,3 @@ impl AlertReceiver {
         variable.into_iter().chain(headers.into_iter().flat_map(BTreeMap::values))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn minimum_severity() -> Severity { Severity::Info }

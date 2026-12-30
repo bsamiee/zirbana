@@ -1,18 +1,19 @@
 use core::iter;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use genco::{lang::js, quote, tokens::quoted};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use itertools::Itertools;
-use serde::Deserialize;
-use serde::de::value::{Error, StrDeserializer};
 use serde_json::{Value, json};
 use zirbana::names::javascript_identifier;
 use zirbana::resource::connection::Encoding;
 use zirbana::schema::Outputs;
 
-use super::resolution::{Admitted, Builder, Conversion, Parameter, Type};
-use super::{Module, Named, Syntax, formatted, is_identifier, split_qualified};
+use super::resolution::{Builder, Conversion, Parameter};
+use super::{Module, Syntax};
+use crate::declarations::{Body, Case, Declaration, Form, Usage, split_qualified};
+use crate::schema::Word;
+use crate::typescript::{Spelling, comment, indented, member, object, property};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,12 +29,13 @@ impl Syntax for TypeScript {
     }
 
     fn parameters(&self, builder: &Builder<'_>) -> Vec<String> {
-        let rest = if builder.parts.is_empty() { builder.options.first().map(|_| "options") } else { Some("declarations") };
+        let options = builder.options.first().filter(|_| builder.parts.is_empty() || has_required_options(builder)).map(|_| "options");
+        let rest = options.into_iter().chain(builder.parts.first().map(|_| "declarations"));
         builder.arguments.iter().map(|argument| identifier(argument.argument)).chain(rest.map(str::to_owned)).collect()
     }
 
     fn files(&self, module: Module<'_, '_>) -> Vec<(PathBuf, String)> {
-        const VALUES: [(&str, &str); 14] = [
+        const VALUES: [(&str, &str); 16] = [
             ("build", "build("),
             ("type Carrying", "Carrying<"),
             ("type Compatible", "Compatible<"),
@@ -41,51 +43,60 @@ impl Syntax for TypeScript {
             ("type Derived", "Derived<"),
             ("type Encoding", "Encoding>"),
             ("type EncodingOf", "EncodingOf<"),
+            ("type EncodingsAt", "EncodingsAt<"),
             ("type Entry", "Entry<"),
             ("type Literals", "Literals["),
             ("type Output", "Output<"),
             ("type Public", "<Public>"),
             ("type RowsOf", "RowsOf<"),
             ("type Setting", "extends Setting>"),
+            ("type Substitute", "Substitute<"),
             ("type Undeclared", "& Undeclared"),
         ];
-        let types = module.types().filter(|(name, _)| module.schema.definitions.contains_key(*name)).collect::<Vec<_>>();
-        let is_expressive = types.iter().any(|(_, named)| named.is_expression);
-        let types = types.into_iter().map(|(name, named)| type_declaration(module, name, named));
+        let types = module.types().filter(|(_, own)| !own.is_anonymous).collect::<Vec<_>>();
+        let is_expressive = types.iter().any(|(_, own)| matches!(own.body, Body::Expression(_)));
+        let types = types.into_iter().map(|(name, own)| type_declaration(module, name, own));
         let children = module.children().map(|(child, outputs)| {
             let description = format!("One of the {} of `{}()`, for builders that take one.", child.field, child.builder);
-            interface(&quote!($(split_qualified(&child.handle()).1)), &description, &quote!(Declared<$(quoted(child.definition))>), &output_members(outputs))
+            interface(split_qualified(&child.handle()).1, &description, &format!("Declared<{}>", json!(child.definition)), &output_members(outputs))
         });
-        let declarations = types.chain(children).chain(module.builders().map(|built| builder(module, built))).collect::<Vec<_>>();
-        let body: js::Tokens = quote!($(for declaration in declarations join ($['\n']) => $declaration));
-        let text = body.to_string().unwrap_or_default();
-        let values = VALUES.iter().filter(|(_, use_site)| text.contains(use_site)).map(|(name, _)| *name);
-        let source: js::Tokens = quote! {
-            import { $(for name in values join (, ) => $name) } from $(quoted("#values"));
-            $(if is_expressive => export { type Encoding, type Entry, join, type Output, type Public, type Setting, setting } from $(quoted("#values"));)
-            $['\n']
-            $body
-            $(if let Some(provider) = module.name =>
-                $['\n']
-                export const $provider = { $(for built in module.builders() join (, ) => $(function_identifier(built))) };
-            )
-        };
-        vec![(PathBuf::from(stem(module.name)).with_extension("ts"), formatted(&source))]
+        let body = types.chain(children).chain(module.builders().map(|built| builder(module, built))).join("\n\n");
+        let values = VALUES.iter().filter(|(_, use_site)| body.contains(use_site)).map(|(name, _)| *name).join(", ");
+        let others = module.others().filter_map(|other| {
+            let name = other.unwrap_or("definition");
+            let is_read = body.split(&format!("{name}.")).skip(1).any(|rest| rest.starts_with(|first: char| first.is_ascii_uppercase()));
+            is_read.then(|| format!("import type * as {name} from \"#{}\";\n", stem(module, other)))
+        });
+        let values = format!("import {{ {values} }} from \"#values\";\n");
+        let exports = is_expressive.then(|| "export { type Encoding, type Entry, join, type Output, type Public, type Setting, setting } from \"#values\";\n".to_owned());
+        let recorded = module.others().flatten().filter(|_| module.name.is_none()).filter(|&other| module.is_recorded(Some(other)));
+        let recorded = recorded.map(|other| format!("export {{ {other} }} from \"#{}\";\n", stem(module, Some(other))));
+        let provided = module.name.map(|provider| format!("\nexport const {provider} = {{ {} }};\n", module.builders().map(function_identifier).join(", ")));
+        let source = others.chain([values]).chain(exports).chain(recorded).chain([format!("\n{body}\n")]).chain(provided).collect();
+        vec![(PathBuf::from(stem(module, module.name)).with_extension("ts"), source)]
     }
+}
+
+struct Keyed<'schema> {
+    key: &'schema str,
+    name: String,
+    constraint: String,
+    default: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [NAMES]
 
-fn stem(module: Option<&str>) -> String { module.map_or_else(|| "definition".to_owned(), |provider| format!("providers/{provider}")) }
-
-fn named(module: Module<'_, '_>, name: &str) -> js::Tokens {
-    match split_qualified(name) {
-        (own, local) if own == module.name => quote!($local),
-        (own, local) => quote!(import($(quoted(format!("#{}", stem(own))))).$local),
+fn stem(module: Module<'_, '_>, name: Option<&str>) -> String {
+    match name {
+        None => "definition".to_owned(),
+        Some(own) if module.is_recorded(name) => own.to_owned(),
+        Some(provider) => format!("providers/{provider}"),
     }
 }
+
+const fn spelling<'builders, 'schema>(module: Module<'builders, 'schema>) -> Spelling<'builders, 'schema> { Spelling { catalog: module.catalog(), module: module.name, usage: Usage::Definition } }
 
 fn function_identifier(built: &Builder<'_>) -> String { javascript_identifier(built.name.clone()) }
 
@@ -93,136 +104,66 @@ fn identifier(word: &str) -> String { javascript_identifier(word.to_lower_camel_
 
 fn generic_identifier(key: &str) -> String { javascript_identifier(key.to_upper_camel_case()) }
 
-fn applied(name: &str, arguments: &[js::Tokens]) -> js::Tokens { quote!($name$(if !arguments.is_empty() { <$(for argument in arguments join (, ) => $argument)> })) }
+fn applied(name: &str, arguments: &[String]) -> String { if arguments.is_empty() { name.to_owned() } else { format!("{name}<{}>", arguments.join(", ")) } }
+
+fn has_required_options(built: &Builder<'_>) -> bool { built.options.iter().any(|option| option.required) }
 
 // --- [TYPES]
 
-fn comment(text: &str) -> js::Tokens {
-    match &*text.lines().map(|line| line.replace("*/", "*\\/")).collect::<Vec<_>>() {
-        [] => js::Tokens::new(),
-        [line] => quote!($("/**") $line $("*/")),
-        lines => quote! {
-            $("/**")
-            $(for line in lines join ($['\r']) => $[' ']*$(if !line.is_empty() { $[' ']$line }))
-            $[' ']$("*/")
-        },
-    }
-}
-
-fn annotated(module: Module<'_, '_>, value: &Type<'_>) -> js::Tokens {
-    match value {
-        Type::String => quote!(string),
-        Type::Integer | Type::Number => quote!(number),
-        Type::Boolean => quote!(boolean),
-        Type::Null => quote!(null),
-        Type::Literal(word) => quote!($(quoted(word))),
-        Type::Identifier(kind) => quote!($(format!("`{kind}:${{string}}`"))),
-        Type::Definition(name) | Type::Expression { name, admitted: Admitted::Named } => named(module, name),
-        Type::Expression { name, admitted: Admitted::Public } => quote!($(named(module, name))<Public>),
-        Type::Expression { name, admitted: Admitted::Unnamed } => quote!($(named(module, name)) | Entry<Encoding>),
-        Type::Handle(name) => named(module, name),
-        Type::List { item, non_empty: false } => quote!(ReadonlyArray<$(annotated(module, item))>),
-        Type::List { item, non_empty: true } => quote!(readonly [$(annotated(module, item)), ...ReadonlyArray<$(annotated(module, item))>]),
-        Type::Map(item) => quote!({ readonly [key: string]: $(annotated(module, item)) }),
-        Type::Record(record) if record.fields.is_empty() => quote!(Record<string, never>),
-        Type::Record(record) => fields(record.fields.iter().map(|(&key, property)| (key, property.description, property.required, annotated(module, &property.value)))),
-        Type::Tree { name, value } => {
-            let own = &named(module, name);
-            quote!($(annotated(module, value)) | bigint | null | ReadonlyArray<$own> | { readonly [key: string]: $own })
+fn type_declaration(module: Module<'_, '_>, name: &str, Declaration { description, body, .. }: &Declaration<'_>) -> String {
+    let (local, spelling) = (split_qualified(name).1, spelling(module));
+    let declared = match body {
+        Body::Expression(_) => format!("{local}<Type extends Encoding = Encoding> = Literals[Type] | Output<Type>"),
+        Body::Tree(leaf) => {
+            let leaf = spelling.annotation(leaf);
+            format!("{local}<Type extends Encoding = Encoding> = {leaf}<Type> | bigint | null | ReadonlyArray<{local}<Type>> | {{ readonly [key: string]: {local}<Type> }}")
         }
-        Type::Union(members) => quote!($(for member in members join ($[' ']|$[' ']) => $(annotated(module, member)))),
-    }
+        body => format!("{local} = {}", spelling.body(body)),
+    };
+    format!("{}export type {declared};", comment(description.unwrap_or_default()))
 }
 
-fn property(key: &str) -> js::Tokens { if is_identifier(key) { quote!($key) } else { quote!($(quoted(key))) } }
-
-fn fields<'key>(members: impl IntoIterator<Item = (&'key str, Option<&'key str>, bool, js::Tokens)>) -> js::Tokens {
-    quote! {
-        {
-            $(for (key, description, required, value) in members =>
-                $(comment(description.unwrap_or_default()))
-                readonly $(property(key))$(if !required { ? }): $value;$['\r']
-            )
-        }
-    }
+fn interface(name: &str, description: &str, base: &str, members: &[String]) -> String {
+    let members = if members.is_empty() { String::new() } else { format!("\n{}\n", indented(&members.join("\n"))) };
+    format!("{}export interface {name} extends {base} {{{members}}}", comment(description))
 }
 
-fn type_declaration(module: Module<'_, '_>, name: &str, Named { description, value, is_expression }: Named<'_, '_>) -> js::Tokens {
-    let local = split_qualified(name).1;
-    quote! {
-        $(comment(description.unwrap_or_default()))
-        $(if is_expression {
-            export type $local<Type extends Encoding = Encoding> = Literals[Type] | Output<Type>;
-        } else {
-            export type $local = $(annotated(module, value));
-        })
-    }
+fn output_members(outputs: Option<&Outputs>) -> Vec<String> {
+    outputs.into_iter().flat_map(|outputs| &outputs.fields).map(|(field, encoding)| format!("readonly {}: Output<{}>;", property(field), json!(encoding))).collect()
 }
 
-// --- [HANDLES]
-
-fn interface(name: &js::Tokens, description: &str, base: &js::Tokens, members: &js::Tokens) -> js::Tokens {
-    quote! {
-        $(comment(description))
-        export interface $name extends $base {
-            $members
-        }
-    }
-}
-
-fn output_members(outputs: Option<&Outputs>) -> js::Tokens {
-    let outputs = outputs.into_iter().flat_map(|outputs| &outputs.fields);
-    quote!($(for (field, encoding) in outputs join ($['\r']) => readonly $(property(field)): Output<$(json!(encoding).to_string())>;))
-}
-
-fn handle(module: Module<'_, '_>, built: &Builder<'_>, keyed: &[Keyed<'_>]) -> js::Tokens {
-    let local = split_qualified(&built.handle).1;
-    let brand: js::Tokens = quote!($(quoted(built.qualified(&built.name))));
-    let selections = built.rows().map(|(_, rows)| -> js::Tokens {
-        let row = rows.definition.map_or_else(|| quote!(Setting), |definition| named(module, definition));
-        quote! {
-            $(comment(&format!("Select a {} by its declaration, to read its outputs elsewhere.", rows.word)))
-            $(property(rows.word))<Row extends $row>(row: Row): Row;
-        }
+fn handle(module: Module<'_, '_>, built: &Builder<'_>, keyed: &[Keyed<'_>]) -> String {
+    let (local, spelling) = (split_qualified(&built.handle).1, spelling(module));
+    let brand = json!(built.qualified(&built.name));
+    let selections = built.rows().map(|(_, rows)| {
+        let row = rows.definition.map_or_else(|| "Setting".to_owned(), |definition| spelling.named(definition));
+        let description = comment(&format!("Select a {} by its declaration, to read its outputs elsewhere.", rows.word));
+        format!("{description}{}<Row extends {row}>(row: Row): Row;", property(rows.word))
     });
-    let children = built.child().map(|(child, _)| -> js::Tokens { quote!(readonly $(property(child.field)): { readonly [key: string]: $(named(module, &child.handle())) };) });
-    let members = iter::once(output_members(built.outputs.as_ref())).chain(children).chain(selections).filter(|member| !member.is_empty()).collect::<Vec<_>>();
-    let members: js::Tokens = quote!($(for member in members join ($['\r']) => $member));
+    let children = built.child().map(|(child, _)| format!("readonly {}: {{ readonly [key: string]: {} }};", property(child.field), spelling.named(&child.handle())));
+    let members = output_members(built.outputs.as_ref()).into_iter().chain(children).chain(selections).collect::<Vec<_>>();
     let description = built.description.unwrap_or_default();
-    let narrowed = (!keyed.is_empty()).then(|| -> js::Tokens {
-        let parameters = keyed.iter().map(|Keyed { name, constraint, .. }| quote!($name extends $constraint)).collect::<Vec<_>>();
-        let rows = built.rows().map(|(parameter, _)| -> js::Tokens { quote!(readonly $(property(parameter.key)): $(generic_identifier(parameter.key))) });
-        let base: js::Tokens = quote!($local, Carrying<{ $(for row in rows join (; ) => $row) }>);
-        let entries =
-            built.child().map(|(child, _)| -> js::Tokens { quote!(readonly $(property(child.field)): { readonly [Key in $(generic_identifier(child.field))]: $(named(module, &child.handle())) };) });
-        interface(&applied(&format!("{local}With"), &parameters), description, &base, &entries.unwrap_or_default())
+    let (name, base) = match built.leading() {
+        Some(_) => (format!("{local}<Named extends boolean = boolean>"), format!("Declared<{brand}, Named>")),
+        None => (local.to_owned(), format!("Declared<{brand}>")),
+    };
+    let narrowed = (!keyed.is_empty()).then(|| {
+        let parameters = keyed.iter().map(|Keyed { name, constraint, .. }| format!("{name} extends {constraint}")).collect::<Vec<_>>();
+        let rows = built.rows().map(|(parameter, _)| format!("readonly {}: {}", property(parameter.key), generic_identifier(parameter.key))).join("; ");
+        let entries = built.child().map(|(child, _)| format!("readonly {}: {{ readonly [Key in {}]: {} }};", property(child.field), generic_identifier(child.field), spelling.named(&child.handle())));
+        interface(&applied(&format!("{local}With"), &parameters), description, &format!("{local}, Carrying<{{ {rows} }}>"), entries.as_slice())
     });
-    let (name, base): (js::Tokens, js::Tokens) =
-        if built.leading().is_some() { (quote!($local<Named extends boolean = boolean>), quote!(Declared<$brand, Named>)) } else { (quote!($local), quote!(Declared<$brand>)) };
-    quote! {
-        $(interface(&name, description, &base, &members))
-        $(if let Some(narrowed) = narrowed =>
-            $['\n']
-            $narrowed
-        )
-    }
+    iter::once(interface(&name, description, &base, &members)).chain(narrowed).join("\n\n")
 }
 
 // --- [OPTIONS]
 
-struct Keyed<'schema> {
-    key: &'schema str,
-    name: String,
-    constraint: js::Tokens,
-    default: js::Tokens,
-}
-
 fn keyed_options<'schema>(module: Module<'_, 'schema>, built: &Builder<'schema>) -> Vec<Keyed<'schema>> {
     let keyed = built.options.iter().filter_map(|option| {
-        let (constraint, default): (js::Tokens, js::Tokens) = match (&option.conversion, option.rows, &option.accepted) {
-            (Some(Conversion::Children { child, .. }), ..) => (quote!(string), quote!($(quoted(child.implied)))),
-            (_, Some(_), rows) => (annotated(module, rows), quote!(Record<never, never>)),
-            _ => return None,
+        let (constraint, default) = match (&option.conversion, option.rows) {
+            (Some(Conversion::Children { child, .. }), _) => ("string".to_owned(), json!(child.implied).to_string()),
+            (_, Some(_)) => (spelling(module).annotation(&option.accepted), "Record<never, never>".to_owned()),
+            (_, None) => return None,
         };
         Some(Keyed { key: option.key, name: generic_identifier(option.key), constraint, default })
     });
@@ -230,43 +171,54 @@ fn keyed_options<'schema>(module: Module<'_, 'schema>, built: &Builder<'schema>)
 }
 
 fn selected<'builders, 'schema>(module: Module<'builders, 'schema>, built: &Builder<'schema>) -> Option<&'builders Builder<'schema>> {
-    let source = built.arguments.iter().find_map(|argument| module.schema.built(&argument.accepted))?;
+    let source = built.arguments.iter().find_map(|argument| module.schema.built(argument.accepted.handle()))?;
     built.options.iter().any(|option| source.rows().any(|(row, _)| row.key == option.key)).then_some(source)
 }
 
-fn option_type(module: Module<'_, '_>, option: &Parameter<'_>, keyed: &[Keyed<'_>], source: Option<&Builder<'_>>) -> js::Tokens {
+fn option_type(module: Module<'_, '_>, option: &Parameter<'_>, keyed: &[Keyed<'_>], source: Option<&Builder<'_>>) -> String {
     let own = keyed.iter().find(|own| own.key == option.key);
     let is_selected = source.is_some_and(|source| source.rows().any(|(row, _)| row.key == option.key));
-    match (&option.accepted, own, &option.conversion) {
-        (Type::Map(row), Some(own), Some(Conversion::Children { .. })) => quote!({ readonly [Key in $(&own.name)]: $(annotated(module, row)) }),
-        (_, Some(own), _) => quote!($(&own.name)),
-        (Type::Map(row), None, _) if is_selected => {
-            let rows: js::Tokens = quote!(RowsOf<Given, $(quoted(option.key))>);
-            let encoding: js::Tokens = quote!(<EncodingOf<$(&rows)[Key]>>);
-            let row = if matches!(**row, Type::Expression { .. }) { quote!($(annotated(module, row))$(&encoding) | Entry$encoding) } else { annotated(module, row) };
-            quote!({ readonly [Key in keyof $rows]?: $row })
+    match (&option.accepted.0, own, &option.conversion) {
+        (Form::Map(row), Some(own), Some(Conversion::Children { .. })) => format!("{{ readonly [Key in {}]: {} }}", own.name, spelling(module).annotation(row)),
+        (_, Some(own), _) => own.name.clone(),
+        (Form::Map(row), None, _) if is_selected => {
+            let rows = format!("RowsOf<Given, {}>", json!(option.key));
+            let row = match &row.0 {
+                Form::Expression { name, .. } => format!("{0}<EncodingOf<{rows}[Key]>> | Entry<EncodingOf<{rows}[Key]>>", spelling(module).named(name)),
+                Form::Declared(name) if let (Some(Conversion::Recorded { .. }), Some(Body::Union(cases))) = (&option.conversion, module.catalog().body(name)) => substitutes(module, cases, &rows),
+                _ => spelling(module).annotation(row),
+            };
+            format!("{{ readonly [Key in keyof {rows}]?: {row} }}")
         }
-        (accepted, ..) => annotated(module, accepted),
+        _ => spelling(module).annotation(&option.accepted),
     }
+}
+
+fn substitutes(module: Module<'_, '_>, cases: &[Case<'_>], requests: &str) -> String {
+    let recorded = |case: &Case<'_>| module.schema.built(case.value.handle()).filter(|built| built.is_recorded());
+    let segment = |built: &Builder<'_>| built.outputs.as_ref().map(|outputs| outputs.segment.clone());
+    let kinds = module.schema.functions.iter().filter(|built| built.tag.is_some()).filter_map(|request| {
+        let own = cases.iter().filter_map(recorded).find(|own| segment(own) == segment(request))?;
+        Some(member(&request.qualified(&request.name), None, true, &spelling(module).named(&own.handle)))
+    });
+    let others = cases.iter().filter(|case| recorded(case).is_none()).map(|case| spelling(module).annotation(&case.value));
+    others.chain([format!("Substitute<{}, {requests}[Key]>", object(&kinds.collect::<Vec<_>>()))]).join(" | ")
 }
 
 // --- [BUILDERS]
 
-fn alternatives(members: &[js::Tokens]) -> js::Tokens {
-    if members.len() < 4 {
-        quote!($(for member in members join ($[' ']|$[' ']) => $member))
-    } else {
-        quote! {
-            $['\r']
-                $(for member in members join ($['\r']) => | $member)
-            $['\r']
-        }
+fn alternatives(members: &[String]) -> String {
+    match members {
+        [only] => format!("{only}[]"),
+        [_, _] | [_, _, _] => format!("({})[]", members.join(" | ")),
+        members => format!("(\n{}\n)[]", indented(&members.iter().map(|member| format!("| {member}")).join("\n"))),
     }
 }
 
-fn documented(built: &Builder<'_>, arguments: &[Parameter<'_>]) -> js::Tokens {
+fn documented(built: &Builder<'_>, arguments: &[Parameter<'_>]) -> String {
     let described = arguments.iter().filter_map(|argument| argument.description.map(|text| format!("@param {} {text}", identifier(argument.argument))));
-    let composed = built.parts.first().map(|_| "@param declarations What it holds, as the builders return it, and one object with its options.".to_owned());
+    let options = if has_required_options(built) { "" } else { ", and one object with its options" };
+    let composed = built.parts.first().map(|_| format!("@param declarations What it holds, as the builders return it{options}."));
     let described = described.chain(composed).join("\n");
     comment(&built.description.into_iter().chain((!described.is_empty()).then_some(described.as_str())).join("\n\n"))
 }
@@ -274,7 +226,7 @@ fn documented(built: &Builder<'_>, arguments: &[Parameter<'_>]) -> js::Tokens {
 fn call_metadata(module: Module<'_, '_>, built: &Builder<'_>) -> Value {
     let leading = built.leading().map(|argument| argument.key);
     let converted = built.parameters().filter_map(|parameter| match &parameter.conversion {
-        Some(conversion @ (Conversion::Children { .. } | Conversion::Copied { .. } | Conversion::Linked { .. } | Conversion::Sole(_) | Conversion::Tree(_))) =>
+        Some(conversion @ (Conversion::Children { .. } | Conversion::Copied { .. } | Conversion::Linked { .. } | Conversion::Recorded { .. } | Conversion::Sole(_) | Conversion::Tree(_))) =>
             Some((parameter.key, json!(conversion))),
         Some(Conversion::Address(_)) | None => None,
     });
@@ -296,79 +248,96 @@ fn call_metadata(module: Module<'_, '_>, built: &Builder<'_>) -> Value {
     fields.into_iter().filter(|(_, value)| ![json!(null), json!([]), json!({})].contains(value)).collect()
 }
 
-fn result(module: Module<'_, '_>, built: &Builder<'_>, keyed: &[Keyed<'_>], inputs: &[String], is_named: Option<bool>) -> js::Tokens {
-    let local = split_qualified(&built.handle).1;
-    let encoding = built.tag.and_then(|tag| Encoding::deserialize(StrDeserializer::<Error>::new(tag)).ok()).map(|encoding| json!(encoding).to_string());
-    match (built.is_expression, is_named, encoding) {
-        (true, ..) if !inputs.is_empty() => quote!(Derived<$(for input in inputs join ($[' ']|$[' ']) => $input)>),
-        (true, Some(false), Some(encoding)) => quote!(Entry<$encoding>),
-        (true, _, Some(encoding)) => quote!(Output<$encoding>),
-        (true, _, None) => quote!(Output<any>),
-        (false, Some(is_named), _) => quote!($local<$(is_named.to_string())>),
-        (false, None, _) if keyed.is_empty() => annotated(module, &Type::Handle(built.handle.clone())),
-        (false, None, _) => applied(&format!("{local}With"), &keyed.iter().map(|own| quote!($(&own.name))).collect::<Vec<_>>()),
-    }
+fn field_encodings(module: Module<'_, '_>, words: &[Word<'_>]) -> String {
+    let union = |encodings: BTreeSet<String>| if encodings.is_empty() { "Encoding".to_owned() } else { encodings.iter().join(" | ") };
+    let row = |field: &str, encodings: BTreeSet<String>| format!("readonly {}: {};", property(field), union(encodings));
+    let spelled = |encoding: Encoding| json!(encoding).to_string();
+    let any = words.iter().map(|word| row(&word.text, module.encodings().filter(|(_, field, _)| *field == word.text).map(|(_, _, encoding)| spelled(encoding)).collect())).join("\n");
+    let kinds = module.encodings().map(|(kind, field, encoding)| (kind, (field, spelled(encoding)))).into_group_map().into_iter().sorted();
+    let kinds = kinds.map(|(kind, fields)| {
+        let fields = fields.into_iter().into_group_map().into_iter().sorted().map(|(field, encodings)| row(field, encodings.into_iter().collect())).join("\n");
+        format!("readonly {}: {{\n{}\n}};", property(kind), indented(&fields))
+    });
+    let blocks = [("any", any), ("kinds", kinds.collect::<Vec<_>>().join("\n"))].map(|(name, rows)| format!("readonly {name}: {{\n{}\n}};", indented(&rows)));
+    indented(&blocks.join("\n"))
 }
 
-fn builder(module: Module<'_, '_>, built: &Builder<'_>) -> js::Tokens {
-    let (name, exported) = (&function_identifier(built), if module.name.is_none() { "export " } else { "" });
-    let (keyed, source) = (keyed_options(module, built), selected(module, built));
-    let given = source.map(|source| named(module, &source.handle));
-    let alias = format!("{}Options", split_qualified(&built.handle).1);
+fn builder(module: Module<'_, '_>, built: &Builder<'_>) -> String {
+    let (name, exported, spelling) = (&function_identifier(built), if module.name.is_none() { "export " } else { "" }, spelling(module));
+    let (keyed, source, local) = (keyed_options(module, built), selected(module, built), split_qualified(&built.handle).1);
+    let given = source.map(|source| spelling.named(&source.handle));
+    let alias = format!("{local}Options");
 
-    let options = built.options.first().map(|_| -> js::Tokens {
-        let open = keyed.iter().map(|own| -> js::Tokens { quote!($(&own.name) extends $(&own.constraint) = $(&own.constraint)) });
-        let parameters = open.chain(given.iter().map(|given| quote!(Given extends $given = $given))).collect::<Vec<_>>();
-        let members = built.options.iter().map(|option| (option.key, option.description, option.required, option_type(module, option, &keyed, source)));
-        quote!(export type $(applied(&alias, &parameters)) = $(fields(members))$(if !built.parts.is_empty() { $[' ']& Undeclared });)
+    let options = built.options.first().map(|_| {
+        let open = keyed.iter().map(|Keyed { name, constraint, .. }| format!("{name} extends {constraint} = {constraint}"));
+        let parameters = open.chain(given.iter().map(|given| format!("Given extends {given} = {given}"))).collect::<Vec<_>>();
+        let members = built.options.iter().map(|option| member(option.key, option.description, option.required, &option_type(module, option, &keyed, source))).collect::<Vec<_>>();
+        format!("export type {} = {}{};", applied(&alias, &parameters), object(&members), if built.parts.is_empty() { "" } else { " & Undeclared" })
     });
-    let applied_options = {
-        let arguments = keyed.iter().map(|own| -> js::Tokens { quote!($(&own.name)) }).chain(given.iter().map(|_| quote!(Given))).collect::<Vec<_>>();
-        applied(&alias, &arguments)
-    };
-    let rest = if built.parts.is_empty() {
-        options.as_ref().map(|_| -> js::Tokens { quote!(options$(if built.options.iter().all(|option| !option.required) { ? }): $(&applied_options)) })
-    } else {
-        let members = built.parts.iter().map(|part| annotated(module, &part.handle)).chain(options.as_ref().map(|_| applied_options.clone())).collect::<Vec<_>>();
-        Some(quote!(...declarations: ($(alternatives(&members)))[]))
-    };
-
-    let inputs = built.arguments.iter().filter(|argument| matches!(argument.accepted, Type::Expression { .. })).map(|argument| generic_identifier(argument.key)).collect::<Vec<_>>();
-    let values = inputs.iter().enumerate().map(|(index, input)| -> js::Tokens {
-        let compatible = inputs.first().filter(|_| index > 0).map(|first| -> js::Tokens { quote!(<Compatible<EncodingOf<$first>>>) });
-        let entry: js::Tokens = compatible.clone().unwrap_or_else(|| quote!(<Encoding>));
-        quote!(const $input extends Expression$compatible | Entry$entry)
+    let stated = applied(&alias, &keyed.iter().map(|own| own.name.clone()).chain(given.iter().map(|_| "Given".to_owned())).collect::<Vec<_>>());
+    let is_apart = built.parts.is_empty() || has_required_options(built);
+    let apart = options.as_ref().filter(|_| is_apart).map(|_| format!("options{}: {stated}", if has_required_options(built) { "" } else { "?" }));
+    let composed = built.parts.first().map(|_| {
+        let members = built.parts.iter().map(|part| spelling.named(&part.handle)).chain(options.as_ref().filter(|_| !is_apart).map(|_| stated.clone())).collect::<Vec<_>>();
+        format!("...declarations: {}", alternatives(&members))
     });
-    let closed = keyed.iter().map(|own| -> js::Tokens { quote!($(&own.name) extends $(&own.constraint) = $(&own.default)) });
-    let generics = closed.chain(given.iter().map(|given| quote!(Given extends $given))).chain(values).collect::<Vec<_>>();
 
+    let selection = module.selection(built).and_then(|(field, words)| Some((built.arguments.iter().find(|argument| module.catalog().is_text(&argument.accepted))?, field, words)));
+    let encodings = selection.map(|(address, field, words)| {
+        let (address, field) = (identifier(address.key), generic_identifier(field.key));
+        let description = format!("/** Encoding of each field, for any object and for each kind that `{address}` can name. */");
+        format!("{description}\nexport interface {field}Encodings {{\n{}\n}}", field_encodings(module, words))
+    });
+    let inputs = built.arguments.iter().filter(|argument| matches!(argument.accepted.0, Form::Expression { .. })).map(|argument| (generic_identifier(argument.key), argument)).collect::<Vec<_>>();
+    let values = inputs.iter().enumerate().map(|(index, (input, argument))| {
+        let compatible = inputs.first().filter(|_| index > 0).map(|(first, _)| format!("<Compatible<EncodingOf<{first}>>>"));
+        let entry = compatible.as_deref().unwrap_or("<Encoding>");
+        format!("const {input} extends {}{} | Entry{entry}", spelling.annotation(&argument.accepted), compatible.as_deref().unwrap_or_default())
+    });
+    let closed = keyed.iter().map(|Keyed { name, constraint, default, .. }| format!("{name} extends {constraint} = {default}"));
+    let read = selection.iter().flat_map(|(address, field, _)| {
+        let (from, name) = (generic_identifier(address.key), generic_identifier(field.key));
+        [format!("const {from} extends {}", spelling.annotation(&address.accepted)), format!("const {name} extends keyof EncodingsAt<{name}Encodings, {from}>")]
+    });
+    let generics = closed.chain(given.iter().map(|given| format!("Given extends {given}"))).chain(values).chain(read).collect::<Vec<_>>();
+
+    let result = |is_named: Option<bool>, serialized: Option<Encoding>| match (built.is_expression, is_named, serialized.or_else(|| built.encoding())) {
+        (true, ..) if let Some((address, field, _)) = selection =>
+            format!("Output<Extract<EncodingsAt<{0}Encodings, {1}>[{0}], Encoding>>", generic_identifier(field.key), generic_identifier(address.key)),
+        (true, _, Some(encoding)) if serialized.is_some() => format!("Output<{}>", json!(encoding)),
+        (true, ..) if !inputs.is_empty() => format!("Derived<{}>", inputs.iter().map(|(input, _)| input).join(" | ")),
+        (true, Some(false), Some(encoding)) => format!("Entry<{}>", json!(encoding)),
+        (true, _, Some(encoding)) => format!("Output<{}>", json!(encoding)),
+        (true, _, None) => "Output<Encoding>".to_owned(),
+        (false, Some(is_named), _) => format!("{local}<{is_named}>"),
+        (false, None, _) if keyed.is_empty() => local.to_owned(),
+        (false, None, _) => applied(&format!("{local}With"), &keyed.iter().map(|own| own.name.clone()).collect::<Vec<_>>()),
+    };
     let arguments = built.arguments.as_slice();
     let forms = match (built.leading(), arguments) {
         (Some(_), [unnamed @ .., _]) => vec![(arguments, Some(true)), (unnamed, Some(false))],
         _ => vec![(arguments, None)],
     };
-    let signatures = forms.into_iter().map(|(taken, is_named)| -> js::Tokens {
-        let parameters = taken.iter().map(|argument| -> js::Tokens {
-            let origin = module.schema.built(&argument.accepted);
-            let accepted: js::Tokens = match &argument.conversion {
-                _ if source.is_some_and(|source| origin.is_some_and(|origin| origin.handle == source.handle)) => quote!(Given),
-                _ if matches!(argument.accepted, Type::Expression { .. }) => quote!($(generic_identifier(argument.key))),
-                Some(Conversion::Copied { .. }) if origin.is_some_and(|origin| origin.leading().is_some()) => quote!($(annotated(module, &argument.accepted))<true>),
-                _ => annotated(module, &argument.accepted),
+    let is_serialized = built.contents().any(|argument| matches!(argument.accepted.0, Form::Tree(_)));
+    let serialized = if is_serialized { [Encoding::Text, Encoding::Secret].map(Some).to_vec() } else { vec![None] };
+    let signatures = forms.into_iter().cartesian_product(serialized).map(|((taken, is_named), serialized)| {
+        let parameters = taken.iter().map(|argument| {
+            let origin = module.schema.built(argument.accepted.handle());
+            let accepted = match (&argument.accepted.0, &argument.conversion) {
+                (Form::Handle(own), _) if source.is_some_and(|source| source.handle == *own) => "Given".to_owned(),
+                (Form::Expression { .. }, _) => generic_identifier(argument.key),
+                (_, Some(Conversion::Copied { .. })) if origin.is_some_and(|origin| origin.leading().is_some()) => format!("{}<true>", spelling.annotation(&argument.accepted)),
+                (Form::Tree(_), _) if serialized.is_some_and(Encoding::is_public) => format!("{}<Public>", spelling.annotation(&argument.accepted)),
+                _ if selection.is_some_and(|(address, field, _)| [address.key, field.key].contains(&argument.key)) => generic_identifier(argument.key),
+                _ => spelling.annotation(&argument.accepted),
             };
-            quote!($(identifier(argument.argument))$(if !argument.required && is_named != Some(true) { ? }): $accepted)
+            format!("{}{}: {accepted}", identifier(argument.argument), if argument.required || is_named == Some(true) { "" } else { "?" })
         });
-        quote! {
-            $(documented(built, taken))
-            $(exported)function $(applied(name, &generics))($(for parameter in parameters.chain(rest.clone()) join (, ) => $parameter)): $(result(module, built, &keyed, &inputs, is_named));
-        }
+        let parameters = parameters.chain(apart.clone()).chain(composed.clone()).join(", ");
+        format!("{}{exported}function {}({parameters}): {};", documented(built, taken), applied(name, &generics), result(is_named, serialized))
     });
-    quote! {
-        $(if let Some(options) = options => $options$['\n'])
-        $(if !built.is_expression => $(handle(module, built, &keyed))$['\n'])
-        $(for signature in signatures => $signature$['\r'])
-        $(exported)function $name(...stated: unknown[]): unknown {
-            return build($(call_metadata(module, built).to_string()), stated);
-        }
-    }
+    let signatures = signatures.collect::<Vec<_>>().join("\n");
+    let implementation = format!("{exported}function {name}(...stated: unknown[]): unknown {{\n    return build({}, stated);\n}}", call_metadata(module, built));
+    let declared = (!built.is_expression).then(|| handle(module, built, &keyed));
+    options.into_iter().chain(encodings).chain(declared).chain([format!("{signatures}\n{implementation}")]).join("\n\n")
 }

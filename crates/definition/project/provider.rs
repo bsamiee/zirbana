@@ -1,12 +1,15 @@
-use core::ops::Deref;
+use core::{num::NonZero, ops::Deref};
+use std::borrow::Cow;
 
+use ipnet::IpNet;
 use schemars::JsonSchema;
+use serde::Serialize;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
 use crate::errors::InvalidValue;
-use crate::names::{Endpoint, VariableName, redacted_url, text};
-use crate::reference::{Origin, ResourceOptions, ZoneId};
+use crate::names::{Endpoint, UserName, VariableName, redacted_url, text};
+use crate::reference::{Kind, Origin, ResourceOptions, ZoneId};
 use crate::schema::{builder, record};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -15,10 +18,10 @@ pub mod aws;
 pub mod azure;
 pub mod cloudflare;
 pub mod digitalocean;
-pub mod github;
 pub mod google;
 pub mod hostinger;
 pub mod incus;
+pub mod neon;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,10 +32,130 @@ text! {
     );
 }
 
+crate::Rewrite! { ProviderName }
+
 impl Deref for ProviderName {
     type Target = str;
 
     fn deref(&self) -> &str { &self.0 }
+}
+
+// --- [OFFERINGS]
+
+#[record(Copy, PartialOrd, Ord, derive_more::Display, derive_more::From)]
+#[serde(expecting = "expected an IPv4 range or `runner`")]
+#[schemars(description = "An IPv4 range, or `runner` for the public address of the computer that applies.")]
+pub enum Admission {
+    #[display("`runner`")]
+    Runner,
+    #[serde(untagged)]
+    #[display("{_0}")]
+    #[from]
+    Range(IpNet),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Offering<'machine> {
+    pub(crate) scope: ProviderScope<'machine>,
+    pub(crate) launches: bool,
+    pub(crate) lacks: Option<&'static str> = None,
+    pub(crate) login: Login = Login::Any,
+    pub(crate) unattached: bool = false,
+    pub(crate) subnet: Option<&'machine str> = None,
+    pub(crate) private: bool = false,
+    pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
+    pub(crate) options: &'static [AssetOption] = &[],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Login {
+    Any,
+    Root,
+    Stated,
+    Unprivileged,
+}
+
+impl Login {
+    pub(crate) fn refused(self, user: Option<&UserName>) -> Option<Cow<'static, str>> {
+        let is_root = user.is_none_or(|user| *user == UserName::default());
+        match self {
+            Self::Root => (!is_root).then_some("launches with `root` alone. Another login needs a post-install script in the order that creates it".into()),
+            Self::Stated if user.is_none() => Some("needs the login its image or launch supplies, such as `ubuntu`".into()),
+            Self::Unprivileged if is_root => Some("needs a login other than `root`, such as `deploy`, as a new server of this provider accepts no `root`".into()),
+            Self::Any | Self::Stated | Self::Unprivileged => match user? {
+                user if !user.is_portable() => Some("needs a login that `useradd` of every distribution creates: up to 32 ASCII letters, digits, `.`, `_` and `-`, with no `-` first".into()),
+                user if user.is_service_account() =>
+                    Some(format!("takes no login as `{user}`, an account that images have for a service. State a name of your own in its place, such as `deploy`").into()),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub(crate) enum AssetOption {
+    #[display("a resource group")]
+    ResourceGroup,
+    #[display("a disk kind")]
+    DiskKind,
+    #[display("a storage pool")]
+    StoragePool,
+    #[display("a device name")]
+    Device,
+    #[display("a LUN")]
+    Lun,
+    #[display("a network interface")]
+    Interface,
+    #[display("the IPv6 family")]
+    Ipv6,
+}
+
+// --- [LOCATIONS]
+
+#[expect(clippy::module_name_repetitions, reason = "`Scope` alone is a trait of accounts where readers import both")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ProviderScope<'machine> {
+    pub credential: Option<&'machine VariableName>,
+    pub location: ProviderLocation<'machine>,
+}
+
+impl ProviderScope<'_> {
+    #[must_use]
+    pub fn shares_region(self, other: Self) -> bool {
+        self.credential == other.credential
+            && match (self.location, other.location) {
+                (ProviderLocation::Aws { region, .. }, ProviderLocation::Aws { region: other, .. }) => region == other,
+                (ProviderLocation::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: account, region: other, .. }) =>
+                    subscription.eq_ignore_ascii_case(account) && region.eq_ignore_ascii_case(other),
+                (ProviderLocation::Digitalocean { region }, ProviderLocation::Digitalocean { region: other }) => region.zip(other).is_none_or(|(region, other)| region == other),
+                (ProviderLocation::Google { project, .. }, ProviderLocation::Google { project: other, .. }) => project == other,
+                (ProviderLocation::Hostinger { data_center }, ProviderLocation::Hostinger { data_center: other }) => data_center.zip(other).is_none_or(|(center, other)| center == other),
+                (ProviderLocation::Incus { .. }, ProviderLocation::Incus { .. }) => self.location == other.location,
+                _ => false,
+            }
+    }
+}
+
+#[expect(clippy::module_name_repetitions, reason = "`Location` alone names no supplier where readers import it")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ProviderLocation<'machine> {
+    Aws { region: &'machine str, zone: Option<&'machine str> },
+    Azure { subscription: &'machine str, region: &'machine str, zone: Option<&'machine str> },
+    Digitalocean { region: Option<&'machine str> },
+    Google { project: &'machine str, zone: Option<&'machine str> },
+    Hostinger { data_center: Option<NonZero<u64>> },
+    Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
+}
+
+impl<'machine> ProviderLocation<'machine> {
+    #[must_use]
+    pub const fn zone(self) -> Option<&'machine str> {
+        match self {
+            Self::Aws { zone, .. } | Self::Azure { zone, .. } | Self::Google { zone, .. } => zone,
+            Self::Digitalocean { .. } | Self::Hostinger { .. } | Self::Incus { .. } => None,
+        }
+    }
 }
 
 // --- [STORES]
@@ -104,7 +227,8 @@ impl Store {
         }
     }
 
-    pub(crate) fn shares_bucket(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn shares_bucket(&self, other: &Self) -> bool {
         let is_one_service = match (self.service(), other.service()) {
             (Some(Service::Cloudflare(account)), Some(Service::Cloudflare(owner))) => account.zip(owner).is_none_or(|(account, owner)| account == owner),
             (Some(Service::Azure(account)), Some(Service::Azure(owner))) => account.eq_ignore_ascii_case(owner),
@@ -180,7 +304,7 @@ pub struct PostgresStore {
     pub credential: Option<VariableName> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
 #[schemars(with = "String", description = "PostgreSQL connection URI without a password, such as `postgresql://zirbana@state.internal/deployments?sslmode=verify-full`.")]
 pub struct DatabaseUrl(Url);
 
@@ -287,7 +411,7 @@ zones! {
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "{At}")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
-pub struct Zone<At> {
+pub struct Zone<At = ()> {
     pub id: ZoneId,
     #[serde(flatten)]
     pub at: At,

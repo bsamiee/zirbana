@@ -4,12 +4,17 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
-use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, DataPointFlags, Exemplar, Gauge, Metric, NumberDataPoint, Sum};
-use opentelemetry_proto::transform::common::tonic::Attributes;
-use opentelemetry_proto::{tonic::common, tonic::metrics::v1::metric::Data, tonic::metrics::v1::number_data_point::Value, tonic::metrics::v1::summary_data_point::ValueAtQuantile};
+use opentelemetry_proto::tonic::metrics::v1::{
+    AggregationTemporality, DataPointFlags, Exemplar, ExponentialHistogramDataPoint, Gauge, HistogramDataPoint, Metric, NumberDataPoint, Sum, SummaryDataPoint, metric::Data, number_data_point::Value,
+};
+use opentelemetry_proto::{tonic::common, transform::common::tonic::Attributes};
 use serde::{Deserialize, Serialize};
 
 use crate::signals::unix_nanos;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod histogram;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,22 +85,28 @@ pub struct Point<'metric> {
     pub start_time_unix_nano: u64,
     pub attributes: &'metric [common::v1::KeyValue],
     pub exemplars: &'metric [Exemplar],
-    metric: &'metric Metric,
+    pub(crate) metric: &'metric Metric,
     instrument: Instrument,
     is_recorded: bool,
-    count: Option<u64>,
-    total: Option<Value>,
-    quantiles: &'metric [ValueAtQuantile],
+    measurement: Measurement<'metric>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Measurement<'metric> {
+    Number(Option<Value>),
+    Explicit(&'metric HistogramDataPoint),
+    Exponential(&'metric ExponentialHistogramDataPoint),
+    Summary(&'metric SummaryDataPoint),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Reading<'metric> {
+pub struct Reading<'metric, V = f64> {
     pub point: Point<'metric>,
     pub name: Cow<'metric, str>,
     pub unit: &'metric str,
     pub instrument: Instrument,
     pub quantile: Option<f64>,
-    pub value: Option<f64>,
+    pub value: Option<V>,
 }
 
 const POPULATION: [&str; 2] = ["_count", "_sum"];
@@ -103,7 +114,7 @@ const POPULATION: [&str; 2] = ["_count", "_sum"];
 impl<'metric> Point<'metric> {
     fn nth(metric: &'metric Metric, index: usize) -> Option<Self> {
         macro_rules! read {
-            ($data:ident, $instrument:expr, $point:ident => $exemplars:expr, $count:expr, $total:expr, $quantiles:expr) => {
+            ($data:ident, $instrument:expr, $point:ident => $exemplars:expr, $measurement:expr) => {
                 $data.data_points.get(index).map(|$point| Self {
                     time_unix_nano: $point.time_unix_nano,
                     start_time_unix_nano: $point.start_time_unix_nano,
@@ -112,30 +123,31 @@ impl<'metric> Point<'metric> {
                     metric,
                     instrument: $instrument,
                     is_recorded: $point.flags & DataPointFlags::NoRecordedValueMask as u32 == 0,
-                    count: $count,
-                    total: $total,
-                    quantiles: $quantiles,
+                    measurement: $measurement,
                 })
             };
         }
         match metric.data.as_ref()? {
-            Data::Gauge(data) => read!(data, Instrument::Gauge, point => &point.exemplars, None, point.value, &[]),
-            Data::Sum(data) => read!(data, Instrument::sum(data.is_monotonic, data.aggregation_temporality()), point => &point.exemplars, None, point.value, &[]),
-            Data::Histogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Some(point.count), point.sum.map(Value::AsDouble), &[]),
-            Data::ExponentialHistogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Some(point.count), point.sum.map(Value::AsDouble), &[]),
-            Data::Summary(data) => read!(data, Instrument::Counter, point => &[], Some(point.count), Some(Value::AsDouble(point.sum)), &point.quantile_values),
+            Data::Gauge(data) => read!(data, Instrument::Gauge, point => &point.exemplars, Measurement::Number(point.value)),
+            Data::Sum(data) => read!(data, Instrument::sum(data.is_monotonic, data.aggregation_temporality()), point => &point.exemplars, Measurement::Number(point.value)),
+            Data::Histogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Measurement::Explicit(point)),
+            Data::ExponentialHistogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Measurement::Exponential(point)),
+            Data::Summary(data) => read!(data, Instrument::Counter, point => &[], Measurement::Summary(point)),
         }
     }
 
     #[expect(clippy::cast_precision_loss, reason = "A reading compares and averages as a double")]
     pub fn readings(self) -> impl Iterator<Item = Reading<'metric>> {
         let (metric, unit, [counted, summed]) = (self.metric.name.as_str(), self.metric.unit.as_str(), POPULATION);
-        let whole = match self.count {
-            Some(count) => [Some((counted, "", Some(number(count)))), Some((summed, unit, self.total))],
-            None => [Some(("", unit, self.total)), None],
+        let population = |count, sum: Option<f64>| [Some((counted, "", Some(number(count)))), Some((summed, unit, sum.map(Value::AsDouble)))];
+        let (whole, quantiles) = match self.measurement {
+            Measurement::Number(value) => ([Some(("", unit, value)), None], [].as_slice()),
+            Measurement::Explicit(point) => (population(point.count, point.sum), [].as_slice()),
+            Measurement::Exponential(point) => (population(point.count, point.sum), [].as_slice()),
+            Measurement::Summary(point) => (population(point.count, Some(point.sum)), point.quantile_values.as_slice()),
         };
         let whole = whole.into_iter().flatten().map(move |(suffix, measure, value)| (suffix, measure, self.instrument, None, value));
-        let quantiles = self.quantiles.iter().map(move |share| ("", unit, Instrument::Gauge, Some(share.quantile), Some(Value::AsDouble(share.value))));
+        let quantiles = quantiles.iter().map(move |share| ("", unit, Instrument::Gauge, Some(share.quantile), Some(Value::AsDouble(share.value))));
         whole.chain(quantiles).map(move |(suffix, measure, instrument, quantile, value)| {
             let name = if suffix.is_empty() { metric.into() } else { format!("{metric}{suffix}").into() };
             let value = value.filter(|_| self.is_recorded).map(|value| match value {
@@ -144,6 +156,17 @@ impl<'metric> Point<'metric> {
             });
             Reading { point: self, name, unit: measure, instrument, quantile, value }
         })
+    }
+
+    #[must_use]
+    pub fn distribution(self) -> Option<Reading<'metric, Histogram>> {
+        let histogram = match self.measurement {
+            Measurement::Explicit(point) => Histogram::explicit(point),
+            Measurement::Exponential(point) => Histogram::exponential(point),
+            Measurement::Number(_) | Measurement::Summary(_) => return None,
+        };
+        let value = histogram.filter(|_| self.is_recorded);
+        Some(Reading { point: self, name: self.metric.name.as_str().into(), unit: &self.metric.unit, instrument: self.instrument, quantile: None, value })
     }
 }
 
@@ -181,3 +204,7 @@ pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_wh
 
 #[cfg(feature = "storage")]
 pub fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::histogram::{Estimate, Histogram, Spacing};

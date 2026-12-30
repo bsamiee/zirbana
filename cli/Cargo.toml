@@ -52,13 +52,11 @@ zirbana-leases.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
 zirbana-service-manager.workspace = true
-zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program", "status-lines"] }
 
 [dev-dependencies]
 age.workspace = true
 async-trait.workspace = true
-aws-sdk-iam = { workspace = true, features = ["behavior-version-latest"] }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 base64.workspace = true
@@ -67,7 +65,6 @@ hex.workspace = true
 http.workspace = true
 hyper.workspace = true
 object_store.workspace = true
-oci-spec = { workspace = true, features = ["distribution", "image"] }
 rand.workspace = true
 rcgen.workspace = true
 redis.workspace = true
@@ -82,6 +79,7 @@ sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
 temp-env.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 url.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
@@ -90,10 +88,10 @@ zirbana-accounts.workspace = true
 zirbana-accounts-tests.workspace = true
 zirbana-backup.workspace = true
 zirbana-backup-tests.workspace = true
-zirbana-build.workspace = true
 zirbana-code-hosts.workspace = true
 zirbana-code-hosts-tests.workspace = true
 zirbana-configuration.workspace = true
+zirbana-dns-tests.workspace = true
 zirbana-docker.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
@@ -101,21 +99,23 @@ zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-fixtures.workspace = true
 zirbana-jobs = { workspace = true, features = ["resources"] }
 zirbana-jobs-tests.workspace = true
-zirbana-lima.workspace = true
+zirbana-k3s-tests.workspace = true
 zirbana-machine = { workspace = true, features = ["ssh"] }
 zirbana-monitoring = { workspace = true, features = ["storage"] }
-zirbana-object-storage = { workspace = true, features = ["tenants"] }
+zirbana-object-storage = { workspace = true, features = ["servers"] }
 zirbana-placement.workspace = true
 zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-postgres-tests.workspace = true
 zirbana-project-tests.workspace = true
 zirbana-provisioning.workspace = true
+zirbana-reachability.workspace = true
 zirbana-resources.workspace = true
+zirbana-rollouts.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
-zirbana-ssh-tests.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
 zirbana-state-tests.workspace = true
+zirbana-telemetry = { workspace = true, features = ["viewer"] }
 zirbana-valkey = { workspace = true, features = ["docker"] }
 
 [lints]

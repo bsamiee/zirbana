@@ -3,7 +3,7 @@
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::errors::{InvalidValue, Refusal};
-use zirbana::project::{Document, DocumentError};
+use zirbana::{Document, DocumentError};
 use zirbana::{app::App, environment::Environment};
 use zirbana::{reference::Address, resource::Request};
 use zirbana_placement::PlanError;
@@ -18,7 +18,7 @@ mod assignments;
 mod connections;
 mod names;
 mod network;
-mod reach;
+mod scaling;
 mod selection;
 mod services;
 mod supervision;

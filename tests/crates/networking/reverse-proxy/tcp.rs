@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::io;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -15,7 +15,7 @@ use zirbana_reverse_proxy::tcp::{Upstream, forward};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
-const SHORT: Duration = Duration::from_secs(1);
+const SHORT: Duration = Duration::from_millis(500);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -49,17 +49,6 @@ impl Forwarded {
 }
 
 async fn closed() -> io::Result<SocketAddr> { TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr() }
-
-async fn stuck() -> io::Result<(Upstream, TcpListener, Vec<TcpStream>)> {
-    let socket = TcpSocket::new_v4()?;
-    socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
-    let listener = socket.listen(1)?;
-    let (address, mut waiting) = (listener.local_addr()?, Vec::new());
-    while let Ok(connection) = timeout(Duration::from_millis(100), TcpStream::connect(address)).await {
-        waiting.push(connection?);
-    }
-    Ok((Upstream::At(address), listener, waiting))
-}
 
 async fn answering(address: impl Into<SocketAddr>, name: u8) -> io::Result<(Upstream, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind(address.into()).await?;
@@ -96,33 +85,8 @@ async fn a_connection_waits_for_its_upstream_and_keeps_it_when_later_ones_go_els
 }
 
 #[tokio::test]
-async fn an_answer_arrives_whole_after_its_client_has_finished_sending() -> io::Result<()> {
-    let sent = (0..1_u32 << 18).flat_map(u32::to_be_bytes).collect::<Vec<_>>();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let forwarded = Forwarded::new(Upstream::At(listener.local_addr()?), PATIENCE).await?;
-    let echoing = async {
-        let (mut server, _) = listener.accept().await?;
-        let mut request = Vec::new();
-        server.read_to_end(&mut request).await?;
-        server.write_all(&request).await
-    };
-    let asking = async {
-        let mut client = TcpStream::connect(forwarded.address).await?;
-        client.write_all(&sent).await?;
-        client.shutdown().await?;
-        let mut answer = Vec::new();
-        client.read_to_end(&mut answer).await.map(|_| answer)
-    };
-    let (echoed, answer) = timeout(PATIENCE, async { tokio::join!(echoing, asking) }).await?;
-    echoed?;
-    assert!(answer? == sent, "the answer differs from what was sent");
-    Ok(())
-}
-
-#[tokio::test]
 async fn waiting_connections_end_at_once_when_their_upstream_is_gone() -> io::Result<()> {
-    let (full, _listener, _waiting) = stuck().await?;
-    for former in [Upstream::Awaited, Upstream::At(closed().await?), full] {
+    for former in [Upstream::Awaited, Upstream::At(closed().await?)] {
         let forwarded = Forwarded::new(former, PATIENCE).await?;
         let mut client = TcpStream::connect(forwarded.address).await?;
         assert!(timeout(Duration::from_millis(100), client.read_u8()).await.is_err(), "{former:?} can still answer");

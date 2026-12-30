@@ -1,347 +1,330 @@
-use core::array;
 use core::assert_matches;
 use core::error::Error;
+use core::future::pending;
 use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 
-use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, Mount, MountType, NetworkCreateRequest, VolumeCreateRequest};
-use bollard::query_parameters::{CreateContainerOptions, ListImagesOptions, ListNetworksOptions};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, NetworkCreateRequest, VolumeCreateRequest};
+use bollard::query_parameters::CreateContainerOptions;
 use futures::future::join_all;
-use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::json;
+use sqlx::{Connection, PgConnection};
 use sysexits::ExitCode;
-use tokio::net::UnixStream;
-use tokio::process::Command;
-use tokio::time::{interval, timeout};
-use zirbana_deployment::FailureClass;
+use tempfile::TempDir;
+use url::Url;
 use zirbana_deployment::development::sessions::{SessionKey, SessionProcess, Status};
-use zirbana_deployment::host::Host;
 use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::ownership::NAMESPACE;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::progress::{Current, Phase};
-use zirbana_docker::{ConflictOwner, Docker, DockerError, Label, Owner, Project};
+use zirbana_docker::containers::names;
+use zirbana_docker::{Docker, Label, Owner, Project};
 use zirbana_docker_tests::Object;
-use zirbana_faults::wire;
-use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_filesystem::locks::{Access, LockFile};
+use zirbana_fixtures::FixtureError;
+use zirbana_leases::LeaseError;
 use zirbana_leases::pool::{Occupancy, State};
 use zirbana_leases::server::wait_ready;
-use zirbana_leases::{Client, LeaseError};
+use zirbana_resources::{App, AppProcess, Endpoint, RelationalDatabase, Request, Resource};
 
-use super::cause;
-use crate::support::checkout::{Up, engine, serving, whole};
+use crate::support::checkout::{Checkout, Up, page, printing, serving, site, whole, with};
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::services::{LocalServices, deployment_failure};
-use crate::support::{BUSYBOX, ENGINE, home, own, own_project, running, session_on, unique};
+use crate::support::fixtures::{Holder, Inventory, artifacts, database, engine_at, tenants, until};
+use crate::support::{BUSYBOX, ENGINE, home, own, own_home, session, session_on, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FIXTURES: &str = "fixtures";
-const WITHIN: Duration = Duration::from_secs(30);
+const DB: Resource<RelationalDatabase, Request> = Resource::new("notes", "ZIRBANA_DB").with_request(Request { key: "db", declaration: "{}", local: None });
+
+const NOTES: App = App { name: "notes" };
+
+const SITE: &str = "app:site/process:web";
+
+const WEB: AppProcess<Endpoint> = AppProcess::new("notes", "web");
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-enum End {
-    InputClosed,
-    BrokerKilled,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Objects {
+    here: Inventory,
+    elsewhere: Inventory,
+    artifacts: BTreeSet<String>,
 }
 
-async fn allocate(docker: &Docker, project: &str, owners: impl IntoIterator<Item = Owner>) -> Result<(), Box<dyn Error>> {
-    let allocations = owners.into_iter().map(async |owner| {
-        let name = unique("owned");
-        let labels = Some(Project::new(NAMESPACE, project).owned_by(owner).labels());
-        let network = NetworkCreateRequest { name: name.clone(), labels: labels.clone(), ..NetworkCreateRequest::default() };
-        let volume = VolumeCreateRequest { name: Some(name.clone()), labels: labels.clone(), ..VolumeCreateRequest::default() };
-        let (network, volume) = tokio::join!(docker.api().create_network(network), docker.api().create_volume(volume));
-        network.and(volume)?;
-        let mount = Mount { target: Some("/data".to_owned()), source: Some(name.clone()), typ: Some(MountType::VOLUME), ..Mount::default() };
-        let host_config = Some(HostConfig { network_mode: Some(name.clone()), mounts: Some(vec![mount]), init: Some(true), ..HostConfig::default() });
-        let cmd = Some(["tail", "-f", "/dev/null"].map(str::to_owned).into());
-        let body = ContainerCreateBody { image: Some(BUSYBOX.to_owned()), cmd, labels, host_config, volumes: Some(vec!["/anonymous".to_owned()]), ..ContainerCreateBody::default() };
-        let made = docker.api().create_container(Some(CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() }), body).await?;
-        docker.launch(&made.id).await?;
-        Ok::<_, Box<dyn Error>>(())
-    });
-    join_all(allocations).await.into_iter().collect()
+impl Objects {
+    fn beside(&self, Inventory { containers, networks, volumes }: &Inventory) -> Self {
+        let here = Inventory { containers: &self.here.containers | containers, networks: &self.here.networks | networks, volumes: &self.here.volumes | volumes };
+        Self { here, ..self.clone() }
+    }
 }
 
-async fn owners(docker: &Docker, project: &str) -> Result<[BTreeSet<Owner>; 3], Box<dyn Error>> {
-    let filters = HashMap::from([("label".to_owned(), vec![format!("{}={project}", NAMESPACE.key(Label::Project))])]);
-    let project = Project::new(NAMESPACE, project);
-    let (containers, networks, volumes) =
-        tokio::join!(docker.project_containers(&project), docker.api().list_networks(Some(ListNetworksOptions { filters: Some(filters.clone()) })), docker.volume_inventory(filters));
-    let containers = containers?.into_iter().map(|held| held.labels.unwrap_or_default());
-    let networks = networks?.into_iter().map(|held| held.labels.unwrap_or_default());
-    let (volumes, complete) = volumes?;
-    complete.ok_or("Docker returned an incomplete volume inventory")?;
-    let volumes = volumes.into_iter().map(|held| held.labels);
-    let read = |labels: HashMap<String, String>| {
-        let [home, session, engine] = [Label::Home, Label::Session, Label::Engine].map(|label| NAMESPACE.value(Some(&labels), label).unwrap_or_default().to_owned());
-        Owner { home, session, engine }
-    };
-    Ok([containers.map(read).collect(), networks.map(read).collect(), volumes.map(read).collect()])
+struct Homes {
+    docker: Docker,
+    trial: Checkout,
+    identity: String,
+    elsewhere: TempDir,
+    other_identity: String,
 }
 
-async fn occupancy(observer: &mut Client<UnixStream>, checkout: &str) -> Result<Option<Occupancy>, LeaseError> {
-    let Status { sessions, .. } = observer.status().await?;
-    Ok(sessions.into_iter().find_map(|(key, occupancy)| (key == SessionKey::checkout(checkout)).then_some(occupancy)))
-}
+impl Homes {
+    async fn new(purpose: &str) -> Result<Self, Box<dyn Error>> {
+        let (docker, elsewhere) = (local_docker().await?, home()?);
+        let trial = Checkout::new(&docker, purpose)?;
+        let (identity, other_identity) = (own_home(&docker, trial.home.path())?, own_home(&docker, elsewhere.path())?);
+        own(&docker, &[Object::Image(&format!("{NAMESPACE}/{}.*/*", trial.backend))])?;
+        let amber = site(&trial, "amber")?;
+        trial.write("notes/index.html", "amber")?;
+        let notes = with(amber.clone(), &json!({ "id": "app:notes", "source": { "files": { "folder": "notes" } }, "resources": { "db": { "postgres": {} } } }));
+        trial.define(&json!({ "apps": [amber, notes] }))?;
+        Ok(Self { docker, trial, identity, elsewhere, other_identity })
+    }
 
-async fn wait_for_session(observer: &mut Client<UnixStream>, checkout: &str, expected: Option<Occupancy>) -> Result<(), Box<dyn Error>> {
-    let mut ticks = interval(Duration::from_millis(20));
-    let waiting = async {
-        loop {
-            ticks.tick().await;
-            match occupancy(observer, checkout).await? {
-                current if current == expected => break Ok(()),
-                Some(Occupancy { state: State::Unclosed(Some(reason)), .. }) => break Err(reason.into()),
-                _ => (),
-            }
+    async fn objects(&self) -> Result<Objects, Box<dyn Error>> {
+        let Self { docker, trial, identity, other_identity, .. } = self;
+        let (here, elsewhere, artifacts) = tokio::join!(Inventory::of_home(docker, identity), Inventory::of_home(docker, other_identity), artifacts(trial));
+        Ok(Objects { here: here?, elsewhere: elsewhere?, artifacts: artifacts? })
+    }
+
+    async fn owner(&self, engine: &Engine) -> Result<Owner, Box<dyn Error>> { Ok(SessionProcess::connect(self.trial.home.path(), engine, &self.docker).await?.owner("left")) }
+
+    async fn allocate_for_strangers(&self) -> Result<Objects, Box<dyn Error>> {
+        let own = self.owner(&Engine::read(ENGINE.into())?).await?;
+        let malformed = Owner { engine: "../../other".to_owned(), ..own.clone() };
+        for owner in [Owner { home: self.other_identity.clone(), ..own }, malformed] {
+            allocate(&self.docker, owner).await?;
         }
-    };
-    timeout(WITHIN, waiting).await.map_err(|_| format!("session {checkout} never reached {expected:?}"))?
+        self.objects().await
+    }
+
+    async fn allocate_for_former_engine(&self) -> Result<Inventory, Box<dyn Error>> {
+        let mut former = Engine::read(ENGINE.into())?;
+        "0.0.1-former".clone_into(&mut former.version);
+        allocate(&self.docker, self.owner(&former).await?).await
+    }
+
+    async fn reaper(&self) -> Result<String, Box<dyn Error>> {
+        let labelled = self.docker.containers(HashMap::from([("label".to_owned(), vec![format!("{}={}", NAMESPACE.key(Label::Home), self.identity)])])).await?;
+        let reaper = labelled.iter().flat_map(names).find(|name| name.starts_with(&format!("{NAMESPACE}.reaper.")));
+        Ok(reaper.ok_or("no reaper runs for the session process")?.to_owned())
+    }
 }
 
-async fn up(host: &Host, declared: &Value) -> Result<Up, Box<dyn Error>> {
-    let compiled = host.home.join("backend.json");
-    fs_err::write(&compiled, declared.to_string())?;
-    Up::start(engine(&host.home, &host.root, &["up", "--definition"])?.arg(compiled)).await
+async fn allocate(docker: &Docker, owner: Owner) -> Result<Inventory, Box<dyn Error>> {
+    let name = unique("owned");
+    let labels = Some(Project::new(NAMESPACE, name.clone()).owned_by(owner).labels());
+    docker.api().create_network(NetworkCreateRequest { name: name.clone(), labels: labels.clone(), ..NetworkCreateRequest::default() }).await?;
+    docker.api().create_volume(VolumeCreateRequest { name: Some(name.clone()), labels: labels.clone(), ..VolumeCreateRequest::default() }).await?;
+    let mount = Mount { target: Some("/data".to_owned()), source: Some(name.clone()), typ: Some(MountType::VOLUME), ..Mount::default() };
+    let host_config = Some(HostConfig { network_mode: Some(name.clone()), mounts: Some(vec![mount]), init: Some(true), ..HostConfig::default() });
+    let cmd = Some(["tail", "-f", "/dev/null"].map(str::to_owned).into());
+    let body = ContainerCreateBody { image: Some(BUSYBOX.to_owned()), cmd, labels, host_config, ..ContainerCreateBody::default() };
+    let made = docker.api().create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
+    docker.launch(&made.id).await?;
+    let named = || BTreeSet::from([name.clone()]);
+    Ok(Inventory { containers: named(), networks: named(), volumes: named() })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [BROKERS]
+// --- [DEATHS]
 
 #[tokio::test]
-async fn brokers_share_only_the_same_socket_and_daemon_and_report_startup_failures() -> Result<(), Box<dyn Error>> {
-    let (docker, home, engine) = (local_docker().await?, home()?, Engine::read(ENGINE.into())?);
-    let broker = SessionProcess::connect(home.path(), &engine, &docker).await?;
-    let endpoint = broker.endpoint();
-    fs_err::create_dir_all(endpoint.socket.with_file_name(""))?;
-    let unrelated = unique("unrelated");
-    fs_err::write(&endpoint.socket, &unrelated)?;
-    let mut refused = crate::support::fixtures::Holder::start(home.path(), &docker_host()?)?;
-    assert_matches!(refused.acquire("shared").await, Err(LeaseError::Refused(_)), "a lease whose session process cannot start");
-    refused.leave().await?;
-    assert_eq!(fs_err::read_to_string(&endpoint.socket)?, unrelated, "a foreign file survives the failed start");
-    fs_err::remove_file(&endpoint.socket)?;
-    let socket = docker.host().local_socket().ok_or("missing Docker socket")?;
-    let daemon = docker.api().info().await?.id.ok_or("missing Docker daemon ID")?;
-    let _server = session_on(home.path(), &docker, false).await?;
-    let mut held = broker.hold("parallel").await?;
-    let start = async |id: &str| Command::new(ENGINE).args(["internal", "leases", "--docker-socket"]).arg(socket).args(["--daemon", id]).env("HOME", home.path()).kill_on_drop(true).output().await;
-    let occupied = start(&daemon).await?;
-    assert_eq!(ExitCode::try_from(occupied.status), Ok(ExitCode::TempFail), "{occupied:?}");
-    assert_matches!(wait_ready(occupied.stdout.as_slice()).await, Err(LeaseError::Refused(_)), "a second broker at the same socket");
-    let changed = start(&unique("daemon")).await?;
-    assert_eq!(ExitCode::try_from(changed.status), Ok(ExitCode::Unavailable), "{changed:?}");
-    assert_matches!(wait_ready(changed.stdout.as_slice()).await, Err(LeaseError::Refused(_)), "a socket reaching the wrong daemon");
-    let relay = home.path().join("relay.sock");
-    let _proxy = wire::relay(&relay, socket)?;
-    let relayed = Docker::connect(zirbana_docker::Host::socket(&relay))?;
-    let _via_relay = session_on(home.path(), &relayed, false).await?;
-    let other = SessionProcess::connect(home.path(), &engine, &relayed).await?;
-    let mut peer = other.hold("parallel").await?;
-    assert_ne!(broker.owner("parallel"), other.owner("parallel"), "same daemon via separate sockets");
-    let held_once = Some(Occupancy { members: 1, state: State::Open });
-    assert_eq!([occupancy(&mut held, "parallel").await?, occupancy(&mut peer, "parallel").await?], [held_once.clone(), held_once], "one holder on each socket");
-    Ok(())
+async fn a_killed_test_process_or_up_takes_along_what_it_held_and_nothing_else() -> Result<(), Box<dyn Error>> {
+    let homes = Homes::new("killed").await?;
+    let Homes { trial, elsewhere, .. } = &homes;
+    let endpoint = docker_host()?;
+    let _beside = session(elsewhere.path()).await?;
+    let mut neighbor = Holder::start(elsewhere.path(), elsewhere.path(), &endpoint)?;
+    let theirs = neighbor.acquire(&database("shared")).await?;
+    let _process = session(trial.home.path()).await?;
+    let lasting = engine_at(trial.home.path(), trial.root.path())?.fixture(NOTES).await?;
+    let mut observer = PgConnection::connect(&lasting.resource(DB)?.url).await?;
+    let (leased, granted) = (homes.objects().await?, tenants(&mut observer).await?);
+    let up = Up::start(&mut trial.engine(&["up", "app:site"])?).await?;
+    whole(&up.session)?;
+    let running = homes.objects().await?;
+
+    let mut dying = Holder::start(trial.home.path(), trial.root.path(), &endpoint)?;
+    let lost = dying.acquire(&json!({ "app": "notes" })).await?;
+    let mut open = PgConnection::connect(lost.values.url("db")?).await?;
+    sqlx::raw_sql("BEGIN; CREATE TABLE line (body text)").execute(&mut open).await?;
+    assert_ne!(homes.objects().await?, running, "what a second lease adds");
+    assert_ne!(tenants(&mut observer).await?, granted, "what a second lease adds to the server of both");
+    dying.killed().await?;
+    assert_eq!(until(async || homes.objects().await, |now| *now == running).await?, running, "after one of two test processes was killed");
+    assert_eq!(until(async || tenants(&mut observer).await, |now| *now == granted).await?, granted, "databases and roles, one of which a connection still used");
+    assert_eq!(page(&up.session, SITE).await?, "amber", "the session beside it");
+
+    up.killed().await?;
+    assert_eq!(until(async || homes.objects().await, |now| *now == leased).await?, leased, "after `up` was killed");
+    assert_eq!(reqwest::get(&lasting.process(WEB)?.url).await?.error_for_status()?.text().await?, "amber", "the leased app beside it");
+
+    PgConnection::connect(theirs.values.url("db")?).await?.close().await?;
+    neighbor.leave().await?;
+    let alone = Objects { elsewhere: Inventory::default(), ..leased };
+    assert_eq!(until(async || homes.objects().await, |now| *now == alone).await?, alone, "once the test of another home ended");
+    Ok(observer.ping().await?)
 }
 
-// --- [CLEANUP]
-
-#[rstest]
 #[tokio::test]
-async fn an_ended_session_takes_its_objects_along_and_nobody_elses(#[values(End::InputClosed, End::BrokerKilled)] end: End) -> Result<(), Box<dyn Error>> {
-    let (docker, home, elsewhere, project) = (local_docker().await?, home()?, home()?, unique("session"));
-    own_project(&docker, &project)?;
-    docker.acquire(&BUSYBOX.parse()?, None).await?;
-    let engine = Engine::read(ENGINE.into())?;
-    let broker = SessionProcess::connect(home.path(), &engine, &docker).await?;
-    let mut server = session_on(home.path(), &docker, matches!(end, End::BrokerKilled)).await?;
-    let mut holder = crate::support::fixtures::Holder::start(home.path(), &docker_host()?)?;
-    holder.join().await?;
-    let mut peer = broker.hold("peer").await?;
-    wait_for_session(&mut peer, FIXTURES, Some(Occupancy { members: 1, state: State::Open })).await?;
+async fn the_reaper_ends_what_a_killed_session_process_held_and_the_next_process_what_is_left_of_all_former_ones() -> Result<(), Box<dyn Error>> {
+    let homes = Homes::new("reaped").await?;
+    let Homes { trial, .. } = &homes;
+    let clean = homes.allocate_for_strangers().await?;
+    let mut process = session(trial.home.path()).await?;
+    let lost = engine_at(trial.home.path(), trial.root.path())?.fixture(NOTES).await?;
+    let leased = homes.objects().await?;
+    assert_ne!(leased.artifacts, clean.artifacts, "the image and the folder of a leased app");
+    let former = homes.allocate_for_former_engine().await?;
 
-    let mut previous = engine.clone();
-    previous.version = "0.0.1-other".to_owned();
-    let older = SessionProcess::connect(home.path(), &previous, &docker).await?;
-    let outside = SessionProcess::connect(elsewhere.path(), &engine, &docker).await?;
-    let foreign = [older.owner(FIXTURES), outside.owner(FIXTURES)];
-    let neighbor = broker.owner("peer");
-    let all = foreign.clone().into_iter().chain([neighbor.clone(), broker.owner(FIXTURES)]).collect::<BTreeSet<_>>();
-    allocate(&docker, &project, all.iter().cloned()).await?;
-    assert_eq!(owners(&docker, &project).await?, array::from_fn(|_| all.clone()), "owners of the containers, networks and volumes");
-
-    match end {
-        End::InputClosed => timeout(WITHIN, holder.leave()).await??,
-        End::BrokerKilled => {
-            server.kill().await?;
-            let lost = timeout(WITHIN, holder.child.wait()).await??;
-            assert_eq!(ExitCode::try_from(lost), Ok(ExitCode::Unavailable), "the holder lost its broker");
-        }
-    }
-    let (wanted, left) = match end {
-        End::InputClosed => {
-            wait_for_session(&mut peer, FIXTURES, None).await?;
-            let wanted = foreign.into_iter().chain([neighbor]).collect();
-            (wanted, owners(&docker, &project).await?)
-        }
-        End::BrokerKilled => {
-            let wanted = BTreeSet::from(foreign);
-            let left = timeout(WITHIN, async {
-                let mut ticks = interval(Duration::from_millis(100));
-                loop {
-                    ticks.tick().await;
-                    let left = owners(&docker, &project).await?;
-                    if left.iter().all(|remaining| remaining.is_subset(&wanted)) {
-                        break Ok::<_, Box<dyn Error>>(left);
-                    }
-                }
-            })
-            .await??;
-            (wanted, left)
-        }
-    };
-    assert_eq!(left, array::from_fn(|_| wanted.clone()), "owners left after {end:?}");
+    process.kill().await?;
+    assert_matches!(lost.release().await, Err(FixtureError::Ended { .. } | FixtureError::Refused { .. }), "a lease whose session process was killed");
+    let reaped = Objects { artifacts: leased.artifacts, ..clean.beside(&former) };
+    assert_eq!(until(async || homes.objects().await, |now| *now == reaped).await?, reaped, "what the reaper leaves");
+    let _next = session(trial.home.path()).await?;
+    assert_eq!(homes.objects().await?, clean, "once the next session process runs");
     Ok(())
 }
 
 #[tokio::test]
-async fn pruning_ends_the_sessions_of_engines_that_are_gone_and_no_others() -> Result<(), Box<dyn Error>> {
-    let (docker, home, elsewhere, project) = (local_docker().await?, home()?, home()?, unique("prune"));
-    own_project(&docker, &project)?;
-    docker.acquire(&BUSYBOX.parse()?, None).await?;
-    let engine = Engine::read(ENGINE.into())?;
-    let broker = SessionProcess::connect(home.path(), &engine, &docker).await?;
-    let outside = SessionProcess::connect(elsewhere.path(), &engine, &docker).await?;
-    let kept = [broker.owner("serving"), outside.owner("foreign"), Owner { engine: "../../other".to_owned(), ..broker.owner("broken") }];
-    let _serving = session_on(home.path(), &docker, false).await?;
-    let _held = broker.hold("serving").await?;
-    let relay = home.path().join("old.sock");
-    let proxy = wire::relay(&relay, docker.host().local_socket().ok_or("missing Docker socket")?)?;
-    let relayed = Docker::connect(zirbana_docker::Host::socket(&relay))?;
-    let mut dead = session_on(home.path(), &relayed, false).await?;
-    let defunct = SessionProcess::connect(home.path(), &engine, &relayed).await?;
-    let _holder = defunct.hold("serving").await?;
-    let mut earlier = engine.clone();
-    earlier.version = "1.5.1-rc.1".to_owned();
-    let gone = [SessionProcess::connect(home.path(), &earlier, &docker).await?.owner("gone"), defunct.owner("serving")];
-    allocate(&docker, &project, kept.iter().cloned().chain(gone)).await?;
-    dead.kill().await?;
-    proxy.abort();
-    match proxy.await {
-        Err(error) if error.is_cancelled() => (),
-        ended => ended??,
-    }
-    let pruned = Command::new(ENGINE).arg("prune").env("HOME", home.path()).env("DOCKER_HOST", docker_host()?).output().await?;
-    pruned.status.exit_ok()?;
-    assert_eq!(owners(&docker, &project).await?, array::from_fn(|_| BTreeSet::from(kept.clone())), "live, foreign and malformed owners");
+async fn a_session_process_that_loses_its_reaper_ends_and_takes_its_own_objects_along() -> Result<(), Box<dyn Error>> {
+    let homes = Homes::new("unwatched").await?;
+    let Homes { docker, trial, .. } = &homes;
+    let clean = homes.allocate_for_strangers().await?;
+    let mut process = session(trial.home.path()).await?;
+    let lost = engine_at(trial.home.path(), trial.root.path())?.fixture(NOTES).await?;
+    let left = clean.beside(&homes.allocate_for_former_engine().await?);
+
+    docker.remove(&homes.reaper().await?).await?;
+    assert_eq!(until(async || homes.objects().await, |now| *now == left).await?, left, "after the reaper was killed");
+    process.wait().await?.exit_ok()?;
+    assert_matches!(lost.release().await, Err(FixtureError::Ended { .. } | FixtureError::Refused { .. }), "a lease whose reaper was killed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_ends_what_a_session_process_without_a_reaper_left_and_the_image_of_its_deleted_checkout() -> Result<(), Box<dyn Error>> {
+    let homes = Homes::new("pruned").await?;
+    let Homes { docker, trial, .. } = &homes;
+    let busybox = docker.acquire(&BUSYBOX.parse()?, None).await?;
+    docker.tag_image(busybox.id.as_ref(), &format!("{NAMESPACE}/{}.local-elsewhere-0123456789ab/site:kept", trial.backend)).await?;
+    let clean = homes.allocate_for_strangers().await?;
+    let mut process = session_on(trial.home.path(), docker, false).await?;
+    let lost = engine_at(trial.home.path(), trial.root.path())?.fixture(NOTES).await?;
+    let up = Up::start(&mut trial.engine(&["up", "app:site"])?).await?;
+    whole(&up.session)?;
+    homes.allocate_for_former_engine().await?;
+
+    process.kill().await?;
+    up.killed().await?;
+    assert_matches!(lost.release().await, Err(FixtureError::Ended { .. } | FixtureError::Refused { .. }), "a lease whose session process was killed");
+    let artifacts = homes.objects().await?.artifacts;
+    assert!(artifacts.iter().any(|artifact| artifact.contains(&trial.project.name)), "no image of the checkout outlasts its session process: {artifacts:?}");
+    fs_err::remove_dir_all(trial.root.path())?;
+    succeeded(trial.engine(&["prune"])?.current_dir(trial.home.path()).output().await?)?;
+    assert_eq!(homes.objects().await?, clean, "what `prune` leaves, with the image another checkout of this backend has");
     Ok(())
 }
 
 // --- [CHECKOUTS]
 
 #[tokio::test]
-async fn a_session_shares_its_checkout_with_what_outlasts_it_and_takes_its_image_along() -> Result<(), Box<dyn Error>> {
-    let services = LocalServices::new("host-stable").await?;
-    let (host, project) = (&services.host, &services.project);
-    let reference = format!("{NAMESPACE}/{project}/*");
-    own(&services.docker, &[Object::Image(&reference)])?;
-    fs_err::create_dir(host.root.join("docs"))?;
-    fs_err::write(host.root.join("docs/index.html"), unique("page"))?;
-    Command::new("git").args(["init", "--quiet"]).arg(&host.root).status().await?.exit_ok()?;
-    let declaring = |local: Value| {
-        json!({
-            "schema": env!("CARGO_PKG_VERSION"), "backend": services.backend, "local": local,
-            "apps": [{ "id": "app:docs", "source": { "files": { "folder": "./docs" } }, "processes": { "serve": {} }, "resources": { "sessions": { "kv": {} } } }]
-        })
-    };
-    let declaration = declaring(json!({ "containers": [{ "id": "container:search", "image": BUSYBOX, "command": ["tail", "-f", "/dev/null"] }] }));
-    let _server = session_on(&host.home, &services.docker, false).await?;
-    let broker = SessionProcess::connect(&host.home, &host.engine, &services.docker).await?;
-    let mut observer = broker.hold("observer").await?;
-    let images = async || {
-        let chosen = ListImagesOptions { filters: Some([("reference".to_owned(), vec![reference.clone()])].into()), ..ListImagesOptions::default() };
-        services.docker.api().list_images(Some(chosen)).await.map(|listed| listed.len())
-    };
-    let owner = ConflictOwner::Session(broker.owner(&project.name));
-    let running_session = up(host, &declaration).await?;
-    whole(&running_session.session)?;
-    assert_eq!(images().await?, 1, "the image that serves");
-    let refused = deployment_failure(services.apply_document(&declaration).await).ok_or("an apply beside the session took its server")?;
-    assert_matches!((refused.class(), cause(&refused)), (FailureClass::Retry, Some(DockerError::Conflict(conflicts))) if conflicts.iter().all(|conflict| conflict.owner == owner), "{refused:?}");
-    running_session.interrupted().await?;
-    wait_for_session(&mut observer, &project.name, None).await?;
-    assert_eq!(images().await?, 0, "the image is gone when its lease ends");
-    let left = services.docker.project_containers(project).await?;
-    let [durable] = left.as_slice() else { return Err(format!("expected only the durable container after the session: {left:?}").into()) };
-    let search = durable.id.as_ref().ok_or("Docker omitted the durable container ID")?;
-    let network = project.network().name;
-    assert_eq!((durable.state, services.docker.network(&network).await?.is_some()), (Some(ContainerSummaryStateEnum::RUNNING), true), "the durable container and its network survive");
-    services.apply_document(&declaration).await?;
-
-    let applied = running(&services.docker, project).await?;
-    assert_eq!((applied.get("search"), applied.len()), (Some(search), 2), "apply keeps the durable container and starts its server");
-    join_all(applied.values().map(|id| services.docker.stop(id))).await.into_iter().collect::<Result<(), _>>()?;
-    services.docker.api().remove_network(&network).await?;
-    let beside = up(host, &declaring(json!({}))).await?;
-    whole(&beside.session)?;
-    beside.interrupted().await?;
-    wait_for_session(&mut observer, &project.name, None).await
-}
-
-#[tokio::test]
 async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<(), Box<dyn Error>> {
-    let services = LocalServices::new("host-restart").await?;
-    let (host, project) = (&services.host, &services.project);
-    let web = json!({ "entry": ["httpd", "-f", "-p", "8080"], "port": 8080, "keep": { "stop": { "signal": "KILL" } } });
-    let app = json!({ "id": "app:web", "source": { "image": { "reference": BUSYBOX } }, "processes": { "serve": web } });
-    let declared = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": services.backend, "apps": [app] });
-    let started = |running: &Up| Ok::<_, Box<dyn Error>>(serving(&running.session, "app:web/process:serve")?.container.clone().ok_or("the session names no container")?);
-    let _server = session_on(&host.home, &services.docker, false).await?;
-    let broker = SessionProcess::connect(&host.home, &host.engine, &services.docker).await?;
-    let mut observer = broker.hold("observer").await?;
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "handover")?;
+    trial.define(&json!({ "apps": [printing("site", "amber")] }))?;
+    let _session = trial.session_process().await?;
+    let engine = Engine::read(ENGINE.into())?;
+    let mut observer = SessionProcess::connect(trial.home.path(), &engine, &docker).await?.client().await?;
+    let key = SessionKey::checkout(trial.project.name.as_str());
 
-    let former = up(host, &declared).await?;
-    let ending = started(&former)?;
-    let lock = EngineHome::User(&host.home).path(Location::CheckoutLock { project: &project.name });
-    let holding = Lock::acquire_async(lock, Access::Exclusive).await?;
+    let former = trial.up().await?;
+    whole(&former.session)?;
+    let ending = serving(&former.session, SITE)?.container.clone().ok_or("the session names no container")?;
+    let holding = LockFile::new(EngineHome::User(trial.home.path()).path(Location::CheckoutLock { project: &trial.project.name })).lock_async(Access::Exclusive).await?;
     former.interrupted().await?;
-    wait_for_session(&mut observer, &project.name, Some(Occupancy { members: 0, state: State::Changing })).await?;
+    let closing = Some(Occupancy { members: 0, state: State::Changing });
+    let occupancy = async || {
+        let Status { sessions, .. } = observer.status().await?;
+        Ok::<_, Box<dyn Error>>(sessions.into_iter().find_map(|(session, occupancy)| (session == key).then_some(occupancy)))
+    };
+    assert_eq!(until(occupancy, |now| *now == closing).await?, closing, "the session while a command holds its checkout");
     let releasing = async {
-        let held = services.docker.container(&ending).await;
+        let held = docker.container(&ending).await;
         drop(holding);
         held
     };
-    let (next, held) = timeout(2 * WITHIN, async { tokio::join!(up(host, &declared), releasing) }).await?;
+    let (next, held) = tokio::join!(trial.up(), releasing);
     assert!(held?.is_some(), "an ending session removes nothing before it holds its checkout");
     let next = next?;
-    assert_ne!(started(&next)?, ending, "the next session starts its own container");
+    whole(&next.session)?;
+    assert_ne!(serving(&next.session, SITE)?.container.as_ref(), Some(&ending), "container of the next session");
+    assert_eq!(page(&next.session, SITE).await?, "amber");
     next.interrupted().await
 }
 
 #[tokio::test]
+async fn a_session_shares_its_checkout_with_what_outlasts_it_and_takes_its_image_along() -> Result<(), Box<dyn Error>> {
+    const SEARCH: &str = "container:search";
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "outlasting")?;
+    let docs = with(site(&trial, "amber")?, &json!({ "resources": { "sessions": { "kv": {} } } }));
+    let search = json!({ "id": SEARCH, "image": BUSYBOX, "command": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } });
+    trial.define(&json!({ "apps": [docs], "local": { "containers": [search] } }))?;
+    let _session = trial.session_process().await?;
+    let network = trial.project.network().name;
+
+    let first = trial.up().await?;
+    whole(&first.session)?;
+    assert_ne!(artifacts(&trial).await?, BTreeSet::new(), "the image that serves");
+    let refused = trial.engine(&["apply"])?.output().await?;
+    assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::TempFail), "an apply beside the session: {refused:?}");
+    first.interrupted().await?;
+    trial.closed().await?;
+    let lasting = trial.components().await?;
+    assert_eq!(lasting.keys().collect::<Vec<_>>(), [SEARCH], "what runs between sessions");
+    assert!(docker.network(&network).await?.is_some(), "the network of what still runs is gone");
+    assert_eq!(artifacts(&trial).await?, BTreeSet::new(), "images between sessions");
+
+    trial.converge().await?;
+    let installed = trial.components().await?;
+    assert_eq!((installed.get(SEARCH), installed.len()), (lasting.get(SEARCH), 2), "an apply keeps the container and installs the server beside it");
+    join_all(installed.values().map(|id| docker.stop(id))).await.into_iter().collect::<Result<(), _>>()?;
+    docker.api().remove_network(&network).await?;
+    trial.define(&json!({ "apps": [docs] }))?;
+    let repaired = trial.up().await?;
+    whole(&repaired.session)?;
+    assert_eq!(page(&repaired.session, SITE).await?, "amber", "a session after its network was removed");
+    repaired.interrupted().await
+}
+
+#[tokio::test]
 async fn a_session_runs_the_apps_beside_one_that_asks_for_sign_in_and_gives_them_the_collector() -> Result<(), Box<dyn Error>> {
-    let services = LocalServices::new("host-sign-in").await?;
-    let app = |name: &str, resources: Value| {
-        json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources,
-        "processes": { "serve": { "entry": ["httpd", "-f", "-p", "8080"], "port": 8080, "keep": { "stop": { "signal": "KILL" } } } } })
-    };
-    let apps = [app("desk", json!({ "login": { "identity": {} } })), app("notes", json!({}))];
-    let endpoint = url::Url::parse("http://collector.example:4318")?;
-    let declared = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": services.backend, "telemetry": { "endpoint": endpoint.as_str() }, "apps": apps });
-    let _server = session_on(&services.host.home, &services.docker, false).await?;
-    let running_session = up(&services.host, &declared).await?;
-    let session = &running_session.session;
-    let desk = session.components.get(&"app:desk/process:serve".parse()?).map(|component| (&component.current, &component.update));
-    assert_matches!(desk, Some((Current::Absent, Some(Phase::Withheld { .. }))), "{session:?}");
-    let notes = serving(session, "app:notes/process:serve")?.container.as_deref().ok_or("the session names no container")?;
-    let env = services.docker.container(notes).await?.and_then(|held| held.config?.env).unwrap_or_default();
+    const COLLECTOR: &str = "http://collector.example:4318";
+    let trial = Checkout::new(&local_docker().await?, "sign-in")?;
+    let desk = with(printing("desk", "open"), &json!({ "resources": { "login": { "identity": {} } } }));
+    trial.define(&json!({ "telemetry": { "endpoint": COLLECTOR }, "apps": [desk, printing("notes", "open")] }))?;
+    let _session = trial.session_process().await?;
+    let up = trial.up().await?;
+    let desk = up.session.components.get(&"app:desk/process:web".parse()?).map(|component| (&component.current, &component.update));
+    assert_matches!(desk, Some((Current::Absent, Some(Phase::Withheld { .. }))), "{:?}", up.session);
+    let notes = serving(&up.session, "app:notes/process:web")?.container.as_deref().ok_or("the session names no container")?;
+    let env = trial.docker.container(notes).await?.and_then(|held| held.inspection.config?.env).unwrap_or_default();
     let value = |name: &str| env.iter().filter_map(|entry| entry.split_once('=')).find_map(|(key, value)| (key == name).then_some(value));
-    let collector = value("OTEL_EXPORTER_OTLP_ENDPOINT").map(url::Url::parse).transpose()?;
-    assert_eq!((collector, value("OTEL_SERVICE_NAME")), (Some(endpoint), Some("notes")), "{env:?}");
-    running_session.interrupted().await
+    let collector = value("OTEL_EXPORTER_OTLP_ENDPOINT").map(Url::parse).transpose()?;
+    assert_eq!((collector, value("OTEL_SERVICE_NAME")), (Some(COLLECTOR.parse()?), Some("notes")), "{env:?}");
+    up.interrupted().await
+}
+
+#[tokio::test]
+async fn a_session_process_refuses_a_socket_that_reaches_another_docker() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let socket = docker.host().local_socket().ok_or("the engine has no local socket")?;
+    let (home, engine, daemon) = (home()?, Engine::read(ENGINE.into())?, unique("daemon"));
+    let process = SessionProcess::new(home.path(), &engine, socket, daemon.clone())?;
+    let mut report = Vec::new();
+    let served = Box::pin(process.serve(Duration::ZERO, Duration::ZERO, false, &mut report, pending())).await;
+    assert!(served.is_err(), "it serves sessions at a Docker that nobody asked for");
+    assert_matches!(wait_ready(report.as_slice()).await, Err(LeaseError::Refused(refused)) if refused.message.contains(&daemon), "what the command that started it hears");
+    Ok(())
 }

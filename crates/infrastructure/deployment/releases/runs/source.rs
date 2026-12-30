@@ -1,19 +1,21 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::{io, sync::Arc};
 
-use object_store::path::Path;
-use secrecy::ExposeSecret;
+use futures::future::{join_all, join3};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_with::{Bytes, serde_as};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
+use zirbana::daemon::Binary;
+use zirbana::environment;
+use zirbana::errors::Site;
 use zirbana::project::Document;
 use zirbana_build::{ArchivedTree, WorkingTree};
-use zirbana_state::store::write_confirmed;
-use zirbana_state::{Environment, KeyFault, Readers, StateFailure};
+use zirbana_filesystem::existing;
+use zirbana_state::{Blob, Partition, Scope};
 
 use crate::DeploymentError;
 use crate::definition::target::Target;
@@ -24,158 +26,97 @@ use crate::host::{Host, Sql};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum Source {
     Local { folder: PathBuf },
-    Portable { digest: String },
+    Portable { archive: Blob },
 }
 
-#[serde_as]
 #[derive(Serialize, Deserialize)]
 struct Archive {
     tree: ArchivedTree,
     sql: Sql,
-    #[serde_as(as = "Bytes")]
-    files: Vec<u8>,
+    programs: Programs,
+}
+
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+struct Programs(#[serde_as(as = "BTreeMap<_, Bytes>")] BTreeMap<PathBuf, Vec<u8>>);
+
+impl Programs {
+    async fn capture(root: &Path, environment: Option<&environment::Environment>) -> Result<Self, DeploymentError> {
+        let uploads = environment.into_iter().flat_map(|named| &named.daemons).filter_map(|daemon| match &daemon.binary {
+            Binary::File(path) if path.is_relative() => Some((daemon, path)),
+            Binary::File(_) | Binary::Present => None,
+        });
+        let reading = uploads.map(async |(daemon, path)| {
+            let is_inside = path.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+            is_inside.ok_or_else(|| Site::from(&daemon.id).keys(&["binary", "file"]).refuse("leads out of the project, and a run in a named environment takes its inputs from the project alone"))?;
+            let bytes = existing(fs_err::tokio::read(root.join(path)).await).map_err(|error| DeploymentError::from(error).at(&daemon.id))?;
+            Ok::<_, DeploymentError>(bytes.map(|bytes| (path.clone(), bytes)))
+        });
+        DeploymentError::collected(join_all(reading).await).map(|programs| Self(programs.into_iter().flatten().collect()))
+    }
+
+    async fn place(self, root: &Path) -> io::Result<()> {
+        let placing = self.0.into_iter().map(async |(path, bytes)| {
+            let path = root.join(path);
+            fs_err::tokio::create_dir_all(path.parent().unwrap_or(root)).await?;
+            fs_err::tokio::write(path, bytes).await
+        });
+        join_all(placing).await.into_iter().collect()
+    }
 }
 
 pub(super) enum Checkout {
-    Local(PathBuf),
-    Staged(TempDir, Arc<Sql>),
+    Local,
+    Staged { folder: TempDir, sql: Arc<Sql>, archive: Blob },
 }
 
 impl Checkout {
     pub(super) fn host(&self, host: &Host) -> Host {
         match self {
-            Self::Local(folder) => host.staged(folder.clone()),
-            Self::Staged(folder, sql) => Host { sql: Some(Arc::clone(sql)), ..host.staged(folder.path().to_path_buf()) },
+            Self::Local => host.clone(),
+            Self::Staged { folder, sql, archive } => Host { sql: Some(Arc::clone(sql)), retained: Some(archive.clone()), ..host.staged(folder.path().to_path_buf()) },
         }
     }
 }
 
 impl Source {
-    pub(super) const fn is_portable(&self) -> bool { matches!(self, Self::Portable { .. }) }
-
-    pub(super) fn require(&self, names: &BTreeSet<String>) -> Result<(), StateFailure> {
-        match self {
-            Self::Portable { digest } if !names.contains(digest) => Err(StateFailure::conflict(digest, "has no retained checkout")),
-            _ => Ok(()),
-        }
-    }
-
-    pub(super) async fn capture(runs: &Environment, target: &Target, host: &Host, document: &Document) -> Result<Self, DeploymentError> {
+    pub(super) async fn capture(runs: &Partition, target: &Target, host: &Host, document: &Document) -> Result<Self, DeploymentError> {
         match target {
             Target::Local => Ok(Self::Local { folder: host.root.clone() }),
             Target::Named(name) => {
                 let source = async { WorkingTree::read(&host.root, None).await?.archive().await };
                 let named = document.environment(name);
                 let apps = document.apps.iter().filter(|app| named.is_none_or(|environment| environment.runs(&app.id)));
-                let (snapshot, sql) = futures::future::join(source, Sql::capture(host, apps, |_| true)).await;
-                let (tree, files) = snapshot?;
-                let (digest, bytes) = spawn_blocking(move || {
+                let (tree, sql, programs) = join3(source, Sql::capture(host, apps, |_| true), Programs::capture(&host.root, named)).await;
+                let (tree, programs) = (tree?, programs?);
+                let packing = spawn_blocking(move || {
                     let mut bytes = Vec::new();
-                    ciborium::into_writer(&Archive { tree, sql, files }, &mut bytes).map_err(io::Error::other)?;
-                    Ok::<_, io::Error>((hex::encode(Sha256::digest(&bytes)), bytes))
-                })
-                .await
-                .map_err(io::Error::other)??;
-                retain(runs, &digest, bytes).await?;
-                Ok(Self::Portable { digest })
+                    ciborium::into_writer(&Archive { tree, sql, programs }, &mut bytes).map_err(io::Error::other)?;
+                    Ok::<_, io::Error>(bytes)
+                });
+                let packed = packing.await.map_err(io::Error::other)??;
+                let checkout = Uuid::new_v4();
+                let claim = runs.claim::<Uuid, Timestamp>(Scope::write([checkout]), &host.claimant("retain a checkout")).await?;
+                let saved = claim.attachments(&checkout).save(packed).await.map_err(DeploymentError::from);
+                let archive = DeploymentError::cleaned(saved, claim.release().await.map_err(DeploymentError::from))?;
+                Ok(Self::Portable { archive })
             }
         }
     }
 
-    pub(super) async fn open(&self, runs: &Environment, host: &Host) -> Result<Checkout, DeploymentError> {
+    pub(super) async fn open(&self, runs: &Partition, host: &Host) -> Result<Checkout, DeploymentError> {
         match self {
             Self::Local { folder } => {
                 (host.root == *folder).ok_or_else(|| DeploymentError::Destination { name: folder.display().to_string(), reason: "resume this local run from its original checkout".to_owned() })?;
-                Ok(Checkout::Local(folder.clone()))
+                Ok(Checkout::Local)
             }
-            Self::Portable { digest } => {
-                let bytes = read(runs, digest).await?;
-                let Archive { tree, sql, files } = spawn_blocking(move || ciborium::from_reader(bytes.as_slice())).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
-                Ok(Checkout::Staged(tree.materialize(files).await?, Arc::new(sql)))
+            Self::Portable { archive } => {
+                let bytes = runs.open(archive).await?;
+                let Archive { tree, sql, programs } = spawn_blocking(move || ciborium::from_reader(bytes.as_slice())).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
+                let folder = tree.materialize().await?;
+                programs.place(folder.path()).await?;
+                Ok(Checkout::Staged { folder, sql: Arc::new(sql), archive: archive.clone() })
             }
         }
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [STORAGE]
-
-pub(super) async fn retain(runs: &Environment, id: &str, bytes: Vec<u8>) -> Result<(), StateFailure> { store(runs, id, &bytes, runs.readers().await?.as_ref()).await }
-
-async fn store(runs: &Environment, id: &str, bytes: &[u8], readers: Option<&Readers>) -> Result<(), StateFailure> {
-    let key = runs.root.clone().join("sources").join(id);
-    let encoded = encode(bytes, readers)?;
-    match runs.store.write(&key, None, encoded.into()).await {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => (read(runs, id).await? == bytes).ok_or_else(|| StateFailure::conflict(&key, "already holds different retained inputs")),
-        Err(_) if read(runs, id).await.is_ok_and(|held| held == bytes) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-pub(super) async fn read(runs: &Environment, id: &str) -> Result<Vec<u8>, StateFailure> {
-    let key = runs.root.clone().join("sources").join(id);
-    let stored = runs.store.read(&key).await?.ok_or_else(|| StateFailure::conflict(&key, "has no retained source"))?;
-    decode(runs, &key, &stored.bytes)
-}
-
-// --- [READERS_AND_MOVES]
-
-pub(super) async fn share(runs: &Environment, readers: &Readers) -> Result<(), StateFailure> {
-    let sources = runs.root.clone().join("sources");
-    for key in runs.store.list(&sources).await? {
-        let found = runs.store.read(&key).await?.ok_or_else(|| StateFailure::conflict(&key, "was removed while sharing retained checkouts"))?;
-        let archive = decode(runs, &key, &found.bytes)?;
-        let next = encode(&archive, Some(readers))?;
-        write_confirmed(&*runs.store, &key, Some(&found.version), &next.into()).await?.ok_or_else(|| StateFailure::conflict(&key, "changed while sharing retained checkouts"))?;
-    }
-    Ok(())
-}
-
-pub(super) async fn transfer(from: &Environment, to: &Environment) -> Result<BTreeSet<String>, StateFailure> {
-    let sources = from.root.clone().join("sources");
-    let readers = to.readers().await?;
-    let names = from
-        .store
-        .list(&sources)
-        .await?
-        .into_iter()
-        .map(|key| key.filename().map(str::to_owned).ok_or_else(|| StateFailure::conflict(&key, "has no retained checkout identity")))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    for name in &names {
-        let contents = read(from, name).await?;
-        if name.parse::<Uuid>().is_ok() {
-            let request = zirbana::decoding::read::<super::Work>(&contents).map_err(|error| StateFailure::Unread { at: format!("retained request `{name}` of {from}"), source: Box::new(error) })?;
-            request.source.require(&names)?;
-        }
-        store(to, name, &contents, readers.as_ref()).await?;
-    }
-    Ok(names)
-}
-
-pub(super) async fn moved(from: &Environment) -> Result<(), StateFailure> {
-    for key in from.store.list(&from.root.clone().join("sources")).await? {
-        from.store.remove(&key).await?;
-    }
-    Ok(())
-}
-
-// --- [ENCRYPTION]
-
-fn encode(archive: &[u8], readers: Option<&Readers>) -> Result<Vec<u8>, StateFailure> {
-    match readers {
-        Some(readers) => Ok([&[1], readers.seal(archive)?.as_slice()].concat()),
-        None => Ok([&[0], archive].concat()),
-    }
-}
-
-fn decode(runs: &Environment, key: &Path, stored: &[u8]) -> Result<Vec<u8>, StateFailure> {
-    let bytes = match stored.split_first() {
-        Some((0, archive)) => archive.to_vec(),
-        Some((1, sealed)) => runs.key.as_ref().ok_or(StateFailure::Key(KeyFault::Missing))?.open(sealed)?.expose_secret().to_vec(),
-        _ => return Err(StateFailure::conflict(key, "holds unreadable retained inputs")),
-    };
-    let matches = key.filename().is_some_and(|id| id.parse::<Uuid>().is_ok() || hex::encode(Sha256::digest(&bytes)) == id);
-    matches.then_some(bytes).ok_or_else(|| StateFailure::conflict(key, "holds a different checkout than its digest identifies"))
 }

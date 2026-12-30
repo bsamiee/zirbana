@@ -1,39 +1,35 @@
-use core::{fmt, iter, ptr};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::path::{Path, PathBuf};
+// --- [MODULES] -------------------------------------------------------------------------
 
-use futures::{StreamExt, TryStreamExt, future, stream};
-use itertools::Itertools;
-use nonempty_collections::NEVec;
+mod engines;
+
+use core::future::ready;
+use core::iter;
+use core::pin::pin;
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
+
+use futures::{StreamExt, future, stream};
+use itertools::{Either, Itertools};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, MediaType, Platform};
-use secrecy::SecretSlice;
-use zirbana_docker::{Docker, DockerError, progress::Observer};
-use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, platforms, tagged};
+use tokio::io::AsyncWrite;
+use tokio::sync::OnceCell;
+use zirbana_docker::Docker;
+use zirbana_registry::layout::Layer;
+use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, ResolvedImage, platforms, tagged};
 
-use crate::buildkit::file_sync::FileTree;
-use crate::buildkit::{Builder, Files};
-use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, Inputs, join_within};
+use crate::buildkit::{Build, Builder, Offer, Output, Request, Sources, with_platform};
+use crate::definition::{BuildDefinition, ImageDefinition, Tree};
+use crate::dockerfile::{BUILD_CONTEXT, Files, identity};
+use crate::ecosystems::{EcosystemError, Evaluation};
 use crate::errors::BuildError;
-use crate::image::recipe::{DEPENDENCIES, Purpose, SOURCES, file_server};
-use crate::image::{Content, Dockerfile, DockerfileFrontend, Image, ImageDefinition, tag_with_suffix};
+use crate::image::Image;
+use crate::secrets::Secrets;
 use crate::source::{Snapshot, SourceError, WorkingTree};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CAPTURE_MEDIA_TYPE: &str = "application/x.image-definition.v1+json";
-const CAPTURE_SUFFIX: &str = "capture";
+use crate::variables::VariableName;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Capture {
-    definition: ImageDefinition,
-    source: Snapshot,
-}
 
 #[derive(Debug, Clone)]
 pub enum Artifact {
@@ -43,166 +39,206 @@ pub enum Artifact {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Destination<'build> {
-    Engines(&'build NEVec<&'build Docker>),
-    Registry(&'build [Builder]),
+    Engines(&'build Reference, &'build NEVec<(&'build Docker, &'build Platform)>),
+    Registry(&'build Reference, &'build NEVec<Platform>),
 }
 
-pub struct Build<'build> {
-    pub registry: &'build Client,
-    pub repository: &'build Reference,
-    pub destination: Destination<'build>,
-    pub secrets: &'build BTreeMap<String, SecretSlice<u8>> = &BTreeMap::new(),
-    pub cache: Option<&'build Reference> = None,
-    pub observer: Option<Observer> = None,
-}
-
-impl fmt::Debug for Build<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Build").field("repository", &self.repository).field("destination", &self.destination).finish_non_exhaustive() }
+#[derive(Debug, Clone)]
+pub struct Capture {
+    definition: ImageDefinition,
 }
 
 impl Capture {
-    pub(crate) fn new(definition: ImageDefinition, source: Snapshot) -> Self { Self { definition: ImageDefinition { tree: source.tree(), ..definition }.normalized(), source } }
+    pub(crate) fn new(image: &Image, build: BuildDefinition) -> Self { Self { definition: ImageDefinition { build, labels: image.labels.clone() } } }
 
     #[must_use]
-    pub const fn definition(&self) -> &ImageDefinition { &self.definition }
+    pub fn digest(&self) -> Digest { self.definition.digest() }
 
     #[must_use]
-    pub fn on(&self, platforms: NEVec<Platform>) -> Self { Self::new(ImageDefinition { platforms, ..self.definition.clone() }, self.source.clone()) }
+    pub const fn context(&self) -> &Snapshot { &self.definition.build.files }
 
-    pub async fn build(&self, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
-        let target = self.definition.published_in(build.repository);
-        match build.destination {
-            Destination::Engines(engines) => Ok(self.build_in_engines(engines, &target, build).await?),
-            Destination::Registry(builders) => self.build_and_publish(builders, &target, build).await,
-        }
+    #[must_use]
+    pub fn arguments(&self) -> BTreeSet<(&VariableName, &str)> {
+        let apps = self.definition.build.with_apps();
+        apps.into_iter().flat_map(|app| &app.variables.arguments).map(|(name, value)| (name, value.as_str())).collect()
     }
 
-    pub async fn files(&self, files: Files<'_>, build: &Build<'_>, archive: &Path) -> Result<(), BuildError> {
-        let builders = match build.destination {
-            Destination::Engines(engines) => join_results(engines.iter().map(|docker| Builder::docker(docker))).await?,
-            Destination::Registry(builders) => builders.to_vec(),
-        };
-        let context = FileTree::from_snapshot(&self.source).await?;
-        let (_, builder) = Builder::select(builders.iter().enumerate(), &self.definition)?;
-        builder.files(&self.definition.published_in(build.repository).whole(), files, &self.definition, context, build, archive).await
+    pub(crate) const fn definition(&self) -> &BuildDefinition { &self.definition.build }
+
+    pub(crate) fn with_context(self, files: Snapshot) -> Self {
+        let ImageDefinition { build, labels } = self.definition;
+        Self { definition: ImageDefinition { build: BuildDefinition { files, ..build }, labels } }
     }
 
-    // --- [REGISTRY]
+    #[must_use]
+    pub fn reference(&self, repository: &Reference, platforms: &NEVec<Platform>, sources: Option<&Sources>) -> Reference { reference(&self.digest(), repository, platforms, sources) }
 
-    pub async fn find(registry: &Client, repository: &Reference, digest: &Digest) -> Result<Option<Artifact>, BuildError> {
-        let target = tagged(repository, digest.digest());
-        if let Some(image) = registry.find(&target).await? {
-            return Ok(Some(Artifact::Image(image)));
-        }
-        let Some(image) = registry.find(&tag_with_suffix(&target, CAPTURE_SUFFIX)).await? else { return Ok(None) };
-        let capture = Self::unpack(registry, &image).await?;
-        let found = capture.definition.digest();
-        (found == *digest).ok_or_else(|| RegistryError::Content { expected: digest.clone(), found })?;
-        Ok(Some(Artifact::Capture(Box::new(capture))))
+    pub fn select<'offers, K>(&self, platform: &Platform, builders: impl IntoIterator<Item = (K, &'offers [Offer])>) -> Option<K> {
+        Offer::select(platform, self.definition.build.cross_compiles(), builders)
     }
+
+    // --- [STORAGE]
 
     pub async fn publish(&self, registry: &Client, repository: &Reference) -> Result<PinnedImage, BuildError> {
-        let target = tag_with_suffix(&self.definition.published_in(repository), CAPTURE_SUFFIX);
-        if let Some(image) = registry.find(&target).await? {
-            return Ok(image);
+        const MEDIA_TYPE: &str = "application/x.image-definition.v1+json";
+        let target = storage(&self.digest(), repository);
+        if let Some(capture) = registry.find(&target).await? {
+            return Ok(capture);
         }
-        let (source, definition) = (self.source.clone(), serde_json::to_vec(&self.definition).map_err(io::Error::from)?);
-        let packing = Layout::pack([(Kind::Artifact(MediaType::from(CAPTURE_MEDIA_TYPE), definition), move |layer: &mut Layer<'_>| source.pack(layer).map_err(io::Error::other))]);
-        Ok(registry.publish(&packing.await?, &target).await?)
+        let definition = serde_json::to_vec(&self.definition.stored()).map_err(io::Error::from)?;
+        let folders = self.definition.build.folders(BUILD_CONTEXT).into_iter().map(|(_, folder)| folder.clone());
+        let layers = folders.map(|folder| move |layer: &mut Layer<'_>| folder.pack(layer).map_err(io::Error::other));
+        let layout = Layout::artifact(MediaType::from(MEDIA_TYPE), definition, layers).await?.annotated(self.definition.labels.clone())?;
+        Ok(registry.publish(&layout, &target).await?)
+    }
+
+    pub async fn find(registry: &Client, repository: &Reference, digest: &Digest, platforms: &NEVec<Platform>, sources: Option<&Sources>) -> Result<Option<Artifact>, BuildError> {
+        match registry.find(&reference(digest, repository, platforms, sources)).await? {
+            Some(image) => Ok(Some(Artifact::Image(image))),
+            None => Ok(Self::read(registry, repository, digest).await?.map(|capture| Artifact::Capture(Box::new(capture)))),
+        }
     }
 
     pub async fn fetch(registry: &Client, image: &PinnedImage) -> Result<Option<Self>, BuildError> {
-        match registry.referrers(image, Some(CAPTURE_MEDIA_TYPE)).await?.first() {
-            Some(capture) => Self::unpack(registry, &image.with_digest(capture.digest().clone())).await.map(Some),
+        match ImageDefinition::recorded(&registry.resolve(&image.reference).await?.annotations) {
+            Some(digest) => Self::read(registry, &image.reference, &digest).await,
             None => Ok(None),
         }
     }
 
-    async fn unpack(registry: &Client, artifact: &PinnedImage) -> Result<Self, BuildError> {
-        let (definition, source) = registry.unpack(artifact, |definition: &ImageDefinition, files| Ok(Snapshot::unpack(files, definition.tree))).await?;
-        Ok(Self::new(definition, source?))
+    pub async fn promote(registry: &Client, image: &PinnedImage, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
+        let tested = registry.resolve(&image.reference).await.map_err(BuildError::from)?;
+        let promoted = tagged(repository, image.digest.digest());
+        let Some(digest) = ImageDefinition::recorded(&tested.annotations) else { return Ok(registry.copy(image, &promoted).await.map_err(BuildError::from)?) };
+        let sources = Sources::read(&tested.annotations).map_err(BuildError::from)?;
+        if let Some(capture) = registry.find(&storage(&digest, &image.reference)).await.map_err(BuildError::from)? {
+            registry.copy(&capture, &storage(&digest, repository)).await.map_err(BuildError::from)?;
+        }
+        let promoted = registry.copy(image, &promoted).await.map_err(BuildError::from)?;
+
+        let parts = parts(registry, &tested, &digest, &sources).await.map_err(BuildError::from)?;
+        let whole = NEVec::try_from_vec(tested.variants.iter().map(|variant| variant.platform.clone()).collect()).map(|platforms| (promoted.clone(), platforms));
+        let images = iter::chain(whole, parts).unique_by(|(image, _)| image.digest.clone()).collect::<Vec<_>>();
+        let naming = images.iter().map(async |(image, platforms)| {
+            let [name, newest] = [Some(&sources), None].map(|sources| reference(&digest, repository, platforms, sources));
+            let image = registry.copy(image, &tagged(repository, image.digest.digest())).await?;
+            registry.copy(&image, &newest).await?;
+            registry.claim(&name, async || Ok::<_, RegistryError>(image.digest.clone())).await
+        });
+        all(naming).await?;
+        Ok(promoted)
     }
 
-    async fn build_and_publish(&self, builders: &[Builder], target: &Reference, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
-        let registry = build.registry;
-        if let Some(image) = registry.find(target).await.map_err(BuildError::from)? {
+    pub async fn retained(registry: &Client, images: &[PinnedImage]) -> Result<Vec<Digest>, NEVec<BuildError>> {
+        let retained = images.iter().map(async |image| {
+            let resolved = registry.resolve(&image.reference).await?;
+            let Some(digest) = ImageDefinition::recorded(&resolved.annotations) else { return Ok(vec![image.digest.clone()]) };
+            let (capture, sources) = (registry.find(&storage(&digest, &image.reference)).await?, Sources::read(&resolved.annotations)?);
+            let parts = parts(registry, &resolved, &digest, &sources).await?.into_iter().map(|(part, _)| part);
+            Ok::<_, BuildError>(iter::once(image.clone()).chain(capture).chain(parts).map(|image| image.digest).collect())
+        });
+        Ok(all(retained).await?.into_iter().flatten().unique().collect())
+    }
+
+    async fn read(registry: &Client, repository: &Reference, digest: &Digest) -> Result<Option<Self>, BuildError> {
+        let Some(artifact) = registry.find(&storage(digest, repository)).await? else { return Ok(None) };
+        let unpacking = registry.unpack(&artifact, |definition: &ImageDefinition<Tree>, layers| {
+            let mut layers = layers.into_iter();
+            Ok(definition.try_map(|tree| {
+                let mut layer = layers.next().ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "the capture holds fewer folders than its definition states"))?;
+                Snapshot::unpack(&mut layer, tree.0)
+            }))
+        });
+        let (stored, definition) = unpacking.await?;
+        let found = stored.digest();
+        (found == *digest).ok_or_else(|| RegistryError::Content { expected: digest.clone(), found })?;
+        Ok(Some(Self { definition: definition? }))
+    }
+
+    // --- [BUILDS]
+
+    pub async fn build(&self, destination: Destination<'_>, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
+        match destination {
+            Destination::Registry(repository, platforms) => self.build_for_registry(repository, &distinct(platforms), build).await,
+            Destination::Engines(name, engines) => self.build_for_engines(name, engines, build).await,
+        }
+    }
+
+    async fn build_for_registry(&self, repository: &Reference, platforms: &NEVec<Platform>, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
+        let (registry, published, request) = (build.registry, OnceCell::new(), OnceCell::new());
+        if let Some(image) = registry.find(&self.reference(repository, platforms, build.sources)).await.map_err(BuildError::from)? {
             return Ok(image);
         }
-        let platform_builds = self
-            .definition
-            .each()
-            .map(|definition| {
-                let tag = tag_with_suffix(&definition.published_in(build.repository), platforms::display(definition.platforms.first()));
-                (tag, definition)
+        let parts = platforms.iter().map(async |platform| {
+            let part = self.reference(repository, &NEVec::new(platform.clone()), build.sources);
+            Ok::<_, BuildError>(match registry.find(&part).await? {
+                Some(image) => Either::Left(image),
+                None => Either::Right((part, platform, self.builder(platform, build)?)),
             })
-            .collect::<Vec<_>>();
-        let files = FileTree::from_snapshot(&self.source).await.map_err(BuildError::from)?;
-        let exported = [target.registry(), target.repository()].join("/");
-        let attempting = future::join_all(platform_builds.iter().map(async |(tag, definition)| {
-            let building = async || {
-                let (_, builder) = Builder::select(builders.iter().enumerate(), definition)?;
-                builder.image(&tag.whole(), &exported, definition, files.clone(), build).await
-            };
-            registry.claim(tag, building).await
-        }));
-        let (capture, attempted) = future::join(self.publish(registry, build.repository), attempting).await;
-        let capture = capture?;
-        let settling = iter::zip(&platform_builds, attempted).map(async |((tag, _), attempt)| match attempt {
-            Err(unoffered @ BuildError::Unoffered { .. }) => registry.claim(tag, async || Err(unoffered)).await,
-            settled => settled,
         });
-        let (digests, failed): (Vec<_>, Vec<_>) = future::join_all(settling).await.into_iter().map_ok(|image| image.digest).partition_result();
-        NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
-        let named = async {
-            let image = registry.join(target, &digests).await?;
-            registry.attach(&image, &capture).await?;
-            match registry.find(target).await? {
-                Some(named) => Ok(named),
-                None => registry.copy(&image, target).await,
+        let building = all(parts).await?.into_iter().map(async |part| match part {
+            Either::Left(image) => Ok(image),
+            Either::Right((part, platform, builder)) => {
+                let request = request.get_or_try_init(|| self.request(build)).await?;
+                self.claim(repository, &NEVec::new(platform.clone()), build, &published, builder.image(request, platform, Output::Registry(&part))).await
             }
-        };
-        Ok(named.await.map_err(BuildError::from)?)
-    }
-
-    // --- [ENGINES]
-
-    async fn build_in_engines(&self, engines: &NEVec<&Docker>, target: &Reference, build: &Build<'_>) -> Result<PinnedImage, BuildError> {
-        let (name, platforms) = (target.whole(), &self.definition.platforms);
-        let holding = engines.iter().map(async |docker| {
-            let held = join_results::<_, _, Option<Vec<_>>>(platforms.iter().map(|platform| docker.image(&name, Some(platform)))).await?;
-            Ok::<_, DockerError>(held.and_then(|images| images.into_iter().next()).map(|image| image.id))
         });
-        let held = join_results::<_, _, Vec<_>>(holding).await?;
-        let platforms_built = match iter::zip(engines, &held).find_map(|(&docker, image)| Some((docker, image.clone()?))) {
-            Some(holder) => vec![holder],
-            None => self.build_platforms(engines, build).await?,
-        };
-        let recipients = iter::zip(engines, held)
-            .filter_map(|(docker, image)| (!matches!(platforms_built.as_slice(), [(origin, digest)] if ptr::eq(*origin, *docker) || image.as_ref() == Some(digest))).then_some(docker))
-            .collect::<Vec<_>>();
-        let layout = match (platforms_built.as_slice(), recipients.as_slice()) {
-            ([(_, digest)], []) => return Ok(PinnedImage::new(target, digest.clone(), None)),
-            ([(origin, _)], _) => origin.export_image(&name, platforms).await?,
-            (several, _) => {
-                let exporting = iter::zip(several, platforms).map(async |((docker, digest), platform)| docker.export_image(digest.as_ref(), &NEVec::new(platform.clone())).await);
-                Layout::join(join_results::<_, _, Vec<_>>(exporting).await?, Some(target))?
+        match <[_; 1]>::try_from(all(building).await?) {
+            Ok([image]) => Ok(image),
+            Err(images) => {
+                let digests = images.into_iter().map(|image| image.digest).collect::<Vec<_>>();
+                let joining = async { Ok::<_, BuildError>(registry.join(repository, &digests, build.annotations(&self.definition)).await?.digest) };
+                Ok(self.claim(repository, platforms, build, &published, joining).await?)
             }
-        };
-        let copying = recipients.iter().map(async |docker| stream::iter(platforms).map(Ok).try_for_each(async |platform| docker.import_image(&layout, platform).await.map(drop)).await);
-        join_results::<_, _, ()>(copying).await?;
-        Ok(PinnedImage::new(target, layout.digest().clone(), None))
+        }
     }
 
-    async fn build_platforms<'engines>(&self, engines: &NEVec<&'engines Docker>, build: &Build<'_>) -> Result<Vec<(&'engines Docker, Digest)>, BuildError> {
-        let builders = join_results::<_, _, Vec<_>>(engines.iter().map(|docker| Builder::docker(docker))).await?;
-        let files = FileTree::from_snapshot(&self.source).await?;
-        let building = self.definition.each().map(async |definition| {
-            let (&docker, builder) = Builder::select(iter::zip(engines, &builders), &definition)?;
-            let name = definition.published_in(build.repository).whole();
-            Ok::<_, BuildError>((docker, builder.image(&name, &name, &definition, files.clone(), build).await?))
-        });
-        join_results(building).await
+    async fn claim(
+        &self,
+        repository: &Reference,
+        platforms: &NEVec<Platform>,
+        build: &Build<'_>,
+        published: &OnceCell<PinnedImage>,
+        making: impl Future<Output = Result<Digest, BuildError>>,
+    ) -> Result<PinnedImage, BuildError> {
+        let registry = build.registry;
+        let [name, newest] = [build.sources, None].map(|sources| self.reference(repository, platforms, sources));
+        let make = async || {
+            let (made, published) = future::join(making, published.get_or_try_init(|| self.publish(registry, repository))).await;
+            let image = PinnedImage::new(&name, made?);
+            published?;
+            let second = if newest == name { tagged(repository, image.digest.digest()) } else { newest };
+            registry.copy(&image, &second).await?;
+            Ok::<_, BuildError>(image.digest)
+        };
+        registry.claim(&name, make).await
     }
+
+    pub async fn files(&self, platform: &Platform, files: Files<'_>, build: &Build<'_>, archive: impl AsyncWrite + Send + Unpin + 'static) -> Result<(), BuildError> {
+        let request = self.request(build).await?;
+        self.builder(platform, build)?.build(&request, platform, Output::Files(files, Box::new(archive))).await.map(drop)
+    }
+
+    pub async fn sources(&self, platforms: &NEVec<Platform>, build: &Build<'_>) -> Result<Sources, BuildError> {
+        let definition = &self.definition.build;
+        if definition.with_apps().iter().all(|app| app.declared().is_none()) {
+            return Ok(Sources::default());
+        }
+        let (platforms, request) = (distinct(platforms), Request::new(&self.definition, build, Secrets::default()).await?);
+        let asking = stream::iter(build.builders).then(async |builder| builder.sources(&request, platforms.as_ref().as_slice()).await);
+        let mut answers = pin!(asking.filter(|answer| ready(!matches!(answer, Err(BuildError::Connection { .. })))));
+        match answers.next().await {
+            Some(answer) => answer,
+            None => Sources::named(build.registry, definition).await,
+        }
+    }
+
+    fn builder<'build>(&self, platform: &Platform, build: &Build<'build>) -> Result<&'build Builder, BuildError> {
+        let selected = self.select(platform, build.builders.iter().map(|builder| (builder, builder.offers())));
+        selected.ok_or_else(|| BuildError::Unoffered { platform: Box::new(platform.clone()) })
+    }
+
+    async fn request<'build>(&'build self, build: &'build Build<'build>) -> Result<Request<'build>, BuildError> { Request::new(&self.definition, build, build.select_secrets(&self.definition)?).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -210,50 +246,47 @@ impl Capture {
 impl WorkingTree {
     pub async fn capture<E>(&self, image: &Image, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
-        let (definition, generated) = (image.definition()?, image.generated_files()?);
-        let (application, folder) = match &image.content {
-            Content::Application(application) => (application, None),
-            Content::Files { folder, from: Some(application) } => (application, Some(folder.as_path())),
-            Content::Files { folder, from: None } => {
-                let folder = join_within("", folder)?;
-                let source = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(generated).await?;
-                return Ok(Capture::new(ImageDefinition { dockerfile: file_server(Some(&folder)), cross: true, ..definition }, source));
-            }
-            Content::Dockerfile(dockerfile) => return self.dockerfile_context(dockerfile, definition, generated).await.map(|(definition, source)| Capture::new(definition, source)),
-        };
-        let inputs = application.inputs(Purpose::Release, self.manifests().await?, run).await?.serving(application, folder)?;
-        let [dependencies, sources] = self.contexts(application, &inputs, generated).await?;
-        let source = self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, sources)]).await?;
-        Ok(Capture::new(ImageDefinition { dockerfile: inputs.release(&application.ecosystem.place()?), cross: inputs.recipe.native, ..definition }, source))
-    }
-
-    pub(crate) async fn contexts(&self, application: &Application, inputs: &BuildInputs, generated: BTreeMap<String, Vec<u8>>) -> Result<[Snapshot; 2], SourceError> {
-        let located = |paths: &BTreeSet<String>| paths.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
-        let Inputs { paths, texts } = &inputs.dependencies;
-        let dependencies = self.scope(located(paths)).await?.with_files(texts.clone()).await?;
-        let (paths, texts) = match (&application.command, &inputs.build) {
-            (Some(_), _) => (BTreeSet::from([PathBuf::new()]), BTreeMap::new()),
-            (None, Inputs { paths, texts }) => (&inputs.source_paths(self.paths()) | &located(paths), texts.clone()),
-        };
-        let sources = self.scope(paths).await?.with_files(texts.into_iter().chain(generated).collect()).await?;
-        Ok([dependencies, sources])
-    }
-
-    pub(crate) async fn dockerfile_context<E: From<EcosystemError> + From<SourceError>>(
-        &self,
-        dockerfile: &Dockerfile,
-        definition: ImageDefinition,
-        generated: BTreeMap<String, Vec<u8>>,
-    ) -> Result<(ImageDefinition, Snapshot), E> {
-        let Dockerfile { path, context, target, .. } = dockerfile;
-        let path = join_within("", path)?;
-        let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
-        let context = PathBuf::from(context.as_ref().map(|folder| join_within("", folder)).transpose()?.unwrap_or_else(|| parent.to_owned()));
-        generated.keys().try_for_each(|name| Path::new(name).starts_with(&context).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: context.clone() }))?;
-        let frontend = DockerfileFrontend { filename: filename.to_owned(), context, target: target.clone() };
-        let (source, dockerfile) = self.dockerfile(path.into(), frontend.context.clone(), generated).await?;
-        Ok((ImageDefinition { dockerfile, frontend: Some(frontend), ..definition }, source))
+        self.define(&image.content, &image.generated, &run).await.map(|build| Capture::new(image, build))
     }
 }
 
-async fn join_results<T, E, C: FromIterator<T>>(work: impl IntoIterator<Item: Future<Output = Result<T, E>>>) -> Result<C, E> { future::join_all(work).await.into_iter().collect() }
+// --- [PLATFORMS]
+
+async fn parts(registry: &Client, ResolvedImage { image, variants, .. }: &ResolvedImage, digest: &Digest, sources: &Sources) -> Result<Vec<(PinnedImage, NEVec<Platform>)>, RegistryError> {
+    let looking = variants.iter().map(async |variant| {
+        let platform = NEVec::new(variant.platform.clone());
+        let Some(part) = registry.find(&reference(digest, &image.reference, &platform, Some(sources))).await? else { return Ok(None) };
+        let built = registry.resolve(&part.reference).await?.variants;
+        Ok::<_, RegistryError>(built.iter().any(|built| built.manifest == variant.manifest).then_some((part, platform)))
+    });
+    future::join_all(looking).await.into_iter().filter_map(Result::transpose).collect()
+}
+
+// --- [REFERENCES]
+
+fn reference(digest: &Digest, repository: &Reference, platforms: &NEVec<Platform>, sources: Option<&Sources>) -> Reference {
+    let inputs = sources.filter(|sources| !sources.is_empty()).map_or_else(|| digest.clone(), |sources| identity(&(digest, sources)));
+    let platforms = distinct(platforms);
+    match platforms.as_ref().as_slice() {
+        [platform] => with_platform(&tagged(repository, inputs.digest()), platform),
+        platforms => tagged(repository, identity(&(inputs, platforms.iter().map(|platform| platforms::display(platform).to_string()).collect::<Vec<_>>())).digest()),
+    }
+}
+
+fn storage(digest: &Digest, repository: &Reference) -> Reference { tagged(repository, &format!("{}-capture", digest.digest())) }
+
+fn distinct(platforms: &NEVec<Platform>) -> NEVec<Platform> {
+    let mut platforms = platforms.clone().into_nonempty_iter().map(platforms::normalized).collect::<NEVec<_>>();
+    platforms.sort_by_key(|platform| platforms::display(platform).to_string());
+    platforms.dedup_by_key(|platform| platforms::display(platform).to_string());
+    platforms
+}
+
+// --- [OUTCOMES]
+
+async fn all<T, E: Into<BuildError>>(work: impl IntoIterator<Item: Future<Output = Result<T, E>>>) -> Result<Vec<T>, NEVec<BuildError>> { collected(future::join_all(work).await) }
+
+fn collected<T, E: Into<BuildError>>(outcomes: impl IntoIterator<Item = Result<T, E>>) -> Result<Vec<T>, NEVec<BuildError>> {
+    let (done, failed): (Vec<_>, Vec<_>) = outcomes.into_iter().map(|outcome| outcome.map_err(Into::into)).partition_result();
+    NEVec::try_from_vec(failed).map_or(Ok(done), Err)
+}

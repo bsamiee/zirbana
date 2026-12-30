@@ -1,3 +1,5 @@
+use core::iter;
+
 use http::{StatusCode, header::AUTHORIZATION};
 use itertools::Itertools;
 use serde_json::{Map, Value, json};
@@ -37,6 +39,17 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("POST", ["droplets", id, "actions"]) if text(&call.body, "/type") == "snapshot" => {
             drop(create(objects, "snapshots", &json!({ "name": at(&call.body, "/name"), "resource_id": id, "resource_type": "droplet" })));
             json_reply(StatusCode::CREATED, &json!({ "action": complete_action(objects) }))
+        }
+        ("POST", ["droplets", id, "actions"]) if let Some(status) = power(text(&call.body, "/type")) => {
+            let place = format!("droplets/{id}");
+            match objects.resources.get(&place).map(|droplet| droplet["locked"] == true) {
+                None => missing(),
+                Some(true) => failed(StatusCode::UNPROCESSABLE_ENTITY, "Droplet already has a pending event."),
+                Some(false) => {
+                    objects.edit(&place, &json!({ "status": status }));
+                    json_reply(StatusCode::CREATED, &json!({ "action": complete_action(objects) }))
+                }
+            }
         }
         ("POST", ["volumes", id, "actions"]) if text(&call.body, "/type") == "resize" => {
             let is_grown = objects.edit(&format!("volumes/{id}"), &json!({ "size_gigabytes": at(&call.body, "/size_gigabytes") })).is_some();
@@ -95,6 +108,14 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     }
 }
 
+fn power(action: &str) -> Option<&'static str> {
+    match action {
+        "power_on" => Some("active"),
+        "power_off" | "shutdown" => Some("off"),
+        _ => None,
+    }
+}
+
 fn remove_sources(rules: &mut Vec<Value>, closed: &[Value]) {
     for rule in &mut *rules {
         let matching = closed.iter().filter(|other| other["protocol"] == rule["protocol"] && other["ports"] == rule["ports"]);
@@ -125,10 +146,11 @@ fn create(objects: &mut Objects, collection: &str, stated: &Value) -> Value {
     let kind = collection.rsplit('/').next().unwrap_or_default();
     let (number, published) = (objects.next_id(), objects.template(kind).cloned().unwrap_or_default());
     let named = |(field, value): (&String, &Value)| {
-        let is_slug = value.is_string() && at(&published, &format!("/{field}/slug")).is_string();
-        (field.clone(), if is_slug { json!({ "slug": value }) } else { value.clone() })
+        let is_slug = |place: &str| value.is_string() && at(&published, place).is_string();
+        let (stated, repeated) = (if is_slug(&format!("/{field}/slug")) { json!({ "slug": value }) } else { value.clone() }, format!("{field}_slug"));
+        iter::once((field.clone(), stated)).chain(is_slug(&format!("/{repeated}")).then(|| (repeated, value.clone())))
     };
-    let stated = stated.as_object().into_iter().flatten().map(named).collect::<Map<_, _>>();
+    let stated = stated.as_object().into_iter().flatten().flat_map(named).collect::<Map<_, _>>();
     let (field, id) = match kind {
         "domains" => ("name", stated.get("name").cloned().unwrap_or_default()),
         "reserved_ips" => ("ip", json!(format!("203.0.113.{number}"))),

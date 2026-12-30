@@ -1,8 +1,9 @@
 use core::{mem::discriminant, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::Path;
 
-use bollard::models::{ContainerInspectResponse, DeviceInfo, DeviceRequest, HostConfig};
+use bollard::models::{DeviceInfo, DeviceRequest, HostConfig};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use schemars::JsonSchema;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use zirbana_machine::{Machine, MachineError};
 
 use crate::client::Docker;
-use crate::containers::{is_active, name_of, summary_id};
+use crate::containers::{Container, summary_id};
 use crate::errors::DockerError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -45,6 +46,18 @@ pub enum DeviceError {
     Machine(#[from] MachineError),
     #[error(transparent)]
     Docker(#[from] DockerError),
+}
+
+impl DeviceError {
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Machine(source) => source.kind(),
+            Self::Docker(source) => source.kind(),
+            Self::Capacity { .. } => ErrorKind::InvalidInput,
+            Self::Assignments { .. } | Self::Inventory { .. } => ErrorKind::Other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,13 +110,7 @@ fn is_gpu(name: &str) -> bool { name.split_once('=').is_some_and(|(kind, _)| kin
 // --- [OBSERVATION]
 
 impl Accelerators {
-    pub async fn observe(
-        docker: &Docker,
-        machine: &Machine,
-        discovered: Option<&[DeviceInfo]>,
-        bound: NonZero<usize>,
-        workload: impl Fn(&ContainerInspectResponse) -> Option<&str>,
-    ) -> Result<Self, DeviceError> {
+    pub async fn observe(docker: &Docker, machine: &Machine, discovered: Option<&[DeviceInfo]>, bound: NonZero<usize>, workload: impl Fn(&Container) -> Option<&str>) -> Result<Self, DeviceError> {
         const SPECIFICATION: &str = "exec nvidia-ctk cdi generate --format=json --device-name-strategy=index --device-name-strategy=type-index --device-name-strategy=uuid";
         const PROCESSES: &str = r#"
             output=$(nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader) || exit
@@ -114,14 +121,14 @@ impl Accelerators {
         if offered.is_empty() {
             return Ok(Self::default());
         }
-        let (containers, reports) = future::join(active(docker, bound), machine.batch([SPECIFICATION, PROCESSES], [""; 0])).await;
+        let (containers, reports) = future::join(active(docker, bound), machine.batch([SPECIFICATION, PROCESSES])).await;
         let (containers, [specification, processes]) = (containers?, reports?);
         let gpus = parse_cdi_devices(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
         let processes = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?;
         let devices = individual_devices(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
         let assigned = containers.iter().map(|(id, container)| {
-            let holder = workload(container).map_or_else(|| Holder::Container(name_of(container).unwrap_or_default().to_owned()), |name| Holder::Workload(name.to_owned()));
+            let holder = workload(container).map_or_else(|| Holder::Container(container.name.clone()), |name| Holder::Workload(name.to_owned()));
             Ok((id.as_str(), (holder, assigned(container, &gpus, &devices)?)))
         });
         let assigned = assigned.collect::<Result<BTreeMap<_, _>, DeviceError>>()?;
@@ -150,20 +157,16 @@ impl Accelerators {
     }
 }
 
-async fn active(docker: &Docker, bound: NonZero<usize>) -> Result<BTreeMap<String, ContainerInspectResponse>, DockerError> {
+async fn active(docker: &Docker, bound: NonZero<usize>) -> Result<BTreeMap<String, Container>, DockerError> {
     let listed = docker.running_containers().await?;
-    let ids = listed.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
-    let inspected = stream::iter(ids).map(async |id| Ok::<_, DockerError>(docker.container(&id).await?.filter(is_active).map(|container| (id, container))));
+    let ids = listed.iter().map(|summary| summary_id(summary).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+    let inspected = stream::iter(ids).map(async |id| Ok::<_, DockerError>(docker.container(&id).await?.filter(Container::is_active).map(|container| (id, container))));
     inspected.buffer_unordered(bound.get()).try_filter_map(async |container| Ok(container)).try_collect().await
 }
 
-fn assigned<'gpu>(
-    container: &ContainerInspectResponse,
-    gpus: &'gpu BTreeMap<String, BTreeSet<String>>,
-    devices: &BTreeMap<&'gpu BTreeSet<String>, &str>,
-) -> Result<BTreeSet<&'gpu String>, DeviceError> {
-    let (host, environment) = (container.host_config.as_ref(), container.config.as_ref().and_then(|config| config.env.as_deref()));
-    let unknown = || DeviceError::Assignments { container: name_of(container).unwrap_or_default().to_owned() };
+fn assigned<'gpu>(container: &Container, gpus: &'gpu BTreeMap<String, BTreeSet<String>>, devices: &BTreeMap<&'gpu BTreeSet<String>, &str>) -> Result<BTreeSet<&'gpu String>, DeviceError> {
+    let (host, environment) = (container.inspection.host_config.as_ref(), container.inspection.config.as_ref().and_then(|config| config.env.as_deref()));
+    let unknown = || DeviceError::Assignments { container: container.name.clone() };
     let stated = host.map_or_default(|host| requested(host, environment));
     let named = stated.iter().filter(|name| is_gpu(name)).map(|name| gpus.get(name).ok_or_else(unknown)).collect::<Result<Vec<_>, _>>()?;
     let paths = host.into_iter().flat_map(mapped);

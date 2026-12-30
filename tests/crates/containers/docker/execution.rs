@@ -7,7 +7,8 @@ use proptest::prelude::{any, prop_assert, prop_assert_eq};
 use proptest::{bool::weighted, collection::vec};
 use proptest::{property_test, sample::Index};
 use tokio::{runtime::Builder, task::yield_now};
-use zirbana_docker::projects::plan::{Change, Plan, Progress, Resource, Step};
+use zirbana_docker::projects::plan::{Applied, Change, Plan, Removal, Step};
+use zirbana_docker::{Namespace, Project, Resource};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -16,12 +17,12 @@ fn the_executor_limits_concurrency_and_withholds_only_dependents_of_failed_steps
     #[strategy = vec((vec(any::<Index>(), 0..4), weighted(0.25), 0_usize..4), 4..12)] drawn: Vec<(Vec<Index>, bool, usize)>,
     #[strategy = (1_usize..5).prop_filter_map("positive concurrency", NonZero::new)] bound: NonZero<usize>,
 ) {
-    let named = |position: usize| Resource::Container(position.to_string());
+    let named = |position: usize| Resource::Network(position.to_string());
     let edges = drawn.iter().enumerate().map(|(position, (needs, ..))| (named(position), needs.iter().filter(|_| position > 0).map(|need| named(need.index(position))).collect::<BTreeSet<_>>()));
     let edges = edges.collect::<Vec<_>>();
-    let steps = edges.iter().rev().map(|(resource, needs)| Step { change: Change::Remove { resource: resource.clone(), id: resource.name().to_owned() }, needs: needs.clone() });
+    let steps = edges.iter().rev().map(|(resource, needs)| Step { change: Change::Remove(Removal::Network { name: resource.name().to_owned(), id: String::new() }), needs: needs.clone() });
     let log = RefCell::new(Vec::new());
-    let applying = Plan { steps: steps.collect() }.execute(bound, async |change: Change| {
+    let applying = Plan { project: Project::new(Namespace::new("plan"), "shop"), steps: steps.collect() }.execute(bound, async |change: Change| {
         let resource = change.resources().first().clone();
         let (_, fails, pauses) = resource.name().parse::<usize>().ok().and_then(|position| drawn.get(position)).ok_or_else(|| NEVec::new(()))?;
         log.borrow_mut().push((resource.clone(), true));
@@ -31,7 +32,7 @@ fn the_executor_limits_concurrency_and_withholds_only_dependents_of_failed_steps
         log.borrow_mut().push((resource, false));
         (!fails).then(|| vec![String::new()]).ok_or_else(|| NEVec::new(()))
     });
-    let Progress { completed, failed, withheld } = Builder::new_current_thread().build()?.block_on(applying);
+    let Applied { completed, failed, withheld } = Builder::new_current_thread().build()?.block_on(applying);
     let log = log.into_inner();
     let turns = |wanted: &Resource, begins| log.iter().positions(|(resource, start)| resource == wanted && *start == begins).collect::<Vec<_>>();
     for ((resource, needs), (_, fails, _)) in edges.iter().zip(&drawn) {

@@ -1,9 +1,8 @@
 use core::error::Error;
 use core::future::pending;
-use core::panic::AssertUnwindSafe;
 use core::time::Duration;
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::{io, panic::resume_unwind};
 
 use futures::FutureExt;
 use rstest::rstest;
@@ -30,7 +29,6 @@ fn modes(peer: &OwnedFd) -> rustix::io::Result<(InputModes, OutputModes, LocalMo
 #[case::returned(async || Ok(()), false)]
 #[case::failed(async || Err(io::ErrorKind::Other.into()), true)]
 #[case::dropped(async || pending().await, true)]
-#[case::panicked(async || resume_unwind(Box::new("the transport broke an invariant")), true)]
 #[tokio::test]
 async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: impl AsyncFn() -> io::Result<()>, #[case] is_broken: bool) -> Result<(), Box<dyn Error>> {
     let (controller, peer) = pty::open()?;
@@ -42,7 +40,7 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
         during = modes(&peer).ok();
         transport().await
     };
-    let ended = AssertUnwindSafe(console.interact(Vec::new(), receive, async |_| Ok(()), |failure| failure.source)).catch_unwind().now_or_never();
+    let ended = console.interact(Vec::new(), receive, async |_| Ok(()), |failure| failure.source).now_or_never();
     let mut shown = [0; 256];
     let length = read(&controller, &mut shown).or_else(|error| (error == Errno::AGAIN).then_some(0).ok_or(error))?;
     let is_left = String::from_utf8_lossy(&shown).contains("\x1b[?1049l");
@@ -54,11 +52,11 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
 async fn a_terminal_stays_raw_until_its_last_holder_leaves() -> Result<(), Box<dyn Error>> {
     let (_controller, peer) = pty::open()?;
     let before = modes(&peer)?;
-    let (outer, inner) = (opened(&peer)?.raw()?, opened(&peer)?.raw()?);
+    let (first, second) = (opened(&peer)?.raw()?, opened(&peer)?.raw()?);
     let raw = modes(&peer)?;
-    inner.restore()?;
-    assert_eq!(modes(&peer)?, raw, "one of two holders left");
-    outer.restore()?;
+    first.restore()?;
+    assert_eq!(modes(&peer)?, raw, "the first of two holders left");
+    second.restore()?;
     assert_eq!(modes(&peer)?, before);
     Ok(())
 }

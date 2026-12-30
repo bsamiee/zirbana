@@ -7,11 +7,12 @@ Use the words of the capability or protocol, and one word for a concept in the R
 - Name a type or module for the concept it models, and an operation for the result or effect its caller requests
 - Qualify an ambiguous name with what the caller needs (`RecordSet`, `RecordKey`). The module path provides the rest
 - Name a capability with a specific noun in place of `Manager`, `Helper` or `Info`
-- Use verbs for operations, and `is` or `has` for predicates (`Zone::is_delegated`)
+- Use verbs for operations, and `is` or `has` for predicates (`RecordSet::is_proxied`)
 - Use one name across implementations. Distinguish operations with different effects, as `Supplier` does with `create` and `recover`
 - Keep the spelling of a provider at the wire and SDK boundary. Public operations across providers use the terms of the shared contract
 - Use field terms for packages and directories. The product name belongs in the package identifier or executable name alone
-- Name a file for its primary declaration or the concept its declarations share. Catch-all words (`utils`, `helpers`, `common`, `types`) name no concept
+- Name a file for its primary declaration or the concept its declarations share
+- Catch-all words (`utils`, `helpers`, `common`, `types`) name no concept, so no file has such a name
 - Leave out words the enclosing package, folder, module or type states. Nested modules never share one name
 - Name an operation that returns a value for its result (`extent`) and one that acts with a verb (`write`)
 - Rename every reference, string, file and folder in one change
@@ -38,7 +39,7 @@ Trade terms already have a meaning outside this repository. Coined terms have on
 |  [03]   | `keeper` for a process that cleans up | `reaper`              | Testcontainers and Docker        |
 |  [04]   | `held`, `kept`, `named`, `made`       | Noun of the value     | `lease`, `record`, `container`   |
 
-A participle alone (`held`, `refused`, `listed`) says what happened to a value and hides what it is. Bind the noun.
+Participles alone (`held`, `refused`, `listed`) say what happened to a value and hide what it is. Bind the noun.
 
 ## [03]-[LANGUAGES]
 

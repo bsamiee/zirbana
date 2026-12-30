@@ -17,18 +17,19 @@ use zirbana::program::{self, Destination};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Producer, RecordedAddress, Segment};
 use zirbana::resource::connection::{Connection, Encoding, Property};
 use zirbana::values::{Content, Form, Output, SettingValue, Source, View};
-use zirbana_docker::Project;
-use zirbana_placement::placement::Placement;
+use zirbana_placement::connection::{Bindings, Servers};
+use zirbana_placement::services::Hosting;
+use zirbana_reachability::paths::{Caller, Namespace};
 
-use crate::DeploymentError;
 use crate::definition::values::{Program, Suppliers, Unstarted, Values};
 use crate::errors::waiting;
 use crate::grants::Grants;
 use crate::host::paths::EngineHome;
 use crate::machines::daemons::trust;
-use crate::network::connectivity::Connections;
-use crate::plan::inventory::{Inventory, Provision, Reached};
-use crate::state::record::Record;
+use crate::machines::hosts::{Provision, Reached};
+use crate::network::connectivity::Connectivity;
+use crate::plan::inventory::Inventory;
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,7 +86,7 @@ impl From<&program::Input<'_>> for Description {
         let sources = input.content.sources().filter_map(|(_, source)| match source {
             Source::Field(field) => Some(InputSource::Output(field.output.clone())),
             Source::Secret(name) => Some(InputSource::Secret(name.clone().into_owned())),
-            Source::Literal(_) => None,
+            Source::Literal(_) | Source::Authority(..) => None,
         });
         Self { encoding: input.content.encoding, sources: sources.collect() }
     }
@@ -174,7 +175,7 @@ impl From<&Content<'_>> for Visibility {
     fn from(content: &Content<'_>) -> Self {
         let sources = content.sources().map(|(_, source)| match source {
             Source::Literal(SettingValue::Text(_)) => Self::Typed,
-            Source::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) => Self::Public,
+            Source::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) | Source::Authority(..) => Self::Public,
             Source::Secret(_) => Self::Private,
             Source::Field(field) => field.encoding.into(),
         });
@@ -187,6 +188,7 @@ impl From<&Content<'_>> for Visibility {
 #[derive(Clone, Copy)]
 pub(crate) struct MachineAddresses<'plan> {
     pub environment: &'plan Environment,
+    pub grants: &'plan Grants,
     pub inventory: &'plan Inventory,
     pub machines: &'plan BTreeMap<Name, Reached>,
 }
@@ -198,12 +200,14 @@ impl Suppliers for MachineAddresses<'_> {
         let host = declared.and_then(|machine| Reached::host(machine, self.machines.get(id.name()).filter(|_| !is_reconnecting)));
         host.map_or_else(|| Unstarted.machine(id), Ok)
     }
+
+    fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> { self.grants.unplaced_field(contract, property) }
 }
 
 pub(crate) struct Unread;
 
 impl Unread {
-    fn answer<T>() -> Result<T, DeploymentError> { Err(DeploymentError::Reported("the state of this environment could not be read".to_owned())) }
+    fn answer<T>() -> Result<T, DeploymentError> { Err(DeploymentError::reported(FailureClass::Unavailable, "the state of this environment could not be read")) }
 }
 
 impl Suppliers for Unread {
@@ -213,13 +217,13 @@ impl Suppliers for Unread {
 
     fn machine(&self, _: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> { Self::answer() }
 
-    fn workload(&self, _: &Address, _: Property) -> Result<String, DeploymentError> { Self::answer() }
+    fn workload(&self, _: &Address, _: Property) -> Result<Option<String>, DeploymentError> { Self::answer() }
 }
 
 struct Planned<'plan> {
     values: Values<'plan>,
-    connections: Connections<'plan, 'plan>,
-    grants: &'plan Grants,
+    bindings: Bindings<'plan, Hosting>,
+    servers: Servers<'plan>,
     consumer: Address,
     machine: &'plan Id<{ Kind::Machine }>,
     addresses: MachineAddresses<'plan>,
@@ -229,27 +233,25 @@ impl Suppliers for Planned<'_> {
     fn connection(&self, app: &App, key: &Key, property: Property) -> Result<Option<SecretString>, DeploymentError> {
         match self.values.view().binding(app, key) {
             Some((_, Binding::Granted(contract))) => self.granted(contract, property),
-            Some((_, Binding::Existing(_) | Binding::Adopt(_) | Binding::Endpoint(_))) | None => self.connections.field(app, key, property),
+            Some((_, Binding::Existing(_) | Binding::Adopt(_) | Binding::Endpoint(_))) | None => Ok(self.bindings.field(self.values.view(), app, (key, property), &self.servers)?),
         }
     }
 
     fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        self.grants.field((&self.consumer, self.machine.name()), (contract, property), self.connections.access())
+        self.addresses.grants.field((&self.consumer, Some(&self.machine.clone().into())), (contract, property), &self.servers.authorities)
     }
 
     fn machine(&self, id: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> { self.addresses.machine(id) }
 
-    fn workload(&self, workload: &Address, property: Property) -> Result<String, DeploymentError> { self.connections.workload(self.values.view(), workload, property) }
+    fn workload(&self, workload: &Address, property: Property) -> Result<Option<String>, DeploymentError> { Ok(self.servers.workload(workload, property)?) }
+
+    fn authorities(&self) -> &str { &self.servers.authorities }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn placed<'plan>(
-    values: Values<'plan>,
-    (project, record, grants): (&'plan Project, &'plan Record, &'plan Grants),
-    placement: &'plan Placement,
-    addresses: MachineAddresses<'plan>,
-) -> BTreeMap<Address, Inputs> {
+pub(crate) fn placed<'plan>(values: Values<'plan>, connectivity: &'plan Connectivity<'plan>, addresses: MachineAddresses<'plan>) -> BTreeMap<Address, Inputs> {
+    let (placement, project) = (connectivity.placement, connectivity.project);
     inputs(values, |program| {
         let (owner, resources) = (program.owner(), &placement.resources);
         let daemon = resources.daemons.iter().find(|daemon| *owner == Address::from(&daemon.id));
@@ -257,11 +259,12 @@ pub(crate) fn placed<'plan>(
         let on = match owner.segments() {
             [Segment::Container(name)] => resources.containers.iter().filter(|container| container.id.name() == name).map(|container| &container.on).collect(),
             [Segment::Daemon(_)] => daemon.into_iter().map(|daemon| &daemon.on).collect(),
-            _ => placement.processes.iter().filter(|run| *owner == Address::from(&run.process)).flat_map(|run| run.on.keys()).collect::<BTreeSet<_>>(),
+            _ => placement.processes.iter().filter(|run| *owner == Address::from(&run.process)).flat_map(|run| run.on.hosts()).collect::<BTreeSet<_>>(),
         };
         let runs = on.into_iter().map(|machine| {
-            let connections = Connections::planned((machine, project), (values.view(), placement), record, trust.clone());
-            Box::new(Planned { values, connections, grants, consumer: owner.root().clone().into(), machine, addresses }) as Box<dyn Suppliers + 'plan>
+            let (host, namespace) = (Address::from(machine), if trust.is_some() { Namespace::Host } else { Namespace::Container });
+            let servers = connectivity.planned(&Caller { host: &host, namespace, project: &connectivity.own }, trust.clone());
+            Box::new(Planned { values, bindings: Bindings::new(&resources.instances), servers, consumer: owner.root().clone().into(), machine, addresses }) as Box<dyn Suppliers + 'plan>
         });
         NEVec::try_from_vec(runs.collect()).unwrap_or_else(|| nev![Box::new(Unstarted) as Box<dyn Suppliers + 'plan>])
     })
@@ -278,7 +281,7 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
                 Destination::Variable(_) | Destination::File(..) | Destination::Argument(_) | Destination::Mount(..) => owner.clone(),
             };
             let content = match (&input.content.form, &state) {
-                (_, State::Known { value: Some(_) }) | (Form::Source(Source::Secret(_) | Source::Field(_)), _) => None,
+                (_, State::Known { value: Some(_) }) | (Form::Source(Source::Secret(_) | Source::Field(_) | Source::Authority(..)), _) => None,
                 (Form::Source(Source::Literal(_)) | Form::Join(_) | Form::Json(_) | Form::Toml(_) | Form::Base64(_) | Form::Endpoint(_), _) => Some(input.content.to_string()),
             };
             let read = Input { description: Description::from(input), declared: place(&input.content.at.subject), content, state };

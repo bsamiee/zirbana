@@ -1,21 +1,29 @@
-#![feature(default_field_values, deref_patterns, normalize_lexically)]
+#![feature(default_field_values, normalize_lexically)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod csharp;
+mod access;
+mod csharp;
+mod descriptions;
 mod discovery;
 mod errors;
 mod generated_files;
 mod messages;
-pub mod python;
-#[cfg(feature = "postgres")]
+mod names;
+pub mod openapi;
+pub mod protobuf;
+mod python;
 pub mod queries;
-pub mod rust;
-pub mod typescript;
-mod variables;
+mod reader;
+mod rust;
+mod typescript;
+mod writer;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use discovery::{Library, Reader, SourceTree, Target, Toolchain};
-pub use errors::ProjectError;
+pub use access::Library;
+pub use descriptions::{Calls, Interface, InterfaceError, Variables};
+pub use discovery::{SourceTree, Toolchain};
+pub use errors::{ProjectError, RenderError};
 pub use generated_files::Written;
+pub use reader::{Inputs, Language, Reader};

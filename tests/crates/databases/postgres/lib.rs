@@ -17,9 +17,10 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::{Docker, DockerError, Host, Label, Namespace, Project};
-use zirbana_docker_tests::{Object, docker, own, unique_name};
-use zirbana_postgres::docker::{Configuration, Container};
+use zirbana_docker_tests::{Object, Service, docker, own, unique_name};
+use zirbana_postgres::docker::{Configuration, Container, Evaluation, Instance};
 use zirbana_postgres::installation::ADMINISTRATOR;
+use zirbana_postgres::pgbackrest::{Archiving, Policy, Repository, S3Login, Store, UriStyle};
 use zirbana_postgres::{Hosting, PostgresError, Server};
 use zirbana_registry::PinnedImage;
 
@@ -48,6 +49,23 @@ CREATE EVENT TRIGGER cut_before ON ddl_command_start EXECUTE FUNCTION observed.s
 CREATE EVENT TRIGGER cut_after ON ddl_command_end EXECUTE FUNCTION observed.spring();
 ";
 
+const REPLICATION: &str = r#"
+exec 2>&1
+install --directory --owner=postgres --group=postgres --mode=0700 /var/lib/postgresql "$PGDATA" /run/postgresql
+exec gosu postgres sh -ec '
+serve() {
+    pg_ctl --silent --pgdata="$1" --log="/tmp/$2.log" \
+        --options="-c port=$3 -c primary_slot_name=$2 -c listen_addresses=0.0.0.0 -c archive_mode=on -c archive_command=\"test ! -e /tmp/unreachable\"" start
+}
+initdb --username=postgres --auth=trust --no-sync >/dev/null
+echo "host all all all trust" >>"$PGDATA/pg_hba.conf"
+serve "$PGDATA" main 5432
+pg_basebackup --dbname="application_name=standby" --pgdata=/var/lib/postgresql/standby --write-recovery-conf --create-slot --slot=standby --checkpoint=fast --no-sync
+serve /var/lib/postgresql/standby standby 5433
+touch /tmp/ready
+exec sleep infinity'
+"#;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [SHARED_SERVER]
@@ -57,23 +75,30 @@ pub struct SharedServer {
     pub port: NonZero<u16>,
     docker: Docker,
     project: Project,
+    image: PinnedImage,
 }
 
 impl SharedServer {
     pub fn of_this_run() -> Result<Self, Box<dyn Error>> {
         let stated = |name: &str| env::var(name).map_err(|_| format!("{name} is not set. Run this case through `cargo nextest run --profile host`, which starts the server"));
-        Ok(Self { port: stated("ZIRBANA_TESTS_POSTGRES")?.parse()?, docker: engine()?, project: Project::new(NAMESPACE, stated("NEXTEST_RUN_ID")?) })
+        Ok(Self { port: stated("ZIRBANA_TESTS_POSTGRES")?.parse()?, docker: engine()?, project: Project::new(NAMESPACE, stated("NEXTEST_RUN_ID")?), image: image(NAME)? })
     }
+
+    #[must_use]
+    pub fn container(&self) -> String { self.project.container_name(NAME) }
 
     #[must_use]
     pub fn login(&self, database: &str) -> PgConnectOptions { options(self.port, ADMINISTRATOR, &PASSWORD.into(), database) }
 
     #[must_use]
-    pub const fn server<'server>(&'server self, owner: &'server str, password: &'server SecretString) -> Server<'server> {
+    pub const fn server<'server>(&'server self, owner: &'server str, password: &'server SecretString) -> Instance<'server> {
         let administrator = zirbana_postgres::Connection { port: self.port, password, .. };
-        let hosting = Hosting::SelfHosted { pooler: None, former_administrator: None, container: Some(Container { docker: &self.docker, project: &self.project, name: NAME }) };
-        Server { administrator, hosting, owner, reserved_schemas: &["observed"], concurrency: const { NonZero::new(4).unwrap() }, .. }
+        let server = Server { administrator, hosting: Hosting::SelfHosted { pooler: None }, owner, reserved_schemas: &["observed"], concurrency: const { NonZero::new(4).unwrap() }, .. };
+        Container { docker: &self.docker, project: &self.project, name: NAME, .. }.server(server)
     }
+
+    #[must_use]
+    pub const fn evaluation(&self) -> Evaluation<'_> { Evaluation { docker: &self.docker, namespace: &self.project.namespace, image: &self.image } }
 
     pub async fn administer(&self, statement: impl Into<String>) -> Result<(), sqlx::Error> {
         let mut administrator = PgConnection::connect_with(&self.login(ADMINISTRATOR)).await?;
@@ -112,7 +137,7 @@ impl SharedServer {
     pub async fn output(&self, database: &str, command: &[&str]) -> Result<String, Box<dyn Error>> {
         let environment = [("PGUSER", ADMINISTRATOR), ("PGPASSWORD", PASSWORD), ("PGDATABASE", database)].map(|(name, value)| format!("{name}={value}"));
         let program = ExecConfig { cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), env: Some(environment.into()), ..ExecConfig::default() };
-        Ok(String::from_utf8(self.docker.output(&self.project.container_name(NAME), program).await?)?)
+        Ok(String::from_utf8(self.docker.output(&self.container(), program).await?)?)
     }
 
     pub async fn definition(&self, database: &str, schemas: &str) -> Result<BTreeSet<String>, Box<dyn Error>> {
@@ -144,20 +169,26 @@ impl OwnServer {
         loop {
             match Box::pin(server.server().run(&server.configuration)).await {
                 Err(PostgresError::Docker(deref!(DockerError::PortAllocated { .. }))) => server.ports = unused_ports()?,
-                started => break Ok(started.map(|()| server)?),
+                started => break Ok(started.map(|_| server)?),
             }
         }
+    }
+
+    pub async fn archived(store: &Service, archiving: &Archiving) -> Result<Self, Box<dyn Error>> {
+        let server = Self::of(Configuration { image: image("postgres")?, archiving: Some(archiving.clone()), memory: const { NonZero::new(1 << 30) }, .. }).await?;
+        docker(&["network", "connect", &server.project.network().name, &store.container], "")?;
+        Ok(server)
     }
 
     #[must_use]
     pub fn container(&self) -> String { self.project.container_name(NAME) }
 
     #[must_use]
-    pub const fn server(&self) -> Server<'_> {
+    pub const fn server(&self) -> Instance<'_> {
         let [port, pooler] = self.ports;
         let administrator = zirbana_postgres::Connection { port, password: &self.password, .. };
-        let hosting = Hosting::SelfHosted { pooler: Some(pooler), former_administrator: None, container: Some(Container { docker: &self.docker, project: &self.project, name: NAME }) };
-        Server { administrator, hosting, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. }
+        let server = Server { administrator, hosting: Hosting::SelfHosted { pooler: Some(pooler) }, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. };
+        Container { docker: &self.docker, project: &self.project, name: NAME, .. }.server(server)
     }
 
     #[must_use]
@@ -169,6 +200,21 @@ impl OwnServer {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn image(name: &str) -> Result<PinnedImage, Box<dyn Error>> { Ok(zirbana_docker_tests::image(name)?.parse()?) }
+
+pub fn archive_in(start: fn(&str, &str) -> io::Result<Service>, objective: Duration) -> Result<(Service, Archiving), Box<dyn Error>> {
+    const BUCKET: &str = "archives";
+    const DAY: Duration = Duration::from_hours(24);
+    let (id, secret) = ("archiver", "archiver-secret");
+    let store = start(id, secret)?;
+    let (network, login, url) = (format!("container:{}", store.container), format!("{id}:{secret}"), format!("http://127.0.0.1:{}/{BUCKET}", store.port));
+    let request = ["--fail", "--silent", "--show-error", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", &login, "--request", "PUT", &url];
+    docker(&[&["run", "--rm", "--network", &network, "--entrypoint=curl", &zirbana_docker_tests::image("curl")?], &request[..]].concat(), "")?;
+    let login = S3Login::AccessKey { id: id.into(), secret: secret.into(), token: None };
+    let bucket = Store::S3 { endpoint: format!("http://{}:{}", store.container, store.port).parse()?, region: "us-east-1".to_owned(), bucket: BUCKET.to_owned(), uri_style: UriStyle::Path, login };
+    let repository = Repository { store: bucket, path: "production".to_owned(), authority: None, passphrase: Some("correct horse".into()) };
+    let policy = Policy { objective, every: DAY, full: 7 * DAY, keep: 14 * DAY };
+    Ok((store, Archiving { stanza: "shop.main".to_owned().try_into()?, repository, policy, .. }))
+}
 
 fn engine() -> Result<Docker, DockerError> { Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET))) }
 
@@ -186,6 +232,17 @@ pub fn oldest_server() -> Result<NonZero<u16>, Box<dyn Error>> {
     docker(&["run", "--detach", "--name", &name, "--publish=127.0.0.1::5432", "--tmpfs=/var/lib/postgresql", &password, &zirbana_docker_tests::image("postgres_18")?], "")?;
     docker(&["exec", &name, "sh", "-c", "until pg_isready --quiet --host=127.0.0.1; do sleep 0.1; done"], "")?;
     Ok(NonZero::try_from(docker(&["port", &name, "5432/tcp"], "")?.parse::<SocketAddr>()?.port())?)
+}
+
+pub fn replicated_server() -> Result<[NonZero<u16>; 2], Box<dyn Error>> {
+    let (name, image) = (unique_name("zirbana-postgres")?, zirbana_docker_tests::image("postgres")?);
+    let run =
+        ["run", "--detach", "--init", "--name", &name, "--publish=127.0.0.1::5432", "--publish=127.0.0.1::5433", "--tmpfs=/var/lib/postgresql:size=2g", "--entrypoint=sh", &image, "-ec", REPLICATION];
+    docker(&run, "")?;
+    let ready = docker(&["exec", &name, "timeout", "60", "sh", "-c", "until test -e /tmp/ready; do sleep 0.1; done"], "");
+    ready.map_err(|failure| format!("{failure}{}", docker(&["logs", &name], "").unwrap_or_default()))?;
+    let port = |inner: &str| Ok::<_, Box<dyn Error>>(NonZero::try_from(docker(&["port", &name, inner], "")?.parse::<SocketAddr>()?.port())?);
+    Ok([port("5432/tcp")?, port("5433/tcp")?])
 }
 
 // --- [SESSIONS]
@@ -220,6 +277,11 @@ pub async fn until(pool: &PgPool, condition: impl AsRef<str>) -> Result<(), Box<
 }
 
 // --- [INTERRUPTION]
+
+pub async fn both<One, Other, E>(one: impl Future<Output = Result<One, E>>, other: impl Future<Output = Result<Other, E>>) -> Result<(One, Other), E> {
+    let (one, other) = tokio::join!(one, other);
+    Ok((one?, other?))
+}
 
 pub async fn cut_at_each_statement<T>(pool: &PgPool, change: impl AsyncFn() -> Result<T, PostgresError>, stands: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
     sqlx::raw_sql(CUTS).execute(pool).await?;

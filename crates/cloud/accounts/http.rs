@@ -1,19 +1,22 @@
-use core::{cell::RefCell, convert::identity, error::Error, fmt, time::Duration};
+use core::any::{Any, TypeId};
+use core::{cell::RefCell, convert::identity, fmt, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::io;
+use std::sync::{Arc, OnceLock, nonpoison};
 
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::{BoxFuture, OptionFuture};
-use futures::{FutureExt, Stream, TryFutureExt, TryStreamExt, stream};
+use futures::{FutureExt, Stream, TryStreamExt, stream};
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use serde_path_to_error::Track;
-use tokio::{sync::Mutex, task_local, time::Instant};
+use tokio::sync::{Mutex, OnceCell};
+use tokio::{task_local, time::Instant};
 use uuid::Uuid;
 
 use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
@@ -28,6 +31,17 @@ task_local! {
 }
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct Cache(Arc<nonpoison::Mutex<BTreeMap<(TypeId, String), Arc<dyn Any + Send + Sync>>>>);
+
+impl Cache {
+    pub async fn get<T, E>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
+    where T: Clone + Send + Sync + 'static {
+        let slot = Arc::clone(self.0.lock().entry((TypeId::of::<T>(), key.to_owned())).or_insert_with(|| Arc::<OnceCell<T>>::default()));
+        slot.downcast::<OnceCell<T>>().unwrap_or_default().get_or_try_init(|| load()).await.cloned()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Grant {
@@ -84,28 +98,46 @@ pub struct Client {
     pub(crate) host: String,
     pub(crate) endpoint: Url,
     login: Arc<Login>,
+    headers: HeaderMap,
+    leaves_unnamed_limits: bool,
     #[debug(skip)]
-    fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync>>,
+    fence: Option<Arc<dyn Fn() -> BoxFuture<'static, io::Result<()>> + Send + Sync>>,
+    pub cache: Cache,
 }
 
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::new(Login::Fixed(None)), fence: None })
+        Ok(Self {
+            provider,
+            http,
+            host: endpoint.authority().to_owned(),
+            endpoint,
+            login: Arc::new(Login::Fixed(None)),
+            headers: HeaderMap::new(),
+            leaves_unnamed_limits: false,
+            fence: None,
+            cache: Cache::default(),
+        })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
-    pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> { Ok(Self { login: Arc::new(Login::Fixed(Some(Grant::new(self.provider, scheme, token, None)?))), ..self }) }
+    pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
+        Ok(Self { login: Arc::new(Login::Fixed(Some(Grant::new(self.provider, scheme, token, None)?))), cache: Cache::default(), ..self })
+    }
 
     #[must_use]
-    pub fn fenced<F, E>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
-    where
-        F: Future<Output = Result<(), E>> + Send + 'static,
-        E: Into<Box<dyn Error + Send + Sync>>,
-    {
-        Self { fence: Some(Arc::new(move || fence().err_into().boxed())), ..self }
+    pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where F: Future<Output = io::Result<()>> + Send + 'static {
+        Self { fence: Some(Arc::new(move || fence().boxed())), ..self }
     }
+
+    #[must_use]
+    pub fn with_headers(self, headers: HeaderMap) -> Self { Self { headers, ..self } }
+
+    #[must_use]
+    pub fn leaving_unnamed_limits(self) -> Self { Self { leaves_unnamed_limits: true, ..self } }
 
     #[must_use]
     pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
@@ -113,7 +145,7 @@ impl Client {
             Login::Fixed(grant) => Mutex::new(grant.clone()),
             Login::Issued { .. } => Mutex::default(),
         };
-        Self { login: Arc::new(Login::Issued { credential_key: Uuid::new_v4().to_string(), issuer, cached_grant }), ..self }
+        Self { login: Arc::new(Login::Issued { credential_key: Uuid::new_v4().to_string(), issuer, cached_grant }), cache: Cache::default(), ..self }
     }
 
     pub fn url<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
@@ -134,7 +166,7 @@ impl Client {
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.url(path)?)) }
 
-    pub(crate) fn to(&self, method: Method, link: &str) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.within(link)?)) }
+    pub fn to(&self, method: Method, link: &str) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.within(link)?)) }
 
     pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, false).await }
 
@@ -163,6 +195,7 @@ impl Client {
         let hop = async |address: &Url| {
             let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(address, "a streamed body cannot be sent again"))?;
             copy.url_mut().clone_from(address);
+            copy.headers_mut().extend(self.headers.clone());
             copy.headers_mut().extend(authorization.map(|held| (AUTHORIZATION, held.clone())));
             let call = || Call { provider: self.provider, endpoint: Box::new(address.clone()) };
             let exchange_error = |source| ProviderError::Exchange { call: call(), source };
@@ -186,7 +219,7 @@ impl Client {
         };
         let is_repeatable = |failure: &reqwest::Error| is_read || Answer::of(failure).is_unsent;
         let is_due = |left: &Result<Response, ProviderError>| match left {
-            Ok(_) => true,
+            Ok(answer) => !self.leaves_unnamed_limits || answer.status != StatusCode::TOO_MANY_REQUESTS || answer.retry_after().is_some(),
             Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && is_repeatable(source) && !matches!(reachability(&self.host), Some(Err(_))),
             Err(_) => false,
         };
@@ -266,7 +299,7 @@ impl Response {
 
     pub(crate) fn refused(self) -> ProviderError {
         let body = String::from_utf8_lossy(self.body.get(..4096).unwrap_or(&self.body)).into_owned();
-        ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, body }
+        ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, codes: Vec::new(), body }
     }
 
     pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }

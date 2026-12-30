@@ -6,9 +6,9 @@ use google_cloud_compute_v1::model::router_nat::{NatIpAllocateOption, SourceSubn
 use google_cloud_compute_v1::model::{self, Router, RouterNat, RouterNatSubnetworkToNat, Subnetwork};
 use google_cloud_compute_v1::{model::router_nat_subnetwork_to_nat::SourceIpRangesToNat, model::routers::PatchRequest};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Native, current, last};
+use zirbana_accounts::google::compute_engine::{Native, current, last};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission, uncontended};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission, uncontended};
 
 use super::{PROVIDER, is_stale, linked, regional_resource_path};
 use crate::networks::{NAME, named};
@@ -21,7 +21,7 @@ impl Kind<Project> for NatGateway {
     type Native = Router;
 
     const ENDPOINT: &'static str = NAME;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { replaces_addresses: true, ..NatGatewayCapabilities::default() } }
 
@@ -45,7 +45,7 @@ impl Kind<Project> for NatGateway {
             reserved.and_then(|reserved| reserved.address?.parse().ok()).ok_or_else(|| ProviderError::incomplete(PROVIDER, link))
         }));
         let addresses = addresses.await.into_iter().collect::<Result<_, _>>()?;
-        let gateway = Self { state: State::Active, size: None, placements: placements.collect(), addresses, timeouts: native.nats.first().map_or_default(timeouts) };
+        let gateway = Self { state: State::Active, size: None, placements: placements.collect(), uplink: None, addresses, timeouts: native.nats.first().map_or_default(timeouts) };
         native.observation(true, gateway)
     }
 
@@ -65,7 +65,7 @@ impl Kind<Project> for NatGateway {
             let nats = native.nats.into_iter().map(|nat| if serves(&nat) { configure_nat(nat, wanted, &addresses) } else { nat });
             PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
         };
-        uncontended(is_stale, send).await.map(Some)
+        uncontended(project.limits(), is_stale, send).await.map(Some)
     }
 }
 

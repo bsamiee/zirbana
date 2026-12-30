@@ -1,0 +1,49 @@
+[package]
+name = "zirbana-k3s"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Install, upgrade, repair and recover K3s clusters on Linux hosts with a quorum of their control plane at every step"
+keywords = ["k3s", "kubernetes", "cluster", "etcd"]
+categories = ["asynchronous", "network-programming"]
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+base64 = { workspace = true, features = ["std"] }
+bytesize.workspace = true
+derive_more = { workspace = true, features = ["display", "from"] }
+futures = { workspace = true, features = ["alloc"] }
+hex = { workspace = true, features = ["std"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+k8s-openapi = { workspace = true, features = ["latest"] }
+kube = { workspace = true, features = ["client"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
+zirbana-accounts = { workspace = true, features = ["aws-sdk"] }
+zirbana-filesystem = { workspace = true, features = ["downloads"] }
+zirbana-firewall.workspace = true
+zirbana-kubernetes.workspace = true
+zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-object-storage = { workspace = true, features = ["client"] }
+zirbana-service-manager = { workspace = true, features = ["manager"] }
+
+[lints]
+workspace = true

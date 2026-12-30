@@ -1,14 +1,16 @@
-use core::num::NonZero;
+use core::{num::NonZero, str::FromStr};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use zirbana_costs::rates::Rate;
 
 use self::upkeep::Upkeep;
-use crate::environment::Scope;
-use crate::errors::{Refusal, Site, circular, prefixed};
-use crate::names::{Host, UserName, VariableName, text};
-use crate::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
+use crate::errors::{InvalidValue, Refusal, Site, prefixed};
+use crate::names::{Host, Name, UserName, VariableName, text};
+use crate::provider::{Login, Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
-use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use crate::schema::{builder, record, words};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -30,13 +32,18 @@ pub struct Machine {
     pub upkeep: Upkeep = Upkeep { .. },
     #[schemars(description = "Boot disk for a new AWS, Azure, Google Cloud or Incus machine.")]
     pub boot: Option<BootDisk> = None,
+    #[schemars(description = "Place that fails as a whole, such as a building or a rack. Copies and standbys are spread over machines whose sites differ. Defaults to the zone or region \
+        that the supplier names. Over SSH it is unknown until you state it.")]
+    pub site: Option<Name> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+    #[schemars(skip)]
+    pub pool: Option<Id<{ Kind::MachinePool }>> = None,
 }
 
-#[record]
+#[record(PartialOrd, Ord)]
 #[schemars(description = "Capacity and optional provider disk type for the boot disk of a new machine.")]
 pub struct BootDisk {
     pub size: Size,
@@ -46,13 +53,19 @@ pub struct BootDisk {
 
 impl Machine {
     #[must_use]
+    pub fn declaration(&self) -> Address { self.pool.as_ref().map_or_else(|| Address::from(&self.id), Address::from) }
+
+    #[must_use]
+    pub const fn is_permanent(&self) -> bool { self.pool.is_none() }
+
+    #[must_use]
     pub fn reach(&self) -> Reach<'_> {
         let login = |user: &Option<UserName>, port: Option<NonZero<u16>>| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: None };
         let server = |private| ServerConnection { private, ..login(&self.connection.user, self.connection.port) };
         match (&self.capacity, &self.origin) {
             (Capacity::Ssh(Ssh { host, user, port }), _) => Reach::Direct(host, login(user, *port)),
             (_, Origin::Existing(_) | Origin::Adopt(_)) => Reach::Found(server(self.connection.private)),
-            (capacity, Origin::Create) => match capacity.offering().filter(|offering| offering.launches) {
+            (_, Origin::Create) => match self.launch() {
                 Some(offering) => Reach::Created(server(self.connection.private.or(Some(offering.private)))),
                 None => Reach::Priced,
             },
@@ -62,50 +75,39 @@ impl Machine {
     #[must_use]
     pub fn server(&self) -> Option<ServerConnection> { if let Reach::Created(login) | Reach::Found(login) = self.reach() { Some(login) } else { None } }
 
-    pub(crate) fn check<'machine>(&'machine self, at: &Site, scope: &Scope<'_>) -> impl Iterator<Item = Refusal> + use<'machine> {
-        let Self { id, capacity, connection: Connection { user, port, private, .. }, origin, .. } = self;
-        let (is_direct, exists) = (matches!(capacity, Capacity::Ssh(_)), origin.id().is_some());
-        let launched = capacity.offering().filter(|offering| offering.launches);
-        let created = launched.filter(|_| !exists);
-        let is_attached = || scope.environment.subnets_for(id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(capacity)));
+    pub(crate) fn unserved(&self) -> Option<String> { (self.reach() == Reach::Priced).then(|| format!("`{}` has a price but no server to deploy to", self.id)) }
 
+    pub(crate) fn launch(&self) -> Option<Offering<'_>> { self.capacity.offering().filter(|offering| offering.launches && self.origin == Origin::Create) }
+
+    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+        let Self { capacity, connection: Connection { user, port, private, .. }, boot, origin, .. } = self;
+        let (id, launch) = (self.declaration(), self.launch());
+        let (is_direct, exists) = (matches!(capacity, Capacity::Ssh(_)), origin.id().is_some());
         let issued = (is_direct && exists).then(|| format!("`{id}` is reached over SSH, where no provider issues a native ID. Drop `existing` or `adopt`"));
-        let relaunched = launched.filter(|_| exists).map(|_| format!("`{id}` names a server that exists. Drop its `launch` or `order`, or its native ID"));
-        let lacking = created.and_then(|offering| offering.lacks).map(|lacks| format!("`{id}` needs {lacks} to launch in"));
-        let loose = created.filter(|offering| offering.unattached && !is_attached());
-        let loose = loose.map(|_| format!("`{id}` has no network to launch in. State one in `launch`, or list `{id}` in a subnet of a network at its provider"));
-        let unpaired = created.is_some() && matches!(capacity, Capacity::Digitalocean(digitalocean::Droplet { launch: Some(digitalocean::Launch { subnet: Some(_), vpc: None, .. }), .. }));
-        let unpaired = (unpaired && !is_attached()).then(|| format!("`{id}` states a subnet without the VPC that holds it. State `vpc` beside it"));
+        let relaunched = capacity.offering().filter(|offering| offering.launches && exists);
+        let relaunched = relaunched.map(|_| format!("`{id}` names a server that exists. Drop its `launch` or `order`, or its native ID"));
+        let lacking = launch.and_then(|offering| offering.lacks).map(|lacks| format!("`{id}` needs {lacks} to launch in"));
         let doubled = (is_direct && (user.is_some() || port.is_some() || private.is_some()))
             .then(|| format!("`{id}` is reached over SSH. State its `user` and `port` in `ssh`, and drop `private`, which is for a provider's server"));
-        let unnamed = created.and_then(|offering| offering.login.refused(user.as_ref())).map(|reason| format!("`{id}` {reason}"));
-        let is_closed = created.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
+        let unnamed = launch.and_then(|offering| offering.login.refused(user.as_ref())).map(|reason| format!("`{id}` {reason}"));
+        let is_closed = launch.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
         let closed = is_closed.then(|| format!("`{id}` launches with SSH on port {} alone. Another port needs a post-install script in the order that sets it", Ssh::default_port()));
-        let boot = self.boot.as_ref().and_then(|boot| match capacity {
-            Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) if created.is_none() => Some("state a launch image to size a new boot disk"),
+        let boot = boot.as_ref().and_then(|boot| match capacity {
+            Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) if launch.is_none() => Some("state a launch image to size a new boot disk"),
             Capacity::Incus(_) if boot.kind.is_some() => Some("the Incus storage pool fixes the boot disk type"),
             Capacity::Azure(_) if boot.kind.as_ref().is_some_and(|kind| kind.iops.is_some() || kind.throughput.is_some()) => Some("Azure fixes the IOPS and throughput of a boot disk from its type"),
             Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) => None,
             Capacity::Digitalocean(_) | Capacity::Hostinger(_) => Some("the provider fixes the boot disk from the machine size"),
             Capacity::Ssh(_) => Some("an SSH machine already has a boot disk"),
         });
-
-        let ssh = self.reach().login();
-        let networks = scope.environment.subnets_for(id).map(|(network, _)| network).collect::<Vec<_>>();
-        let sources = networks.iter().copied().map(Some).chain(networks.is_empty().then_some(None)).any(|network| !scope.environment.operator_ranges(network).is_empty());
-        let missing = (self.upkeep.firewall && ssh.as_ref().is_some_and(|login| login.private != Some(true) || networks.is_empty()) && !sources)
-            .then(|| format!("`{id}` needs SSH source ranges in `operators` of its network or environment"));
         at.faults([
             (&["capacity"], issued),
             (&["capacity"], relaunched),
             (&["capacity"], lacking),
-            (&["capacity"], loose),
-            (&["capacity", "digitalocean.droplet", "launch", "subnet"], unpaired),
             (&["connection"], doubled),
             (&["connection", "user"], unnamed),
             (&["connection", "port"], closed),
             (&["boot"], boot.map(|reason| format!("`{id}`: {reason}"))),
-            (&["upkeep", "firewall"], missing),
         ])
     }
 }
@@ -128,7 +130,7 @@ impl Reach<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, crate::Rewrite)]
 pub struct ServerConnection {
     pub user: UserName,
     pub port: NonZero<u16>,
@@ -247,6 +249,8 @@ text! {
     Compression(verbatim "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
 }
 
+crate::Rewrite! { PublicKey, Certificate, KeyExchange, HostKeyAlgorithm, Cipher, Mac, Compression }
+
 // --- [CAPACITY]
 
 #[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
@@ -282,7 +286,7 @@ pub enum Capacity {
 }
 
 impl Capacity {
-    fn offering(&self) -> Option<Offering<'_>> {
+    pub(crate) fn offering(&self) -> Option<Offering<'_>> {
         match self {
             Self::Ssh(_) => None,
             Self::Digitalocean(spec) => Some(spec.offering()),
@@ -306,97 +310,117 @@ impl Capacity {
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Offering<'machine> {
-    pub(crate) scope: ProviderScope<'machine>,
-    pub(crate) launches: bool,
-    pub(crate) lacks: Option<&'static str> = None,
-    pub(crate) login: Login = Login::Any,
-    pub(crate) unattached: bool = false,
-    pub(crate) subnet: Option<&'machine str> = None,
-    pub(crate) private: bool = false,
-    pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
-    pub(crate) options: &'static [AssetOption] = &[],
+// --- [POOLS]
+
+#[record]
+#[schemars(
+    description = "Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as `machine:burst-1`.",
+    transform = builder(&["id", "capacity", "max"])
+)]
+pub struct MachinePool {
+    pub id: Id<{ Kind::MachinePool }>,
+    #[schemars(description = "Server that each member is, with its `launch` or `order`.")]
+    pub capacity: Capacity,
+    #[schemars(description = "Most members at one time.")]
+    pub max: NonZero<u16>,
+    #[schemars(description = "Members to keep while the work fits without them. Defaults to none.")]
+    pub min: u16 = 0,
+    #[schemars(description = "Most that all members may cost together. The engine then orders no member without a known price in this currency. Omit to limit their number alone.")]
+    pub spend: Option<Rate> = None,
+    #[schemars(description = "Time for which the work has to fit without a member before it leaves. Defaults to 10 minutes.")]
+    pub stabilization: Duration = Duration::from_secs(const { NonZero::new(600).unwrap() }),
+    #[schemars(description = "SSH login, authentication, host verification, routing, and connection settings of each member.")]
+    pub connection: Connection = Connection { .. },
+    #[serde(skip_serializing_if = "Upkeep::is_empty")]
+    pub upkeep: Upkeep = Upkeep { .. },
+    #[schemars(description = "Boot disk of each member at AWS, Azure, Google Cloud or Incus.")]
+    pub boot: Option<BootDisk> = None,
+    #[schemars(description = "Place that fails as a whole and holds every member, such as a building. Defaults to the zone or region that the supplier names for each.")]
+    pub site: Option<Name> = None,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Login {
-    Any,
-    Root,
-    Stated,
-    Unprivileged,
+impl MachinePool {
+    fn member(pool: &Name, number: u16) -> Result<Id<{ Kind::Machine }>, InvalidValue> { Id::parse_name(&format!("{pool}-{number}")) }
+
+    pub(crate) fn members(&self) -> impl Iterator<Item = Machine> {
+        let Self { id, capacity, max, connection, upkeep, boot, site, options, .. } = self;
+        (1..=max.get()).filter_map(move |number| {
+            let former = options.aliases.iter().filter_map(|former| Id::<{ Kind::MachinePool }>::try_from(&former.0).ok());
+            let aliases = former.filter_map(|pool| Some(Address::from(&Self::member(pool.name(), number).ok()?).into())).collect();
+            Some(Machine {
+                id: Self::member(id.name(), number).ok()?,
+                capacity: capacity.clone(),
+                connection: connection.clone(),
+                upkeep: upkeep.clone(),
+                boot: boot.clone(),
+                site: site.clone(),
+                options: ResourceOptions { aliases, ..*options },
+                pool: Some(id.clone()),
+                ..
+            })
+        })
+    }
+
+    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+        let Self { id, capacity, max, min, spend, boot, connection, .. } = self;
+        let unnamed = Self::member(id.name(), max.get()).err().map(|_| format!("`{id}` is too long a name to give its member {max} one of its own"));
+        let is_ordered = capacity.offering().is_some_and(|offering| offering.launches);
+        let unordered = (!is_ordered).then(|| format!("`{id}` orders its members. State the `launch` or `order` of its capacity"));
+        let inverted = (*min > max.get()).then(|| format!("{min} members are more than the {max} of `max`"));
+        let is_single = matches!(capacity, Capacity::Azure(azure::VirtualMachine { launch: Some(azure::Launch { network_interface: Some(_), .. }), .. }));
+        let joined = (is_single && max.get() > 1).then(|| format!("one network interface serves one member. Let a subnet list `{id}` in its place"));
+        let is_unsized = spend.is_some() && boot.is_none() && matches!(capacity, Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_));
+        let unpriced = is_unsized.then(|| "this supplier charges for the boot disk apart, so a member without a stated size has no known price. State `boot`".to_owned());
+        let is_pinned = matches!(connection.host, Some(HostIdentity::Key(_)));
+        let pinned = is_pinned.then(|| "each member has a host key of its own. Leave this one out, or state the `hostAuthority` that signs them".to_owned());
+        let launch = &["capacity", "azure.virtualMachine", "launch", "networkInterface"];
+        at.faults([(&["id"], unnamed), (&["capacity"], unordered), (launch, joined), (&["min"], inverted), (&["spend"], unpriced), (&["connection", "host"], pinned)])
+    }
 }
 
-impl Login {
-    fn refused(self, user: Option<&UserName>) -> Option<&'static str> {
-        let is_root = user.is_none_or(|user| *user == UserName::default());
+#[expect(clippy::module_name_repetitions, reason = "`Machine` is the machine itself")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, crate::Rewrite)]
+#[schemars(untagged, inline)]
+pub enum MachineReference {
+    Machine(Id<{ Kind::Machine }>),
+    Pool(Id<{ Kind::MachinePool }>),
+}
+
+impl MachineReference {
+    #[must_use]
+    pub fn includes(&self, machine: &Machine) -> bool {
         match self {
-            Self::Any => None,
-            Self::Root => (!is_root).then_some("launches with `root` alone. Another login needs a post-install script in the order that creates it"),
-            Self::Stated => user.is_none().then_some("needs the login its image or launch supplies, such as `ubuntu`"),
-            Self::Unprivileged => is_root.then_some("needs a login other than `root`, such as `deploy`, as a new server of this provider accepts no `root`"),
+            Self::Machine(id) => *id == machine.id,
+            Self::Pool(pool) => machine.pool.as_ref() == Some(pool),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub(crate) enum AssetOption {
-    #[display("a resource group")]
-    ResourceGroup,
-    #[display("a disk kind")]
-    DiskKind,
-    #[display("a storage pool")]
-    StoragePool,
-    #[display("a device name")]
-    Device,
-    #[display("a LUN")]
-    Lun,
-    #[display("a network interface")]
-    Interface,
-    #[display("the IPv6 family")]
-    Ipv6,
+impl FromStr for MachineReference {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> { Self::try_from(&text.parse::<Address>()?) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct ProviderScope<'machine> {
-    pub credential: Option<&'machine VariableName>,
-    pub location: ProviderLocation<'machine>,
-}
+impl TryFrom<&Address> for MachineReference {
+    type Error = InvalidValue;
 
-impl ProviderScope<'_> {
-    #[must_use]
-    pub fn shares_region(self, other: Self) -> bool {
-        self.credential == other.credential
-            && match (self.location, other.location) {
-                (ProviderLocation::Aws { region, .. }, ProviderLocation::Aws { region: other, .. }) => region == other,
-                (ProviderLocation::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: account, region: other, .. }) =>
-                    subscription.eq_ignore_ascii_case(account) && region.eq_ignore_ascii_case(other),
-                (ProviderLocation::Digitalocean { region }, ProviderLocation::Digitalocean { region: other }) => region.zip(other).is_none_or(|(region, other)| region == other),
-                (ProviderLocation::Google { project, .. }, ProviderLocation::Google { project: other, .. }) => project == other,
-                (ProviderLocation::Hostinger { data_center }, ProviderLocation::Hostinger { data_center: other }) => data_center.zip(other).is_none_or(|(center, other)| center == other),
-                (ProviderLocation::Incus { .. }, ProviderLocation::Incus { .. }) => self.location == other.location,
-                _ => false,
-            }
+    fn try_from(value: &Address) -> Result<Self, Self::Error> {
+        match value.segments() {
+            [Segment::Machine(_)] => Id::try_from(value).map(Self::Machine),
+            [Segment::MachinePool(_)] => Id::try_from(value).map(Self::Pool),
+            _ => Err(InvalidValue::new("a machine or a machine pool, such as `machine:web` or `machine-pool:burst`", value.to_string())),
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum ProviderLocation<'machine> {
-    Aws { region: &'machine str, zone: Option<&'machine str> },
-    Azure { subscription: &'machine str, region: &'machine str, zone: Option<&'machine str> },
-    Digitalocean { region: Option<&'machine str> },
-    Google { project: &'machine str, zone: Option<&'machine str> },
-    Hostinger { data_center: Option<NonZero<u64>> },
-    Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
-}
-
-impl<'machine> ProviderLocation<'machine> {
-    #[must_use]
-    pub const fn zone(self) -> Option<&'machine str> {
-        match self {
-            Self::Aws { zone, .. } | Self::Azure { zone, .. } | Self::Google { zone, .. } => zone,
-            Self::Digitalocean { .. } | Self::Hostinger { .. } | Self::Incus { .. } => None,
+impl From<&MachineReference> for Address {
+    fn from(value: &MachineReference) -> Self {
+        match value {
+            MachineReference::Machine(machine) => machine.into(),
+            MachineReference::Pool(pool) => pool.into(),
         }
     }
 }
@@ -426,18 +450,8 @@ impl Retirement {
     }
 }
 
-#[words(Default)]
+#[words]
 pub enum StorageDisposition {
-    #[default]
     Retain,
     Delete,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn check_jumps(scope: &Scope<'_>) -> Vec<Refusal> {
-    let jumps = scope.environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?, Site::from(&machine.id).keys(&["connection", "jump"]))));
-    let absent = jumps.clone().filter_map(|(_, jump, at)| Some(at.refuse(scope.absent(jump)?)));
-    let references = jumps.map(|(id, jump, at)| (Address::from(id), Address::from(jump), Some(at))).collect::<Vec<_>>();
-    absent.chain(circular(&references, "is reached through")).collect()
 }

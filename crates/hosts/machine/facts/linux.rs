@@ -2,17 +2,16 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use bytesize::KIB;
+use oci_spec::image::Arch;
 use procfs_core::net::{InterfaceDeviceStatus, TcpNetEntries, TcpState};
-use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, Uptime, parse_pressure_record};
+use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, Meminfo, Uptime, parse_pressure_record};
 use uuid::Uuid;
 
 use super::network::{Program, Socket};
 use super::storage::Filesystem;
-use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Pressure, PressureResource, Swap, platform};
-use crate::commands::{Privilege, shell};
+use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Platform, Pressure, PressureResource, Swap, architecture};
+use crate::commands::shell;
 use crate::errors::MachineError;
-use crate::files::assignments;
 use crate::machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -34,20 +33,18 @@ const PROBES: [&str; 12] = [
     "cat /proc/net/dev",
 ];
 
-const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian: true };
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
-    let (probed, filesystems) = tokio::join!(machine.batch(PROBES, [""; 0]), Filesystem::local(machine));
+    let (probed, filesystems) = tokio::join!(machine.batch(PROBES), Filesystem::local(machine));
     let mut commands = PROBES.into_iter();
     let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces] = probed?.map(|output| {
         let command = commands.next().unwrap_or_default();
         machine.require_success(output, || command.to_owned()).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
     });
     let (_, names) = names?;
-    let (operating_system, kernel, architecture) = platform(names.split_ascii_whitespace().next_chunk().map_err(|_| machine.malformed("kernel platform", None))?);
-    let stat = read(machine, stat, |text| Ok(KernelStats::from_buf_read(text.as_bytes(), &SYSTEM)?));
+    let Platform { operating_system, kernel, architecture } = Platform::parse(&names).ok_or_else(|| machine.malformed("names of the platform", None))?;
+    let stat = read(machine, stat, |text| Ok(KernelStats::from_buf_read(text.as_bytes(), &system(&architecture))?));
     let pressure = |(resource, report)| {
         let pressure = read(machine, report, |text| {
             let record = |scope| text.lines().find(|line| line.starts_with(scope)).map(parse_pressure_record).transpose();
@@ -59,19 +56,13 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
         architecture,
         operating_system,
         kernel,
-        distribution: read(machine, release, |text| {
-            let mut variables = assignments(text.as_bytes())?;
-            Ok(Distribution { id: variables.remove("ID"), version: variables.remove("VERSION_ID"), name: variables.remove("PRETTY_NAME") })
-        }),
+        distribution: read(machine, release, |text| Ok(Distribution::parse(text.as_bytes())?)),
         boot_id: read(machine, boot, |text| Ok(Uuid::parse_str(text.trim_ascii())?)),
         cpus: stat.and_then(|stats| u32::try_from(stats.cpu_time.len()).ok().and_then(NonZero::new).ok_or_else(|| machine.malformed("online CPU count", None))),
         memory: read(machine, meminfo, |text| {
-            let bytes = |field| text.lines().find_map(|line| line.strip_prefix(field))?.trim_ascii().strip_suffix(" kB")?.parse::<u64>().ok()?.checked_mul(KIB);
-            Ok(Memory {
-                total: bytes("MemTotal:").and_then(NonZero::new).ok_or("no total")?,
-                available: bytes("MemAvailable:"),
-                swap: bytes("SwapTotal:").and_then(NonZero::new).zip(bytes("SwapFree:")).map(|(total, free)| Swap { total, free }),
-            })
+            let Meminfo { mem_total, mem_available, swap_total, swap_free, .. } = Meminfo::from_buf_read(text.as_bytes())?;
+            let swap = NonZero::new(swap_total).map(|total| Swap { total, free: swap_free });
+            Ok(Memory { total: NonZero::new(mem_total).ok_or("no memory")?, available: mem_available, swap })
         }),
         load: read(machine, loadavg, |text| Ok(LoadAverage::from_read(text.as_bytes()).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])?)),
         pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)].map(pressure).into(),
@@ -103,6 +94,11 @@ fn read<T>(machine: &Machine, printed: Result<(&'static str, String), MachineErr
     printed.and_then(|(command, text)| decode(&text).map_err(|source| machine.malformed(format!("reply to `{command}`"), Some(source)))).into()
 }
 
+const fn system(architecture: &Arch) -> ExplicitSystemInfo {
+    let is_little_endian = !matches!(architecture, Arch::PowerPC64 | Arch::s390x);
+    ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian }
+}
+
 fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
     let modes = [
         ("user", Some(time.user_duration())),
@@ -120,13 +116,15 @@ fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
 // --- [SOCKETS]
 
 pub(super) async fn sockets(machine: &Machine) -> Result<Vec<Socket>, MachineError> {
-    const TABLES: &str = r"cat /proc/net/tcp
+    const TABLES: &str = r"uname -m
+cat /proc/net/tcp
 [ ! -e /proc/net/tcp6 ] || sed 1d /proc/net/tcp6
 echo
 find /proc/[0-9]*/exe /proc/[0-9]*/fd \( -name exe -o -lname 'socket:*' \) -printf '%p %l\n' 2>/dev/null || :";
-    let printed = String::from_utf8_lossy_owned(machine.exec(shell(TABLES, [""; 0]), &[], Privilege::User).await?);
-    let (table, links) = printed.split_once("\n\n").unwrap_or((&printed, ""));
-    let TcpNetEntries(entries) = TcpNetEntries::from_buf_read(table.as_bytes(), &SYSTEM).map_err(|source| machine.malformed("TCP socket table", Some(source.into())))?;
+    let printed = String::from_utf8_lossy_owned(machine.exec(shell(TABLES)).await?);
+    let (native, printed) = printed.split_once('\n').unwrap_or_default();
+    let (table, links) = printed.split_once("\n\n").unwrap_or((printed, ""));
+    let TcpNetEntries(entries) = TcpNetEntries::from_buf_read(table.as_bytes(), &system(&architecture(native))).map_err(|source| machine.malformed("TCP socket table", Some(source.into())))?;
     let programs = programs(links);
     let sockets = entries.into_iter().filter_map(|entry| {
         let peer = match entry.state {

@@ -3,13 +3,13 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{self, AvailabilityZone, DomainType, ResourceType};
 use futures::future::OptionFuture;
 use uuid::Uuid;
+use zirbana_accounts::aws::ec2::{Regional, made, owner_tags};
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Regional, made, owner_tags};
-use zirbana_accounts::{Kind, Observation, Operation, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission};
 
 use super::{Address, AddressFamily, Capabilities, Change, Request, require_interface};
-use crate::disks::Attachment;
-use crate::machines::aws::{PROVIDER, zone};
+use crate::attachments::Attachment;
+use crate::machines::aws::PROVIDER;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -18,7 +18,7 @@ impl Kind<Account> for Address {
     type Native = Regional<types::Address>;
 
     const ENDPOINT: &'static str = "allocation-id";
-    const REPLAY: Replay = Replay::Mark;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
     fn capabilities() -> Capabilities { Capabilities { moves_directly: true } }
 
@@ -32,10 +32,10 @@ impl Kind<Account> for Address {
 
     async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         (request.family == AddressFamily::Ipv4).ok_or_else(|| PROVIDER.refuse("an Elastic IP", Refusal::Unsupported("it is an IPv4 address")))?;
-        let (name, id) = zone(account);
+        let zone = account.zone_reference(account.location().zone.as_deref());
         let placed = account.location().zone.is_some().then(|| {
             let zones = Client::new(account.config()).describe_availability_zones();
-            zones.set_zone_names(name.map(|name| vec![name])).set_zone_ids(id.map(|id| vec![id])).send()
+            zones.set_zone_names(zone.name.map(|name| vec![name])).set_zone_ids(zone.id.map(|id| vec![id])).send()
         });
         let zones = OptionFuture::from(placed).await.transpose().map_err(read_error("read the zone of the Elastic IP"))?;
         let border = zones.as_ref().and_then(|zones| zones.availability_zones().first()).and_then(AvailabilityZone::network_border_group);
@@ -44,14 +44,14 @@ impl Kind<Account> for Address {
         made(call.send().await.map_err(write_error("reserve the Elastic IP"))?.allocation_id, owner)
     }
 
-    async fn apply(account: &Account, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let client = account.writer(&found.location);
+    async fn apply(account: &Account, address: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let client = account.writer(&address.location);
         match change {
             Change::Assign(place) | Change::Move { to: place, .. } => {
-                let call = client.associate_address().allocation_id(&found.identity.id).network_interface_id(require_interface(place, PROVIDER)?);
+                let call = client.associate_address().allocation_id(&address.identity.id).network_interface_id(require_interface(place, PROVIDER)?);
                 call.allow_reassociation(matches!(change, Change::Move { .. })).send().await.map(|_| None).map_err(write_error("associate the Elastic IP"))
             }
-            Change::Unassign(_) => client.disassociate_address().set_association_id(found.revision.clone()).send().await.map(|_| None).map_err(write_error("disassociate the Elastic IP")),
+            Change::Unassign(_) => client.disassociate_address().set_association_id(address.revision.clone()).send().await.map(|_| None).map_err(write_error("disassociate the Elastic IP")),
         }
     }
 }

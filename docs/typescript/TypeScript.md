@@ -1,21 +1,21 @@
 # [TYPESCRIPT]
 
-What the compiler and the runtime do with our TypeScript and JavaScript, for whoever changes it. Use [functional TypeScript](../functional/TypeScript.md) to choose a form and [architecture](../architecture/TypeScript.md) for the place of a declaration.
+What the compiler and the runtime do with our TypeScript, for whoever changes it. Use [functional TypeScript](../functional/TypeScript.md) to choose a form, [architecture](../architecture/TypeScript.md) for the place of a declaration and [JavaScript](../javascript/JavaScript.md) for files without types.
 
 Our sources compile with the nightly of the native compiler that the [workspace catalog](../../pnpm-workspace.yaml) names. Node 26 and later runs them, from the sources during development and compiled in the published package. Development uses an alpha of 27.
 
 ## [01]-[HOSTS]
 
-| [INDEX] | [FIRST_NODE] | [MEMBERS]                                                                                                      |
-| :-----: | :----------- | :------------------------------------------------------------------------------------------------------------- |
-|  [01]   | 22           | `Array.fromAsync`, `Object.groupBy`, `Promise.withResolvers`, `AbortSignal.any`, `isWellFormed`, `Set` methods |
-|  [02]   | 22           | Iterator methods `map`, `filter`, `take`, `find` and `toArray`, `JSON.rawJSON`, `source` in a reviver          |
-|  [03]   | 24           | `Promise.try`, `Error.isError`, `RegExp.escape`, `using`, `AsyncDisposableStack`                               |
-|  [04]   | 26           | `getOrInsertComputed`, `Iterator.concat`, `Uint8Array.fromBase64`, `Temporal`                                  |
-|  [05]   | 27           | `Math.sumPrecise`, `Iterator.zip`, iterator methods `join` and `includes`                                      |
-|  [06]   | None         | `Promise.allKeyed`, iterator methods `chunks` and `windows`                                                    |
+| [INDEX] | [FIRST_NODE] | [MEMBERS]                                                                                                            |
+| :-----: | :----------- | :------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | 22           | `Array.fromAsync`, `{Object,Map}.groupBy`, `Promise.withResolvers`, `AbortSignal.any`, `isWellFormed`, `Set` methods |
+|  [02]   | 22           | Iterator methods `map`, `filter`, `take`, `find` and `toArray`, `JSON.rawJSON`, `source` in a reviver                |
+|  [03]   | 24           | `Promise.try`, `Error.isError`, `RegExp.escape`, `using`, `AsyncDisposableStack`                                     |
+|  [04]   | 26           | `getOrInsertComputed`, `Iterator.concat`, `Uint8Array.fromBase64`, `Temporal`                                        |
+|  [05]   | 27           | `Math.sumPrecise`, `Iterator.zip`, iterator methods `join` and `includes`                                            |
+|  [06]   | None         | `Promise.allKeyed`, iterator methods `chunks` and `windows`                                                          |
 
-Readers generated into an app use row 01 alone. All browsers have it since June 2024, and row 02 since March 2025, which is too new for some visitors. Browsers also lack `process` and every `node:` module.
+Readers generated into an app use row 01 alone. All browsers have it since June 2024, and row 02 since March 2025, which is too new for some visitors. Browsers also lack `process` and every `node:` module. [Clients of described processes](../design/definition.md#063-typed_clients) run in Node alone, so they use row 02 and `node:https` too. The compiler of an app skips their runtime (`@ts-nocheck`), as its `lib` can be older than its Node. Our own case for these clients removes that line and holds the runtime to its types.
 
 Declarations of the compiler do not follow the runtime. `target` is unset, so the SDK sees ES2026 and the DOM: `Math.sumPrecise` and `document` compile there and throw on Node 26. Tests set `lib: ["esnext"]`, which also declares `Temporal`, `Iterator.zip`, `chunks` and `Promise.allKeyed`. As development runs on 27, no test here reports a member that 26 lacks.
 
@@ -28,6 +28,8 @@ Node replaces types with spaces, so lines and columns stay those of the source. 
 - `imports` in the manifest maps `#name` to the source or to the output. Declaration files keep that specifier, so publish the map with them
 - `import { type A }` still loads the module. `import type { A }` loads nothing
 - Node strips no types under `node_modules`, so a published package holds JavaScript
+- Links in `node_modules` count by the real path behind them, so a package of the workspace runs from its sources
+- `enableCompileCache()` of `node:module` shortens the next start of a program. Call it, then load the rest with `await import()`
 - `import.meta.resolve(specifier)` finds a package as this module does, and `createRequire(join(folder, 'package.json'))` as that folder does
 - `import()` fails with `ERR_MODULE_NOT_FOUND` for a missing dependency of a package too. `import.meta.resolve(name)` fails for the package alone
 - `/** … */` comments pass into the declaration, and an editor shows them at each call
@@ -69,6 +71,8 @@ Calls infer type arguments in a fixed order. Give the argument that decides a ty
 ### [03.2]-[ASSIGNABILITY]
 
 - Write operations of a public type as function-valued properties. Methods accept an implementation that takes fewer cases than its callers send
+- Annotate an interface that gives (`out Message`) or takes (`in Message`) its parameter. The compiler holds the members to it (TS2636)
+- Annotated variance also saves work, as the compiler then compares the arguments and not the members
 - Parameters no member uses check nothing. Give one that exists for the checker an optional member under a `declare const …: unique symbol` key
 - Type that member `(value: T) => void` where the value takes a `T` from its callers, and `T` where it supplies one
 - Fresh object literals refuse unknown keys. The same object read from a variable passes
@@ -88,10 +92,13 @@ Calls infer type arguments in a fixed order. Give the argument that decides a ty
 
 Checking stops with TS2589, TS2590 or TS5114 at 100 nested instantiations, 1,000 steps of a tail-recursive conditional type, 5,000,000 instantiations in one statement or 100,000 members of a union.
 
+- Extend an interface where records share fields. Its members are computed once, and a conflict is an error (TS2430)
+- Intersections are expanded at each comparison and turn a conflict into `never`
 - Put the recursive call of a conditional type in tail position, with its result in an accumulator parameter
 - Interpolating unions in a template literal multiplies their sizes. Generate large sets of names from their schema
 - Select one entry of a large map by a type parameter. Building the union of all entries first compares each of them
 - `--extendedDiagnostics` counts types and instantiations, `--generateTrace` attributes them to files and `--pprofDir` profiles the compiler
+- Add `--singleThreaded` for comparable numbers, as parallel checkers repeat the declarations they share
 
 ## [04]-[CHECKS]
 
@@ -114,6 +121,7 @@ Projects extend [`tsconfig.base.json`](../../tsconfig.base.json), and [`.oxlintr
 
 - `for await…of` is exempt from row 06, as each round already waits for its source
 - Narrowing by `as` and taking a method off its object pass without a finding, so prove them yourself
+- Decorators pass `erasableSyntaxOnly` and end Node with a `SyntaxError`. Write a function that takes what they would wrap
 - Fixtures state what an author must not be able to write as `// @ts-expect-error <reason>`, which fails once the error is gone
 
 ## [05]-[JSON]
@@ -231,6 +239,23 @@ Callbacks under `fs` replace what the compiler sees of the disk. An invented fol
 - Callbacks run while the compiler waits for them, so they must not call the client
 - `parseConfigFile` returns options and files after `extends`. Its `raw` is what the file itself states
 - `readConfigFile` reports a syntax error of the file. TS18002 and TS18003 say that a project has no files yet, which is expected before generation
+- Apps may still state `baseUrl`, `outFile`, `target: es5`, `moduleResolution: node10` or `esModuleInterop: false`, which version 7 refuses (TS5108)
+- `typescript` itself exports its version alone. Tools of an app that load the former API from it need version 6 beside ours
 - Load the client from the app with `createRequire`, and use members of 7.1 alone. `typeof import('typescript/sync')` types it and loads nothing
+
+## [10]-[DEBUGGING]
+
+Node evaluates an expression at a line of a running program, without a change to the source:
+
+```sh
+node inspect --probe <file>:<line> --expr '<expression>' <program> <arguments>
+```
+
+It prints the value at each hit and goes on. Lines are those of the TypeScript source, as stripped types leave them in place.
+
+- `--cond '<expression>'` selects hits and `--max-hit <count>` ends them. `--json` prints one record for the whole run
+- State `--probe` and `--expr` again for each further line
+- At the `return` of a function with a destructured parameter, its locals have ended. Probe an earlier statement, or the parameter
+- `--pid <pid>` reaches a program that already runs, such as a worker under the engine
 
 [Node](https://nodejs.org/api/) · [Module hooks](https://nodejs.org/api/module.html) · [Type stripping](https://nodejs.org/api/typescript.html) · [Modules](https://www.typescriptlang.org/docs/handbook/modules/reference.html) · [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/) · [Lint rules](https://oxc.rs/docs/guide/usage/linter/rules.html) · [Browser support](https://web-platform-dx.github.io/web-features/)

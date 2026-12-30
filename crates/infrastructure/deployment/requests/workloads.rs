@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, LOCAL};
 
-use super::declared;
+use super::{Answered, Operation, Reply, Single, declared, operations};
 use crate::DeploymentError;
 use crate::application::workloads;
 use crate::definition::target::Target;
@@ -30,6 +30,22 @@ pub struct StartWorkload {
     pub id: Option<Uuid>,
 }
 
+impl Operation for StartWorkload {
+    type Answer<'answer> = Single<WorkloadReceipt>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        reply.send(
+            &declared(lifetime, host, self.environment.name(), async |run, document| {
+                let named = self.environment.environment(document)?;
+                let operator = Operator::connecting(run, document, named, host);
+                let started = Box::pin(workloads::start(run, &operator, &self.workload, self.id.unwrap_or_else(Uuid::now_v7))).await?;
+                Ok(WorkloadReceipt { environment: operator.name(), run: started })
+            })
+            .await?,
+        )
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadRuns {
@@ -41,6 +57,22 @@ pub struct WorkloadRuns {
     #[arg(long, default_value_t = history_limit(), help = "Number of most recent runs")]
     #[serde(default = "history_limit")]
     pub limit: NonZero<usize>,
+}
+
+impl Operation for WorkloadRuns {
+    type Answer<'answer> = Single<WorkloadHistory>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        reply.send(
+            &declared(lifetime, host, self.environment.name(), async |run, document| {
+                let named = self.environment.environment(document)?;
+                let operator = Operator::connecting(run, document, named, host);
+                let runs = workloads::history(run, &operator, &self.workload, self.limit).await?;
+                Ok(WorkloadHistory { environment: operator.name(), workload: self.workload, runs })
+            })
+            .await?,
+        )
+    }
 }
 
 // --- [RECEIPTS]
@@ -62,28 +94,15 @@ pub struct WorkloadHistory {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn start(request: StartWorkload, lifetime: &Run, host: &Host) -> Result<WorkloadReceipt, DeploymentError> {
-    declared(lifetime, host, request.environment.name(), async |run, document| {
-        let named = request.environment.environment(document)?;
-        let operator = Operator::connecting(run, document, named, host);
-        let started = Box::pin(workloads::start(run, &operator, &request.workload, request.id.unwrap_or_else(Uuid::now_v7))).await?;
-        Ok(WorkloadReceipt { environment: operator.name(), run: started })
-    })
-    .await
-}
-
-pub(super) async fn history(request: WorkloadRuns, lifetime: &Run, host: &Host) -> Result<WorkloadHistory, DeploymentError> {
-    declared(lifetime, host, request.environment.name(), async |run, document| {
-        let named = request.environment.environment(document)?;
-        let operator = Operator::connecting(run, document, named, host);
-        let runs = workloads::history(run, &operator, &request.workload, request.limit).await?;
-        Ok(WorkloadHistory { environment: operator.name(), workload: request.workload, runs })
-    })
-    .await
-}
-
 const fn history_limit() -> NonZero<usize> { const { NonZero::new(10).unwrap() } }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+operations! {
+    workload run: Run StartWorkload, "Request an on-demand process or container";
+    workload runs: Read WorkloadRuns, "Read scheduled and requested workload runs";
+}
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use crate::application::workloads::{Skip, Status, WorkloadRun};
+pub use crate::state::invocations::{Skip, Status, Stop, WorkloadRun};

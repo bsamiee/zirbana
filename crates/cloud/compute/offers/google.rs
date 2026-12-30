@@ -1,33 +1,30 @@
 use core::iter;
+use core::num::NonZero;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::GIB;
 use futures::{TryStreamExt, future};
-use google_cloud_compute_v1::client::{MachineTypes, Zones};
-use google_cloud_compute_v1::model::MachineType;
+use google_cloud_compute_v1::client::{Images, MachineTypes, Zones};
 use google_cloud_compute_v1::model::deprecation_status::State;
-use google_cloud_compute_v1::model::machine_type::Architecture;
 use google_cloud_compute_v1::model::zone::Status;
+use google_cloud_compute_v1::model::{Image, MachineType};
+use itertools::Itertools;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use zirbana_accounts::compute_engine::zone_of;
-use zirbana_accounts::google::{Project, items, optional};
+use zirbana_accounts::google::compute_engine::{resource_path, zone_of};
+use zirbana_accounts::google::{Project, items};
 use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::{Estimate, google::Meters};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, beside_capacity, boot_order, notes};
+use super::{Availability, BootVolume, Catalog, Location, LocationKind, Offer, Storage, boot_volume, listed, notes};
 use crate::addresses::AddressFamily;
-use crate::disks::DiskKind;
-use crate::hardware::{Hardware, architecture};
-use crate::machines::google::PROVIDER;
-use crate::machines::{BootDisk, Size};
-use crate::quotas::Order;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const COMPUTE_ENGINE: &str = "6F81-5844-456A";
-
-pub(crate) const STANDARD_DISK: &str = "pd-standard";
+use crate::hardware::google::{STANDARD_DISK, boot_disk_kind, bundled_gibibytes, chips, custom, hardware, predefined, shared_cores, shares_card};
+use crate::hardware::{DiskKind, Hardware};
+use crate::machines::Size;
+use crate::machines::google::{Launch, PROVIDER};
+use crate::quotas::google::{Performance, is_regional};
+use crate::quotas::{DiskOrder, MachineOrder, Order};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -56,7 +53,7 @@ impl Catalog for Project {
             let zone = self.client.open(Zones::builder()).await?.get().set_project(&self.id).set_zone(zone).send().await;
             zone.map(|zone| zone.status).map_err(ProviderError::sdk(PROVIDER, "read the Compute Engine zone"))
         };
-        let (machines, status, meters) = Box::pin(future::join3(machines, status, Meters::read(&self.client, COMPUTE_ENGINE, region, at))).await;
+        let (machines, status, meters) = Box::pin(future::join3(machines, status, meters(self, at))).await;
         let machines: Vec<(MachineType, Option<String>)> = machines?;
         let offers = machines.into_iter().map(|(machine, unlisted)| {
             let availability = match (machine.deprecated.as_ref().and_then(|deprecation| deprecation.state.as_ref()), status.as_ref()) {
@@ -82,38 +79,72 @@ impl Catalog for Project {
         Ok(offers.collect())
     }
 
-    fn boot_disk<'order>(&self, boot: BootDisk<'order>) -> Option<Result<Order<'order>, &'static str>> { Some(boot_order(boot)) }
+    async fn offer(&self, machine: &MachineOrder<'_>, at: Timestamp) -> Result<Offer, ProviderError> {
+        let offer = listed(self, machine.size, at);
+        let Some(Launch { image, .. }) = machine.launch() else { return offer.await };
+        let (offer, image) = future::join(offer, boot_image(self, image)).await;
+        let offer = offer?;
+        let licenses = image.iter().flat_map(|image| &image.licenses).filter_map(|license| license.rsplit('/').next()).join(", ");
+        let fee = (!licenses.is_empty()).then(|| format!("the fee of its image's licenses ({licenses}), if Google Cloud bills one, comes on top"));
+        Ok(Offer { notes: offer.notes.into_iter().chain(fee).collect(), ..offer })
+    }
+
+    async fn boot_disk(&self, machine: &MachineOrder<'_>) -> Result<Option<BootVolume>, ProviderError> {
+        let bytes = match (machine.boot.bytes, machine.launch::<Launch>()) {
+            (None, Some(Launch { image, .. })) => boot_image(self, image).await?.disk_size_gb.and_then(|gibibytes| NonZero::new(u64::try_from(gibibytes).ok()?.checked_mul(GIB)?)),
+            (bytes, _) => bytes,
+        };
+        let kind = match machine.boot.kind {
+            Some(kind) => kind.clone(),
+            None => DiskKind { name: boot_disk_kind(machine.size.name(PROVIDER)?).to_owned(), .. },
+        };
+        boot_volume(PROVIDER, bytes, Some(kind))
+    }
+
+    async fn has_public_address(&self, machine: &MachineOrder<'_>) -> Result<bool, ProviderError> { Ok(machine.launch::<Launch>().is_some_and(|launch| launch.external_ip)) }
 
     async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
-        if let Order::Machine(size) = order {
-            return self.offer(size, at).await.map(|offer| offer.estimate);
+        const PLACED: &str = "Google Cloud keeps it in the multi-region nearest to the disk, which costs more, unless the snapshot settings of the project name a region";
+        match order {
+            Order::Server(machine) => self.offer(machine, at).await.map(|offer| offer.estimate),
+            Order::Disk(disk) => meters(self, at).await.map(|meters| disk_price(&meters, &disk)),
+            Order::Snapshot => metered(self, "Storage PD Snapshot", at).await.map(|stored| stored.omit([PLACED.to_owned()])),
+            Order::Image => metered(self, "Storage Image", at).await,
+            Order::Address(AddressFamily::Ipv6(_)) => Ok(Estimate::free(&order.to_string())),
+            Order::PublicAddress => metered(self, "External IP Charge on a Standard VM", at).await,
+            Order::Address(AddressFamily::Ipv4) => metered(self, "Static Ip Charge", at).await,
         }
-        let meters = Meters::read(&self.client, COMPUTE_ENGINE, self.region()?, at).await?;
-        let estimate = |name: &str| Estimate::of(name, meters.products(name));
-        Ok(match order {
-            Order::Disk(disk) => {
-                let kind = disk.kind.map_or(STANDARD_DISK, |kind| kind.name.as_str());
-                let is_rated = kind.starts_with("hyperdisk-") || kind == "pd-extreme" || disk.kind.is_some_and(DiskKind::has_rates);
-                let family = match (kind, kind.strip_prefix("pd-")) {
-                    ("pd-standard", _) => "Storage PD".to_owned(),
-                    ("pd-ssd", _) => "SSD backed PD".to_owned(),
-                    (_, Some(family)) => format!("{family} PD"),
-                    (family, None) => family.to_owned(),
-                };
-                estimate(&format!("{family} Capacity")).of_bytes(disk.bytes).warn(beside_capacity(is_rated))
-            }
-            Order::Snapshot => estimate("Storage PD Snapshot"),
-            Order::Image => estimate("Storage Image"),
-            Order::Address(AddressFamily::Ipv4) =>
-                Estimate::of("an address in use and an idle one", ["External IP Charge on a Standard VM", "Static Ip Charge"].iter().flat_map(|name| meters.products(name))),
-            Order::Machine(_) | Order::Address(AddressFamily::Ipv6(_)) => Estimate::default(),
-        })
+    }
+}
+
+// --- [PRICES]
+
+async fn meters(project: &Project, at: Timestamp) -> Result<Arc<Meters>, ProviderError> { Meters::read(&project.client, "6F81-5844-456A", project.region()?, at).await }
+
+async fn metered(project: &Project, meter: &str, at: Timestamp) -> Result<Estimate, ProviderError> { meters(project, at).await.map(|meters| meters.estimate(meter)) }
+
+fn disk_price(meters: &Meters, disk: &DiskOrder<'_>) -> Estimate {
+    let kind = disk.kind.map_or(STANDARD_DISK, |kind| kind.name.as_str());
+    let family = match kind.strip_prefix("pd-") {
+        Some("standard") => "Storage PD".to_owned(),
+        Some("ssd") => "SSD backed PD".to_owned(),
+        Some(family) => format!("{family} PD"),
+        None => kind.to_owned(),
+    };
+    let family = if is_regional(disk) { format!("Regional {family}") } else { family };
+    let capacity = meters.estimate(&format!("{family} Capacity")).of_bytes(disk.bytes);
+    match Performance::billed(disk) {
+        None => capacity.omit([format!("{kind} is billed for its performance too, and the order states none that is known")]),
+        Some(Performance { iops, throughput }) => {
+            let billed = [("IOPS", iops), ("Throughput", throughput)].into_iter().filter(|(_, units)| *units > 0);
+            iter::once(capacity).chain(billed.map(|(rate, units)| meters.estimate(&format!("{family} {rate}")).times(units.into()))).sum()
+        }
     }
 }
 
 fn hourly(meters: &Meters, machine: &MachineType, hardware: &Hardware) -> Estimate {
     let name = machine.name.as_deref().unwrap_or_default();
-    let unknown = || Estimate::default().warn([format!("The public price list has no on-demand rate for {name}, or Compute Engine describes it in part")]);
+    let unknown = || Estimate { omissions: vec![format!("The public price list has no on-demand rate for {name}, or Compute Engine describes it in part")], .. };
     parts(meters, machine, hardware).map_or_else(unknown, |parts| meters.hourly(name, &parts))
 }
 
@@ -178,70 +209,19 @@ fn family<'meters>(meters: &'meters Meters, words: &[&str]) -> Option<&'meters s
     }
 }
 
-pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    match predefined(project, zone, name).await? {
-        None => custom(project, zone, name).await,
-        machine => Ok(machine),
-    }
-}
+// --- [IMAGES]
 
-async fn predefined(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
+async fn boot_image(project: &Project, image: &str) -> Result<Image, ProviderError> {
+    let path = resource_path(image);
+    let (owner, name) = path.strip_prefix("projects/").and_then(|path| path.split_once('/')).unwrap_or((project.id.as_str(), path));
+    let name = name.strip_prefix("global/images/").unwrap_or(name);
     let read = async || {
-        let types = project.client.open(MachineTypes::builder()).await?;
-        optional(types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await, "read the Compute Engine machine type")
+        let images = project.client.open(Images::builder()).await?;
+        let image = match name.strip_prefix("family/") {
+            Some(family) => images.get_from_family().set_project(owner).set_family(family).send().await,
+            None => images.get().set_project(owner).set_image(name).send().await,
+        };
+        image.map_err(ProviderError::sdk(PROVIDER, "read the image of the boot disk"))
     };
-    project.client.cache.get(&format!("{}/{zone}/{name}", project.id), read).await
-}
-
-async fn custom(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    let shape = || {
-        let (family, shape) = name.split_once("custom-")?;
-        let (cpus, memory) = shape.strip_suffix("-ext").unwrap_or(shape).split_once('-')?;
-        let is_shared = shared_cores(name).is_some();
-        let machine = MachineType::new().set_name(name).set_guest_cpus(if is_shared { 2 } else { cpus.parse().ok()? }).set_memory_mb(memory.parse::<i32>().ok()?).set_is_shared_cpu(is_shared);
-        Some((machine, (family == "g2-").then(|| format!("g2-standard-{cpus}"))))
-    };
-    match shape() {
-        Some((machine, Some(sibling))) => Ok(predefined(project, zone, &sibling).await?.map(|sibling| machine.set_accelerators(sibling.accelerators))),
-        shape => Ok(shape.map(|(machine, _)| machine)),
-    }
-}
-
-fn shared_cores(name: &str) -> Option<Decimal> {
-    let kind = name.strip_prefix("e2-")?;
-    match kind.strip_prefix("custom-").unwrap_or(kind).split('-').next()? {
-        "micro" => Some(Decimal::new(25, 2)),
-        "small" => Some(Decimal::new(5, 1)),
-        "medium" => Some(Decimal::ONE),
-        _ => None,
-    }
-}
-
-pub(crate) fn hardware(machine: &MachineType) -> Hardware {
-    let mut cards = machine.accelerators.iter().filter(|unit| unit.guest_accelerator_type.as_deref().is_none_or(|kind| kind.starts_with("nvidia-")));
-    let gpus = cards.try_fold(0_u32, |total, unit| total.checked_add(unit.guest_accelerator_count?.try_into().ok()?));
-    Hardware {
-        gpus: gpus.filter(|_| !shares_card(machine)),
-        architectures: machine.architecture.iter().filter(|arch| **arch != Architecture::Unspecified).filter_map(Architecture::name).map(architecture).collect(),
-        ..Hardware::sized(machine.guest_cpus, machine.memory_mb)
-    }
-}
-
-fn shares_card(machine: &MachineType) -> bool { machine.name.as_deref().is_some_and(|name| name.starts_with("g4-")) && machine.guest_cpus.is_some_and(|cpus| cpus < 48) }
-
-pub(crate) fn chips(name: &str) -> Option<u32> { name.split('-').find_map(|word| word.strip_suffix('t')?.parse().ok()) }
-
-pub(crate) fn bundled_gibibytes(machine: &MachineType) -> Option<u64> {
-    let name = machine.name.as_deref()?;
-    let size = match (name.split('-').next()?, name.ends_with("-metal")) {
-        ("z4m", _) => Some(14_000),
-        ("z4d", true) => Some(7_000),
-        ("z3", true) => Some(6_000),
-        ("z4d", false) => Some(3_500),
-        ("a5x", _) => Some(12_000),
-        ("a4x", _) | ("c4" | "c4d", true) | ("z3", false) => Some(3_000),
-        ("a2" | "a3" | "a4" | "c3" | "c3d" | "c4" | "c4a" | "c4d" | "c4n" | "g4" | "h4d", false) => Some(375),
-        _ => None,
-    };
-    machine.bundled_local_ssds.as_ref().map_or(Some(0), |disks| u64::try_from(disks.partition_count?).ok()?.checked_mul(size?))
+    project.client.cache.get(&format!("{owner}/{name}"), read).await
 }

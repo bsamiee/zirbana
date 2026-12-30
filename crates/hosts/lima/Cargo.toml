@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Install Lima and create, edit and start its Linux virtual machines on a Mac"
-keywords = ["lima", "macos", "virtualization"]
-categories = ["os::macos-apis", "virtualization"]
+description = "Install Lima 2, and create, change and run Linux virtual machines with it on macOS and Linux"
+keywords = ["lima", "linux", "macos", "virtualization"]
+categories = ["os::linux-apis", "os::macos-apis", "virtualization"]
 
 [lib]
 path = "lib.rs"
@@ -21,10 +21,13 @@ path = "../../../tests/crates/hosts/lima/main.rs"
 [dependencies]
 base64.workspace = true
 bytesize.workspace = true
+derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
+hex-literal.workspace = true
 serde.workspace = true
-serde-saphyr.workspace = true
+serde-saphyr = { workspace = true, features = ["serialize"] }
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
@@ -32,14 +35,10 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 zirbana-filesystem = { workspace = true, features = ["downloads"] }
 zirbana-terminal.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-hex-literal.workspace = true
-
 [dev-dependencies]
-proptest.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]
 workspace = true

@@ -28,8 +28,14 @@ impl Client {
 
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        let (response, envelope) = self.answered(request).await?;
-        envelope.result.ok_or_else(|| response.refused())
+        self.page(request).await.map(|(result, _)| result)
+    }
+
+    pub async fn page<T>(&self, request: RequestBuilder) -> Result<(T, Option<String>), ProviderError>
+    where T: DeserializeOwned {
+        let (response, Envelope { result, result_info, .. }) = self.answered(request).await?;
+        let next = result_info.and_then(|info| info.cursor).filter(|cursor| !cursor.is_empty());
+        result.map(|result| (result, next)).ok_or_else(|| response.refused())
     }
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
@@ -65,17 +71,8 @@ impl Client {
             (true, Ok(envelope @ Envelope { success: true, .. })) => Ok((response, envelope)),
             (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
             (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
-                let body = problems
-                    .into_iter()
-                    .map(|Problem { code, message }| {
-                        fmt::from_fn(move |formatter| match code {
-                            Some(code) => write!(formatter, "{code}: {message}"),
-                            None => formatter.write_str(&message),
-                        })
-                    })
-                    .format(", ")
-                    .to_string();
-                Err(ProviderError::Answered { after: response.retry_after(), call: response.call, status: response.status, body })
+                let (codes, body) = (problems.iter().flat_map(Problem::codes).collect(), problems.iter().format(", ").to_string());
+                Err(ProviderError::Answered { after: response.retry_after(), call: response.call, status: response.status, codes, body })
             }
             _ => Err(response.refused()),
         }
@@ -94,6 +91,7 @@ struct Envelope<T> {
 
 #[derive(Deserialize)]
 struct Pagination {
+    cursor: Option<String>,
     total_pages: Option<u64>,
     per_page: Option<NonZero<u64>>,
     total_count: Option<u64>,
@@ -111,6 +109,23 @@ impl Pagination {
 struct Problem {
     code: Option<u64>,
     message: String,
+    #[serde(default)]
+    error_chain: Vec<Self>,
+}
+
+impl Problem {
+    fn codes(&self) -> Vec<u64> { self.code.into_iter().chain(self.error_chain.iter().flat_map(Self::codes)).collect() }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.code.iter().try_for_each(|code| write!(line, "{code}: "))?;
+        line.write_str(&self.message)?;
+        match self.error_chain.as_slice() {
+            [] => Ok(()),
+            causes => write!(line, " ({})", causes.iter().format(", ")),
+        }
+    }
 }
 
 // --- [ACCOUNTS]
@@ -121,7 +136,7 @@ pub struct Account {
     pub id: Option<String>,
 }
 
-#[derive(Deserialize, Display)]
+#[derive(Clone, Deserialize, Display)]
 #[display("{name} ({id})")]
 struct AccountSummary {
     id: String,
@@ -130,21 +145,20 @@ struct AccountSummary {
 
 impl Account {
     pub async fn id(&self) -> Result<String, ProviderError> {
-        match &self.id {
-            Some(id) => Ok(id.clone()),
-            None => self
-                .accounts()
-                .await?
-                .into_iter()
-                .exactly_one()
-                .map(|account| account.id)
-                .map_err(|listed| PROVIDER.refuse(format_args!("the accounts [{}] of the token", listed.format(", ")), "the request needs one. State its ID")),
+        match self.account().await? {
+            Some(id) => Ok(id),
+            None => {
+                let accounts = self.accounts().await?;
+                Err(PROVIDER.refuse(format_args!("the accounts [{}] of the token", accounts.iter().format(", ")), "the request needs one. State its ID"))
+            }
         }
     }
 
     pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path).map(Client) }
 
-    async fn accounts(&self) -> Result<Vec<AccountSummary>, ProviderError> { self.client.list(|| self.client.request(Method::GET, ["accounts"])).await }
+    async fn accounts(&self) -> Result<Vec<AccountSummary>, ProviderError> {
+        self.client.cache.get("accounts", async || self.client.list(|| self.client.request(Method::GET, ["accounts"])).await).await
+    }
 }
 
 #[async_trait]

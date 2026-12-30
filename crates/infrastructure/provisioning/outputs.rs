@@ -1,34 +1,59 @@
 use core::fmt::{self, Display};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
-use serde_json::Value;
-use serde_with::{SerializeAs, serde_as};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_with::SerializeAs;
 
-use crate::errors::{Fault, Unusable};
 use crate::graph::{Wait, waiting};
+use crate::resources::Resources;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DECLARATIONS]
+// --- [OUTPUTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "visibility", rename_all = "camelCase", deny_unknown_fields)]
-pub enum Output {
-    Public { schema: Cow<'static, str> },
-    Secret,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, bound = "")]
+#[schemars(rename = "Outputs", bound = "R: JsonSchema, R::Outputs: JsonSchema")]
+pub struct Outputs<R: Resources> {
+    pub values: R::Outputs,
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[schemars(skip)]
+    pub secrets: R::Secrets,
 }
 
-impl Output {
+impl<R: Resources> Default for Outputs<R> {
+    fn default() -> Self { Self::new(R::Outputs::default()) }
+}
+
+impl<R: Resources> Outputs<R> {
     #[must_use]
-    pub fn of<T: JsonSchema>() -> Self { Self::Public { schema: T::schema_id() } }
+    pub fn new(values: impl Into<R::Outputs>) -> Self { Self { values: values.into(), secrets: R::Secrets::default() } }
+
+    #[must_use]
+    pub fn with_secrets(self, secrets: impl Into<R::Secrets>) -> Self { Self { secrets: secrets.into(), ..self } }
+
+    #[must_use]
+    pub fn redacted(self) -> Self { Self::new(self.values) }
 }
 
-// --- [VALUES]
+// --- [SECRETS]
+
+#[derive(Debug, Clone, derive_more::Deref, derive_more::From, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(SecretString);
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool { self.expose_secret() == other.expose_secret() }
+}
+
+impl Eq for Secret {}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Exposed::serialize_as(&self.0, serializer) }
+}
 
 #[derive(Debug)]
 pub struct Exposed;
@@ -37,65 +62,11 @@ impl SerializeAs<SecretString> for Exposed {
     fn serialize_as<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }
 }
 
-#[serde_as]
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Outputs {
-    pub values: BTreeMap<String, Value>,
-    #[serde_as(serialize_as = "BTreeMap<_, Exposed>")]
-    #[schemars(with = "BTreeMap<String, String>")]
-    pub secrets: BTreeMap<String, SecretString>,
-}
-
-impl Outputs {
-    pub fn with(mut self, name: impl Into<String>, value: &impl Serialize) -> Result<Self, serde_json::Error> {
-        self.values.insert(name.into(), serde_json::to_value(value)?);
-        Ok(self)
-    }
-
-    #[must_use]
-    pub fn with_secret(mut self, name: impl Into<String>, value: SecretString) -> Self {
-        self.secrets.insert(name.into(), value);
-        self
-    }
-
-    pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, serde_path_to_error::Error<serde_json::Error>> { self.reading::<!, T>(name).map(Reading::value) }
-
-    pub fn reading<Address, T: DeserializeOwned>(&self, name: &str) -> Result<Reading<Address, T>, serde_path_to_error::Error<serde_json::Error>> {
-        match self.values.get(name) {
-            None => Ok(Reading::Unknown),
-            Some(Value::Null) => Ok(Reading::Absent),
-            Some(value) => serde_path_to_error::deserialize(value).map(Reading::Value),
-        }
-    }
-
-    pub fn check(&self, declared: &BTreeMap<String, Output>) -> Result<(), Fault> {
-        let ambiguous = self.secrets.keys().find(|name| self.values.contains_key(*name)).map(|name| (name, Unusable::Visibility));
-        let mismatch = || {
-            declared.iter().find_map(|(name, output)| {
-                let (supplied, other) = match output {
-                    Output::Public { .. } => (self.values.contains_key(name), self.secrets.contains_key(name)),
-                    Output::Secret => (self.secrets.contains_key(name), self.values.contains_key(name)),
-                };
-                (!supplied).then(|| (name, if other { Unusable::Visibility } else { Unusable::Missing }))
-            })
-        };
-        ambiguous.or_else(mismatch).map_or(Ok(()), |(name, source)| Err(Fault::Unusable { name: name.clone(), source }))
-    }
-}
-
-impl PartialEq for Outputs {
-    fn eq(&self, other: &Self) -> bool {
-        let [own, others] = [self, other].map(|outputs| outputs.secrets.iter().map(|(name, secret)| (name, secret.expose_secret())));
-        self.values == other.values && own.eq(others)
-    }
-}
-
 // --- [READINGS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", content = "value", rename_all = "camelCase", bound(deserialize = "Address: Ord + Deserialize<'de>, T: Deserialize<'de>"))]
-pub enum Reading<Address, T = Value> {
+pub enum Reading<Address, T> {
     Unknown,
     Pending(BTreeMap<Address, Wait>),
     Failed(BTreeMap<Address, String>),
@@ -135,19 +106,6 @@ impl<Address, T: PartialEq> Reading<Address, T> {
     }
 }
 
-impl<Address> From<Value> for Reading<Address> {
-    fn from(value: Value) -> Self {
-        match value {
-            Value::Null => Self::Absent,
-            value => Self::Value(value),
-        }
-    }
-}
-
-impl<Address> From<Option<Value>> for Reading<Address> {
-    fn from(value: Option<Value>) -> Self { value.map_or(Self::Absent, Self::from) }
-}
-
 impl<Address: Display, T: Display> Display for Reading<Address, T> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -159,3 +117,7 @@ impl<Address: Display, T: Display> Display for Reading<Address, T> {
         }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }

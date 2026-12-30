@@ -1,25 +1,32 @@
-with recursive unenforced(relation) as (
+with recursive foreign_table(relation) as (
     select ftrelid from pg_catalog.pg_foreign_table
-    union select i.inhparent from unenforced u join pg_catalog.pg_inherits i on i.inhrelid = u.relation
-), bases(relation, number, type, modifier) as (
+    union select inhparent from foreign_table join pg_catalog.pg_inherits on inhrelid = relation
+), base_type(relation, number, type, modifier) as (
     select attrelid, attnum, atttypid, atttypmod from pg_catalog.pg_attribute where attrelid = any($2) and attnum > 0 and not attisdropped
-    union all select d.relation, d.number, t.typbasetype, t.typtypmod from bases d join pg_catalog.pg_type t on t.oid = d.type and t.typtype = 'd'
-), modifiers as (
-    select relation, number, max(modifier) as modifier from bases group by relation, number
+    union all select relation, number, typbasetype, typtypmod from base_type join pg_catalog.pg_type on pg_type.oid = type and typtype = 'd'
+), attribute as (
+    select attrelid as relation, attnum as number,
+           (select nullif(max(modifier), -1) from base_type where relation = attrelid and number = attnum) as modifier,
+           case when not attnotnull or convalidated is false then 'nullable'
+                when attrelid in (select relation from foreign_table) then 'assumed'
+                when relhasrules or attgenerated = 'v' and (relkind = 'p' or relhassubclass) or relkind <> 'p' and relhassubclass and connoinherit is not false then 'nullable'
+                else 'nonnullable' end as nullability
+    from pg_catalog.pg_attribute join pg_catalog.pg_class on pg_class.oid = attrelid
+    left join pg_catalog.pg_constraint on conrelid = attrelid and contype = 'n' and attnum = any(conkey)
+    where attrelid = any($2) and attnum > 0 and not attisdropped
 )
-select (select coalesce(jsonb_object_agg(t.oid, jsonb_build_object(
-            'schema', n.nspname, 'name', t.typname, 'modifier', t.typtypmod, 'is_required', t.typnotnull,
-            'field_modifiers', coalesce((select jsonb_agg(f.atttypmod order by f.attnum)
-                                         from pg_catalog.pg_attribute f
-                                         where f.attrelid = t.typrelid and f.attnum > 0 and not f.attisdropped), '[]'))), '{}')
-        from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace
-        where t.oid = any($1)),
-       array(select (m.relation, m.number, m.modifier,
-                     a.attnotnull and c.convalidated is not false and not r.relhasrules and r.oid not in (select relation from unenforced) and case
-                         when r.relkind = 'p' then a.attgenerated <> 'v'
-                         when r.relhassubclass then a.attgenerated <> 'v' and c.connoinherit is false
-                         else true end,
-                     a.attnotnull and r.oid in (select relation from unenforced))
-             from modifiers m join pg_catalog.pg_class r on r.oid = m.relation
-             join pg_catalog.pg_attribute a on a.attrelid = m.relation and a.attnum = m.number
-             left join pg_catalog.pg_constraint c on c.conrelid = m.relation and c.contype = 'n' and m.number = any(c.conkey))
+select json_object(
+    'types': (
+        select coalesce(json_object_agg(pg_type.oid, json_object(
+            'schema': nspname, 'name': typname, 'modifier': nullif(typtypmod, -1), 'is_nullable': not typnotnull,
+            'field_modifiers': array(select nullif(atttypmod, -1) from pg_catalog.pg_attribute where attrelid = typrelid and attnum > 0 and not attisdropped order by attnum))), '{}')
+        from pg_catalog.pg_type join pg_catalog.pg_namespace on pg_namespace.oid = typnamespace
+        where pg_type.oid = any($1)),
+    'definitions': json_object(
+        'attributes': (
+            select coalesce(json_object_agg(relation, columns), '{}')
+            from (select relation, json_object_agg(number, json_object('modifier': modifier, 'nullability': nullability)) as columns from attribute group by relation) relations),
+        'nonnullable_functions': array(
+            select oid::bigint from pg_catalog.pg_proc
+            where pronamespace = 'pg_catalog'::regnamespace and prokind in ('a', 'w')
+            and proname in ('count', 'cume_dist', 'dense_rank', 'percent_rank', 'rank', 'regr_count', 'row_number'))))

@@ -15,8 +15,12 @@ enum Account {
 
 impl Account {
     fn parse(text: &str) -> Option<Self> {
-        let is_name = !text.is_empty() && !text.contains(|sign: char| sign.is_ascii_control() || matches!(sign, ' ' | ':' | '/'));
-        text.parse::<u32>().ok().filter(|&id| id != u32::MAX).map(Self::Id).or_else(|| is_name.then(|| Self::Name(text.to_owned())))
+        if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            text.parse().ok().filter(|&id| id != u32::MAX).map(Self::Id)
+        } else {
+            let is_name = !text.contains(|sign: char| sign.is_ascii_control() || matches!(sign, ' ' | ':' | '/'));
+            is_name.then(|| Self::Name(text.to_owned()))
+        }
     }
 }
 
@@ -36,7 +40,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    pub(crate) fn give(&self, path: &Path) -> io::Result<()> {
+    pub fn give(&self, path: &Path) -> io::Result<()> {
         let unknown = || io::Error::new(ErrorKind::InvalidInput, format!("this computer does not know the owner `{self}`"));
         let group = self.group.as_ref().map(|group| match group {
             Account::Id(id) => Ok(*id),

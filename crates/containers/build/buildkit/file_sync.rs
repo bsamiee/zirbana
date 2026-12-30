@@ -1,4 +1,5 @@
 use core::{future::ready, iter};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,23 +8,22 @@ use bollard_buildkit_proto::fsutil::types::packet::PacketType;
 use bollard_buildkit_proto::fsutil::types::{Packet, Stat};
 use bollard_buildkit_proto::moby::filesync::v1::file_sync_server::FileSync;
 use bytes::Bytes;
-use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use gix::{ObjectId, Repository, bstr::ByteSlice, object::tree::EntryKind, traverse::tree::recorder::Entry};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::image::dockerfile::BUILD_CONTEXT;
 use crate::source::{Snapshot, SourceError, entries, permissions};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-pub(crate) struct FileTree {
+struct FileTree {
     source: Snapshot,
     files: Arc<[(Stat, ObjectId)]>,
 }
 
 impl FileTree {
-    pub(crate) async fn from_snapshot(snapshot: &Snapshot) -> Result<Self, SourceError> {
+    async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
         let source = snapshot.clone();
         snapshot
             .open(move |git, tree| {
@@ -40,17 +40,27 @@ impl FileTree {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Folders(Arc<BTreeMap<String, FileTree>>);
+
+impl Folders {
+    pub(super) async fn read(folders: impl IntoIterator<Item = (String, &Snapshot)>) -> Result<Self, SourceError> {
+        let reading = folders.into_iter().map(async |(name, snapshot)| Ok((name, FileTree::read(snapshot).await?)));
+        future::join_all(reading).await.into_iter().collect::<Result<_, _>>().map(|folders| Self(Arc::new(folders)))
+    }
+}
+
 #[tonic::async_trait]
-impl FileSync for FileTree {
+impl FileSync for Folders {
     type DiffCopyStream = impl Stream<Item = Result<Packet, Status>> + Send;
     type TarStreamStream = stream::Empty<Result<Packet, Status>>;
 
     async fn diff_copy(&self, request: Request<Streaming<Packet>>) -> Result<Response<Self::DiffCopyStream>, Status> {
         const CHUNK: usize = 32 * 1024;
         const READS: usize = 4;
-        let name = request.metadata().get("dir-name").and_then(|name| name.to_str().ok());
-        let listing = if name == Some(BUILD_CONTEXT) { Arc::clone(&self.files) } else { Arc::default() };
-        let tree = self.clone();
+        let name = request.metadata().get("dir-name").and_then(|name| name.to_str().ok()).unwrap_or_default();
+        let tree = self.0.get(name).cloned().ok_or_else(|| Status::not_found(format!("this session has no folder `{name}`")))?;
+        let listing = Arc::clone(&tree.files);
         let stats = (0_usize..).map_while(move |index| listing.get(index).map(|(stat, _)| Packet { stat: Some(stat.clone()), ..Packet::default() })).chain([Packet::default()]);
         let requested = request.into_inner().try_take_while(|packet| ready(Ok(packet.r#type == i32::from(PacketType::PacketReq))));
         let contents = requested.map_ok(move |Packet { id, .. }| tree.clone().content(id).map_ok(move |bytes| (id, bytes))).try_buffer_unordered(READS);

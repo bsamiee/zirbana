@@ -1,4 +1,4 @@
-use core::{error::Error, marker::PhantomData, num::NonZero, time::Duration};
+use core::{error::Error, marker::PhantomData, num::NonZero, str::FromStr, time::Duration};
 use std::collections::BTreeMap;
 use std::error::Report;
 
@@ -7,30 +7,37 @@ use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::{Context, global::get_text_map_propagator, trace::TraceContextExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, Value, to_raw_value};
-use serde_with::As;
+use serde_with::{As, DeserializeFromStr, SerializeDisplay};
 use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use uuid::Uuid;
 
-use crate::errors::JobsError;
 use crate::schedule::{NonnegativeDuration, PositiveDuration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ENQUEUEING]
 
+#[derive(Debug, Clone, Copy)]
+pub struct Jobs;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Records;
+
 #[derive(Debug, Clone)]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
-pub struct NewJob<M = Value> {
-    pub payload: Box<RawValue>,
-    pub key: Option<String> = None,
-    pub key_retention: Option<PositiveDuration> = None,
-    pub delay: Option<PositiveDuration> = None,
-    pub headers: BTreeMap<String, String>,
-    pub message: PhantomData<fn(&M)> = PhantomData,
+pub struct NewJob<M = Value, Kind = Jobs> {
+    pub(crate) payload: Box<RawValue>,
+    pub(crate) key: Option<JobKey> = None,
+    pub(crate) delay: Option<PositiveDuration> = None,
+    pub(crate) deadline: Option<PositiveDuration> = None,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) message: PhantomData<fn(&M, Kind)> = PhantomData,
 }
 
-impl<M> NewJob<M> {
+pub type NewRecord<M = Value> = NewJob<M, Records>;
+
+impl<M, Kind> NewJob<M, Kind> {
     pub fn new(message: &M) -> serde_json::Result<Self>
     where M: Serialize {
         let mut job = Self { payload: to_raw_value(message)?, headers: BTreeMap::new(), .. };
@@ -40,13 +47,7 @@ impl<M> NewJob<M> {
     }
 
     #[must_use]
-    pub fn with_key(self, key: String) -> Self { Self { key: Some(key), ..self } }
-
-    #[must_use]
-    pub fn with_key_retention(self, duration: PositiveDuration) -> Self { Self { key_retention: Some(duration), ..self } }
-
-    #[must_use]
-    pub fn with_delay(self, delay: PositiveDuration) -> Self { Self { delay: Some(delay), ..self } }
+    pub fn with_key(self, name: String) -> Self { Self { key: Some(JobKey { name, retention: None }), ..self } }
 
     #[must_use]
     pub fn with_header(mut self, name: String, value: String) -> Self {
@@ -55,14 +56,31 @@ impl<M> NewJob<M> {
     }
 
     #[must_use]
-    pub fn untyped(self) -> NewJob {
-        let Self { payload, key, key_retention, delay, headers, message: _ } = self;
-        NewJob { payload, key, key_retention, delay, headers, .. }
+    pub fn untyped(self) -> NewJob<Value, Kind> {
+        let Self { payload, key, delay, deadline, headers, message: _ } = self;
+        NewJob { payload, key, delay, deadline, headers, .. }
     }
 }
 
-impl<M> Injector for NewJob<M> {
+impl<M> NewJob<M> {
+    #[must_use]
+    pub fn with_retained_key(self, name: String, retention: PositiveDuration) -> Self { Self { key: Some(JobKey { name, retention: Some(retention) }), ..self } }
+
+    #[must_use]
+    pub fn with_delay(self, delay: PositiveDuration) -> Self { Self { delay: Some(delay), ..self } }
+
+    #[must_use]
+    pub fn with_deadline(self, deadline: PositiveDuration) -> Self { Self { deadline: Some(deadline), ..self } }
+}
+
+impl<M, Kind> Injector for NewJob<M, Kind> {
     fn set(&mut self, key: &str, value: String) { self.headers.insert(key.to_lowercase(), value); }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobKey {
+    pub(crate) name: String,
+    pub(crate) retention: Option<PositiveDuration>,
 }
 
 // --- [DELIVERIES]
@@ -77,10 +95,6 @@ pub struct Lease {
     pub attempt: NonZero<u32>,
 }
 
-impl Lease {
-    pub(crate) const fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id, delivery: self.delivery } }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
@@ -92,6 +106,10 @@ pub struct Envelope {
     #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", schemars(with = "Option<String>"))]
+    #[cfg_attr(feature = "postgres", sqlx(skip))]
+    pub deadline: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
     #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
@@ -101,7 +119,7 @@ pub struct Envelope {
 impl Envelope {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
-    pub fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
+    pub(crate) fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
         let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), self));
         sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
     }
@@ -120,7 +138,7 @@ pub enum Outcome {
     Completed,
     Retry {
         #[serde(default, deserialize_with = "As::<Option<NonnegativeDuration>>::deserialize")]
-        #[cfg_attr(feature = "bindings", schemars(with = "Option<String>"))]
+        #[cfg_attr(feature = "bindings", schemars(with = "Option<crate::schedule::Microseconds>"))]
         delay: Option<Duration>,
         reason: Option<String>,
     },
@@ -130,13 +148,24 @@ pub enum Outcome {
     Diverged,
 }
 
-impl<E: Error> From<Result<(), E>> for Outcome {
-    fn from(result: Result<(), E>) -> Self {
-        match result {
-            Ok(()) => Self::Completed,
-            Err(error) => Self::Retry { delay: None, reason: Some(Report::new(error).to_string()) },
-        }
-    }
+impl<E: Error> From<E> for Outcome {
+    fn from(error: E) -> Self { Self::Retry { delay: None, reason: Some(Report::new(error).to_string()) } }
+}
+
+pub trait IntoOutcome {
+    fn into_outcome(self) -> Outcome;
+}
+
+impl IntoOutcome for Outcome {
+    fn into_outcome(self) -> Outcome { self }
+}
+
+impl IntoOutcome for () {
+    fn into_outcome(self) -> Outcome { Outcome::Completed }
+}
+
+impl<T: IntoOutcome, E: Into<Outcome>> IntoOutcome for Result<T, E> {
+    fn into_outcome(self) -> Outcome { self.map_or_else(Into::into, T::into_outcome) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
@@ -145,6 +174,7 @@ impl<E: Error> From<Result<(), E>> for Outcome {
 #[display(rename_all = "lowercase")]
 pub enum CancellationReason {
     Timeout,
+    Expired,
     Shutdown,
     Lost,
     Suspended,
@@ -180,7 +210,7 @@ pub enum JobStatus {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeadLetter {
     pub id: Uuid,
-    pub attempt: NonZero<u32>,
+    pub attempt: u32,
     pub cause: DeadLetterCause,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -211,6 +241,9 @@ pub struct PendingEffect {
 }
 
 impl DeadLetter {
+    #[must_use]
+    pub const fn occurrence(&self) -> Occurrence { Occurrence { finished: self.finished, id: self.id } }
+
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 }
 
@@ -223,15 +256,38 @@ pub enum DeadLetterCause {
     Cancelled,
     Failed,
     Attempts,
+    Expired,
     Diverged,
     Invalid,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display, SerializeDisplay, DeserializeFromStr)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[display("{finished}/{id}")]
+pub struct Occurrence {
+    pub(crate) finished: Timestamp,
+    pub(crate) id: Uuid,
+}
+
+impl FromStr for Occurrence {
+    type Err = OccurrenceError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let parts = text.split_once('/').and_then(|(finished, id)| Some((finished.parse::<Timestamp>().ok()?, id.parse().ok()?)));
+        let stored = parts.filter(|(finished, _)| finished.subsec_nanosecond().unsigned_abs().is_multiple_of(1_000));
+        stored.map(|(finished, id)| Self { finished, id }).ok_or_else(|| OccurrenceError(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not the finish time in microseconds and the ID of a dead letter, joined by `/`")]
+pub struct OccurrenceError(String);
 
 #[derive(Debug, Clone)]
 pub struct DeadLetterFilter {
     pub limit: NonZero<u16>,
     pub cause: Option<DeadLetterCause> = None,
-    pub after: Option<(Timestamp, Uuid)> = None,
+    pub after: Option<Occurrence> = None,
     pub key: Option<String> = None,
     pub group: Option<String> = None,
 }

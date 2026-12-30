@@ -1,17 +1,23 @@
 use core::{iter, net::IpAddr, num::NonZero};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
+use jiff::Timestamp;
+use reqwest::StatusCode;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::digitalocean::{Answer, Client, Endpoint, Team, marked, network_tag, owner_tag};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Location, Lookup, Observation, Operation, Ownership, Provider, ProviderError, Refusal, Scope, Submission, present};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
+use crate::health::{Event, EventKind, Monitor, Report};
+use crate::logins::Logins;
+use crate::orders::Orders;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,7 +38,7 @@ pub struct Launch {
 struct Droplet {
     id: NonZero<u64>,
     name: String,
-    status: String,
+    status: Status,
     locked: Option<bool>,
     region: RegionSlug,
     size_slug: String,
@@ -44,14 +50,33 @@ struct Droplet {
     tags: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-struct Size {
-    gpu_info: Option<Gpus>,
+#[derive(Deserialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+enum Status {
+    Active,
+    Archive,
+    New,
+    Off,
+    #[serde(untagged)]
+    #[display("{_0}")]
+    Other(String),
+}
+
+impl Status {
+    const fn power(&self) -> PowerState {
+        match self {
+            Self::New => PowerState::Starting,
+            Self::Active => PowerState::Running,
+            Self::Off => PowerState::Stopped,
+            Self::Archive | Self::Other(_) => PowerState::Unknown,
+        }
+    }
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Gpus {
-    pub count: Option<u32>,
+struct Size {
+    gpu_info: Option<Gpus>,
 }
 
 #[derive(Deserialize)]
@@ -62,8 +87,55 @@ pub(crate) struct RegionSlug {
 #[derive(Deserialize)]
 struct Interface {
     #[serde(rename = "type")]
-    scope: String,
+    reach: Reach,
     ip_address: IpAddr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reach {
+    Public,
+    #[serde(other)]
+    Private,
+}
+
+#[derive(Deserialize)]
+struct Action {
+    status: ActionStatus,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ActionStatus {
+    InProgress,
+    #[serde(other)]
+    Ended,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DropletSize {
+    pub slug: String,
+    pub available: bool,
+    pub regions: Vec<String>,
+    pub vcpus: u32,
+    pub memory: u64,
+    pub disk: u64,
+    pub gpu_info: Option<Gpus>,
+    pub price_hourly: Decimal,
+    pub price_monthly: Decimal,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Gpus {
+    pub count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Reclaim {
+    droplet_id: NonZero<u64>,
+    estimated_reclaim_at: Timestamp,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -73,28 +145,23 @@ impl Kind<Team> for Machine {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "droplets", listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
-    const REPLAY: Replay = Replay::Mark;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let droplet = PROVIDER.decode::<Droplet>(native)?;
-        let power = match droplet.status.as_str() {
-            "new" => PowerState::Starting,
-            "active" => PowerState::Running,
-            "off" => PowerState::Stopped,
-            _ => PowerState::Unknown,
-        };
-        let addresses = |scope: &str| droplet.networks.values().flatten().filter(|interface| interface.scope == scope).map(|interface| interface.ip_address).unique().collect();
+        let power = droplet.status.power();
+        let addresses = |reach: Reach| droplet.networks.values().flatten().filter(|interface| interface.reach == reach).map(|interface| interface.ip_address).unique().collect();
         let has_address = droplet.networks.values().any(|interfaces| !interfaces.is_empty());
         let is_ready = droplet.locked != Some(true) && (power == PowerState::Stopped || power == PowerState::Running && has_address);
         let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume), retention: DiskRetention::Retain, boot: false, .. });
         let observed = Self {
-            state: droplet.status,
+            state: droplet.status.to_string(),
             power,
             size: Some(droplet.size_slug),
             hardware: Hardware { gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)), ..Hardware::sized(droplet.vcpus, droplet.memory) },
             disks: iter::once(MachineDisk { retention: DiskRetention::Delete, boot: true, .. }).chain(data).collect(),
-            public: addresses("public"),
-            private: addresses("private"),
+            public: addresses(Reach::Public),
+            private: addresses(Reach::Private),
             ..
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
@@ -128,8 +195,8 @@ impl Kind<Team> for Machine {
         team.post(&["droplets"], body).await
     }
 
-    async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = &found.identity.id;
+    async fn apply(team: &Team, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &machine.identity.id;
         let body = match change {
             Change::Power(Power::On) => json!({ "type": "power_on" }),
             Change::Power(Power::Off) => json!({ "type": "shutdown" }),
@@ -137,9 +204,37 @@ impl Kind<Team> for Machine {
             Change::Resize(size) => json!({ "type": "resize", "size": size.name(PROVIDER)?, "disk": false }),
             Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's boot disk goes with it and its volumes stay"))),
         };
-        let started = team.act::<Self>(id, body).await?;
-        Ok((!matches!(change, Change::Power(Power::Off))).then_some(started))
+        match team.act::<Self>(id, body).await {
+            Ok(_) if matches!(change, Change::Power(Power::Off)) => Ok(None),
+            Err(error) if error.status() == Some(StatusCode::UNPROCESSABLE_ENTITY) => Err(occupied(team, id).await.unwrap_or(error)),
+            started => started.map(Some),
+        }
     }
 }
 
-pub(crate) fn numeric(id: &str) -> Result<NonZero<u64>, ProviderError> { id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID")) }
+async fn occupied(team: &Team, id: &str) -> Option<ProviderError> {
+    let actions = team.client.get::<Answer<Vec<Action>>>(["droplets", id, "actions"], &[]).await.ok()?.item;
+    let Action { kind, .. } = actions.into_iter().find(|action| action.status == ActionStatus::InProgress)?;
+    Some(PROVIDER.refuse(format_args!("Droplet {id}, on which the action {kind} runs"), Refusal::State("DigitalOcean changes it once that action ends")))
+}
+
+pub(crate) fn droplet_id(id: &str) -> Result<NonZero<u64>, ProviderError> { id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID")) }
+
+pub(crate) async fn sizes(client: &Client) -> Result<Arc<[DropletSize]>, ProviderError> { client.cache.get("sizes", async || client.list::<DropletSize>(["sizes"], []).await.map(Arc::from)).await }
+
+#[async_trait]
+impl Monitor<Machine> for Team {
+    async fn health(&self, machine: &Observation<Machine>) -> Result<Report, ProviderError> {
+        let droplet = droplet_id(&machine.identity.id)?;
+        let reclaims = present(self.client.list::<Reclaim>(["reports", "droplet_pending_reclaim"], []).await)?.unwrap_or_default();
+        let announced = reclaims.into_iter().filter(|reclaim| reclaim.droplet_id == droplet);
+        let events =
+            announced.map(|reclaim| Event { kind: EventKind::Retirement, description: Some("DigitalOcean takes the spot Droplet back".to_owned()), starts: Some(reclaim.estimated_reclaim_at), .. });
+        let events = events.collect::<Vec<_>>();
+        Ok(Report { events: (!events.is_empty()).then_some(events), .. })
+    }
+}
+
+impl Logins<Machine> for Team {}
+
+impl Orders<Machine> for Team {}

@@ -1,6 +1,6 @@
 use core::future::pending;
 use core::iter;
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
@@ -9,24 +9,24 @@ use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, OptionFuture, Shared, join_all};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use jiff::Timestamp;
-use serde_json::Value;
 use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana::errors::Subject;
+use zirbana::errors::{Subject, grouped};
+use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL, Segment};
 use zirbana::values::View;
-use zirbana::{container, literal, secrets};
+use zirbana::{container, daemon, literal, secrets};
 use zirbana_build::WorkingTree;
-use zirbana_docker::containers::ports::{self, published};
-use zirbana_docker::containers::{is_running, labels, name_of};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner};
+use zirbana_docker::containers::{Container, published_ports};
+use zirbana_docker::ports;
+use zirbana_docker::projects::{Observation, plan::Policy};
+use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
 use zirbana_jobs::postgres::RunningRelay;
 use zirbana_machine::Machine;
-use zirbana_placement::catalog::{ServiceEngine, service_memory};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Intent;
 use zirbana_placement::resources::Resources;
 use zirbana_placement::selection::Target;
@@ -36,19 +36,18 @@ use zirbana_provisioning::graph::Graph;
 use zirbana_provisioning::history::History;
 use zirbana_registry::credentials::InvalidHost;
 use zirbana_reverse_proxy::tcp::Upstream;
-use zirbana_service_manager::{Service, ServiceManager, supervision};
+use zirbana_service_manager::{Service, supervision};
 
-use super::addresses::{Addresses, Endpoint, draw, vacant};
-use super::builds::Prepared;
-use super::checkouts::{Checkout, Records, Stack};
-use super::docker::LocalEngine;
-use super::fixtures::Connections;
+use super::addresses::{Addresses, draw, vacant};
+use super::builds::{Artifact, Prepared};
+use super::checkouts::Stack;
 use super::graph::{Reading, here};
 use super::sessions::SessionProcess;
 use super::settings::Settings;
 use super::start::{Drain, Starting};
 use super::telemetry::SessionValues;
 use super::{cleanup, copies, revision};
+use crate::DeploymentError;
 use crate::accounts::{Secrets, requirements};
 use crate::application::task::intend_seeds;
 use crate::changes::Protections;
@@ -58,15 +57,16 @@ use crate::continuity::copies::interrupted;
 use crate::definition::Definition;
 use crate::definition::disclosure::Kept;
 use crate::definition::target::local_intent;
-use crate::definition::values::{ConnectionSource, LocalValues, Reader, Unstarted, Values};
+use crate::definition::values::{ConnectionSource, Connections, Endpoint, LocalValues, Reader, Unstarted, Values};
 use crate::errors::both;
-use crate::errors::class::FailureClass;
+use crate::host::docker::LocalEngine;
 use crate::host::ownership::{Component, home_identity, labelled};
 use crate::host::paths::EngineHome;
 use crate::host::progress::{Phase, Progress, Published, Serving};
 use crate::host::{Host, Run};
 use crate::machines::bootstrap::{Installation, installations};
-use crate::machines::daemons::{configured, located, manager, planned, refused, service_prefix, unresolved};
+use crate::machines::daemons::{ProjectServices, located, manager, trust};
+use crate::operator::Operator;
 use crate::plan::inventory::supervision::Supervised;
 use crate::plan::report::Plan;
 use crate::releases::{Applied, Outcome};
@@ -74,11 +74,13 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::external::ExternalRequest;
 use crate::services::ports::Operations;
+use crate::services::postgres::queues::exchange::MessageExchange;
 use crate::services::postgres::queues::relays::finish;
-use crate::services::postgres::schemas::SchemaInputs;
+use crate::services::postgres::schemas::{DeclaredSchema, SchemaInputs};
+use crate::state::checkouts::{Checkout, Records};
 use crate::state::record::{Record, assign_ports};
+use crate::state::work::Infrastructure;
 use crate::state::{Claim, Snapshot};
-use crate::{DeploymentError, Exchange};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -123,8 +125,9 @@ pub(super) struct Inputs {
     pub revision: Option<String>,
     pub schemas: SchemaInputs,
     pub unread: Vec<(Address, Arc<DeploymentError>)>,
-    pub prepared: BTreeMap<Address, Arc<Prepared>>,
+    pub prepared: BTreeMap<Artifact, Arc<Prepared>>,
     pub tasks: BTreeMap<Address, String>,
+    pub unbuilt_tasks: BTreeSet<Address>,
 }
 
 // --- [ENGINE]
@@ -162,7 +165,6 @@ pub(crate) struct Attempt {
     pub endpoints: BTreeMap<Address, Endpoint>,
     pub lease: Option<Lease>,
     pub(super) completed: BTreeSet<Address>,
-    pub(super) ended: Option<DeploymentError>,
     pub(super) relays: Option<Vec<RunningRelay>>,
 }
 
@@ -176,7 +178,7 @@ impl Attempt {
     }
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let result = DeploymentError::cleaned(result, DeploymentError::all(self.outcome.failures));
+        let result = DeploymentError::cleaned(result, DeploymentError::all(self.outcome.into_errors()));
         let restored = OptionFuture::from(self.lease.as_ref().map(|lease| lease.addresses.restore())).await.unwrap_or(Ok(()));
         finish(self.relays.unwrap_or_default(), DeploymentError::cleaned(result, restored)).await
     }
@@ -186,16 +188,16 @@ impl Attempt {
 
 #[derive(Debug, Default)]
 pub(super) struct Registries {
-    public: OnceLock<zirbana_registry::Client>,
-    supplied: OnceLock<zirbana_registry::Client>,
+    public: OnceLock<Arc<zirbana_registry::Client>>,
+    supplied: OnceLock<Arc<zirbana_registry::Client>>,
 }
 
 impl Registries {
-    pub(super) fn client(&self, document: &Document, host: &Host, built: Option<&Source>) -> Result<&zirbana_registry::Client, InvalidHost> {
+    pub(super) fn client(&self, document: &Document, host: &Host, built: Option<&Source>) -> Result<&Arc<zirbana_registry::Client>, InvalidHost> {
         let is_inherited = matches!(document.secret_sources(None).suppliers, secrets::Source::Environment(_));
         match built {
-            Some(source) if !is_inherited && !requirements::build_registry(source, false) => self.public.get_or_try_init(|| Secrets::default().registry(document, host)),
-            Some(_) | None => self.supplied.get_or_try_init(|| Secrets::supplier_registry(document, None, host)),
+            Some(source) if !is_inherited && !requirements::build_registry(source, false) => self.public.get_or_try_init(|| Secrets::default().registry(document, host).map(Arc::new)),
+            Some(_) | None => self.supplied.get_or_try_init(|| Secrets::supplier_registry(document, None, host).map(Arc::new)),
         }
     }
 }
@@ -229,10 +231,10 @@ impl<'run> LocalEnvironment<'run> {
     pub(super) async fn of(document: &'run Document, host: &'run Host, stack: Stack, scope: Scope, secrets: Option<Secrets>, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let recorded = Arc::new(stack.store.read(&literal!(Name, LOCAL)).await?);
         let declared = local_intent(document, &recorded.native())?;
-        let scope = scope.including(interrupted(&recorded)?.into_iter().filter(|owner| declared.dependencies.declares(owner)));
+        let scope = scope.including(interrupted(&recorded).filter(|owner| declared.dependencies.declares(owner)));
         let mut selected = scope.select(&declared)?;
         let daemons = core::mem::take(&mut selected.resources.daemons);
-        selected.resources.daemons = located(&Machine::Local, &host.path, daemons, None, bound).await?.complete()?;
+        selected.resources.daemons = located(&Machine::LOCAL, &host.path, daemons, bound).await?.complete()?;
         let held = match secrets {
             Some(held) => held,
             None => Self::secrets(document, host, &selected, Settings::default()).await?.1,
@@ -278,15 +280,19 @@ impl<'run> LocalEnvironment<'run> {
         self.suppliers(if let Source::Files(_) = app.source { Reader::Browser } else { Reader::Container }, state)
     }
 
+    pub(super) fn daemon_values<'held, Keep>(&'held self, daemon: &daemon::Daemon<Keep, supervision::Scope>, state: &'held Snapshot) -> LocalValues<'held> {
+        self.suppliers(Reader::Daemon, state).trusting(trust(EngineHome::new(daemon.scope, &self.host.home), &self.stack.project))
+    }
+
     fn endpoints(&self, checkout: Option<&Checkout>) -> BTreeMap<Address, Endpoint> { checkout.map_or_default(|checkout| checkout.endpoints(&self.stack.project, self.document)) }
 
     // --- [ATTEMPTS]
 
-    pub(super) async fn inspect(&self) -> Result<Plan, DeploymentError> { self.planned(&self.recorded, true).await }
+    pub(super) async fn inspect(&self, run: &Run) -> Result<Plan, DeploymentError> { self.planned(run, &self.recorded, true).await }
 
     pub(super) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
         self.claimed(run, async |claim| {
-            let mut plan = run.bounded(async || self.planned(&claim.state(), false).await).await?;
+            let mut plan = run.bounded(async || self.planned(run, &claim.state(), false).await).await?;
             let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
@@ -297,8 +303,8 @@ impl<'run> LocalEnvironment<'run> {
             forgetting.await?;
             let (schemas, unread) = run.bounded(async || Ok::<_, DeploymentError>(self.schemas().await)).await?;
             let inputs = Inputs { schemas, unread, ..Inputs::default() };
-            let Attempt { outcome, ended, .. } = Box::pin(self.perform(run, claim, None, (graph, inputs), &mut History::default(), Drain::default())).await?;
-            Ok(Applied { plan, outcome: Outcome { failures: outcome.failures.into_iter().chain(ended).collect(), ..outcome } })
+            let Attempt { outcome, .. } = Box::pin(self.perform(run, claim, None, (graph, inputs), &mut History::default(), Drain::default())).await?;
+            Ok(Applied { plan, outcome })
         })
         .await
     }
@@ -311,7 +317,7 @@ impl<'run> LocalEnvironment<'run> {
         let environment = Self { recorded: self.addressed(run, lease.as_ref()).await?, ..self.clone() };
         if lease.is_none() && environment.selected.resources.daemons.is_empty() {
             let (state, endpoints) = (Arc::clone(&environment.recorded), environment.endpoints(environment.recorded.checkout.as_ref()));
-            return Ok(Attempt { state, outcome: Outcome::default(), endpoints, lease, completed: BTreeSet::new(), ended: None, relays: None });
+            return Ok(Attempt { state, outcome: Outcome::default(), endpoints, lease, completed: BTreeSet::new(), relays: None });
         }
         let (schemas, unread) = run.bounded(async || Ok::<_, DeploymentError>(environment.schemas().await)).await?;
         let (tree, sources) = match &lease {
@@ -324,23 +330,28 @@ impl<'run> LocalEnvironment<'run> {
             }
             Some(_) | None => (None, BTreeMap::new()),
         };
-        let building = lease.iter().flat_map(|lease| sources.iter().map(move |source| (lease, source))).map(async |(lease, (artifact, source))| {
-            let source = source.as_ref().map_err(|failure| DeploymentError::from(Arc::clone(failure)))?;
-            run.progressed(Progress::Change { address: artifact.clone(), phase: Phase::Preparing });
-            let prepared = Box::pin(environment.build(run, lease, artifact, source)).await?;
-            run.progressed(Progress::Change { address: artifact.clone(), phase: Phase::Completed });
-            Ok::<_, DeploymentError>((artifact.clone(), Arc::new(prepared)))
+        let apps = grouped::<_, _, Vec<_>>(sources.iter().map(|source| (source.0.address(), [source])));
+        let building = lease.iter().flat_map(|lease| apps.iter().map(move |app| (lease, app))).map(async |(lease, (address, artifacts))| {
+            run.progressed(Progress::Change { address: address.clone(), phase: Phase::Preparing });
+            let building = artifacts.iter().map(async |&(artifact, source)| {
+                let source = source.as_ref().map_err(|failure| DeploymentError::from(Arc::clone(failure)))?;
+                let prepared = Box::pin(environment.build(run, lease, artifact, source)).await?;
+                Ok::<_, DeploymentError>((artifact.clone(), Arc::new(prepared)))
+            });
+            let (prepared, refused): (Vec<_>, Vec<_>) = join_all(building).await.into_iter().partition_result();
+            DeploymentError::all(refused)?;
+            run.progressed(Progress::Change { address: address.clone(), phase: Phase::Completed });
+            Ok::<_, DeploymentError>(prepared)
         });
-        let (prepared, refused): (BTreeMap<_, _>, Vec<_>) = join_all(building).await.into_iter().partition_result();
+        let (prepared, refused): (Vec<_>, Vec<_>) = join_all(building).await.into_iter().partition_result();
         DeploymentError::all(refused)?;
+        let prepared = prepared.into_iter().flatten().collect();
         let tasks = sources.into_values().flatten().flat_map(|source| source.tasks).collect();
-        let inputs = Inputs { revision: tree.map(|tree| revision::name(&tree)), schemas, unread, prepared, tasks };
-        let mut attempt = Box::pin(environment.attempt(run, lease, inputs, &mut History::default(), Drain::default())).await?;
-        attempt.outcome.failures.extend(attempt.ended.take());
-        Ok(attempt)
+        let inputs = Inputs { revision: tree.map(|tree| revision::name(&tree)), schemas, unread, prepared, tasks, unbuilt_tasks: BTreeSet::new() };
+        Box::pin(environment.attempt(run, lease, inputs, &mut History::default(), Drain::default())).await
     }
 
-    pub(super) async fn attempt(&self, run: &Run, lease: Option<Lease>, inputs: Inputs, history: &mut History<Address, Value, DeploymentError>, drain: Drain) -> Result<Attempt, DeploymentError> {
+    pub(super) async fn attempt(&self, run: &Run, lease: Option<Lease>, inputs: Inputs, history: &mut History<Infrastructure, DeploymentError>, drain: Drain) -> Result<Attempt, DeploymentError> {
         let components = self.components();
         OptionFuture::from(lease.as_ref().map(|lease| run.bounded(async || lease.addresses.hold(&components).await))).await.transpose()?;
         let substituting = lease.as_ref().map(|lease| run.bounded(async || lease.addresses.substituted().await));
@@ -350,7 +361,7 @@ impl<'run> LocalEnvironment<'run> {
             let environment = Self { held: run.bounded(async || self.record(claim).await).await?, ..self.clone() };
             let (starting, waiting) = environment.startable(&inputs, history, &substituted);
             let graph = environment.graph(&claim.state(), lease.is_some(), &inputs, &starting, Reading::default())?;
-            waiting.into_iter().for_each(|(address, needs)| run.progressed(Progress::Change { address, phase: Phase::Waiting { needs, retry_in: None } }));
+            waiting.into_iter().for_each(|(address, needs)| run.progressed(Progress::Change { address, phase: Phase::Waiting { needs, reason: None, retry_in: None } }));
             Box::pin(environment.perform(run, claim, lease.as_ref(), (graph, inputs), history, drain)).await
         });
         let attempt = attempt.await?;
@@ -364,8 +375,8 @@ impl<'run> LocalEnvironment<'run> {
         run: &Run,
         claim: &Claim,
         lease: Option<&Lease>,
-        (graph, inputs): (Graph<Address, Value>, Inputs),
-        history: &mut History<Address, Value, DeploymentError>,
+        (graph, inputs): (Graph<Infrastructure>, Inputs),
+        history: &mut History<Infrastructure, DeploymentError>,
         drain: Drain,
     ) -> Result<Attempt, DeploymentError> {
         let runtime = here(Some(Segment::Runtime));
@@ -380,16 +391,13 @@ impl<'run> LocalEnvironment<'run> {
             Some(refusal) => Err(Arc::clone(refusal).into()),
             None => Box::pin(starting.perform(step)).await.map_err(|failure| self.sourced(failure)),
         });
-        let Executed { execution: Execution { completed, failed, withheld }, ended } = executing.await;
-        let (pending, failed) = failed.into_iter().partition_map(|(address, error)| if error.is_unfinished() { Either::Left((address, error)) } else { Either::Right((address, Arc::new(error))) });
-        let execution = Execution { completed, failed, withheld };
-        history.record(works, &execution, |error| !is_transient(error));
-        let completed = execution.completed.keys().cloned().collect();
-        let outcome = Outcome::unfinished(pending, execution.withheld, None);
-        let failures = execution.failed.into_iter().map(|(address, error)| DeploymentError::from(error).at(address)).chain(outcome.failures).collect();
+        let Executed { execution, ended } = executing.await;
+        let execution = execution.map_failures(Arc::new);
+        history.record(works, &execution, |error| !error.class().is_transient());
+        let Execution { completed, unfinished } = execution.map_failures(DeploymentError::from);
         let (state, relays) = (claim.state(), starting.into_relays());
         let endpoints = self.endpoints(state.checkout.as_ref());
-        Ok(Attempt { state, outcome: Outcome { failures, ..outcome }, endpoints, lease: None, completed, ended, relays })
+        Ok(Attempt { state, outcome: Outcome::of(unfinished, ended), endpoints, lease: None, completed: completed.into_keys().collect(), relays })
     }
 
     pub(super) fn sourced(&self, failure: DeploymentError) -> DeploymentError {
@@ -414,12 +422,12 @@ impl<'run> LocalEnvironment<'run> {
             tracing::info!(project = project.name, "waiting for the session");
             copies::announce(recorded);
             self.claimed(run, async |_| Ok(())).await?;
-            let (docker, daemon) = LocalEngine::find(EngineHome::User(&host.home))?.start(run, Some((project, &self.document.local.docker))).await?;
+            let (docker, daemon) = LocalEngine::find(EngineHome::User(&host.home))?.start(run, Some((project, self.document))).await?;
             recorded.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref()))?;
             let process = SessionProcess::observed(&host.home, &host.engine, &docker, &daemon)?;
             let owner = process.owner(&project.name);
             let ((mut client, session), addressing) = (process.session(&project.name).await?, process.client().await?);
-            let lost = async move { DeploymentError::Session { exchange: Exchange::Hold, source: client.closed().await } };
+            let lost = async move { DeploymentError::from(client.closed().await).during("hold the session") };
             Ok::<_, DeploymentError>(Lease::new(lost, Reached { docker, daemon, owner: Some(owner) }, Addresses::new(project.clone(), addressing), session))
         };
         run.bounded(async || Box::pin(leasing()).await.map_err(|source| source.at(here(Some(Segment::Runtime))))).await
@@ -484,17 +492,17 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     pub(super) async fn reach(&self, docker: &Docker, lease: Option<&Lease>, address: &Address, container: &str) -> Result<Option<(Serving, Option<NonZero<u16>>)>, DeploymentError> {
-        let Some(running) = docker.container(container).await?.filter(is_running) else { return Ok(None) };
+        let Some(running) = docker.container(container).await?.filter(Container::is_running) else { return Ok(None) };
         let port = match address.segments() {
             [Segment::App(app), Segment::Process(process)] => self.document.app(app).and_then(|app| app.serving_port(app.process(process)?)),
             [Segment::Container(name)] => self.declared.resources.containers.iter().find(|container| container.id.name() == name).and_then(|container| container.port),
             _ => None,
         };
-        let listening = port.and_then(|port| Some((port, ports::endpoint(&running, port, IpAddr::is_loopback)?)));
+        let listening = port.and_then(|port| Some((port, running.endpoint(port, IpAddr::is_loopback)?)));
         let container_port = listening.and_then(|(_, socket)| NonZero::new(socket.port()));
         let published = self.publish(lease, address, listening).await?;
-        let restarts = running.restart_count.and_then(|count| u32::try_from(count).ok()).unwrap_or_default();
-        Ok(Some((Serving { source: None, container: running.id, ports: published.into_iter().collect(), restarts, since: Timestamp::now() }, container_port)))
+        let restarts = u32::try_from(running.restarts).unwrap_or(u32::MAX);
+        Ok(Some((Serving { source: None, container: Some(running.id), ports: published.into_iter().collect(), restarts, since: Timestamp::now() }, container_port)))
     }
 
     // --- [DECLARATIONS]
@@ -523,7 +531,8 @@ impl<'run> LocalEnvironment<'run> {
 
     pub(super) fn needs_docker(&self) -> bool {
         let Resources { containers, volumes, .. } = &self.selected.resources;
-        !(containers.is_empty() && self.instances().is_empty() && volumes.is_empty() && self.selected.processes.is_empty())
+        let is_unused = containers.is_empty() && self.instances().is_empty() && volumes.is_empty() && self.selected.processes.is_empty();
+        !is_unused || self.external().any(|bound| bound.reconciled().is_some())
     }
 
     pub(super) fn is_session(&self) -> bool { self.scope != Scope::Installed }
@@ -555,95 +564,113 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     pub(super) async fn schemas(&self) -> (SchemaInputs, Vec<(Address, Arc<DeploymentError>)>) {
-        let (schemas, unread) = SchemaInputs::capture(async |folder| self.host.read_sql(folder).await, self.instances(), self.bound, |owner| self.selected.dependencies.declares(owner)).await;
-        (schemas, unread.into_iter().map(|(owner, failure)| (owner, Arc::new(failure))).collect())
+        let served = DeclaredSchema::served(self.instances()).filter(|schema| self.selected.dependencies.declares(&schema.owner));
+        let declared = served.chain(self.external().filter_map(|bound| bound.schema()));
+        let (schemas, unread) = SchemaInputs::capture(async |folder: &Path| self.host.read_sql(folder).await, declared, self.bound).await;
+        (schemas, unread.into_iter().map(|(owner, failure)| (owner, Arc::new(self.sourced(failure)))).collect())
     }
 
     pub(super) fn resolved(&self, inputs: &SchemaInputs) -> (Services<'_>, Vec<(Address, DeploymentError)>) {
         Services::resolve(
-            &self.stack.project,
+            (&self.stack.project, None),
             self.instances(),
-            &self.document.local.postgres,
+            (&self.document.local.postgres, const { &BTreeMap::new() }),
             self.bound,
             inputs,
-            |instance| instance.memory.or_else(|| service_memory(instance.category, instance.placed).filter(|_| matches!(instance.placed, ServiceEngine::Valkey | ServiceEngine::Redis))),
+            |instance| instance.memory.or_else(|| instance.hosting.memory(instance.category).filter(|_| matches!(instance.hosting, ServiceEngine::Valkey | ServiceEngine::Redis))),
             |owner| self.selected.dependencies.declares(owner) && !inputs.is_unread(owner),
         )
     }
 
+    pub(super) async fn exchange(&self, run: &Run, state: &Snapshot, is_running: impl Fn(&Name) -> bool) -> MessageExchange {
+        MessageExchange::read(&Operator::connecting(run, self.document, None, self.host), run, self.instances(), (state, state.into()), is_running).await
+    }
+
     pub(super) fn keeps(&self, state: &Snapshot, address: &Address) -> bool { state.protection(address).is_some() && !self.declared.dependencies.declares(address) }
 
-    pub(super) fn daemons(&self) -> Result<(ServiceManager, String, Vec<Service>, Vec<(Address, DeploymentError)>), DeploymentError> {
-        let (host, prefix) = (self.host, service_prefix(&self.stack.project));
+    pub(super) fn daemons(&self) -> Result<(ProjectServices<'_>, Vec<Service>, Vec<(Address, DeploymentError)>), DeploymentError> {
+        let (host, services) = (self.host, ProjectServices::new(manager(Machine::LOCAL, &self.host.home), &self.stack.project, None, None, self.bound));
         let driver = self.has_workloads().then(|| crate::application::workloads::Local::service(host, self.document, &self.stack.project)).transpose()?;
-        let (wanted, failures) = configured(&prefix, &self.selected.resources.daemons, &host.home, &host.root, self.values(), |_| true);
-        Ok((manager(Machine::Local, &host.home), prefix, wanted.into_iter().chain(driver).collect(), failures))
+        let (wanted, failures) = services.configured(&self.selected.resources.daemons, &host.root, self.values(), |_| true);
+        Ok((services, wanted.into_iter().chain(driver).collect(), failures))
     }
 
     pub(super) async fn supervision(&self, state: &Snapshot) -> Result<(Vec<Installation>, Supervised), DeploymentError> {
-        let (services, prefix, wanted, unfilled) = self.daemons()?;
-        let translated = |failures| refused(failures, &prefix, None);
+        let (services, wanted, unfilled) = self.daemons()?;
         let reading = async {
-            let (observed, plan) = planned(&services, &prefix, &wanted).await.map_err(translated)?;
-            let changes = plan.stages().flatten().filter_map(|change| Some((Address::from(Segment::Daemon(change.service.name.strip_prefix(&prefix)?.parse().ok()?)), change)));
-            let pending = self.selected.resources.daemons.iter().map(|daemon| (Address::from(&daemon.id), unresolved(daemon, self.values(), (&services, &self.stack.project), iter::empty())));
+            let plan = services.plan(&wanted).await?;
+            let changes = plan.stages().flatten().filter_map(|change| Some((Address::from(&services.daemon_id(&change.service.name)?), change)));
+            let pending = self.selected.resources.daemons.iter().map(|daemon| (Address::from(&daemon.id), services.unresolved(daemon, self.values(), iter::empty())));
             let changes = changes.filter(|(daemon, _)| !self.keeps(state, daemon) && !self.is_left_alone(daemon));
-            let mut read = Supervised::read(&wanted, &observed, state, &pending.collect(), changes);
+            let mut read = Supervised::read(&wanted, state, &pending.collect(), changes);
             read.failures.extend(unfilled.into_iter().map(|(owner, error)| error.at(owner)));
             Ok::<_, DeploymentError>(read)
         };
         let scopes = self.scopes();
         let (installed, supervised) = tokio::join!(installations(self.host, &scopes), reading);
-        both(installed.map_err(translated), supervised)
+        both(installed, supervised)
     }
 
     pub(super) async fn operations(
         &self,
         services: &Services<'_>,
         (docker, daemon, owner): (&Docker, &Daemon, Option<&Owner>),
-        observed: Observation,
+        (observed, awaited): (&Observation, &BTreeSet<Name>),
         state: &Snapshot,
         claim: Option<&Claim>,
         refused: &BTreeSet<NonZero<u16>>,
     ) -> Result<(Record, Operations), DeploymentError> {
         let (Self { host, stack: Stack { project, .. }, declared: Intent { dependencies: declared, .. }, bound, .. }, instances, containers) =
             (self, self.instances(), &self.selected.resources.containers);
-        let awaited = crate::services::postgres::queues::relays::awaited((docker, project), instances.iter().map(Instance::name), &state.services, *bound).await?;
-        let kept = state.kept_units(project, &awaited, |address| declared.declares(address));
-        let serving = observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()).collect();
+        let kept = state.kept_units(project, awaited, |address| declared.declares(address));
+        let serving = observed.containers.iter().filter(|held| kept.contains(held.name.as_str())).map(|held| held.id.clone()).collect();
         let resolving =
             async || resolve_images((docker, &daemon.platform), containers.iter().map(|container| container.image.as_ref()), self.registries.client(self.document, self.host, None)?, *bound).await;
         let images = OptionFuture::from((!containers.is_empty()).then(resolving)).await.transpose()?.unwrap_or_default();
-        let (placed, misplaced) = state.services.clone().place(instances.iter().map(|instance| (instance, instance.placed)));
+        let (placed, misplaced) = state.services.clone().place(instances.iter().map(|instance| (instance, instance.hosting)));
         let renames = self.document.renames(None);
-        let (drawn, undrawn) = services.credentials(placed, &state.volumes, None, &observed, claim.map(|_| (docker, &renames))).await;
+        let (drawn, undrawn) = services.credentials(placed, &state.volumes, observed, claim.map(|_| (docker, &renames))).await;
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
         let (Records { ports: elsewhere, .. }, _) = Records::read(EngineHome::User(&host.home)).await?;
-        let (recorded, occupied) = (drawn.ports(), published(&observed.containers));
+        let (recorded, occupied) = (drawn.ports(None), published_ports(&observed.containers));
         let (assigned, _) =
-            assign_ports(&recorded, services.ports().map(|(name, port)| (name.clone(), port)), &occupied, refused, ports::lasting(&elsewhere), async |port| ports::reserve([port])).await?;
-        let record = drawn.with_ports(assigned);
-        let durable = durable(&observed).map(str::to_owned).collect();
+            assign_ports(&recorded, services.ports(|_| false).map(|(name, listening)| (name.clone(), listening)), &occupied, refused, ports::lasting(&elsewhere), async |port| ports::reserve([port]))
+                .await?;
+        let record = drawn.with_ports(None, assigned);
+        let durable = durable(observed).map(str::to_owned).collect();
         let home = owner.map_or_else(|| home_identity(EngineHome::User(&host.home)), |owner| Ok(owner.home.clone()))?;
         let lifetime = owner.map_or(ServiceLifetime::Durable, |owner| ServiceLifetime::Session { owner, durable: &durable });
-        let observed = Observation { serving, home: Some(home), retain_others: owner.is_some(), ..observed };
+        let policy = Policy { serving, home: Some(home), keeps_undeclared: owner.is_some(), .. };
         let image = |reference: &_| {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
             Ok(resolved.clone()?)
         };
-        let mounts = containers::mounts(claim, &state.volumes, (docker, project, &observed), None, containers, &image).await?;
+        let mounts = containers::mounts(claim, &state.volumes, (docker, project, observed), None, containers, &image).await?;
         let environments = containers
             .iter()
             .map(|container| self.values().container(container))
             .filter(|program| !program.is_deferred())
-            .map(|program| (program.owner().clone(), program.resolve(&Unstarted)))
+            .map(|program| (program.owner().clone(), program.resolve(&Unstarted).map_err(|failure| Arc::new(self.sourced(failure)))))
             .collect();
         let operations = services
             .changes(
-                &ContainerHost { files: host, docker, daemon, machine: None, declared: containers, ingress: None, ports: BTreeMap::new(), private: None, mounts, environments, lifetime },
+                &ContainerHost {
+                    files: host,
+                    docker,
+                    daemon,
+                    machine: None,
+                    declared: containers,
+                    ingress: None,
+                    ports: BTreeMap::new(),
+                    private: None,
+                    addresses: vec![Ipv4Addr::LOCALHOST.into()],
+                    mounts,
+                    environments,
+                    lifetime,
+                },
                 &record,
                 unusable,
-                observed,
+                (observed, policy),
                 image,
             )
             .await?;
@@ -657,9 +684,12 @@ impl<'run> LocalEnvironment<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn is_transient(failure: &DeploymentError) -> bool { matches!(failure.class(), FailureClass::Retry | FailureClass::Unavailable) }
+pub(super) fn runs(project: &Project, observed: &Observation, server: &Name) -> bool {
+    let unit = project.container_name(server);
+    observed.containers.iter().any(|held| held.name == unit.as_str() && held.is_running())
+}
 
 pub(super) fn durable(observed: &Observation) -> impl Iterator<Item = &str> {
     let outlasts = |labels: Option<&_>| matches!(Component::read(labels), Some(Component::Service { .. })) && labelled(labels, Label::Session).is_none();
-    observed.containers.iter().filter(move |held| outlasts(labels(held))).filter_map(name_of)
+    observed.containers.iter().filter(move |held| outlasts(held.labels())).map(|held| held.name.as_str())
 }

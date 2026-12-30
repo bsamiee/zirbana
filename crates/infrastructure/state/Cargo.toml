@@ -32,6 +32,7 @@ http.workspace = true
 itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
+notify = { workspace = true, features = ["macos_fsevent"] }
 object_store.workspace = true
 rpds.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
@@ -45,7 +46,7 @@ sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc
 sqlx-postgres = { workspace = true, optional = true, features = ["uuid"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 walkdir.workspace = true
 zirbana-filesystem.workspace = true
 

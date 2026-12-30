@@ -1,196 +1,182 @@
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod bun;
+mod npm;
+mod pnpm;
+mod yarn;
+
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::{io, path::Path};
+use std::ffi::OsStr;
+use std::path::Path;
 
-use itertools::{Either, Itertools};
-use jsonc_parser::ParseOptions;
-use serde::{Deserialize, de::IgnoredAny};
-use serde_with::{Map, serde_as};
+use petgraph::data::{Element, FromElements};
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::{Dfs, EdgeFiltered, EdgeRef, Visitable, Walker};
+use serde::Deserialize;
+use serde_with::{As, MapSkipError, Same};
 
-use crate::ecosystems::{EcosystemError, Marker, decode, uncontested};
+use super::package_manager::PackageManager;
+use crate::ecosystems::{EcosystemError, Marker, Project, join, join_within};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum PackageManager {
-    Pnpm,
-    Bun,
-    Yarn,
-    Npm,
+// --- [DEPENDENCIES]
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Group {
+    Production,
+    Development,
 }
 
-impl PackageManager {
-    pub(super) const LOCKFILES: [(&'static str, Self); 4] = [("pnpm-lock.yaml", Self::Pnpm), ("bun.lock", Self::Bun), ("yarn.lock", Self::Yarn), ("package-lock.json", Self::Npm)];
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Reference {
+    Text(String),
+    Resolved { specifier: Option<String>, version: Option<String> },
+}
 
-    pub fn of(folder: &Path) -> Result<Option<Self>, EcosystemError> {
-        let present = Self::LOCKFILES.into_iter().filter_map(|named @ (lockfile, _)| fs_err::exists(folder.join(lockfile)).map(|exists| exists.then_some(named)).transpose());
-        uncontested(folder, present.collect::<io::Result<Vec<_>>>().map_err(EcosystemError::malformed(folder.display().to_string()))?)
+impl Reference {
+    fn specifier(&self) -> Option<&str> {
+        match self {
+            Self::Text(specifier) => Some(specifier),
+            Self::Resolved { specifier, .. } => specifier.as_deref(),
+        }
     }
+
+    fn version(&self) -> Option<&str> { if let Self::Resolved { version, .. } = self { version.as_deref() } else { None } }
+
+    fn resolved(&self) -> Option<&str> { self.version().or(self.specifier()) }
 }
 
-#[derive(Deserialize)]
-struct BunLockfile {
-    workspaces: BTreeMap<String, Package>,
-    #[serde(default)]
-    packages: BTreeMap<String, Vec<serde_json::Value>>,
-}
-
-#[derive(Deserialize)]
-struct NpmLockfile {
-    packages: BTreeMap<String, Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: Option<String>,
-    resolved: Option<String>,
-    #[serde(default)]
-    link: bool,
-}
-
-#[serde_as]
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct PnpmLockfile {
-    #[serde(alias = "importers")]
-    projects: BTreeMap<String, Importer>,
-    #[serde_as(as = "Map<_, _>")]
-    packages: Vec<(String, IgnoredAny)>,
-    snapshots: BTreeMap<String, Importer>,
-    overrides: BTreeMap<String, String>,
-}
-
+#[serde_with::apply(BTreeMap<String, Reference> => #[serde(with = "As::<MapSkipError<Same, Same>>")])]
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Importer {
-    name: Option<String>,
-    package_manager_dependencies: BTreeMap<String, Installed>,
-    dependencies: BTreeMap<String, Installed>,
-    dev_dependencies: BTreeMap<String, Installed>,
-    optional_dependencies: BTreeMap<String, Installed>,
+struct Groups {
+    dependencies: BTreeMap<String, Reference>,
+    dev_dependencies: BTreeMap<String, Reference>,
+    optional_dependencies: BTreeMap<String, Reference>,
+    peer_dependencies: BTreeMap<String, Reference>,
 }
 
-impl Importer {
-    fn resolutions(self) -> BTreeMap<String, String> {
-        [self.dependencies, self.dev_dependencies, self.optional_dependencies].into_iter().flatten().filter_map(|(name, item)| Some((name, item.resolution()?))).collect()
+impl Groups {
+    fn installed(&self) -> impl Iterator<Item = (Group, &str, &Reference)> {
+        let groups = [(Group::Production, &self.dependencies), (Group::Production, &self.optional_dependencies), (Group::Development, &self.dev_dependencies)];
+        groups.into_iter().flat_map(|(group, references)| references.iter().map(move |(name, reference)| (group, name.as_str(), reference)))
     }
+
+    fn peers(&self) -> impl Iterator<Item = (Group, &str, &Reference)> { self.peer_dependencies.iter().map(|(name, reference)| (Group::Production, name.as_str(), reference)) }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(untagged)]
-enum Installed {
-    Detailed { version: Option<String>, specifier: Option<String> },
-    Direct(String),
+// --- [PACKAGES]
+
+pub(super) enum Package {
+    Member { folder: String, name: Option<String> },
+    Linked(String),
+    Copied(String),
+    Packed(String),
+    Remote,
 }
 
-impl Installed {
-    fn resolution(self) -> Option<String> {
+impl Package {
+    pub(super) fn member(&self) -> Option<&str> { if let Self::Member { folder, .. } = self { Some(folder) } else { None } }
+
+    pub(super) fn name(&self) -> Option<&str> { if let Self::Member { name, .. } = self { name.as_deref() } else { None } }
+
+    pub(super) fn folder(&self) -> Option<&str> {
         match self {
-            Self::Detailed { version, specifier } => version.or(specifier),
-            Self::Direct(version) => Some(version),
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct YarnEntry {
-    resolution: String,
-}
-
-pub(super) enum Target {
-    Workspace(String),
-    External,
-}
-
-impl Target {
-    fn from_locator(locator: &str) -> Self { locator.split_once("@workspace:").map_or(Self::External, |(_, path)| Self::Workspace(path.to_owned())) }
-}
-
-pub(super) enum Locations {
-    Pnpm { importers: BTreeMap<String, BTreeMap<String, String>>, snapshots: BTreeMap<String, BTreeMap<String, String>> },
-    Bun(BTreeMap<String, Target>),
-    Yarn(BTreeMap<String, Target>),
-    Npm(BTreeMap<String, Target>),
-}
-
-impl Locations {
-    pub(super) fn importer(&self, at: &str) -> Option<&BTreeMap<String, String>> {
-        match self {
-            Self::Pnpm { importers, .. } => importers.get(at),
-            Self::Bun(_) | Self::Yarn(_) | Self::Npm(_) => None,
+            Self::Member { folder, .. } | Self::Linked(folder) | Self::Copied(folder) => Some(folder),
+            Self::Packed(_) | Self::Remote => None,
         }
     }
 
-    pub(super) fn snapshot(&self, name: &str, version: &str) -> Option<&BTreeMap<String, String>> {
-        let Self::Pnpm { snapshots, .. } = self else { return None };
-        snapshots.get(version).or_else(|| snapshots.get(&format!("{name}@{version}")))
-    }
-
-    pub(super) fn resolve(&self, at: &str, owner: &str, name: &str, specifier: &str) -> Option<&Target> {
-        match self {
-            Self::Pnpm { importers, .. } => importers.get(at)?.contains_key(name).then_some(&Target::External),
-            Self::Bun(packages) if at == "." => packages.get(name),
-            Self::Bun(packages) => packages.get(&format!("{owner}/{name}")).or_else(|| packages.get(name)),
-            Self::Yarn(packages) => packages.get(&format!("{name}@npm:{specifier}")),
-            Self::Npm(packages) => Path::new(at).ancestors().find_map(|parent| packages.get(parent.join("node_modules").join(name).to_str()?)),
-        }
-    }
+    pub(super) fn path(&self) -> Option<&str> { if let Self::Packed(path) = self { Some(path) } else { self.folder() } }
 }
+
+struct Entry {
+    key: String,
+    package: Package,
+    dependencies: Vec<(Group, String)>,
+}
+
+// --- [LOCKFILES]
 
 pub(super) struct Lockfile {
-    pub(super) members: Vec<String>,
-    pub(super) copied: BTreeSet<String> = BTreeSet::new(),
-    pub(super) names: BTreeMap<String, String> = BTreeMap::new(),
-    pub(super) overrides: BTreeMap<String, String> = BTreeMap::new(),
-    pub(super) manager_version: Option<String> = None,
-    pub(super) locations: Locations,
+    pub(super) manager: PackageManager,
+    pub(super) release: Option<String>,
+    packages: DiGraph<Package, Group>,
+    application: NodeIndex,
+    root: Option<NodeIndex>,
 }
 
 impl Lockfile {
-    pub(super) fn read(lock: &Marker<'_, PackageManager>) -> Result<Self, EcosystemError> {
-        Ok(match lock.tool {
-            PackageManager::Pnpm => {
-                let mut documents = lock.read(|text| serde_saphyr::from_multiple_with_options::<PnpmLockfile>(text, serde_saphyr::options! { budget: None }))?;
-                let PnpmLockfile { projects, packages, snapshots, overrides } = documents.pop().unwrap_or_default();
-                let root = documents.first().and_then(|first| first.projects.get(".")).or_else(|| projects.get("."));
-                let manager_version = root.and_then(|importer| importer.package_manager_dependencies.get("pnpm")?.clone().resolution());
-                let names = projects.iter().filter_map(|(path, importer)| Some((path.clone(), importer.name.clone()?))).collect();
-                let members = projects.keys().cloned().collect();
-                let copied = packages.iter().filter_map(|(package, _)| package.split_once("@file:")).map(|(_, path)| path.split_once('(').map_or(path, |(path, _)| path).to_owned()).collect();
-                let resolved = |(key, package): (String, Importer)| {
-                    let dependencies = package.resolutions();
-                    (!dependencies.is_empty()).then_some((key, dependencies))
-                };
-                let importers = projects.into_iter().filter_map(resolved).collect();
-                let snapshots = snapshots.into_iter().filter_map(resolved).collect();
-                Self { members, copied, names, overrides, manager_version, locations: Locations::Pnpm { importers, snapshots } }
-            }
-            PackageManager::Bun => {
-                let BunLockfile { workspaces, packages } = lock.read(|text| jsonc_parser::parse_to_serde_value(text, &ParseOptions::default()))?;
-                let names = workspaces.iter().filter_map(|(path, workspace)| Some((path.clone(), workspace.name.clone()?))).collect();
-                let resolved = packages.into_iter().filter_map(|(name, entry)| Some((name, Target::from_locator(entry.first()?.as_str()?))));
-                Self { members: workspaces.into_keys().collect(), names, locations: Locations::Bun(resolved.collect()), .. }
-            }
-            PackageManager::Yarn => {
-                let refusal = "Yarn 1 wrote it, which is out of support. Run `yarn set version stable` and `yarn install`";
-                lock.read(|text| (!text.starts_with("# THIS IS AN AUTOGENERATED FILE")).ok_or(refusal))?;
-                let entries = lock.read(|text| serde_saphyr::from_str_with_options::<BTreeMap<String, YarnEntry>>(text, serde_saphyr::options! { budget: None }))?;
-                let names = entries.values().filter_map(|entry| entry.resolution.split_once("@workspace:")).map(|(name, at)| (at.to_owned(), name.to_owned())).collect::<BTreeMap<_, _>>();
-                let resolved = entries.iter().flat_map(|(descriptors, entry)| descriptors.split(", ").map(move |descriptor| (descriptor.to_owned(), Target::from_locator(&entry.resolution))));
-                Self { members: names.keys().cloned().collect(), names, locations: Locations::Yarn(resolved.collect()), .. }
-            }
-            PackageManager::Npm => {
-                let NpmLockfile { packages } = decode(lock.path, lock.text.as_bytes())?;
-                let names =
-                    packages.iter().filter(|(_, package)| package.link).filter_map(|(path, package)| Some((package.resolved.clone()?, path.strip_prefix("node_modules/")?.to_owned()))).collect();
-                let (installed, members) = packages.into_iter().partition_map(|(at, package)| match package {
-                    Package { link: true, resolved: Some(path), .. } => Either::Left((at, Target::Workspace(path))),
-                    _ if Path::new(&at).iter().any(|folder| folder == "node_modules") => Either::Left((at, Target::External)),
-                    _ => Either::Right(at),
-                });
-                Self { members, names, locations: Locations::Npm(installed), .. }
-            }
-        })
+    pub(super) fn read(project: &Project<'_>, include_root: bool, lock: &Marker<'_, PackageManager>) -> Result<Self, EcosystemError> {
+        let (release, entries) = match lock.tool {
+            PackageManager::Pnpm => pnpm::read(&project.root, lock)?,
+            PackageManager::Bun => (None, bun::read(&project.root, lock)?),
+            PackageManager::Yarn => (None, yarn::read(project, lock)?),
+            PackageManager::Npm => (None, npm::read(&project.root, lock)?),
+        };
+        let keys = entries.iter().enumerate().map(|(index, entry)| (entry.key.as_str(), index)).collect::<BTreeMap<_, _>>();
+        let members = entries.iter().enumerate().filter_map(|(index, entry)| Some((entry.package.member()?, index))).collect::<BTreeMap<_, _>>();
+        let member = |folder: &str| members.get(folder).copied().map(NodeIndex::new);
+        let application = member(&project.path).ok_or_else(|| project.unlisted())?;
+        let root = member(&project.root).filter(|root| *root != application && (include_root || lock.tool.installs_root()));
+
+        let edges = entries.iter().enumerate().flat_map(|(source, entry)| {
+            let original = if let Package::Copied(folder) = &entry.package { members.get(folder.as_str()) } else { None };
+            let dependencies = entry.dependencies.iter().filter_map(|(group, key)| Some((*group, keys.get(key.as_str())?)));
+            dependencies.chain(original.map(|target| (Group::Production, target))).map(move |(weight, &target)| Element::Edge { source, target, weight })
+        });
+        let edges = edges.collect::<Vec<_>>();
+        let packages = DiGraph::from_elements(entries.into_iter().map(|entry| Element::Node { weight: entry.package }).chain(edges));
+        Ok(Self { manager: lock.tool, release, packages, application, root })
     }
+
+    // --- [MEMBERS]
+
+    pub(super) fn members(&self) -> impl Iterator<Item = &str> { self.packages.node_weights().filter_map(Package::member) }
+
+    pub(super) fn name(&self, folder: &str) -> Option<&str> { self.packages.node_weights().find(|package| package.member() == Some(folder))?.name() }
+
+    pub(super) fn root(&self) -> Option<&str> { self.packages.node_weight(self.root?)?.member() }
+
+    // --- [CLOSURES]
+
+    pub(super) fn reached(&self, groups: &[Group]) -> Vec<&Package> {
+        let tools = self.root.into_iter().flat_map(|root| self.packages.edges(root)).filter(|edge| groups.contains(edge.weight())).map(|edge| edge.target());
+        self.closure(iter::once(self.application).chain(tools).collect(), groups)
+    }
+
+    pub(super) fn levels<'member>(&self, members: BTreeSet<&'member str>) -> Vec<BTreeSet<&'member str>> {
+        let indices = self.packages.node_indices().filter_map(|index| Some((*members.get(self.packages[index].member()?)?, index)));
+        let closure = |index| self.closure(vec![index], &[Group::Production, Group::Development]).into_iter().filter_map(Package::member).collect::<BTreeSet<_>>();
+        let closures = indices.map(|(member, index)| (member, closure(index))).collect::<BTreeMap<_, _>>();
+        let needs = |member: &str, other: &str| closures.get(member).is_some_and(|closure| closure.contains(other));
+        let waiting = |pending: &BTreeSet<&'member str>| {
+            let waits = |member: &&str| pending.iter().any(|other| needs(member, other) && !needs(other, member));
+            pending.iter().copied().filter(waits).collect::<BTreeSet<_>>()
+        };
+        iter::successors(Some(members), |pending| Some(waiting(pending))).take_while(|pending| !pending.is_empty()).map(|pending| &pending - &waiting(&pending)).collect()
+    }
+
+    fn closure(&self, start: Vec<NodeIndex>, groups: &[Group]) -> Vec<&Package> {
+        let installed = EdgeFiltered::from_fn(&self.packages, |edge| groups.contains(edge.weight()));
+        Dfs::from_parts(start, installed.visit_map()).iter(&installed).map(|index| &self.packages[index]).collect()
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn located(from: &str, path: &str) -> String { join_within(from, path).unwrap_or_else(|_| join(from, path)) }
+
+fn split_name(locator: &str) -> Option<(&str, &str)> {
+    let (at, separator) = locator.match_indices('@').find(|&(at, _)| at > 0)?;
+    let (name, rest) = locator.split_at_checked(at)?;
+    Some((name, rest.strip_prefix(separator)?))
+}
+
+fn nearest(keys: &BTreeMap<String, String>, from: &str, modules: &str, name: &str) -> Option<String> {
+    let is_scope = |folder: &Path| folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with('@'));
+    Path::new(from).ancestors().filter(|folder| !is_scope(folder)).find_map(|folder| keys.get(folder.join(modules).join(name).to_str()?)).cloned()
 }

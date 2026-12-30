@@ -4,16 +4,17 @@ use std::{collections::BTreeMap, path::PathBuf};
 use zirbana::daemon::CommandLine;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::machines::daemons::resolve_programs;
-use zirbana_placement::resources::{Os, Resources, resolved};
+use zirbana_placement::placement::Intent;
+use zirbana_placement::resources::Resources;
 use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::decode;
-use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::supervision::{Manager, Scope};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn local(rows: &str) -> Result<Resources, DeploymentError> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{rows}]}}}}"#))?;
-    Ok(resolved(&document, Os::Linux, &NativeNames::default())?)
+    Ok(Intent::local(&document, Manager::Systemd, &NativeNames::default())?.resources)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

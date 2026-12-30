@@ -44,13 +44,28 @@ class ServiceRequest[Connection](Declaration):
         return self
 
 
+class Recorded(Declaration):
+    """Object of another environment, by the address it has there."""
+
+    __slots__ = ()
+
+
 class Owned(Declaration):
     """Rows declared where they stand. Everywhere else a declaration is written as a reference."""
 
     __slots__ = ()
 
 
-class Unresolved:
+class Marker[Fact]:
+    """What a type checker knows of a value. A member has to return it, since checkers ignore a type argument that no member uses."""
+
+    __slots__ = ()
+
+    def _fact(self) -> Fact:
+        raise NotImplementedError
+
+
+class Unresolved[Fact](Marker[Fact]):
     """Value that a program receives and a definition cannot read."""
 
     __slots__ = ()
@@ -69,7 +84,7 @@ class Unresolved:
         raise TypeError(f'{self!r} has no text yet. Write t"" in place of f"" around it')
 
 
-class Field[Encoding](Unresolved):
+class Field[Encoding](Unresolved[Encoding]):
     """Field of a declared object, read where a value is expected."""
 
     __slots__ = ("_name", "_producer")
@@ -85,11 +100,17 @@ class Field[Encoding](Unresolved):
         return f"{self._producer!r}.{_snake_case(self._name)}"
 
 
-class Setting[Encoding](Unresolved, Declaration):
+class Setting[Value](Unresolved[Value], Declaration):
     """Value an app reads under a key, and what `setting()` returns for other values to use."""
 
     __slots__ = ()
     _segment = "setting"
+
+
+class Join[Part](Unresolved[Part], Declaration):
+    """Text of several values in order, with each of them known to a type checker."""
+
+    __slots__ = ()
 
 
 class Data(NamedTuple):
@@ -165,6 +186,12 @@ def setting[Value](value: Value, /) -> Setting[Value]:
     return Setting(value, None, None, (caller.f_code, caller.f_lasti, sys._getframe().f_code, ("value",)))
 
 
+def join[Part](*parts: Part) -> Join[Part]:
+    """Return the text of each value in order. A type checker sees whether one is private, which it cannot in a t-string."""
+    caller = sys._getframe(1)
+    return Join({"parts": parts}, None, "join", (caller.f_code, caller.f_lasti, sys._getframe().f_code, ()))
+
+
 def sole(value: object, /) -> object:
     """Return the only process of an app, or the value itself."""
     match value:
@@ -184,6 +211,11 @@ def owned(rows: Mapping[str, object] | None, /) -> object:
 def linked(rows: Mapping[str, object] | None, tag: str, part: type[Declaration], /) -> object:
     """Return the rows with a reference under its tag wherever a row names a part of another declaration."""
     return rows and Owned({key: {tag: target} if type(target := sole(row)) is part else target for key, row in rows.items()})
+
+
+def recorded(rows: Mapping[str, object] | None, tag: str, /) -> object:
+    """Return the rows with an object of another environment under its tag."""
+    return rows and {key: {tag: row} if isinstance(row, Recorded) else row for key, row in rows.items()}
 
 
 def copied(value: object, dropped: Sequence[str], /) -> object:

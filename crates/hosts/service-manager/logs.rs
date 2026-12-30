@@ -16,10 +16,11 @@ use serde_with::{BytesOrString, DefaultOnError, DisplayFromStr, OneOrMany};
 use tokio::task::spawn_blocking;
 use validated::Validated;
 use zirbana_filesystem::existing;
-use zirbana_machine::commands::Privilege;
+use zirbana_machine::Privilege;
 use zirbana_machine::{Machine, MachineError, files::Entry};
 
-use crate::service::{FileKind, ServiceId, grouped};
+use crate::collections::grouped;
+use crate::service::{FileKind, ServiceId};
 use crate::supervision::{Field, Logs, Manager, Scope};
 use crate::{errors::ServiceError, manager::ServiceManager};
 
@@ -176,7 +177,7 @@ impl ServiceManager {
             (LogSource::Matches(matches), _) => return Err(self.unsupported("journal", Field::Logs, format!("{matches:?}"))),
         };
         let words = ["tail", "-n", &count].into_iter().chain(follow.then_some("-F")).map(OsString::from).chain([self.log_path(id).into()]);
-        let written = self.machine.lines(words, id.scope.into()).await?;
+        let written = self.machine.with_privilege(id.scope.into()).lines(words).await?;
         Ok(written.map_ok(|line| LogItem::Entry(LogEntry { message: String::from_utf8_lossy_owned(line), ..LogEntry::default() })).boxed())
     }
 
@@ -203,7 +204,7 @@ impl ServiceManager {
         let output = format!("--output-fields={}", READ.into_iter().chain(mentioned).chain(fields.iter().map(String::as_str)).format(","));
         let whole = (!matches!(start, LogStart::Last(_))).then_some("--no-tail");
         let words = ["journalctl", "--quiet", "--all", "--output=json", &output, &from].into_iter().chain(whole).chain(follow.then_some("--follow"));
-        let lines = self.machine.lines(words.chain(matches.iter().map(String::as_str)), privilege).await?;
+        let lines = self.machine.with_privilege(privilege).lines(words.chain(matches.iter().map(String::as_str))).await?;
         let saved = match start {
             LogStart::After(cursor) => Some(cursor.clone()),
             LogStart::Last(_) | LogStart::Since(_) => None,
@@ -262,18 +263,18 @@ impl Logs {
     }
 
     fn rotate_files(&self, log: &Path, archives: &BTreeSet<u32>) -> io::Result<()> {
-        let kept = self.max_files.get();
-        archives.iter().filter(|generation| !(1..kept).contains(*generation)).try_for_each(|&generation| remove_if_present(archive(log, generation)))?;
+        let limit = self.max_files.get();
+        archives.iter().filter(|generation| !(1..limit).contains(*generation)).try_for_each(|&generation| remove_if_present(archive(log, generation)))?;
         if existing(fs_err::metadata(log))?.is_none_or(|file| file.len() <= self.max_size.get()) {
             return Ok(());
         }
         let mut live = fs_err::OpenOptions::new().read(true).write(true).open(log)?;
-        if kept > 1 {
+        if limit > 1 {
             let staged = archive(log, 0);
             fs_err::copy(log, &staged).inspect_err(|_| drop(remove_if_present(staged.clone())))?;
             let mut copy = fs_err::OpenOptions::new().append(true).open(staged)?;
             copy.sync_all()?;
-            let shifted = (1..kept - 1).take_while(|generation| archives.contains(generation)).last().unwrap_or(0);
+            let shifted = (1..limit - 1).take_while(|generation| archives.contains(generation)).last().unwrap_or(0);
             (0..=shifted).rev().try_for_each(|generation| fs_err::rename(archive(log, generation), archive(log, generation + 1)))?;
             live.seek(SeekFrom::Start(copy.metadata()?.len()))?;
             io::copy(&mut live, &mut copy)?;

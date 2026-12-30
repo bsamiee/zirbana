@@ -1,222 +1,202 @@
-use core::{iter::once, num::NonZero};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
+use itertools::Itertools;
 use proptest::collection::vec;
-use proptest::prelude::{Just, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof};
-use proptest::{property_test, sample::Index};
+use proptest::prelude::{Just, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::property_test;
+use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use secrecy::SecretString;
-use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, LiveState, Retirement, SchemaState, ServerPlan};
-use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
-use zirbana_postgres::roles::connection_limits::ConnectionLimits;
-use zirbana_postgres::roles::{Budget, IssuedLogin, LoginSpec, Role, RoleChange, RoleState};
-use zirbana_postgres::{DatabaseChange, DatabaseSpec, Demand, ServerSpec, schema::Declaration};
+use zirbana_postgres::installation::{Fraction, RoleNames};
+use zirbana_postgres::roles::connection_limits::{Capacity, ConnectionLimits, Shortage};
+use zirbana_postgres::roles::{Client, IssuedLogin, LoginSpec};
+use zirbana_postgres::{DatabaseSpec, Demand, ServerSpec, schema::Desired};
 
-use super::fixtures::{database_spec, observed_server, role_names, server_spec};
+use super::fixtures::{database_spec, role_names, server_spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const AMPLE: u64 = 10_000;
+const RESERVED: u32 = 3;
+
+const ONE: NonZero<usize> = NonZero::<usize>::MIN;
 
 const LARGEST_TEMP_FILE_LIMIT: i32 = 1 << 30;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn destinations(login: &LoginSpec<'_>) -> u64 { login.pooled_clients.values().map(|&clients| clients.min(1)).sum::<u64>().max(1) }
-
-fn consumers<'wanted>(wanted: &ServerSpec<'wanted>) -> impl Iterator<Item = (&'wanted str, Option<&'wanted str>, Demand)> {
-    let databases = wanted.databases.iter().map(|database| (database.roles.writer.as_str(), Some(database.roles.reader.as_str()), database.demand));
-    databases.chain(wanted.issued.iter().filter_map(|login| {
-        let Budget::Own(demand) = login.budget else { return None };
-        Some((login.user, wanted.issued.iter().find(|reader| reader.budget == Budget::Reader(login.user)).map(|reader| reader.user), demand))
-    }))
-}
-
-fn sessions_asked<'wanted>(wanted: &ServerSpec<'wanted>) -> (BTreeMap<&'wanted str, u64>, u64) {
-    let own = consumers(wanted).flat_map(|(writer, reader, Demand { replicas, reserved_connections, .. })| {
-        let sessions = replicas as u64 + u64::from(reserved_connections);
-        once(writer).chain(reader).map(move |login| (login, sessions))
-    });
-    let owners = wanted.databases.iter().filter_map(|database| database.schema.map(|_| (database.roles.owner.as_str(), 1)));
-    let own = own.chain(owners).collect::<BTreeMap<_, _>>();
-    let pooled = 1 + own.len() as u64 + wanted.logins.iter().map(destinations).sum::<u64>();
-    (own.into_iter().chain(wanted.logins.iter().map(|login| (login.role, login.direct_connections))).collect(), pooled)
-}
-
-fn limits(plan: &ServerPlan) -> (BTreeMap<&str, i32>, BTreeMap<&str, i32>) {
-    let seats =
-        plan.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role.as_str(), *limit)) } else { None }));
-    let disk = plan.databases.iter().flat_map(|(database, changes)| {
-        changes.iter().filter_map(move |change| if let DatabaseChange::SetTempFileLimit { kibibytes, .. } = change { Some((database.as_str(), (*kibibytes)?)) } else { None })
-    });
-    let granted = plan.logins.iter().filter_map(|(user, connections)| Some((user.as_str(), (*connections)?)));
-    (seats.chain(granted).collect(), disk.collect())
-}
-
-fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, administrators: u64) -> Result<(), TestCaseError> {
-    let ((seats, _), (direct, through_pool)) = (limits(plan), sessions_asked(wanted));
-    let pooler = plan.pooler_limits.as_ref().ok_or_else(|| io::Error::other("no limits for a new PgBouncer"))?;
-    let through = |role: &str| pooler.users.get(role).map_or(0, |user| user.connections);
-    let beside = seats.iter().map(|(&role, &total)| Ok((role, u64::try_from(total)?.saturating_sub(through(role))))).collect::<Result<BTreeMap<_, _>, TestCaseError>>()?;
-    prop_assert_eq!(&beside, &direct, "sessions each role keeps beside PgBouncer");
-
-    let files = observed.open_files.unwrap_or_default();
-    let admitted = seats.values().copied().map(i64::from).sum::<i64>().cast_unsigned() + through("postgres") + administrators;
-    let ceiling = u64::from(observed.max_connections - observed.reserved_connections);
-    prop_assert_eq!(admitted, if files > AMPLE { ceiling } else { admitted.min(ceiling) }, "sessions admitted where the server holds {}", ceiling);
-
-    let [servers, clients] = [|user: &UserLimits| user.connections, |user: &UserLimits| user.clients].map(|read| pooler.users.values().map(read).sum::<u64>());
-    prop_assert!(servers >= through_pool && servers + pooler.clients < files && clients <= pooler.clients, "{servers} connections and {clients} clients on {files} descriptors: {pooler:?}");
-    prop_assert!(pooler.users.values().all(|user| user.connections <= user.clients), "a role has connections no client can use: {pooler:?}");
-    for login in wanted.logins {
-        let (asked, user) = (login.pooled_clients.values().sum::<u64>().max(1), pooler.users.get(login.role).copied());
-        let expected = user.map(|user| (user.pool_size * destinations(login), if files > AMPLE { asked } else { user.clients.min(asked) }));
-        prop_assert_eq!(user.map(|user| (user.connections, user.clients)), expected, "connections and clients of {}, which asks for {}", login.role, asked);
-    }
-    let shared = consumers(wanted).map(|(writer, _, Demand { replicas, .. })| (replicas as u64 + 1, through(writer) + replicas as u64)).collect::<Vec<_>>();
-    let (weights, total) = shared.iter().fold((0, 0), |(weights, total), (weight, held)| (weights + weight, total + held));
-    prop_assert!(shared.iter().all(|(weight, held)| (held * weights).abs_diff(total * weight) < weights), "{shared:?} is no division by replicas");
-    Ok(())
-}
-
-fn disk_fits(wanted: &ServerSpec<'_>, plan: &ServerPlan, free: u64) -> Result<(), TestCaseError> {
-    let (seats, disk) = limits(plan);
-    let sessions = |database: &DatabaseSpec<'_>| {
-        let guests = wanted.issued.iter().filter(|login| login.database == database.name).map(|login| login.user);
-        database.roles.runtime().into_iter().chain(guests).filter_map(|role| u128::try_from(*seats.get(role)?).ok()).sum::<u128>()
-    };
-    let every = wanted.databases.iter().map(sessions).sum::<u128>();
-    for database in wanted.databases {
-        let limit = *disk.get(database.name).ok_or_else(|| io::Error::other(format!("no disk limit of {}", database.name)))?;
-        let (percent, sharing) = database.temp_file_percent.map_or((50, every), |percent| (NonZero::<u128>::from(percent).get(), sessions(database)));
-        let (kibibytes, budget) = (u128::try_from(limit)?, u128::from(free) * percent);
-        let taken = |each: u128| each * 1_024 * 100 * sharing;
-        prop_assert!(taken(kibibytes) <= budget, "{sharing} sessions of {limit} kB each pass {percent}% of {free} bytes");
-        prop_assert!(limit == LARGEST_TEMP_FILE_LIMIT || taken((2 * kibibytes).max(1)) >= budget, "{limit} kB each leaves over half of {percent}% of {free} bytes to nobody");
-    }
-    Ok(())
-}
-
-fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (concurrency, drifted): (NonZero<usize>, Index)) -> Result<(), TestCaseError> {
-    let ((seats, disk), planned) = (limits(plan), plan.pooler_limits.clone().unwrap_or_default());
-    let databases = wanted.databases.iter().map(|database| {
-        let (owner, schema) = if database.schema.is_some() { (&database.roles.owner, SchemaState::Applied(String::new())) } else { (&database.roles.writer, SchemaState::Unmanaged) };
-        let temp_file_limits = vec![disk.get(database.name).map(ToString::to_string)];
-        (database.name.to_owned(), Database { owner: owner.clone(), schema, claim: Claim::Own, granted_writers: [database.name.to_owned()].into(), temp_file_limits, ..Database::default() })
-    });
-    let active = seats.into_iter().map(|(role, limit)| (role.to_owned(), Role { state: RoleState::Active, connection_limit: Some(limit), .. }));
-    let settled = LiveState { databases: databases.collect(), roles: active.collect(), ..observed.clone() };
-    let with = |role: &str, user: UserLimits| PoolerLimits { users: planned.users.clone().into_iter().chain(once((role.to_owned(), user))).collect(), ..planned.clone() };
-    let users = planned.users.iter().collect::<Vec<_>>();
-    let &(role, &held) = drifted.get(&users);
-    let retired = with("retired_db", UserLimits { pool_size: 1, connections: 1, clients: 9 });
-    let widened = with(role, UserLimits { clients: held.clients + 1, ..held });
-    for (free_bytes, pooler, repair) in [(observed.free_bytes, &planned, None), (None, &retired, None), (observed.free_bytes, &widened, Some(&planned))] {
-        let (again, _) = wanted.plan(&LiveState { free_bytes, pooler: Some(pooler.clone()), ..settled.clone() }, concurrency);
-        let left = again.databases.values().flatten().filter(|change| !matches!(change, DatabaseChange::ApplySchema(_))).collect::<Vec<_>>();
-        prop_assert_eq!((left, again.roles, again.pooler_limits.as_ref()), (Vec::new(), BTreeMap::new(), repair), "a plan of the applied limits beside {:?}", pooler);
-    }
-    Ok(())
-}
+const fn holding(max_connections: u32) -> Capacity { Capacity { max_connections, reserved_connections: RESERVED, free_bytes: None } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::due(Retirement::Due)]
-#[case::deferred(Retirement::Deferred)]
-fn retiring_a_sender_takes_its_logins_once_it_is_due_and_leaves_active_and_unselected_ones(#[case] retirement: Retirement) {
-    let ([retired, serving, unrelated], password) = (["old", "current", "other"], SecretString::from("drawn"));
-    let logins = [LoginSpec { role: serving, direct_connections: 1, pooled_clients: BTreeMap::new() }];
-    let own = Budget::Own(Demand::default());
-    let issued = [("login_old", retired, Budget::Principal), ("login_current", serving, Budget::Principal), ("login_elsewhere", retired, own)];
-    let issued = issued.map(|(user, principal, budget)| IssuedLogin { user, principal, password: &password, database: "shop_db", budget });
-    let wanted = ServerSpec { logins: &logins, issued: &issued, recorded_logins: &[retired, serving], retirement, .. };
-    let active = |name: &str| (name.to_owned(), Role { state: RoleState::Active, connection_limit: Some(1), .. });
-    let observed = LiveState { roles: [retired, serving, unrelated].map(active).into(), issued: issued.map(|login| active(login.user)).into(), open_files: None, ..observed_server(100) };
-    let (plan, _) = wanted.plan(&observed, NonZero::<usize>::MIN);
-    let expected = match retirement {
-        Retirement::Due => (BTreeMap::from([(retired.to_owned(), vec![RoleChange::Disable])]), BTreeMap::from([("shop_db".to_owned(), vec!["login_old".to_owned()])]), false),
-        Retirement::Deferred => (BTreeMap::new(), BTreeMap::new(), true),
-    };
-    assert_eq!((plan.roles, plan.retired_logins, plan.defers), expected, "roles and logins that go, and whether some are left");
-}
+// --- [SERVER]
 
 #[rstest]
-#[case::own_server(Some(1_000), 100, 1, 3, (87, 8, 80), [0, 0])]
-#[case::last_pooled_connection_stays(Some(1_000), 11, 1, 1, (3, 3, 1), [1, 1])]
-#[case::hosted_with_room_for_both(None, 25, 3, 1, (4, 3, 1), [0, 0])]
-#[case::hosted_with_room_for_the_writer(None, 22, 3, 1, (4, 2, 1), [0, 1])]
-fn a_release_takes_its_direct_sessions_from_the_pool(
-    #[case] open_files: Option<u64>,
+#[case::room_for_a_release(100, Demand { replicas: 3, surge: 3, .. }, [76, 20], 69, None, 14)]
+#[case::exactly_enough(10, Demand { replicas: 1, surge: 1, .. }, [4, 2], 1, None, 10)]
+#[case::one_short_of_a_release(9, Demand { replicas: 1, surge: 1, .. }, [3, 2], 1, Some(Shortage { served: 1, copies: 1, surge: 1 }), 10)]
+#[case::pools_alone(8, Demand { replicas: 1, surge: 1, .. }, [2, 2], 1, Some(Shortage { served: 0, copies: 1, surge: 1 }), 10)]
+#[case::less_than_its_pools(7, Demand { replicas: 1, surge: 1, .. }, [1, 2], 0, Some(Shortage { served: 0, copies: 1, surge: 1 }), 10)]
+#[case::many_machines(40, Demand { replicas: 6, surge: 2, poolers: 5, .. }, [25, 11], 3, None, 24)]
+#[case::few_copies_on_many_machines(100, Demand { replicas: 4, surge: 1, poolers: 10, .. }, [60, 36], 9, None, 23)]
+#[case::one_connection_short_on_many_machines(22, Demand { replicas: 4, surge: 1, poolers: 10, .. }, [11, 7], 1, Some(Shortage { served: 4, copies: 4, surge: 1 }), 23)]
+#[case::without_a_pooler(25, Demand { replicas: 3, surge: 3, poolers: 0, .. }, [14, 7], 7, None, 19)]
+#[case::readers_beside_a_pooler(25, Demand { replicas: 3, surge: 3, direct_readers: true, .. }, [14, 7], 7, None, 19)]
+fn copies_get_their_sessions_after_every_pool_and_before_any_pool_grows(
     #[case] max_connections: u32,
-    #[case] apps: usize,
-    #[case] replicas: usize,
-    #[case] expected: (i32, i32, u64),
-    #[case] unserved: [u64; 2],
+    #[case] demand: Demand,
+    #[case] roles: [i32; 2],
+    #[case] pooled: u64,
+    #[case] shortage: Option<Shortage>,
+    #[case] required: u32,
 ) {
-    let names = ["shop_db", "blog_db", "desk_db"].map(role_names);
-    let wanted = names.iter().take(apps).map(|names| DatabaseSpec { demand: Demand { replicas, surge: replicas, ..Demand::default() }, ..database_spec(names) }).collect::<Vec<_>>();
-    let observed = LiveState { open_files, ..observed_server(max_connections) };
-    let ConnectionLimits { pooled, unserved: left, .. } = ConnectionLimits::divide(&server_spec(&wanted), &observed, NonZero::<usize>::MIN);
-    let (plan, refusals) = server_spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
-    let (seats, _) = limits(&plan);
-    assert_eq!((refusals, seats.get("shop_db"), seats.get("shop_db_read"), pooled.get("shop_db")), (Vec::new(), Some(&expected.0), Some(&expected.1), Some(&expected.2)));
-    assert_eq!(["shop_db", "shop_db_read"].map(|login| left.get(login).copied().unwrap_or_default()), unserved, "copies of the writer and the reader without a connection");
-    let is_served = |raised| ConnectionLimits::divide(&server_spec(&wanted), &LiveState { max_connections: raised, ..observed.clone() }, NonZero::<usize>::MIN).unserved.is_empty();
-    let enough = server_spec(&wanted).connections_for_release(&observed, NonZero::<usize>::MIN);
-    assert_eq!(enough.map(|enough| (is_served(enough), enough == max_connections || !is_served(enough - 1))), Some((true, true)), "the least `max_connections` that serves every copy: {enough:?}");
+    let names = role_names("shop_db");
+    let databases = [DatabaseSpec { demand, ..database_spec(&names) }];
+    let limits = ConnectionLimits::divide(&server_spec(&databases), holding(max_connections), ONE);
+    let held = ["shop_db", "shop_db_read"].map(|role| limits.roles.get(role).copied());
+    assert_eq!((held, limits.pooled.get("shop_db"), limits.unserved.get("shop_db").copied(), limits.required), (roles.map(Some), Some(&pooled), shortage, required));
 }
 
 #[property_test]
-fn a_server_admits_no_more_than_it_holds_and_names_each_database_left_without_a_connection(
-    #[strategy = vec((0_usize..4, 0_u32..4, prop_oneof![Just(0_u8), 1_u8..=100], any::<bool>()), 1..5)] shares: Vec<(usize, u32, u8, bool)>,
-    #[strategy = vec((0_u64..4, vec(0_u64..20, 4)), 0..3)] senders: Vec<(u64, Vec<u64>)>,
-    #[strategy = vec((0_usize..4, 0_u32..4, any::<bool>()), 0..3)] guests: Vec<(usize, u32, bool)>,
-    #[strategy = 0_u32..10] reserved_connections: u32,
-    #[strategy = prop_oneof![Just(0_u32), Just(1), 2_u32..80]] connections: u32,
-    #[strategy = prop_oneof![Just(0_u64), 64_u64..1_000, Just(AMPLE)]] files: u64,
-    #[strategy = prop_oneof![Just(None), Just(Some(0)), (0_u64..1 << 46).prop_map(Some), Just(Some(u64::MAX))]] free_bytes: Option<u64>,
-    #[strategy = 1_usize..9] concurrent: usize,
-    drifted: Index,
+fn the_required_number_serves_every_copy_and_one_less_does_not(
+    #[strategy = vec((0_usize..30, 0_usize..30, 0_u32..4, 0_u32..5, any::<bool>()), 1..5)] apps: Vec<(usize, usize, u32, u32, bool)>,
+    #[strategy = 0_u32..9] other_sessions: u32,
 ) {
-    let (names, folder) = ((0..shares.len()).map(|index| role_names(&format!("app{index}_db"))).collect::<Vec<_>>(), BTreeMap::new());
-    let databases = names.iter().zip(&shares).map(|(held, &(replicas, reserved, percent, is_structured))| DatabaseSpec {
-        demand: Demand { replicas, surge: 0, reserved_connections: reserved },
-        temp_file_percent: NonZero::new(percent),
-        schema: is_structured.then_some(Declaration { files: &folder, allowed_hazards: const { &BTreeSet::new() }, .. }.into()),
-        ..database_spec(held)
+    let names = (0..apps.len()).map(|index| role_names(&format!("app{index}_db"))).collect::<Vec<_>>();
+    let demands = apps.iter().map(|&(replicas, surge, reserved_connections, poolers, direct_readers)| Demand { replicas, surge, reserved_connections, poolers, direct_readers });
+    let databases = names.iter().zip(demands).map(|(names, demand)| DatabaseSpec { demand, ..database_spec(names) }).collect::<Vec<_>>();
+    let spec = ServerSpec { other_sessions, ..server_spec(&databases) };
+    let required = ConnectionLimits::divide(&spec, holding(100), ONE).required;
+    let [enough, short] = [required, required - 1].map(|max_connections| ConnectionLimits::divide(&spec, holding(max_connections), ONE));
+    prop_assert!(enough.unserved.is_empty() && enough.pooled.values().all(|&pool| pool > 0), "{enough:?}");
+    prop_assert!(!short.unserved.is_empty() || short.pooled.values().any(|&pool| pool == 0), "{short:?} with {required} required");
+    for (names, &(replicas, surge, ..)) in names.iter().zip(&apps) {
+        for limits in [&enough, &short] {
+            let is_served = names.runtime().into_iter().all(|login| !limits.unserved.contains_key(login));
+            prop_assert_eq!(limits.copies.get(names.writer.as_str()).is_some_and(|&copies| copies >= (replicas + surge) as u64), is_served, "{:?} of {}", limits, names.writer);
+        }
+    }
+}
+
+#[property_test]
+fn a_server_serves_as_many_copies_as_it_states(#[strategy = vec((0_usize..12, 0_usize..6, 0_u32..12), 1..4)] apps: Vec<(usize, usize, u32)>, #[strategy = 0_u32..150] beyond: u32) {
+    let names = (0..apps.len()).map(|index| role_names(&format!("app{index}_db"))).collect::<Vec<_>>();
+    let databases = names.iter().zip(&apps).map(|(names, &(replicas, surge, poolers))| DatabaseSpec { demand: Demand { replicas, surge, poolers, .. }, ..database_spec(names) }).collect::<Vec<_>>();
+    let capacity = holding(ConnectionLimits::divide(&server_spec(&databases), holding(0), ONE).required + beyond);
+    let limits = ConnectionLimits::divide(&server_spec(&databases), capacity, ONE);
+    for (index, (names, &(replicas, surge, _))) in names.iter().zip(&apps).enumerate() {
+        let copies = limits.copies.get(names.writer.as_str()).ok_or_else(|| TestCaseError::fail(format!("no copies of app {index} in {limits:?}")))?;
+        let copies = usize::try_from(*copies)?;
+        prop_assert!(copies >= replicas + surge, "{copies} copies of an app that has {replicas} and {surge} more in a release");
+        let grown = databases
+            .iter()
+            .enumerate()
+            .map(|(other, database)| DatabaseSpec { demand: Demand { replicas: if other == index { copies - surge } else { database.demand.replicas }, ..database.demand }, ..*database });
+        let grown = grown.collect::<Vec<_>>();
+        let limits = ConnectionLimits::divide(&server_spec(&grown), capacity, ONE);
+        prop_assert!(limits.unserved.is_empty() && limits.pooled.values().all(|&pool| pool > 0), "{copies} copies of app {index} in {limits:?}");
+    }
+}
+
+// --- [POOLERS]
+
+#[test]
+fn a_pooler_limits_the_writer_alone_where_readers_pass_it_by() {
+    let (names, password) = (role_names("shop_db"), SecretString::from("drawn"));
+    let demand = Demand { replicas: 3, surge: 3, direct_readers: true, .. };
+    let login = |user, principal| IssuedLogin { user, principal, password: &password, database: "shop_db" };
+    let clients = [Client { login: login("guest", "shop_db_write"), reader: Some(login("guest_read", "shop_db_read")), demand }];
+    let databases = [DatabaseSpec { demand, ..database_spec(&names) }];
+    let spec = ServerSpec { clients: &clients, ..server_spec(&databases) };
+    let limits = ConnectionLimits::divide(&spec, holding(46), ONE);
+    let poolers = limits.poolers(&BTreeMap::from([((), BTreeSet::from(["shop_db", "guest"]))]));
+    let users = poolers.values().flat_map(|pooler| &pooler.users).map(|(user, limits)| (user.as_str(), limits.pool_size)).collect::<BTreeMap<_, _>>();
+    let roles = ["shop_db", "guest", "shop_db_read", "guest_read"].map(|role| limits.roles.get(role).copied());
+    assert_eq!((users, roles), (BTreeMap::from([("guest", 7), ("shop_db", 7)]), [Some(14), Some(14), Some(7), Some(7)]), "each pool beside a session for all six copies and one in reserve");
+}
+
+#[property_test]
+fn wherever_copies_stand_their_poolers_open_no_more_than_the_role_may(
+    #[strategy = 0_usize..9] replicas: usize,
+    #[strategy = 0_usize..5] surge: usize,
+    #[strategy = 1_u32..12] machines: u32,
+    #[strategy = vec(0_u32..12, 13)] places: Vec<u32>,
+    #[strategy = 0_u32..150] beyond: u32,
+) {
+    let (names, password) = (["shop_db", "blog_db"].map(role_names), SecretString::from("drawn"));
+    let (own, few) = (Demand { replicas, surge, poolers: machines, .. }, Demand { replicas: 2, poolers: machines, .. });
+    let databases = [(&names[0], own), (&names[1], few)].map(|(names, demand)| DatabaseSpec { demand, ..database_spec(names) });
+    let login = |user, principal| IssuedLogin { user, principal, password: &password, database: "shop_db" };
+    let clients = [Client { login: login("guest", "shop_db_write"), reader: Some(login("guest_read", "shop_db_read")), demand: own }];
+    let issued = [login("shop_db_next", "shop_db")];
+    let spec = ServerSpec { clients: &clients, issued: &issued, ..server_spec(&databases) };
+    let max_connections = ConnectionLimits::divide(&spec, holding(0), ONE).required + beyond;
+    let limits = ConnectionLimits::divide(&spec, holding(max_connections), ONE);
+    let opened = limits.roles.values().map(|&connections| i64::from(connections)).sum::<i64>();
+    prop_assert!(opened + i64::from(RESERVED) < i64::from(max_connections), "{:?} on a server that admits {max_connections}", limits.roles);
+
+    let poolers = limits.poolers(&BTreeMap::from([("both", BTreeSet::from(["shop_db", "guest"])), ("blog", BTreeSet::from(["blog_db"])), ("none", BTreeSet::new())]));
+    let [blog, both, none] = poolers.values().collect_array().ok_or_else(|| TestCaseError::fail(format!("a pooler without limits in {poolers:?}")))?;
+    prop_assert!(none.users.is_empty(), "a machine without a program: {none:?}");
+    prop_assert!(!blog.users.contains_key("shop_db"), "a machine without the app: {blog:?}");
+    let copies = (replicas + surge) as u64;
+    let occupied = places.iter().take(replicas + surge).map(|place| place % machines).unique().count() as u64;
+    let left = u64::from(occupied < u64::from(machines));
+    for (writer, reader) in [("shop_db", "shop_db_read"), ("guest", "guest_read")] {
+        let limited = |login: &str| both.users.get(login).copied().ok_or_else(|| TestCaseError::fail(format!("no limits of {login} in {both:?}")));
+        let admitted = |login: &str| limits.roles.get(login).and_then(|&connections| u64::try_from(connections).ok()).ok_or_else(|| TestCaseError::fail(format!("no connections of {login}")));
+        let ([writing, reading], [write, read]) = ([limited(writer)?, limited(reader)?], [admitted(writer)?, admitted(reader)?]);
+        prop_assert!(copies + (occupied + left) * writing.pool_size < write, "{writing:?} at {occupied} machines and one that copies left, for {copies} copies and a role that may open {write}");
+        prop_assert!((occupied + left) * reading.connections < read, "{reading:?} at {occupied} machines for a role that may open {read}");
+        prop_assert!(writing.pool_size > 0 && writing.connections >= copies + writing.pool_size, "{writing:?} where all {copies} copies stand on one machine");
+        prop_assert!(writing.connections <= writing.clients && reading.connections <= reading.clients, "{writing:?} and {reading:?}");
+    }
+    prop_assert_eq!(both.users.get("shop_db_next"), both.users.get("shop_db"), "a login of a rotation without the limits of its principal");
+}
+
+// --- [DISK]
+
+#[property_test]
+fn temporary_files_of_all_sessions_fit_their_part_of_the_disk(
+    #[strategy = vec((0_usize..4, prop_oneof![Just(0_u8), 1_u8..=100], any::<bool>()), 1..5)] apps: Vec<(usize, u8, bool)>,
+    #[strategy = 1_u32..400] max_connections: u32,
+    #[strategy = prop_oneof![Just(0), 0_u64..1 << 46, Just(u64::MAX)]] free: u64,
+) {
+    let part = |percent: u8| Fraction::try_from(f64::from(percent) / 100.0).ok();
+    let names = (0..apps.len()).map(|index| role_names(&format!("app{index}_db"))).collect::<Vec<_>>();
+    let databases = names.iter().zip(&apps).map(|(names, &(replicas, percent, is_structured))| DatabaseSpec {
+        demand: Demand { replicas, .. },
+        temp_files: part(percent),
+        schema: is_structured.then_some(Desired::Unchanged),
+        ..database_spec(names)
     });
     let databases = databases.collect::<Vec<_>>();
-    let senders = senders.into_iter().enumerate().map(|(index, sender)| (format!("sender{index}"), sender)).collect::<Vec<_>>();
-    let logins = senders.iter().map(|(role, (direct_connections, clients))| LoginSpec {
-        role,
-        direct_connections: *direct_connections,
-        pooled_clients: databases.iter().map(|database| database.name).zip(clients.iter().copied()).collect(),
-    });
-    let logins = logins.collect::<Vec<_>>();
-    let (users, password) = ((0..guests.len()).map(|index| [format!("guest{index}"), format!("guest{index}_read")]).collect::<Vec<_>>(), SecretString::from("drawn"));
-    let issued = users.iter().zip(&guests).flat_map(|([user, reader], &(replicas, reserved_connections, is_read))| {
-        let login = |user, principal, budget| IssuedLogin { user, principal, password: &password, database: "app0_db", budget };
-        let own = login(user.as_str(), "app0_db_write", Budget::Own(Demand { replicas, surge: 0, reserved_connections }));
-        once(own).chain(is_read.then(|| login(reader, "app0_db_read", Budget::Reader(user))))
-    });
-    let issued = issued.collect::<Vec<_>>();
-    let wanted = ServerSpec { logins: &logins, issued: &issued, ..server_spec(&databases) };
-    let (concurrency, administrators) = (NonZero::new(concurrent).unwrap_or(NonZero::<usize>::MIN), concurrent.min(databases.len()) as u64);
-    let (direct, pooled) = sessions_asked(&wanted);
-    let max_connections = u32::try_from(direct.values().sum::<u64>() + pooled + administrators)? + reserved_connections + connections - 1;
-    let observed = LiveState { reserved_connections, open_files: Some(2 * pooled + files - 1), free_bytes, ..observed_server(max_connections) };
-
-    let (plan, refusals) = wanted.plan(&observed, concurrency);
-    let left_out = plan.logins.iter().filter(|(_, connections)| connections.is_none()).map(|(user, _)| user.as_str());
-    let refused = refusals.iter().map(|DatabaseRefusal { database, .. }| database.as_str()).chain(left_out).collect::<BTreeSet<_>>();
-    let unserved = ConnectionLimits::divide(&wanted, &observed, concurrency).pooled.into_iter().filter_map(|(database, held)| (held == 0).then_some(database)).collect::<BTreeSet<_>>();
-    prop_assert_eq!(&refused, &unserved, "databases and guests without a pooled connection");
-    prop_assert_eq!(refused.is_empty(), connections > 0 && files > 0, "{} connections and {} descriptors past one short of the demand", connections, files);
-    if refused.is_empty() {
-        sessions_fit(&wanted, &plan, &observed, administrators)?;
-        free_bytes.map_or(Ok(()), |free| disk_fits(&wanted, &plan, free))?;
-        settles(&wanted, &plan, &observed, (concurrency, drifted))?;
+    let limits = ConnectionLimits::divide(&server_spec(&databases), Capacity { free_bytes: Some(free), ..holding(max_connections) }, ONE);
+    let sessions = |names: &RoleNames| names.runtime().into_iter().filter_map(|role| u128::try_from(*limits.roles.get(role)?).ok()).sum::<u128>();
+    let every = names.iter().map(sessions).sum::<u128>();
+    for (names, &(_, percent, _)) in names.iter().zip(&apps) {
+        let limit = limits.temp_files.get(names.writer.as_str()).copied().unwrap_or_default();
+        let (percent, sharing) = if percent == 0 { (50, every) } else { (percent, sessions(names)) };
+        let (kibibytes, budget) = (u128::try_from(limit)?, u128::from(free) * u128::from(percent) / 100);
+        let taken = |each: u128| each * 1_024 * sharing;
+        prop_assert!(taken(kibibytes) <= budget, "{sharing} sessions of {limit} kB each pass {percent}% of {free} bytes");
+        prop_assert!(limit == LARGEST_TEMP_FILE_LIMIT || taken((2 * kibibytes).max(1)) >= budget, "{limit} kB each leaves over half of {percent}% of {free} bytes to nobody");
     }
+}
+
+#[test]
+fn senders_and_owners_take_their_sessions_from_the_whole() {
+    let names = role_names("shop_db");
+    let databases = [DatabaseSpec { schema: Some(Desired::Unchanged), ..database_spec(&names) }];
+    let logins = [LoginSpec { role: "sender", direct_connections: 2, pooled_clients: [("shop_db", 9)].into(), poolers: 2 }];
+    let spec = ServerSpec { logins: &logins, other_sessions: 4, ..server_spec(&databases) };
+    let limits = ConnectionLimits::divide(&spec, holding(100), ONE);
+    let fixed = ["shop_db_owner", "sender"].map(|role| limits.roles.get(role).copied());
+    assert_eq!(fixed, [Some(1), Some(4)], "one session of the owner, two of the sender and one for its transactions on each of two machines");
+    assert_eq!(limits.roles.values().sum::<i32>(), 100 - 3 - 4 - 1, "all that the server admits beside its reserve, the other sessions and an administrator");
+    let poolers = limits.poolers(&BTreeMap::from([("a", BTreeSet::from(["sender"])), ("b", BTreeSet::from(["sender", "shop_db"]))]));
+    let of_sender = poolers.values().map(|pooler| pooler.users.get("sender").map(|user| (user.pool_size, user.connections))).collect::<Vec<_>>();
+    assert_eq!(of_sender, [Some((1, 3)); 2], "one transaction at a time, and both sessions wherever they stand");
+    assert!(poolers.values().all(|pooler| !pooler.users.contains_key("shop_db_owner")), "{poolers:?}");
+    assert!(poolers.get("a").is_some_and(|pooler| !pooler.users.contains_key("shop_db")), "a machine without the app: {poolers:?}");
 }

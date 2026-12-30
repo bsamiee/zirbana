@@ -1,28 +1,32 @@
-use std::collections::{BTreeMap, BTreeSet};
+use core::iter;
+use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{
-    ArchitectureType, AvailabilityZone, AvailabilityZoneOptInStatus, AvailabilityZoneState, GpuInfo, InstanceStorageInfo, InstanceType, InstanceTypeInfo, LocationType, MemoryInfo, ProcessorInfo,
-    UsageClassType, VCpuInfo,
-};
+use aws_sdk_ec2::types::{AvailabilityZone, AvailabilityZoneOptInStatus, AvailabilityZoneState, InstanceStorageInfo, LocationType, ProductCodeValues, VolumeType};
 use bytesize::GB;
 use futures::TryStreamExt;
-use futures::future::{join_all, join4};
+use futures::future::{OptionFuture, join, join4};
 use jiff::Timestamp;
+use rust_decimal::Decimal;
+use zirbana_accounts::aws::ec2::filter;
 use zirbana_accounts::aws::{Account, items, read_error};
-use zirbana_accounts::ec2::filter;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, beside_capacity, boot_order, notes};
+use super::{Availability, BootVolume, Catalog, Location, LocationKind, Offer, Storage, boot_volume, listed, notes};
 use crate::addresses::AddressFamily;
-use crate::disks::DiskKind;
-use crate::hardware::{Hardware, architecture};
-use crate::machines::aws::{PROVIDER, performance};
-use crate::machines::{BootDisk, Size};
-use crate::quotas::Order;
+use crate::hardware::aws::{boot_image, hardware, instance_type, root_bytes, sells_on_demand};
+use crate::machines::Size;
+use crate::machines::aws::{Launch, PROVIDER, performance};
+use crate::quotas::aws::subnet;
+use crate::quotas::{DiskOrder, MachineOrder, Order};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LINUX: &str = "RunInstances";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -40,9 +44,7 @@ impl Catalog for Account {
         let filters = size.map(|size| vec![filter("instance-type", size)]);
         let offerings = client.describe_instance_type_offerings().location_type(LocationType::AvailabilityZoneId).set_filters(filters).max_results(1000).into_paginator().items().send();
         let offerings = items(offerings, "list the zones that offer EC2 instance types").try_collect::<Vec<_>>();
-        let terms = [("marketoption", "OnDemand"), ("tenancy", "Shared"), ("capacitystatus", "Used"), ("operatingSystem", "Linux"), ("preInstalledSw", "NA"), ("licenseModel", "No License required")];
-        let terms = terms.into_iter().chain(size.map(|size| ("instanceType", size))).collect::<Vec<_>>();
-        let (types, offerings, zones, products) = join4(types, offerings, zones(self), products(self, "AmazonEC2", &terms, at)).await;
+        let (types, offerings, zones, products) = join4(types, offerings, zones(self), servers(self, size, LINUX, at)).await;
         let (types, notes) = (types?, notes([offerings.as_ref().err(), zones.as_ref().err()]));
         let sales = offerings.as_ref().ok().map(|rows| rows.iter().filter_map(|row| Some((row.instance_type()?, row.location()?))).collect::<BTreeSet<_>>());
         let within = |id: &str, availability| Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: id.to_owned(), availability };
@@ -79,7 +81,29 @@ impl Catalog for Account {
         Ok(offers.collect())
     }
 
-    fn boot_disk<'order>(&self, boot: BootDisk<'order>) -> Option<Result<Order<'order>, &'static str>> { Some(boot_order(boot)) }
+    async fn offer(&self, machine: &MachineOrder<'_>, at: Timestamp) -> Result<Offer, ProviderError> {
+        let offer = listed(self, machine.size, at);
+        let Some(Launch { image, .. }) = machine.launch() else { return offer.await };
+        let (offer, estimate) = join(offer, launched(self, machine.size.name(PROVIDER)?, image, at)).await;
+        Ok(Offer { estimate: estimate.unwrap_or_else(|error| Estimate::unknown(&error)), ..offer? })
+    }
+
+    async fn boot_disk(&self, machine: &MachineOrder<'_>) -> Result<Option<BootVolume>, ProviderError> {
+        let bytes = match (machine.boot.bytes, machine.launch::<Launch>()) {
+            (None, Some(Launch { image, .. })) => root_bytes(&boot_image(self, image).await?).and_then(NonZero::new),
+            (bytes, _) => bytes,
+        };
+        boot_volume(PROVIDER, bytes, machine.boot.kind.cloned())
+    }
+
+    async fn has_public_address(&self, machine: &MachineOrder<'_>) -> Result<bool, ProviderError> {
+        const UNDECIDED: Refusal = Refusal::Unsupported("its subnet decides about one, and no subnet is known. Set `public_ip` to know the price");
+        match machine.launch::<Launch>() {
+            None => Ok(false),
+            Some(Launch { public_ip: Some(is_public), .. }) => Ok(*is_public),
+            Some(_) => subnet(self, machine).await?.map(|subnet| subnet.map_public_ip_on_launch() == Some(true)).ok_or_else(|| PROVIDER.refuse("the public address", UNDECIDED)),
+        }
+    }
 
     async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
         let estimate = async |service: &str, terms: &[(&str, &str)], usage: &str| {
@@ -87,17 +111,57 @@ impl Catalog for Account {
             Estimate::new(&order.to_string(), &products(self, service, terms, at).await, is_usage)
         };
         Ok(match order {
-            Order::Machine(size) => self.offer(size, at).await?.estimate,
-            Order::Disk(disk) => {
-                let (kind, ..) = performance(disk.kind);
-                let terms = [("productFamily", "Storage"), ("volumeApiName", kind.as_str()), ("ebsAzConfiguration", "single-az")];
-                estimate("AmazonEC2", &terms, "").await.of_bytes(disk.bytes).warn(beside_capacity(disk.kind.is_some_and(DiskKind::has_rates)))
-            }
+            Order::Server(machine) => self.offer(machine, at).await?.estimate,
+            Order::Disk(disk) => volume(self, &disk, at).await,
             Order::Snapshot | Order::Image => estimate("AmazonEC2", &[("productFamily", "Storage Snapshot")], "EBS:SnapshotUsage").await,
-            Order::Address(AddressFamily::Ipv4) => estimate("AmazonVPC", &[("group", "VPCPublicIPv4Address")], "PublicIPv4:InUseAddress").await,
-            Order::Address(AddressFamily::Ipv6(_)) => Estimate::default(),
+            Order::PublicAddress | Order::Address(AddressFamily::Ipv4) => estimate("AmazonVPC", &[("group", "VPCPublicIPv4Address")], "PublicIPv4:InUseAddress").await,
+            Order::Address(AddressFamily::Ipv6(_)) => Estimate::free(&order.to_string()),
         })
     }
+}
+
+// --- [PRICES]
+
+async fn servers(account: &Account, size: Option<&str>, operation: &str, at: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
+    let terms = [("marketoption", "OnDemand"), ("tenancy", "Shared"), ("capacitystatus", "Used"), ("operation", operation)];
+    products(account, "AmazonEC2", &terms.into_iter().chain(size.map(|size| ("instanceType", size))).collect::<Vec<_>>(), at).await
+}
+
+async fn launched(account: &Account, size: &str, image: &str, at: Timestamp) -> Result<Estimate, ProviderError> {
+    let image = boot_image(account, image).await?;
+    let is_sold = image.product_codes().iter().any(|code| code.product_code_type() == Some(&ProductCodeValues::Marketplace));
+    let software = is_sold.then(|| format!("AWS Marketplace bills {} beside the machine, at a price its seller states", image.name().unwrap_or("the image")));
+    let estimate = Estimate::new(size, &servers(account, Some(size), image.usage_operation().unwrap_or(LINUX), at).await, |_| true);
+    Ok(estimate.omit(software))
+}
+
+async fn volume(account: &Account, disk: &DiskOrder<'_>, at: Timestamp) -> Estimate {
+    let (kind, iops, throughput) = performance(disk.kind);
+    let listed = async |family: &str| products(account, "AmazonEC2", &[("productFamily", family), ("volumeApiName", kind.as_str()), ("ebsAzConfiguration", "single-az")], at).await;
+    let storage = listed("Storage").await;
+    let capacity = Estimate::new(kind.as_str(), &storage, |product| product.has("group", "EBS Storage"));
+    let is_consumed = |product: &Product| product.attribute("usagetype").is_some_and(|usage| usage.contains("VolumeConsumedUsage"));
+    if storage.is_ok_and(|products| products.iter().any(is_consumed)) {
+        return capacity.omit([format!("{kind} is billed for the data it stores and for all its IOPS and throughput, so its size gives no total")]);
+    }
+    let unstated = (iops.is_none() && matches!(kind, VolumeType::Io1 | VolumeType::Io2)).then(|| format!("{kind} is billed for its IOPS too, and the order states none"));
+    let [free_iops, free_throughput] = if kind == VolumeType::Gp3 { [3_000, 125] } else { [0, 0] };
+    let billed = |rate: Option<i32>, free: u64| rate.and_then(|rate| u64::try_from(rate).ok()?.checked_sub(free)).filter(|&units| units > 0);
+    let operations = billed(iops, free_iops).map(async |iops| tiered(&format!("IOPS of {kind}"), &listed("System Operation").await, iops));
+    let transfer = billed(throughput, free_throughput)
+        .map(async |mebibytes| Estimate::new(&format!("throughput of {kind}"), &listed("Provisioned Throughput").await, |_| true).times(Decimal::from(mebibytes) / Decimal::from(1_024)));
+    let (operations, transfer) = join(OptionFuture::from(operations), OptionFuture::from(transfer)).await;
+    iter::once(capacity.of_bytes(disk.bytes).omit(unstated)).chain(operations).chain(transfer).sum()
+}
+
+fn tiered(subject: &str, list: &Result<Arc<[Product]>, ProviderError>, iops: u64) -> Estimate {
+    const FIRST: (&str, u64) = ("EBS IOPS", 0);
+    const FURTHER: [(&str, u64); 2] = [("EBS IOPS Tier 2", 32_000), ("EBS IOPS Tier 3", 64_000)];
+    let is_sold = |(group, _): &(&str, u64)| list.as_ref().is_ok_and(|products| products.iter().any(|product| product.has("group", group)));
+    let tiers = iter::once(FIRST).chain(FURTHER.into_iter().filter(is_sold)).filter(|&(_, start)| start < iops).collect::<Vec<_>>();
+    let ends = tiers.iter().skip(1).map(|&(_, start)| start).chain([iops]);
+    let parts = tiers.iter().zip(ends).map(|(&(group, start), end)| Estimate::new(subject, list, |product| product.has("group", group)).times((end - start).into()));
+    parts.sum()
 }
 
 async fn products(account: &Account, service: &str, terms: &[(&str, &str)], at: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
@@ -110,35 +174,6 @@ async fn products(account: &Account, service: &str, terms: &[(&str, &str)], at: 
         })?,
     };
     account.products(Query { service, region: Some(&group), terms }, at).await
-}
-
-// --- [SPECIFICATIONS]
-
-pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -> Result<Option<InstanceTypeInfo>, ProviderError> {
-    let read = async || {
-        let client = Client::new(&account.at(&zirbana_accounts::Location { region: Some(region.to_owned()), zone: None }));
-        Ok(instance_types(&client, vec![name.into()]).await?.into_values().next())
-    };
-    account.cache.get(&format!("{region}/{name}"), read).await
-}
-
-pub(crate) async fn instance_types(client: &Client, names: Vec<InstanceType>) -> Result<BTreeMap<String, InstanceTypeInfo>, ProviderError> {
-    let batches = names.chunks(100).map(async |batch| client.describe_instance_types().set_instance_types(Some(batch.to_vec())).include_unsupported_in_region(true).send().await);
-    let answers = join_all(batches).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(read_error("describe the EC2 instance types"))?;
-    Ok(answers.into_iter().flat_map(|answer| answer.instance_types.unwrap_or_default()).filter_map(|spec| Some((spec.instance_type()?.as_str().to_owned(), spec))).collect())
-}
-
-pub(crate) fn sells_on_demand(spec: &InstanceTypeInfo) -> bool {
-    let is_mac = spec.processor_info().is_some_and(|info| info.supported_architectures().iter().any(|arch| matches!(arch, ArchitectureType::Arm64Mac | ArchitectureType::X8664Mac)));
-    spec.supported_in_region() != Some(false) && !is_mac && spec.supported_usage_classes().contains(&UsageClassType::OnDemand)
-}
-
-pub(crate) fn hardware(spec: &InstanceTypeInfo) -> Hardware {
-    Hardware {
-        gpus: spec.gpu_info().into_iter().flat_map(GpuInfo::gpus).try_fold(0_u32, |total, gpu| total.checked_add(gpu.logical_gpu_count().or(gpu.count())?.try_into().ok()?)),
-        architectures: spec.processor_info().into_iter().flat_map(ProcessorInfo::supported_architectures).map(|arch| architecture(arch.as_str())).collect(),
-        ..Hardware::sized(spec.v_cpu_info().and_then(VCpuInfo::default_v_cpus), spec.memory_info().and_then(MemoryInfo::size_in_mib))
-    }
 }
 
 // --- [LOCATIONS]

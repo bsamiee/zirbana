@@ -1,17 +1,15 @@
-use core::error::Error;
 use core::fmt;
-use core::str::Utf8Error;
 use core::time::Duration;
-use std::error::Report;
-use std::io;
+use std::io::{self, ErrorKind};
 
 use nonempty_collections::NEVec;
-use tonic::Status;
+use oci_spec::image::Platform;
 use zirbana_docker::DockerError;
-use zirbana_registry::RegistryError;
+use zirbana_registry::{RegistryError, platforms};
 
-use crate::ecosystems::{EcosystemError, VariableName};
+use crate::ecosystems::EcosystemError;
 use crate::source::SourceError;
+use crate::variables::VariableError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,25 +20,24 @@ pub enum BuildError {
     Source(#[from] SourceError),
     #[error(transparent)]
     Ecosystem(#[from] EcosystemError),
-    #[error(
-        "BuildKit failed to build `{name}`{}: {}{}",
-        fmt::from_fn(|out| step.iter().try_for_each(|step| write!(out, " at {step}"))),
-        reason(status),
-        printed(output)
-    )]
-    Solve { name: String, step: Option<String>, output: Box<str>, status: Box<Status> },
+    #[error(transparent)]
+    Variable(#[from] VariableError),
     #[error("the build of `{name}` exited with status {code} at {step}{}", printed(output))]
-    Command { name: String, step: String, code: i32, output: Box<str> },
+    Command { name: String, step: String, code: u32, output: Box<str> },
+    #[error("BuildKit cannot build `{name}`{}{}: {reason}", stated(" at", step.as_ref()), stated(", line", line.as_ref()))]
+    Dockerfile { name: String, step: Option<String>, line: Option<usize>, reason: Box<str> },
+    #[error("BuildKit failed to build `{name}`{}: {reason}{}", stated(" at", step.as_ref()), printed(output))]
+    Solve { name: String, step: Option<String>, reason: Box<str>, output: Box<str> },
+    #[error("the builder of `{name}` has no disk space, memory or open files left: {reason}")]
+    Exhausted { name: String, reason: Box<str> },
+    #[error("the connection to BuildKit failed: {reason}")]
+    Connection { reason: Box<str> },
     #[error("the project's own tool in `{image}` did not finish reading it within {within:?}")]
     Unread { image: String, within: Duration },
-    #[error("could not connect to BuildKit: {}", reason(_0))]
-    Connection(Box<Status>),
-    #[error("no builder runs {platform}, and no build of it exists")]
-    Unoffered { platform: String },
-    #[error("the build needs the secret `{name}`, which is not set")]
-    Secret { name: VariableName },
-    #[error("a generated step reads the secret `{name}` as a variable, and its value is not text")]
-    SecretEncoding { name: VariableName, source: Utf8Error },
+    #[error("no builder runs {}, and no build of it exists", platforms::display(platform))]
+    Unoffered { platform: Box<Platform> },
+    #[error("only a builder can say what `{input}` is at the moment, and none answers")]
+    Unresolved { input: String },
     #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]
@@ -49,18 +46,33 @@ pub enum BuildError {
     Io(#[from] io::Error),
 }
 
+impl BuildError {
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Source(SourceError::Io(source)) | Self::Io(source) => source.kind(),
+            Self::Registry(source) => source.kind(),
+            Self::Docker(source) => source.kind(),
+            Self::Source(_) | Self::Ecosystem(_) | Self::Variable(_) | Self::Command { .. } | Self::Dockerfile { .. } | Self::Unoffered { .. } => ErrorKind::InvalidInput,
+            Self::Exhausted { .. } => ErrorKind::StorageFull,
+            Self::Connection { .. } | Self::Unresolved { .. } => ErrorKind::NotConnected,
+            Self::Solve { .. } => ErrorKind::Other,
+            Self::Unread { .. } => ErrorKind::TimedOut,
+        }
+    }
+}
+
 impl From<BuildError> for NEVec<BuildError> {
     fn from(failure: BuildError) -> Self { Self::new(failure) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn printed(output: &str) -> impl fmt::Display { fmt::from_fn(move |out| if output.is_empty() { Ok(()) } else { write!(out, "\n{output}") }) }
+fn stated(before: &str, value: Option<&impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.into_iter().try_for_each(|value| write!(out, "{before} {value}"))) }
 
-fn reason(status: &Status) -> impl fmt::Display {
-    fmt::from_fn(|out| match (status.source(), status.message()) {
-        (Some(cause), _) => write!(out, "{}", Report::new(cause)),
-        (None, "") => write!(out, "{}", status.code()),
-        (None, message) => out.write_str(message),
+fn printed(output: &str) -> impl fmt::Display {
+    fmt::from_fn(move |out| match output {
+        "" => Ok(()),
+        output => write!(out, "\n{output}"),
     })
 }

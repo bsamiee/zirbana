@@ -15,7 +15,8 @@ Start from the path a caller imports. Follow each input back to its source and e
 |  [05]   | Recover           | Distinct failures and the data each carries | Translation of provider errors        |
 |  [06]   | Finish work       | Completion, cancellation and transfer       | Locks, callbacks and order of release |
 
-- Read what sibling modules do with privileged access. When they combine private steps for work a caller needs, publish that operation and keep its steps private
+- Read what sibling modules do with privileged access
+- When sibling modules combine private steps for work a caller needs, publish that operation and keep its steps private
 - Judge a public name by what a program outside this repository needs. A step of another operation is private
 - Give operations that differ by one input a single name with that parameter. Functions sharing a first argument are missing methods of its type
 

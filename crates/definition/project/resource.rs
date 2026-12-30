@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use itertools::Either;
 
 use crate::hosting::{ResourceKind, ServiceKind};
-use crate::names::{Key, text};
+use crate::names::{Key, RoutePath, text};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
@@ -12,7 +12,6 @@ use crate::resource::message::Message;
 use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Queue, Receive, Received, Role};
 use crate::resource::stream::Stream;
-use crate::route::RoutePath;
 use crate::schema::{builder, record};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -23,6 +22,10 @@ pub mod message;
 pub mod postgres;
 pub mod queue;
 pub mod stream;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const WEEK: Duration = Duration::from_secs(const { NonZero::new(7 * 86_400).unwrap() });
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -70,6 +73,8 @@ text! {
     KeyPattern(named "a key or object name such as `session:*`, where `*` stands for any characters", r"[^\x00]+") like "session:*";
 }
 
+crate::Rewrite! { KeyPattern }
+
 #[record(strum::EnumTryAs, strum::IntoStaticStr, derive_more::From)]
 #[schemars(description = "Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.")]
 #[strum(serialize_all = "lowercase")]
@@ -83,7 +88,7 @@ pub enum Request {
     Cache(ResourceOptions),
     #[schemars(description = "Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.", transform = builder(&[]))]
     Kv(Kv),
-    #[schemars(description = "Append-only event stream with configurable retention.", transform = builder(&[]))]
+    #[schemars(description = "Append-only event stream that keeps its entries for a declared time.", transform = builder(&[]))]
     Stream(Stream),
     #[schemars(description = "Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.", transform = builder(&["name"]))]
     Queue(Queue),
@@ -175,8 +180,8 @@ impl Request {
 
     pub(crate) fn sharing(&self) -> Option<impl Eq> {
         match self {
-            Self::Queue(Queue { name: Some(_), retention, message, options, .. }) | Self::Receive(Receive { queue: Received { retention, message, options, .. }, .. }) =>
-                Some(Either::Left((retention, message, options))),
+            Self::Queue(Queue { name: Some(_), keep, message, options, .. }) | Self::Receive(Receive { queue: Received { keep, message, options, .. }, .. }) =>
+                Some(Either::Left((keep, message, options))),
             Self::Bucket(bucket @ Bucket { name: Some(_), .. }) => Some(Either::Right(bucket)),
             _ => None,
         }
@@ -197,7 +202,3 @@ impl From<&Request> for ServiceKind {
         }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn retention() -> Duration { const { Duration::from_secs(NonZero::new(7 * 86_400).unwrap()) } }

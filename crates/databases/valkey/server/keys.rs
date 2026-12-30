@@ -40,7 +40,7 @@ impl Server {
     async fn entries(&self, prefix: &str, names: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, ValkeyError> {
         let mut reading = pipe();
         names.iter().map(|name| [prefix.as_bytes(), name].concat()).for_each(|key| _ = reading.pttl(&key).cmd("DUMP").arg(&key));
-        let values = reading.query_async::<Vec<(IntegerReplyOrNoOp, Option<Vec<u8>>)>>(&mut self.0.clone()).await.map_err(ValkeyError::command("DUMP"))?;
+        let values = reading.atomic().query_async::<Vec<(IntegerReplyOrNoOp, Option<Vec<u8>>)>>(&mut self.0.clone()).await.map_err(ValkeyError::command("DUMP"))?;
         let present = iter::zip(names, values).filter_map(|(name, (lifetime, value))| {
             let milliseconds = match lifetime {
                 IntegerReplyOrNoOp::IntegerReply(remaining) => remaining.max(1),

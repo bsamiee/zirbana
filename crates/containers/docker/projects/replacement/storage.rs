@@ -1,13 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use bollard::models::{ChangeType, ContainerCreateBody, ContainerInspectResponse, FilesystemChange, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig};
+use bollard::models::{ChangeType, ContainerCreateBody, FilesystemChange, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig};
 
-use super::occupancy::{is_same_storage, paths_overlap};
 use crate::client::Docker;
-use crate::containers::{ContainerSpec, id_of};
+use crate::containers::Container;
+use crate::containers::specification::ContainerSpec;
+use crate::containers::succession::{is_same_storage, paths_overlap};
 use crate::errors::{DockerError, decode};
 use crate::networks::joined;
+use crate::ownership::Project;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -51,27 +53,32 @@ fn inherited_mounts<'host>(host: &'host mut HostConfig, storage: &[Mount], previ
 
 // --- [COPIES]
 
+pub(super) fn copied(container: &Container) -> Result<ContainerCreateBody, DockerError> {
+    let Container { id, name, inspection, .. } = container;
+    let (config, host) = (inspection.config.clone().unwrap_or_default(), inspection.host_config.clone().unwrap_or_default());
+    let borrows_network = host.network_mode.as_deref().is_some_and(|mode| mode.starts_with("container:"));
+    let defaults = decode(name, &serde_json::to_vec(&config)?)?;
+    let previous = inspection.mounts.as_deref().unwrap_or_default();
+    let volumes = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume"));
+    let storage = volumes.map(|mount| Mount { typ: Some(MountType::VOLUME), target: mount.destination.clone(), ..Mount::default() }).collect::<Vec<_>>();
+    let mut host = HostConfig { binds: host.binds.map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()), ..host };
+    inherited_mounts(&mut host, &storage, previous);
+    Ok(ContainerCreateBody {
+        hostname: config.hostname.filter(|hostname| !borrows_network && host.uts_mode.as_deref() != Some("host") && !id.starts_with(hostname)),
+        exposed_ports: config.exposed_ports.filter(|_| !borrows_network),
+        entrypoint: Some(config.entrypoint.unwrap_or_default()),
+        image: inspection.image.clone(),
+        host_config: Some(host),
+        networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(container).collect()) }),
+        ..defaults
+    })
+}
+
 impl Docker {
-    pub(super) async fn copy(&self, spec: &ContainerSpec, container: &ContainerInspectResponse, name: &str) -> Result<String, DockerError> {
-        let (id, config, host) = (id_of(container)?, container.config.clone().unwrap_or_default(), container.host_config.clone().unwrap_or_default());
-        let borrows_network = host.network_mode.as_deref().is_some_and(|mode| mode.starts_with("container:"));
-        let defaults = decode(name, &serde_json::to_vec(&config)?)?;
-        let is_read_only = host.readonly_rootfs == Some(true);
-        let previous = container.mounts.as_deref().unwrap_or_default();
-        let volumes = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume"));
-        let storage = volumes.map(|mount| Mount { typ: Some(MountType::VOLUME), target: mount.destination.clone(), ..Mount::default() }).collect::<Vec<_>>();
-        let mut host = HostConfig { binds: host.binds.map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()), ..host };
-        inherited_mounts(&mut host, &storage, previous);
-        let body = ContainerCreateBody {
-            hostname: config.hostname.filter(|hostname| !borrows_network && host.uts_mode.as_deref() != Some("host") && !id.starts_with(hostname)),
-            exposed_ports: config.exposed_ports.filter(|_| !borrows_network),
-            entrypoint: Some(config.entrypoint.unwrap_or_default()),
-            image: container.image.clone(),
-            host_config: Some(host),
-            networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(container).collect()) }),
-            ..defaults
-        };
-        let copy = self.create_named(spec, name, body).await?;
+    pub(super) async fn copy(&self, project: &Project, Container { id, inspection, .. }: &Container, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
+        let is_read_only = inspection.host_config.as_ref().is_some_and(|host| host.readonly_rootfs == Some(true));
+        let previous = inspection.mounts.as_deref().unwrap_or_default();
+        let copy = self.create_named(project, &BTreeSet::new(), name, body).await?;
         let copying = async {
             let changes = if is_read_only { None } else { self.api().container_changes(id).await? };
             let [folders, paths] = changed_paths(changes.as_deref().unwrap_or_default(), previous);

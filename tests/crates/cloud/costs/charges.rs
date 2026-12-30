@@ -1,14 +1,19 @@
 use core::ops::Range;
+use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
+use reqwest::StatusCode;
+use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zirbana_accounts::{Location, aws, aws_sdk::AccessKey, azure, digitalocean, google, hostinger};
-use zirbana_accounts_tests::{Answers, Bytes, Loss, Outcome, Request, Shelf, google_key, online, swept};
+use zirbana_accounts::{Location, Provider, aws, aws_sdk::AccessKey, azure, digitalocean, google, hostinger};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Loss, Outcome, Reply, Request, Shelf, google_key, online, reply, swept};
 use zirbana_costs::charges::ChargeCategory::{Adjustment, Credit, Purchase, Tax, Usage};
 use zirbana_costs::charges::google::Export;
-use zirbana_costs::charges::{Billing, Charge, ChargeCategory};
+use zirbana_costs::charges::{Billing, Charge, ChargeCategory, Entry, Statement};
+use zirbana_costs::rates::Currency;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -56,6 +61,7 @@ fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
         ("/v2/billing/my/insights/2026-11-01/2026-12-01", Some("1")) => Some(page(vec![row("2026-11-01", "0.86")], 2)),
         ("/v2/billing/my/insights/2026-11-01/2026-12-01", Some("2")) => Some(page(vec![row("2026-12-01", "2.57")], 2)),
         ("/v2/billing/my/insights/2026-12-02/2026-12-04", _) => Some(page(vec![row("2026-12-02", "-0.43")], 1)),
+        ("/v2/billing/my/insights/2025-12-01/2025-12-01", _) => Some(page(vec![row("2025-12-01", "0.31")], 1)),
         _ => None,
     }
 }
@@ -64,47 +70,51 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
     const KNOWN_TO_EVERY_AGREEMENT: [&str; 8] = ["ChargeType", "Meter", "MeterCategory", "MeterSubcategory", "PartNumber", "ResourceId", "ResourceLocation", "ServiceName"];
     let asked = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
     let is_accepted = asked.pointer("/dataset/grouping")?.as_array()?.iter().all(|group| group.get("name").and_then(Value::as_str).is_some_and(|name| KNOWN_TO_EVERY_AGREEMENT.contains(&name)));
-    let columns = ["PreTaxCost", "UsageQuantity", "UsageDate", "ResourceId", "ResourceLocation", "ServiceName", "PartNumber", "Meter", "ChargeType", "Currency"].map(|name| json!({ "name": name }));
+    let columns = ["PreTaxCost", "UsageDate", "ResourceId", "ChargeType", "Currency"].map(|name| json!({ "name": name }));
     let disk = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/disks/data";
     let rows = if request.uri().query()?.contains("skiptoken") {
-        json!([[2.5, 0, 20_261_103, "", "Unassigned", "", "", "", "Tax", "USD"], [-1, 0, 20_261_103, "", "", "", "", "", "Refund", "USD"]])
+        json!([[2.5, 20_261_103, "", "Tax", "USD"], [-1, 20_261_103, "", "Refund", "USD"], [-0.5, 20_261_103, "", "Credit", "USD"]])
     } else {
-        json!([[0.009_865_586_851_323_632, 24, 20_261_101, disk, "EU West", "Storage", "AAD-1", "P10 LRS Disk", "Usage", "USD"], [
-            1.8e2,
-            1,
-            20_261_102,
-            "",
-            "Unassigned",
-            "Virtual Machines",
-            "",
-            "",
-            "Purchase",
-            "USD"
-        ]])
+        json!([[0.009_865_586_851_323_632, 20_261_101, disk, "Usage", "USD"], [1.8e2, 20_261_102, "", "Purchase", "USD"]])
     };
     let next =
         (!request.uri().query()?.contains("skiptoken")).then_some("https://management.azure.com/subscriptions/prod/providers/Microsoft.CostManagement/query?api-version=2026-06-01&$skiptoken=2");
     is_accepted.then(|| json!({ "properties": { "columns": columns, "rows": rows, "nextLink": next } }))
 }
 
+fn exported(day: &str, category: &str, cost: &str, project: Option<&str>) -> Value {
+    let charge = json!({ "chargePeriodStart": day, "chargeCategory": category, "billedCost": cost, "billingCurrency": "EUR", "consumedQuantity": "1", "consumedUnit": "hour", "chargeDescription": "Core", "subAccountId": project });
+    json!({ "f": [{ "v": charge.to_string() }] })
+}
+
 fn google(request: &Request<Bytes>) -> Option<Value> {
-    let row = |day: &str, category: &str, cost: &str| {
-        let charge = json!({ "chargePeriodStart": day, "chargeCategory": category, "billedCost": cost, "billingCurrency": "EUR", "consumedQuantity": "1", "consumedUnit": "hour" });
-        json!({ "f": [{ "v": charge.to_string() }] })
-    };
     let page = |rows: &[Value], next: &str| Some(json!({ "jobComplete": true, "rows": rows, "pageToken": next }));
     match (request.uri().path(), query_parameter(request, "pageToken").unwrap_or_default()) {
         ("/v1/projects/shop/billingInfo", _) => Some(json!({ "projectId": "shop", "billingAccountName": "billingAccounts/1", "billingEnabled": true })),
         ("/bigquery/v2/projects/shop/queries", _) => {
             let asked = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
+            let named =
+                |name: &str| asked.get("queryParameters")?.as_array()?.iter().find(|parameter| parameter.get("name").and_then(Value::as_str) == Some(name))?.pointer("/parameterValue/value")?.as_str();
             let sql = asked.get("query")?.as_str()?;
-            let is_bounded = ["_PARTITIONTIME >= TIMESTAMP(\"2026-10-31\")", "COALESCE(resource.global_name, resource.name)"].iter().all(|part| sql.contains(part));
-            is_bounded.then(|| json!({ "jobReference": { "projectId": "shop", "jobId": "export", "location": "EU" }, "jobComplete": false }))
+            let is_bounded = ["_PARTITIONTIME >= ", "COALESCE(resource.global_name, resource.name)"].iter().all(|part| sql.contains(part));
+            let is_asked = is_bounded && ["project", "first_day", "end_day"].map(named) == [Some("shop"), Some("2026-11-01"), Some("2026-12-05")];
+            is_asked.then(|| json!({ "jobReference": { "projectId": "shop", "jobId": "export", "location": "EU" }, "jobComplete": false }))
         }
-        ("/bigquery/v2/projects/shop/queries/export", "2") => page(&[row("2026-11-02", "Tax", "0.19")], ""),
-        ("/bigquery/v2/projects/shop/queries/export", _) => page(&[row("2026-11-01", "Usage", "1.10"), row("2026-11-01", "Credit", "-1.10")], "2"),
+        ("/bigquery/v2/projects/shop/queries/export", "2") => page(&[exported("2026-11-02", "Tax", "0.19", Some("shop"))], ""),
+        ("/bigquery/v2/projects/shop/queries/export", _) => page(&[exported("2026-11-01", "Usage", "1.10", Some("shop")), exported("2026-11-01", "Credit", "-1.10", Some("shop"))], "2"),
         _ => None,
     }
+}
+
+fn google_at_once(request: &Request<Bytes>) -> Option<Value> {
+    let rows = || [exported("2026-11-01", "Usage", "1.10", Some("shop")), exported("2026-11-01", "Usage", "29", None), exported("2026-11-02", "Usage", "29", None)];
+    let is_query = request.uri().path() == "/bigquery/v2/projects/shop/queries";
+    if is_query { Some(json!({ "jobComplete": true, "rows": rows() })) } else { google(request) }
+}
+
+fn export(key: &str) -> Outcome<Export> {
+    let project = google::Project { client: google::Client::connect(google::Credential::ServiceAccount(key))?, id: "shop".to_owned(), location: Location::default() };
+    Ok(Export { project, table: Some("shop.billing.gcp_billing_export_resource_v1_1".to_owned()) })
 }
 
 fn aws(request: &Request<Bytes>) -> Option<Value> {
@@ -133,9 +143,15 @@ fn aws(request: &Request<Bytes>) -> Option<Value> {
     Some(json!({ "ResultsByTime": days.into_iter().collect::<Value>(), "NextPageToken": rows.next().map(|_| (page + 1).to_string()) }))
 }
 
-fn aws_without_resources(request: &Request<Bytes>) -> Option<Value> {
-    let is_detailed = request.headers().get("x-amz-target").is_some_and(|target| target.as_bytes().ends_with(b"WithResources"));
-    (!is_detailed).then(|| aws(request))?
+#[derive(Debug)]
+struct WithoutResources(&'static str);
+
+#[async_trait]
+impl Cloud for WithoutResources {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let is_detailed = request.headers().get("x-amz-target").is_some_and(|target| target.as_bytes().ends_with(b"WithResources"));
+        if is_detailed { reply(StatusCode::BAD_REQUEST, json!({ "__type": self.0 }).to_string()) } else { Answers(aws).answer(request).await }
+    }
 }
 
 async fn aws_account(address: &str) -> aws::Account {
@@ -149,18 +165,27 @@ fn priced(want: &[(Date, ChargeCategory, &str)]) -> Result<Vec<(Date, ChargeCate
 
 fn billed(charges: &[Charge]) -> Vec<(Date, ChargeCategory, Decimal)> { charges.iter().map(|charge| (charge.period_start, charge.category, charge.billed_cost)).collect() }
 
-fn assert_complete_or_reported<Account: Billing>(supplier: fn(&Request<Bytes>) -> Option<Value>, open: &impl AsyncFn(&str) -> Outcome<Account>, expected: &[(Date, ChargeCategory, &str)]) -> Outcome {
+fn dollars(period_start: Date, cost: &str) -> Outcome<Charge> { Ok(Charge { period_start, billed_cost: cost.parse()?, billing_currency: Currency::USD, .. }) }
+
+fn assert_complete_or_reported<Account: Billing>(
+    supplier: fn(&Request<Bytes>) -> Option<Value>,
+    open: &impl AsyncFn(&str) -> Outcome<Account>,
+    billing_account: &str,
+    first: &Charge,
+    expected: &[(Date, ChargeCategory, &str)],
+) -> Outcome {
     let want = priced(expected)?;
     online(Answers(supplier), async |internet| {
         let at = "2026-12-05T00:00:00Z".parse::<Timestamp>()?;
         let account = open(&internet.address).await?;
-        let whole = account.statement(BILLING_PERIOD, at).await?;
-        assert_eq!((billed(&whole.charges), whole.warnings), (want.clone(), Vec::new()), "every charge of the period, once");
+        let whole = account.statement(BILLING_PERIOD, at).await;
+        assert_eq!((billed(&whole.charges), whole.omissions, whole.failures), (want.clone(), BTreeSet::new(), BTreeSet::new()), "every charge of the period, once");
+        assert_eq!(whole.charges.first(), Some(first), "what the supplier says about a charge");
+        assert_eq!(whole.billing_account_ids, BTreeSet::from([billing_account.to_owned()]), "who pays");
         for (fault, loss) in Loss::EVERY {
             let billing = async |line: &_| {
                 let statement = internet.losing(line, loss, account.statement(BILLING_PERIOD, at)).await;
-                let is_told = statement.as_ref().map_or(true, |statement| !statement.warnings.is_empty() || billed(&statement.charges) == want);
-                assert!(is_told, "{line} {loss}: charges are missing and nothing says so: {statement:?}");
+                assert!(!statement.failures.is_empty() || billed(&statement.charges) == want, "{line} {loss}: charges are missing and nothing says so: {statement:?}");
                 Outcome::Ok(())
             };
             swept(fault, billing).await?;
@@ -173,47 +198,120 @@ fn assert_complete_or_reported<Account: Billing>(supplier: fn(&Request<Bytes>) -
 
 #[test]
 fn digitalocean_names_every_charge_it_could_not_read() -> Outcome {
+    let [region_id, sku_id, sub_account_id, description] = ["nyc3", "1-DO-DROP-0109", "do:team:1", "web (c-2-4GiB)"].map(|text| Some(text.to_owned()));
+    let first = Charge { region_id, sku_id, sub_account_id, description, estimated: true, ..dollars(date(2026, 11, 1), "0.86")? };
     let want = [(date(2026, 11, 1), Usage, "0.86"), (date(2026, 12, 1), Usage, "2.57"), (date(2026, 12, 2), Usage, "-0.43")];
-    assert_complete_or_reported(digitalocean, &async |_: &str| digitalocean::Client::connect("token").map_err(Into::into), &want)
+    assert_complete_or_reported(digitalocean, &async |_: &str| digitalocean::Client::connect("token").map_err(Into::into), "1", &first, &want)
 }
 
 #[test]
 fn azure_names_every_charge_it_could_not_read() -> Outcome {
-    let want = [(date(2026, 11, 1), Usage, "0.009865586851323632"), (date(2026, 11, 2), Purchase, "180"), (date(2026, 11, 3), Tax, "2.5"), (date(2026, 11, 3), Adjustment, "-1")];
+    let disk = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/disks/data".to_owned();
+    let first = Charge { resource_id: Some(disk), resource_group: Some("shop".to_owned()), ..dollars(date(2026, 11, 1), "0.009865586851323632")? };
+    let want = [
+        (date(2026, 11, 1), Usage, "0.009865586851323632"),
+        (date(2026, 11, 2), Purchase, "180"),
+        (date(2026, 11, 3), Tax, "2.5"),
+        (date(2026, 11, 3), Adjustment, "-1"),
+        (date(2026, 11, 3), Credit, "-0.5"),
+    ];
     let open = async |_: &str| {
         let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
         Ok(azure::Subscription { client, id: "prod".to_owned(), group: None, location: Location::default() })
     };
-    assert_complete_or_reported(azure, &open, &want)
+    assert_complete_or_reported(azure, &open, "prod", &first, &want)
 }
 
 #[test]
 fn google_names_every_charge_it_could_not_read() -> Outcome {
     let key = google_key("shop")?;
-    let open = async |_: &str| {
-        let project = google::Project { client: google::Client::connect(google::Credential::ServiceAccount(&key))?, id: "shop".to_owned(), location: Location::default() };
-        Ok(Export { project, table: Some("shop.billing.gcp_billing_export_resource_v1_1".to_owned()) })
-    };
-    assert_complete_or_reported(google, &open, &[(date(2026, 11, 1), Usage, "1.10"), (date(2026, 11, 1), Credit, "-1.10"), (date(2026, 11, 2), Tax, "0.19")])
+    let [unit, description, sub_account_id] = ["hour", "Core", "shop"].map(|text| Some(text.to_owned()));
+    let first = Charge { billing_currency: "EUR".parse()?, quantity: Some(Decimal::ONE), unit, description, sub_account_id, ..dollars(date(2026, 11, 1), "1.10")? };
+    let want = [(date(2026, 11, 1), Usage, "1.10"), (date(2026, 11, 1), Credit, "-1.10"), (date(2026, 11, 2), Tax, "0.19")];
+    assert_complete_or_reported(google, &async |_: &str| export(&key), "billingAccounts/1", &first, &want)
 }
 
 #[test]
-fn aws_reports_unreadable_charges_and_counts_each_charge_once() -> Outcome { assert_complete_or_reported(aws, &async |address: &str| Ok(aws_account(address).await), &AWS_CHARGES) }
-
-#[test]
-fn aws_falls_back_to_region_when_resource_charges_are_unavailable() -> Outcome {
-    online(Answers(aws_without_resources), async |internet| {
-        let statement = aws_account(&internet.address).await.statement(BILLING_PERIOD, "2026-12-05T00:00:00Z".parse()?).await?;
-        assert_eq!((billed(&statement.charges), statement.warnings.len()), (priced(&AWS_CHARGES)?, 1), "the detail is missing, the charges are not");
+fn google_names_once_what_the_billing_account_pays_for_no_project() -> Outcome {
+    let key = google_key("shop")?;
+    online(Answers(google_at_once), async |_| {
+        let statement = export(&key)?.statement(BILLING_PERIOD, Timestamp::UNIX_EPOCH).await;
+        assert_eq!((billed(&statement.charges), statement.omissions.len(), statement.failures.len()), (priced(&[(date(2026, 11, 1), Usage, "1.10")])?, 1, 0), "{statement}");
         Ok(())
     })
 }
 
 #[test]
-fn hostinger_reports_subscriptions_and_unavailable_charges() -> Outcome {
+fn google_names_its_billing_account_without_an_export() -> Outcome {
+    let key = google_key("shop")?;
+    online(Answers(google), async |_| {
+        let statement = Export { table: None, ..export(&key)? }.statement(BILLING_PERIOD, Timestamp::UNIX_EPOCH).await;
+        assert_eq!((statement.billing_account_ids, statement.omissions.len(), statement.failures.len()), (BTreeSet::from(["billingAccounts/1".to_owned()]), 1, 0));
+        Ok(())
+    })
+}
+
+#[test]
+fn hostinger_reports_subscriptions_and_leaves_out_every_charge() -> Outcome {
     online(Shelf::hostinger(|_| ()), async |_| {
-        let statement = hostinger::Client::connect("token")?.statement(BILLING_PERIOD, Timestamp::UNIX_EPOCH).await?;
-        assert_eq!((statement.charges.len(), statement.warnings.len(), statement.subscriptions.len()), (0, 1, 1), "no charge is not a charge of zero");
+        let statement = hostinger::Client::connect("token")?.statement(BILLING_PERIOD, Timestamp::UNIX_EPOCH).await;
+        assert_eq!((statement.charges.len(), statement.subscriptions.len(), statement.omissions.len(), statement.failures.len()), (0, 1, 1, 0), "no charge is not a charge of zero: {statement}");
+        Ok(())
+    })
+}
+
+#[test]
+fn digitalocean_leaves_out_the_days_before_its_first_insight() -> Outcome {
+    online(Answers(digitalocean), async |_| {
+        let statement = digitalocean::Client::connect("token")?.statement(date(2025, 11, 1)..date(2025, 12, 2), Timestamp::UNIX_EPOCH).await;
+        assert_eq!((billed(&statement.charges), statement.omissions.len(), statement.failures.len()), (priced(&[(date(2025, 12, 1), Usage, "0.31")])?, 1, 0), "{statement}");
+        Ok(())
+    })
+}
+
+#[test]
+fn aws_names_every_charge_it_could_not_read() -> Outcome {
+    let first = Charge { service_name: Some(COMPUTE.to_owned()), region_id: Some("eu-central-1".to_owned()), ..dollars(date(2026, 11, 1), "10.40")? };
+    assert_complete_or_reported(aws, &async |address: &str| Ok(aws_account(address).await), "123456789012", &first, &AWS_CHARGES)
+}
+
+#[rstest]
+#[case::that_the_account_never_enabled("AccessDeniedException")]
+#[case::that_fail_to_load("DataUnavailableException")]
+fn aws_bills_by_region_in_place_of_resources(#[case] code: &'static str) -> Outcome {
+    online(WithoutResources(code), async |internet| {
+        let statement = aws_account(&internet.address).await.statement(BILLING_PERIOD, "2026-12-05T00:00:00Z".parse()?).await;
+        assert_eq!((billed(&statement.charges), statement.omissions.len(), statement.failures.len()), (priced(&AWS_CHARGES)?, 1, 0), "the detail is missing, the charges are not: {statement}");
+        Ok(())
+    })
+}
+
+#[test]
+fn aws_names_the_resources_of_the_last_14_days() -> Outcome {
+    online(Answers(aws), async |internet| {
+        let statement = aws_account(&internet.address).await.statement(BILLING_PERIOD, "2026-12-05T00:00:00Z".parse()?).await;
+        let named = statement.charges.iter().filter_map(|charge| Some((charge.period_start, charge.resource_id.as_deref()?)));
+        assert_eq!(named.collect::<Vec<_>>(), [(date(2026, 11, 22), "i-1")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_statement_keeps_the_charges_of_its_period_and_the_accounts_that_pay_them() -> Outcome {
+    let [before, late, early, after] = [date(2026, 10, 31), date(2026, 11, 2), date(2026, 11, 1), date(2026, 12, 5)].map(|day| dollars(day, "1").map(Entry::Charge));
+    let account = |id: &str| Ok(Entry::Account(id.to_owned()));
+    let statement = Statement::new(Provider::Google, BILLING_PERIOD, [Ok(before?), Ok(late?), account("2"), Ok(early?), account("1"), account("2"), Ok(after?)]);
+    let days = statement.charges.iter().map(|charge| charge.period_start).collect::<Vec<_>>();
+    assert_eq!((days, statement.failures), (vec![date(2026, 11, 1), date(2026, 11, 2)], BTreeSet::new()));
+    assert_eq!(statement.billing_account_ids, BTreeSet::from(["1", "2"].map(str::to_owned)), "the project moved between them, and nothing is missing");
+    Ok(())
+}
+
+#[test]
+fn a_period_without_a_day_asks_nobody() -> Outcome {
+    online(Answers(digitalocean), async |internet| {
+        let statement = digitalocean::Client::connect("token")?.statement(BILLING_PERIOD.end..BILLING_PERIOD.start, Timestamp::UNIX_EPOCH).await;
+        assert_eq!((statement.charges, statement.failures, internet.connections()), (Vec::new(), BTreeSet::new(), 0));
         Ok(())
     })
 }

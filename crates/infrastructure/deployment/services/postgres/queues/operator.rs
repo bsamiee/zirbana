@@ -1,27 +1,30 @@
-use core::num::NonZero;
 use core::pin::pin;
+use core::{iter, num::NonZero};
 use std::collections::BTreeSet;
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
 use tokio::sync::Notify;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::resource::queue::Role;
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::DeadLetterEvent;
-use zirbana_jobs::postgres::schema::{QueueLocation, Schema, StoredQueue};
+use zirbana_jobs::postgres::schema::{Schema, StoredQueue};
+use zirbana_placement::services::Instance;
 
 use super::session;
 use crate::DeploymentError;
-use crate::continuity::Database;
+use crate::errors::refused;
 use crate::host::Run;
 use crate::operator::Operator;
-use crate::services::ServiceTarget;
-use crate::services::postgres::queues::relays::{historical, is_gone};
+use crate::services::postgres::queues::exchange::{Abandonment, MessageExchange, is_gone, located, messaging};
+use crate::services::{Administration, RecordSource};
 use crate::state::Snapshot;
+use crate::state::work::continuity::Database;
+use crate::state::work::{Resource, databases};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,11 +61,12 @@ impl Message<'_> {
     }
 
     fn holds(&self, database: &Database, selection: Selection, queue: &StoredQueue) -> bool {
-        let stream = self.logical.kind() == Kind::Stream;
-        match queue.definition.location {
-            QueueLocation::Remote { is_stream, .. } => stream == is_stream && !matches!(selection, Selection::Receiver) && self.accepts(database, Selection::Sender),
-            QueueLocation::Local { stream: storage, .. } => stream == storage.is_some() && matches!(selection, Selection::Receiver | Selection::All),
-        }
+        let is_placed = match (queue.is_stored(), selection) {
+            (true, Selection::Receiver | Selection::All) => true,
+            (true, Selection::Sender | Selection::Senders) | (false, Selection::Receiver) => false,
+            (false, Selection::Sender | Selection::Senders | Selection::All) => self.accepts(database, Selection::Sender),
+        };
+        is_placed && queue.is_stream() == (self.logical.kind() == Kind::Stream)
     }
 }
 
@@ -72,35 +76,22 @@ pub(crate) struct Queues<'state, 'project> {
 }
 
 impl Queues<'_, '_> {
-    fn databases(&self) -> impl Iterator<Item = Database> {
-        let services = &self.state.services;
-        historical(services.instances.keys(), services).map(|(stored, name)| Database { instance: stored.name.clone(), name })
-    }
+    fn databases(&self) -> impl Iterator<Item = Database> { messaging(&self.state.services) }
 
-    async fn database<T>(&self, run: &Run, database: &Database, work: impl AsyncFn(&mut PgConnection, &Schema) -> Result<T, JobsError>) -> Result<T, DeploymentError> {
+    async fn database<T>(&self, run: &Run, Database { instance, name }: &Database, work: impl AsyncFn(&mut PgConnection, &Schema) -> Result<T, JobsError>) -> Result<T, DeploymentError> {
         let schema = Schema::default();
-        let machine = self.operator.machine_of(&database.instance, self.state)?;
-        let docker = self.operator.docker(machine, self.state).await?;
-        let service = ServiceTarget { docker: &docker, project: &self.operator.project, stored: self.state.services.stored(&database.instance)?, bound: run.parallel };
-        session(&service.postgres()?, &database.name, None, async |connection| work(connection, &schema).await).await
+        let asking = async |server: Administration<'_>| session(&server, name, None, async |connection| work(connection, &schema).await).await;
+        self.operator.administer(run, RecordSource::Store, instance, asking).await
     }
 
     fn on_machine(&self, database: &Database, machine: &Name) -> bool {
-        self.operator.environment.map_or_else(|| self.operator.name() == *machine, |_| self.state.home(&database.instance) == Some(machine))
+        self.operator.environment.map_or_else(|| self.operator.name() == *machine, |_| self.state.writer(&database.instance).is_ok_and(|server| server.machine.map(Id::name) == Some(machine)))
     }
 
     // --- [SELECTION]
 
-    fn home(&self, owner: &Address) -> Option<Database> {
-        let (instance, name) = self.state.services.home(owner)?;
-        Some(Database { instance: instance.clone(), name: name.to_owned() })
-    }
-
     fn message<'address>(&self, address: &'address Address, selected: Option<&Database>, selection: Selection) -> Result<Message<'address>, DeploymentError> {
-        let (machine, subject) = match address.segments() {
-            [Segment::Machine(machine), subject @ ..] => (Some(machine), subject),
-            subject => (None, subject),
-        };
+        let (machine, subject) = address.on_machine();
         let (logical, publisher) = match subject {
             [queue @ Segment::Queue(_)] => (Address::from(queue.clone()), Publisher::Any),
             [owner @ Segment::App(name), resource @ (Segment::Queue(_) | Segment::Stream(_))] => {
@@ -113,19 +104,19 @@ impl Queues<'_, '_> {
                     }?;
                     let logical = request.address(&app.id, key);
                     let publisher = match request.queue_role() {
-                        Some(Role::Sender) => Publisher::App(app.publishing_database(key).and_then(|key| app.address(key)).and_then(|database| self.home(&database))),
+                        Some(Role::Sender) => Publisher::App(app.publishing_database(key).and_then(|key| app.address(key)).and_then(|database| located(&self.state.services, &database))),
                         Some(Role::Receiver | Role::Private) | None => Publisher::Any,
                     };
                     (logical.kind() == Kind::from(resource)).then_some((logical, publisher))
                 });
                 requested.unwrap_or_else(|| (Address::from(owner.clone()).child(resource.clone()), Publisher::Any))
             }
-            _ => return Err(unavailable(address, "use a queue name or the address of an app's queue or stream")),
+            _ => return Err(refused(address, "use a queue name or the address of an app's queue or stream")),
         };
         let receiver = match (selection, selected, machine) {
             (Selection::Receiver, None, None) => {
-                let owning = self.state.record(&logical).and_then(|record| record.current.as_ref()?.work.get("in")).map(serde_path_to_error::deserialize).transpose()?;
-                self.home(owning.as_ref().unwrap_or(&logical))
+                let recorded = self.state.work(&logical).and_then(databases::Message::work);
+                located(&self.state.services, recorded.map_or(&logical, |message| &message.store))
             }
             _ => None,
         };
@@ -144,9 +135,13 @@ impl Queues<'_, '_> {
     ) -> Result<Option<T>, DeploymentError> {
         self.database(run, database, async |connection, schema| {
             let mut transaction = connection.begin().await?;
-            let queue = schema.lock_queue_at(&mut transaction, &message.logical.to_string()).await?;
-            let Some(queue) = queue.filter(|queue| message.holds(database, selection, queue)) else { return Ok(None) };
-            let result = work(&mut transaction, schema, &queue.definition.name).await?;
+            let Some(queue) = schema.lock_queue_at(&mut transaction, &message.logical.to_string()).await? else { return Ok(None) };
+            let was_sender = queue.is_stored() && matches!(selection, Selection::Sender | Selection::Senders) && message.accepts(database, Selection::Sender);
+            let is_set_aside = was_sender && !schema.queue(&queue.name).conflicts(&mut *transaction, NonZero::<u16>::MIN, None).await?.is_empty();
+            if !is_set_aside && !message.holds(database, selection, &queue) {
+                return Ok(None);
+            }
+            let result = work(&mut transaction, schema, &queue.name).await?;
             transaction.commit().await?;
             Ok(Some(result))
         })
@@ -161,7 +156,7 @@ impl Queues<'_, '_> {
         selection: Selection,
         read: impl AsyncFn(&mut PgConnection, &Schema, &str) -> Result<T, JobsError>,
     ) -> (Vec<(Database, T)>, Vec<DeploymentError>) {
-        let reading = stream::iter(candidates).map(async |database| match run.bounded(async || self.operate(run, &database, message, selection, &read).await).await {
+        let reading = stream::iter(candidates).map(async |database| match self.operate(run, &database, message, selection, &read).await {
             Ok(answer) => Ok(answer.map(|value| (database, value))),
             Err(error) if is_gone(&error) => Ok(None),
             Err(error) => Err(error.during(format!("read {} in {database}", message.logical))),
@@ -182,8 +177,8 @@ impl Queues<'_, '_> {
             selected.is_none_or(|selected| selected == database) && message.machine.is_none_or(|machine| self.on_machine(database, machine)) && message.accepts(database, selection)
         });
         let missing = || match selected {
-            Some(database) => unavailable(address, format!("{database} does not hold this queue or stream in the requested role")),
-            None => unavailable(address, "no recorded database holds this queue or stream"),
+            Some(database) => refused(address, format!("{database} does not hold this queue or stream in the requested role")),
+            None => refused(address, "no recorded database holds this queue or stream"),
         };
         let single = match (selection, selected) {
             (Selection::All | Selection::Senders, None) => {
@@ -200,20 +195,45 @@ impl Queues<'_, '_> {
         };
         let database = match single {
             Ok(only) => only,
-            Err(several) => {
-                let (found, failures) = self.read(run, &message, several, selection, async |_, _, _| Ok(())).await;
-                DeploymentError::all(failures)?;
-                found
-                    .into_iter()
-                    .map(|(database, ())| database)
-                    .at_most_one()
-                    .map_err(|places| unavailable(address, format!("choose a database with --instance and --database from {}", places.format(", "))))?
-            }
+            Err(several) => self.holder(run, address, &message, several, selection).await?,
         }
         .ok_or_else(missing)?;
-        let worked = run.bounded(async || self.operate(run, &database, &message, selection, &work).await).await.map_err(|error| error.during(format!("operate on {address} in {database}")))?;
-        let result = worked.ok_or_else(missing)?;
-        Ok((vec![(database, result)], Vec::new()))
+        let operate = async |database: Database, message: &Message<'_>| {
+            let worked = self.operate(run, &database, message, selection, &work).await.map_err(|error| error.during(format!("operate on {address} in {database}")))?;
+            Ok::<_, DeploymentError>(worked.map(|result| (database, result)))
+        };
+        let message = match operate(database, &message).await? {
+            Some(worked) => return Ok((vec![worked], Vec::new())),
+            None if message.receiver.is_none() => return Err(missing()),
+            None => Message { receiver: None, ..message },
+        };
+        let elsewhere = self.holder(run, address, &message, self.databases(), selection).await?.ok_or_else(missing)?;
+        let worked = operate(elsewhere, &message).await?.ok_or_else(missing)?;
+        Ok((vec![worked], Vec::new()))
+    }
+
+    async fn holder(&self, run: &Run, address: &Address, message: &Message<'_>, candidates: impl Iterator<Item = Database>, selection: Selection) -> Result<Option<Database>, DeploymentError> {
+        let (found, failures) = self.read(run, message, candidates, selection, async |_, _, _| Ok(())).await;
+        DeploymentError::all(failures)?;
+        let places = found.into_iter().map(|(database, ())| database).at_most_one();
+        places.map_err(|places| refused(address, format!("choose a database with --instance and --database from {}", places.format(", "))))
+    }
+
+    pub(crate) async fn forget(&self, run: &Run, address: &Address, gone: Option<&Database>) -> Result<Vec<(Database, bool)>, DeploymentError> {
+        let Message { logical, .. } = self.message(address, gone, Selection::All)?;
+        let recorded = self.state.work(&logical).and_then(databases::Message::work);
+        let home = located(&self.state.services, recorded.map_or(&logical, |message| &message.store));
+        let exchange = MessageExchange::read(self.operator, run, iter::empty::<&Instance<()>>(), (self.state, RecordSource::Store), |_| true).await;
+        let (queue, abandoned) = exchange.abandoned(&logical, home, gone)?;
+        let forgetting = stream::iter(abandoned).then(async |(database, abandonment)| {
+            let forgetting = self.database(run, &database, async |connection, schema| match abandonment {
+                Abandonment::Destination => schema.queue(&queue).forget_destination(connection).await.map(|()| true),
+                Abandonment::Move => schema.queue(&queue).forget_move(connection).await,
+            });
+            let forgotten = forgetting.await?;
+            Ok::<_, DeploymentError>((database, forgotten))
+        });
+        forgetting.try_collect().await
     }
 
     // --- [DEAD_LETTERS]
@@ -224,9 +244,10 @@ impl Queues<'_, '_> {
         limit: NonZero<u16>,
         observe: impl AsyncFn(&Database, &[DeadLetterEvent]) -> Result<BTreeSet<Uuid>, DeploymentError>,
     ) -> Result<(), DeploymentError> {
+        let unlimited = &run.unlimited();
         let reading = stream::iter(self.databases()).map(async |database| {
             let progress = Notify::new();
-            let mut scan = pin!(self.database(run, &database, async |connection, schema| {
+            let mut scan = pin!(self.database(unlimited, &database, async |connection, schema| {
                 let accept = async |events: &[DeadLetterEvent]| {
                     progress.notify_one();
                     observe(&database, events).await.inspect(|_| progress.notify_one())
@@ -246,7 +267,3 @@ impl Queues<'_, '_> {
         DeploymentError::all(scanned.into_iter().filter_map(Result::err))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn unavailable(address: &Address, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { address: Box::new(address.clone()), reason: reason.into() } }

@@ -8,19 +8,19 @@ use tokio::time::timeout;
 use zirbana_postgres::errors::Cause;
 
 use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, with_request_timeout, with_timeout};
-use crate::delivery::Delivery;
 use crate::errors::{JobsError, StepError};
 use crate::job::Lease;
-use crate::worker::workflow::{Action, Answer, Operation, Reservation};
+use crate::operation::{Action, Answer, Operation, Reservation};
+use crate::worker::delivery::{Delivery, LeaseGuard, Steps};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Delivery {
-    pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
-        let (lease, call) = (&self.envelope.lease, self.call());
-        let recorded = call.perform(Operation::Step { name: name.to_owned() }, async |Reservation { key, .. }| {
-            let committed = self.transaction(async |postgres, connection| {
-                let result = to_raw_value(&effect(connection).await.map_err(StepError::Handler)?).map_err(JobsError::from)?;
+impl Steps {
+    pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&mut self, name: &str, effect: impl AsyncFnOnce(&mut Self, &mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
+        let recorded = self.perform(Operation::Step { name: name.to_owned() }, async |call, Reservation { key, .. }| {
+            let lease = &call.guard().envelope.lease;
+            let committed = call.guard().transaction(async |postgres, connection| {
+                let result = to_raw_value(&effect(&mut call.steps(), connection).await.map_err(StepError::Handler)?).map_err(JobsError::from)?;
                 call.ask(Action::Prepare).await?;
                 let finishing = sqlx::query(postgres.schema().sql("SELECT jobs.finish_step($1, $2, $3, $4)")).bind(lease.id).bind(lease.delivery).bind(key).bind(Json(result));
                 with_request_timeout(finishing.execute(connection)).await?;
@@ -31,12 +31,15 @@ impl Delivery {
         });
         recorded.await
     }
+}
 
-    pub async fn complete_in_transaction<E>(&self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
-        let (lease, call) = (&self.envelope.lease, self.call());
+impl Delivery<'_> {
+    pub async fn complete_in_transaction<E>(mut self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
+        let call = self.call();
+        let (guard, lease) = (call.guard(), &call.guard().envelope.lease);
         let completing = async {
-            call.open(Operation::Completion).await?;
-            let completion = self.transaction(async |postgres, connection| {
+            call.ask(Action::Open { within: None, branch: String::new(), operation: Operation::Completion }).await?;
+            let completion = guard.transaction(async |postgres, connection| {
                 effect(connection).await.map_err(StepError::Handler)?;
                 Ok(with_request_timeout(postgres.schema().complete(connection, lease)).await?)
             });
@@ -45,9 +48,12 @@ impl Delivery {
                 Err(cause) => Ok(confirmed(lease, Err(cause), call.ask(Action::Read).await).map(drop)?),
             }
         };
-        call.end(completing.await)
+        let completed = completing.await;
+        call.end(completed).inspect(|()| self.guard.mark_completed())
     }
+}
 
+impl LeaseGuard {
     async fn transaction<E>(&self, apply: impl AsyncFnOnce(&Postgres, &mut PgConnection) -> Result<bool, StepError<E>>) -> Result<Result<(), sqlx::Error>, StepError<E>> {
         let postgres = self.link.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" })?;
         let Lease { id, delivery, .. } = self.envelope.lease;

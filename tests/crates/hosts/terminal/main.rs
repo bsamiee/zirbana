@@ -3,6 +3,7 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod capture;
+mod host;
 mod process;
 mod pty;
 mod raw_mode;

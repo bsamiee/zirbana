@@ -1,6 +1,6 @@
 # [MACHINE]
 
-`zirbana-machine` runs commands, writes files, reads facts and installs Docker or a package, on this computer or on a Linux host over SSH. One `Machine` value stands for either.
+`zirbana-machine` runs commands, writes files, reads facts and installs Docker or a package, on this computer or on a Linux host over SSH. One `Machine` value stands for either, together with the rights it is used with.
 
 ```rust
 use core::error::Error;
@@ -8,158 +8,155 @@ use core::time::Duration;
 use std::path::Path;
 
 use zirbana_machine::Machine;
-use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{self, GROUP, Installation, RELEASE};
+use zirbana_machine::docker::{GROUP, Installation, RELEASE};
 use zirbana_machine::facts::Host;
 use zirbana_machine::files::Content;
 
-async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
+async fn prepare(machine: Machine) -> Result<Host, Box<dyn Error>> {
     let within = Duration::from_mins(5);
     machine.ensure_program("curl", "curl", within).await?;
-    let changes = Installation::observe(&machine, GROUP).await?.changes(&RELEASE);
-    docker::prepare(&mut machine, &changes, &RELEASE, GROUP, Path::new("/var/lib/example/docker"), within).await?;
-    machine.place([("/etc/motd", Content::file(b"managed\n", 0o644))], Privilege::Root).await?;
+    let docker = Installation::observe(&machine, GROUP).await?;
+    let machine = docker.prepare(machine, &RELEASE, Path::new("/var/lib/example/docker"), within).await?;
+    machine.root().place([("/etc/motd", Content::file(b"managed\n", 0o644))]).await?;
     Ok(Host::observe(&machine).await?)
 }
 ```
 
-`Machine::Local` is this computer. With the default feature `ssh`, `Machine::from` takes a [`zirbana_ssh::Client`](../ssh/README.md). The package needs nightly Rust and a Tokio runtime. [Machines](../../../docs/design/machines.md#03-host_changes) lists what a deployment of Zirbana changes on a host.
+`Machine::LOCAL` is this computer. With the default feature `ssh`, `Machine::from` takes a [`zirbana_ssh::Client`](../ssh/README.md), and `Machine::client` answers it again. Both work as the login. `Machine::root` answers the same machine with the rights of root, and `with_privilege` takes them as a value. Operations that always need root, such as `packages`, `docker` and `sysctl`, take them by themselves. The package needs nightly Rust and a Tokio runtime. [Machines](../../../docs/design/machines.md#03-host_changes) lists what a deployment of Zirbana changes on a host.
 
 ## [01]-[HOST_NEEDS]
 
-| [INDEX] | [FOR]                                 | [NEEDS_ON_THE_HOST]                                                     |
-| :-----: | :------------------------------------ | :---------------------------------------------------------------------- |
-|  [01]   | `Privilege::Root`                     | Login as `root`, or `sudo` without a password                           |
-|  [02]   | File reads, writes over SSH or `sudo` | `sh`, `id`, `stat`, `dd`, `find`, `cmp`, `base64`, `sha256sum`/`shasum` |
-|  [03]   | `install` over SSH or through `sudo`  | `curl`, and access to the URL from the host                             |
-|  [04]   | `while_locked` over SSH               | `flock` from util-linux, or `lockf` on a Mac                            |
-|  [05]   | `ensure_program`, `ensure_packages`   | `apt-get`, `dnf`, `apk`, `zypper` or `pacman`                           |
-|  [06]   | `docker::prepare`                     | Linux distribution that Docker's install script supports, with systemd  |
-|  [07]   | `Interface`, `Route`, `BlockDevice`   | `ip` from iproute2, `lsblk` from util-linux 2.37                        |
-|  [08]   | `firewall::reconcile` and `observe`   | Linux with systemd, nftables and `unshare` from util-linux              |
-|  [09]   | `maintenance`                         | Debian or Ubuntu with APT, or a Fedora or RHEL-family host with DNF     |
-|  [10]   | `mounts`                              | Linux with systemd, util-linux, GNU `find` and coreutils 8.31           |
+| [INDEX] | [FOR]                                | [NEEDS_ON_THE_HOST]                                                     |
+| :-----: | :----------------------------------- | :---------------------------------------------------------------------- |
+|  [01]   | `Machine::root`                      | Login as `root`, or `sudo` without a password                           |
+|  [02]   | Files over SSH or through `sudo`     | `sh`, `id`, `stat`, `dd`, `find`, `cmp`, `base64`, `sha256sum`/`shasum` |
+|  [03]   | `install` over SSH or through `sudo` | `curl`, and access to the URL from the host                             |
+|  [04]   | `while_locked` over SSH              | `flock` and `timeout`, or `lockf` on a Mac                              |
+|  [05]   | `packages`                           | APT, DNF, `apk`, `pacman` or `zypper`                                   |
+|  [06]   | `Software`, `Installation::prepare`  | APT or DNF: Debian, Ubuntu, Fedora, RHEL and what is built on them      |
+|  [07]   | `Interface`, `Route`, `BlockDevice`  | `ip` from iproute2, `lsblk` from util-linux 2.37, `udevadm`             |
 
-These writes need a `dd` that reads whole blocks (`iflag=fullblock`), which macOS has from 12.3. macOS before 15 has `shasum` alone. Tests run on Debian 13 and macOS 27.
+`detached`, and what uses it, needs `mktemp`, and `setsid` from util-linux or busybox except on a Mac. Writes need a `dd` that reads whole blocks (`iflag=fullblock`), which macOS has from 12.3. macOS before 15 has `shasum` alone. Tests run on Debian 13 and macOS 27.
 
 ## [02]-[HOST_CHANGES]
 
-`docker::remove`, `sysctl::reconcile` without settings and `firewall::Change::Remove` undo their part. The rest stays.
+`docker::remove` and `sysctl::reconcile` without settings undo their part. The rest stays.
 
 - `ensure_program` installs a package when its program is missing. It never updates one
 - `ensure_packages` takes native package names and installs the missing ones through the host's package manager
-- Package changes wait for another package manager and end after the time you give, waiting included
-- `docker::prepare` adds Docker's package repository, installs Docker, enables its service and adds the login to its group
-- Where no Docker was, `docker::prepare` first writes the file you name as its receipt. An update writes none
+- `Software::install` adds the signed repository of a supplier for its packages, and `Software::remove` takes both away
+- Package changes wait for another package manager. The time you give includes this wait, and ends with `TimedOut`
+- Changes that have begun run to their end without you, as a package manager cut short leaves packages half installed. The next call waits for them
+- When a supplier's packages cannot be installed, their repository leaves again
+- `Installation::prepare` adds Docker's package repository, installs Docker, enables its service and adds the login to its group
+- Where no Docker was, `prepare` first writes the file you name as its receipt. An update writes none
+- `prepare` replaces packages that conflict with Docker's, such as `docker.io` of Debian
 - `docker::remove` removes Docker's packages, its repository and the receipt. Images, volumes, settings and the group stay
 - Call `docker::remove` only where the receipt exists and the containers are gone. It can be repeated
+- `docker::is_partly_removed` says that a removal stopped halfway, with the receipt and packages of Docker still there. Repeat it then
+- Daemons that an update left half installed do not count as partly removed
 - `Registries::allow` lets Docker reach registries over HTTP or with a certificate of your authority, and keeps its other settings
+- `Registries::missing` reads with the rights of the `Machine` it gets
+- As a user, `missing` fails with `PermissionDenied` where the settings of Docker are closed to others. Pass `machine.root()` to read them
+- `Configuration` says whose settings these are: the system's Docker, a rootless one or Docker Desktop
 - `sysctl::reconcile` sets kernel settings and keeps them in `/etc/sysctl.d/<owner>.conf`
+- When the kernel refuses a setting, all return to their former values and the file to its former state
 - Kernel settings you take out leave that file, and keep their value until the host restarts
+- Docker drops what a host forwards for others when it starts before `ip_forward` is on. `docker::accept_forwarding` ends that, as a restart would
+- `docker::drop_forwarding` makes Docker drop it again. Both functions leave a host without Docker's chains alone
+- `sysctl::kept_by_others` names the settings that another file in `/etc/sysctl.d` keeps when yours leaves
+- `sysctl::reconcile` refuses a setting that the file of another owner sets to another value, and names both files
+- Numbered files of `/etc/sysctl.d`, as distributions and administrators write them, give way to an owner
 
-Show `Installation::changes` before `prepare` runs them. `Update` replaces a Docker that is older than the release you state or lacks its client, which restarts it and stops the containers. `AddToGroup` lets the login act as root on that host through Docker.
+Show `Installation::changes` before `prepare` runs them. `Update` replaces a Docker that is older than the release you state, which restarts it and stops the containers. `AddClient` installs `docker-cli` beside a daemon whose package leaves it out, such as `docker.io` of Debian 13. `AddToGroup` lets the login act as root on that host through Docker.
 
-`Registries::allow` writes `/etc/docker/certs.d/<host>/ca.crt`, or `insecure-registries` into `/etc/docker/daemon.json`, which Docker reloads without a restart. When Docker does not take them up, the former `daemon.json` returns. Afterwards root alone reads that file, which can hold the password of a proxy. `Registries::missing` shows beforehand what a host lacks.
+`Registries::allow` writes `certs.d/<host>/ca.crt`, or `insecure-registries` into `daemon.json`, in `/etc/docker`, `~/.config/docker` or `~/.docker`. Docker reads a certificate at the next pull and reloads `daemon.json` without a restart. Docker Desktop restarts for both, which stops its containers, and `Registries::restarts` says so beforehand. Docker reaches loopback over HTTP only while nobody states `insecure-registries`, so the first entry brings loopback along. When Docker does not take them up, `daemon.json` and the certificates return to what they were. After a change, the owner of `daemon.json` alone reads it, as it can hold the password of a proxy. `Registries::missing` shows what a host lacks and leaves out each registry with a `hosts.toml`, which decides alone how Docker reaches it. Set registries up before the first build, as BuildKit in Docker keeps a connection for up to 10 minutes.
 
 When a step fails, `PreparationError` names it and earlier steps stay. Observe again and prepare what is left.
 
-### [02.1]-[UPKEEP]
+### [02.1]-[SUPPLIER_PACKAGES]
 
-`firewall::reconcile` combines each owner's policies in one nftables table on the host. Give it a stable owner UUID and a `Policy` with the SSH port and operator ranges, public ports and private openings. An `Opening` lets one source reach one address of the host, on a single published port or on all of them. `Opening::between` pairs networks with the addresses in their family. It returns that owner's policies as a `BTreeSet<Policy>`.
-
-- `Change::Open` adds a policy alongside the owner's current ones during a rollout
-- `Change::Set` keeps only the new one. Finish a rollout with it
-- `Change::Remove` withdraws the owner and returns an empty set. The last owner takes the table and its systemd boot unit along
-
-Live rules keep established traffic and the SSH session that installed them. The boot rules omit the session. Before it installs rules, `reconcile` loads them in a private network namespace, which root must be allowed to create. If the live table then differs from what nftables lists there, reconciliation fails.
-
-`firewall::observe` answers `None` for an owner without a policy. Otherwise it compares the boot rules, the boot unit and the live table with the policies of all owners. The table is `Current` with the exception for the applying session, or without it after a boot. If the owners file is lost while the table, boot rules or unit remain, both operations fail. Restore that file to preserve the other owners' policies.
-
-### [02.2]-[UPDATES]
-
-`maintenance` installs security updates, upgrades installed Docker packages and reboots a host that needs it. It needs systemd, `flock` and GNU `sync` on the host. `Maintenance` holds the state between steps. Store it, as the host can reboot or lose its connection at any point.
+`Software` names packages that a supplier distributes itself. The repository follows from the distribution, and is written when a package is missing. Later calls keep it at the address and key you state, so a new release of your program can bring the next key of the supplier.
 
 ```rust
-use jiff::Timestamp;
-use uuid::Uuid;
-use zirbana_machine::maintenance::{Command, Maintenance, System};
+use core::time::Duration;
+
+use hex_literal::hex;
+use zirbana_filesystem::Download;
+use zirbana_machine::facts::Distribution;
+use zirbana_machine::packages::{Conflicts, Repository, Software};
 use zirbana_machine::{Machine, MachineError};
 
-async fn advance(machine: &Machine, state: Option<Maintenance>, id: Uuid, save: impl AsyncFn(&Maintenance)) -> Result<Command, MachineError> {
-    let state = match state {
-        Some(state) => state,
-        None => Maintenance::new(&System::observe(machine).await?, id),
-    };
-    let observation = state.observe(machine).await?;
-    let (next, command) = state.step(observation, Timestamp::now());
-    match &command {
-        Command::Start(work) => {
-            save(&next).await;
-            next.start(machine, *work).await?;
-        }
-        Command::Restore(_) => {
-            next.attempt.reset(machine).await?;
-            save(&next).await;
-        }
-        Command::Wait | Command::Stop(_) | Command::Finish { .. } => save(&next).await,
-    }
-    Ok(command)
+const TAILSCALE: Software<'static> = Software { name: "tailscale", packages: &["tailscale"], conflicts: Conflicts::Refuse };
+
+const KEY: Download<'static> = Download {
+    url: "https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg",
+    sha256: hex!("3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39"),
+};
+
+fn repository(distribution: &Distribution) -> Option<Repository> {
+    let uri = format!("https://pkgs.tailscale.com/stable/{}", distribution.id);
+    Some(Repository::Apt { uri, suite: distribution.codename.clone()?, components: vec!["main".to_owned()], key: KEY })
 }
+
+async fn install(machine: &Machine) -> Result<(), MachineError> { TAILSCALE.install(machine, repository, Duration::from_mins(5)).await }
 ```
 
-`step` compares the observation with the state and performs nothing. Call it again until it answers `Finish`.
+- This computer reads the key and compares its SHA-256. Hosts trust it for this repository alone, and DNF for the metadata too
+- Answer `None` for a distribution the supplier has no packages for. That is an error on a host that lacks a package
+- Where another APT source of the host lists the same suite, it stays as it is and serves the packages. APT refuses a second key for it
+- `Conflicts::Remove` lets the package manager remove packages of the distribution that conflict. By default, it refuses
+- Name a package as its manager takes it, such as `docker-ce=5:29.10.2-*`. When a version is part of the name, the manager decides at each call
+- RPM keeps a key it has imported
 
-- `Wait` means that package commands run or a reboot is under way
-- `Start` asks for updates or a reboot. Save the next state first. To put it off, keep the former state
-- `Restore` asks you to call `attempt.reset` and bring your workloads back. Save the next state afterwards. A `Stop` inside it is the reason to report
-- `Stage` says where the host stands. Every `Restore` leaves it `Waiting`, with your workloads running, and every `Start` comes from there
-- `Stop` needs a person. The machine ID changed, or a package command awaits a decision
-- `Finish` ends the cycle, with your workloads to bring back after a reboot
+`packages` lists what is installed, with architecture and version. A package that dpkg unpacked and never configured is listed as such, and counts as missing.
 
-Reboots are due when the host asks for one, its boot configuration selects another kernel, or its kernel packages changed since the cycle began. A minute after a request that started no shutdown, `step` asks you to restore the host with `Stop::Ignored`, and at the next look for another reboot. A kernel other than the selected one after the reboot is a `Stop`, and the same one at every further step. After a person has repaired the boot loader, call `retry` with the observed `System` before `step`, which then asks for one more reboot.
-
-Systemd runs `attempt.unit()` even after SSH disconnects. At the first start, the host records the commands and the active Docker and containerd services in `/var/lib/zirbana-machine/updates/<unit>/plan`. Before a package command starts, a file with its name beside the plan records the systemd invocation, and afterwards its exit status. A command with status zero never runs again in that attempt. Each attempt keeps its files, the script of its unit among them.
-
-`attempt.progress` reads them together with the unit. `Maintenance` uses it with `attempt.start` and `attempt.reset`. They refuse a host with another machine ID.
-
-- `Failed` names the package command and its exit status, even after the unit is gone, or the systemd result
-- `reset` restores the services. The failure stays on record until `start` resumes at the failed command
-- `Uncertain` names a command whose exit status is lost. Compare the journal invocation it shows with APT and dpkg logs or DNF history
-
-Answer an uncertain command with `outstanding.resolve(&machine, Resolution::Completed)` when it succeeded, or `Resolution::Retry` when it is safe to run again. Otherwise leave the attempt pending. The host accepts a decision only for that attempt, command and invocation.
-
-On APT, every upgrade begins with `dpkg --configure -a`, which finishes what an interrupted one left. The unit and `reset` start the services that were active when the attempt began, and restart those whose program file was replaced.
-
-`Machine::boot` reads the machine ID and the boot ID, and `Machine::reboot` takes them. It refuses another machine, and does nothing when the host has already rebooted.
+`package_versions` says before a change which version each package has afterwards: the installed one, or the one its distribution offers. A name without an entry is neither. The package manager refreshes its lists for it. Lists that cannot be refreshed are an error, and `ResourceBusy` while another package manager holds them.
 
 ## [03]-[COMMANDS]
 
-`run` returns stdout, stderr and status, and `exec` requires status zero. `lines` streams the output by line. `open` returns the running [`Process`](../terminal/README.md#03-run_with_pipes), and `hold` does so for a command that stays. `batch` runs independent commands side by side.
+`run` returns stdout, stderr and status, and `exec` requires status zero. `lines` streams the output by line. `open` returns the running [`Process`](../terminal/README.md#03-run_with_pipes), which takes input, and `hold` does so for a command that stays. `batch` runs independent commands side by side.
+
+```rust
+use zirbana_machine::commands::shell;
+use zirbana_machine::{Machine, MachineError};
+
+async fn load(machine: &Machine, rules: &str) -> Result<Vec<u8>, MachineError> {
+    let root = machine.root();
+    root.open(["nft", "--file", "-"]).await?.success(rules.as_bytes()).await?;
+    root.exec(shell(r#"nft --json list ruleset | tee -- "$1""#).args(["/var/lib/example/rules.json"])).await
+}
+```
+
+`shell` runs a script with `sh`, in the locale `C` and with the folders of administrators behind the `PATH` of the login. Its arguments arrive as `$1` and on.
+
+`connect` opens a TCP connection from the machine to an address it reaches, such as a port that listens on its loopback alone.
 
 Dropping the future or the `Process` ends the command. This computer kills it with the processes it started. Over SSH they get `TERM`, and a process that ignores it runs on.
 
+`detached` runs a script that must not stop halfway, such as a migration. It goes on to its end when its caller drops it or the connection breaks. Its input ends there, and nobody gets its answer. While the caller stays, it answers like `shell`, after the script has ended.
+
 ## [04]-[FILES]
 
-`place` takes the `Content` that each path should have. It prepares everything beside the destinations and then renames, as [`replacement::place`](../filesystem/README.md#02-more_paths) does. A failure before the first rename changes nothing, and neither does a list of paths that arrives in part.
+`place` takes the `Content` that each path should have. It prepares everything beside the destinations and then renames, as [`replacement::place`](../filesystem/README.md#02-more_paths) does. A failure before the first rename leaves every path as it was, and so does a list of paths that arrives in part. Folders made for new paths stay.
 
 Paths that already have their content, mode and owner stay as they are. `place` returns the others, so you can restart a service only when one of its files changed. Copied folders always count as changed.
 
 ```rust
-use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::{Content, Source};
 use zirbana_machine::{Machine, MachineError};
 
 async fn renew(machine: &Machine, key: Vec<u8>) -> Result<(), MachineError> {
     let content = Content::File { source: Source::Bytes(key.into()), mode: 0o400, owner: Some("mosquitto".parse()?) };
-    let changed = machine.place([("/etc/mosquitto/tls.key", content)], Privilege::Root).await?;
-    match changed.is_empty() {
-        true => Ok(()),
-        false => machine.exec(["systemctl", "reload", "mosquitto"], &[], Privilege::Root).await.map(drop),
-    }
+    let root = machine.root();
+    let reload = root.exec(["systemctl", "reload", "mosquitto"]);
+    root.configure([("/etc/mosquitto/tls.key", content)], reload).await.map(drop)
 }
 ```
 
-- New files belong to the login, or to root with `Privilege::Root`. The former owner is not kept
+`configure` places files and then awaits what takes them up. When that fails, the files return to what they were, with their mode and owner, and you get the reason. After a lost connection they stay as placed, as nobody knows whether they were taken up.
+
+- New files belong to the login, or to root through `Machine::root`. The former owner is not kept
 - `Content::file` holds its bytes in memory as a secret, which no debug output shows
 - `Source::File` streams a regular file of this computer, and fails when its length changes
 - `Content::File` takes an `Owner`, parsed from `user` or `user:group` by name or number. The file has it before it appears at its path
@@ -168,73 +165,58 @@ async fn renew(machine: &Machine, key: Vec<u8>) -> Result<(), MachineError> {
 - `Content::Copy` shares content through hard links where it can, so replace such a file and do not write into it
 - Over SSH, a replaced folder is missing for a moment
 
-`observe` answers what stands at each path as a `Node`: a file with its owners, mode and content, a folder, a link with its target and what it leads to, or something else. Missing paths have no entry. Ask for the content as `[u8; 32]` to get its SHA-256, as `Vec<u8>` for the bytes, or as `()` to leave it unread. `Node::matches` says whether `place` with the same privilege would keep it. Uploads and copies never match, as their source is not read.
+`observe` answers what stands at each path as a `Node`: a file with its owners, mode and content, a folder, a link with its target and what it leads to, or something else. Missing paths have no entry. Ask for the content as `[u8; 32]` to get its SHA-256, as `Vec<u8>` for the bytes, or as `()` to leave it unread. `Node::matches` says whether `place` with the same rights would keep it. Uploads and copies never match, as their source is not read.
 
-`File::owners` holds each way to name the owner, such as `git`, `git:git` and `998:998`, and `None` when it is the login, or root with `Privilege::Root`.
+`File::owners` holds each way to name the owner, such as `git`, `git:git` and `998:998`, and `None` when it is the user whose rights the machine has.
 
-`read`, `read_all` and `digests` follow links and answer with the bytes or the SHA-256 alone. `read_folders` reads the files and links in folders whose names start with a prefix. `remove_empty` removes those of your folders that hold nothing.
+`read` and `contents` follow links and answer with the content alone. `contents` takes the same forms. `read_folders` reads the files and links in folders whose names start with a prefix. `remove_empty` removes those of your folders that hold nothing.
 
-All of them take any number of paths in one round trip. Paths can hold every byte but NUL.
+All of them but `read` take any number of paths in one round trip. Paths can hold every byte but NUL. A machine with the rights of root reads as the login first, and through `sudo` only what the login may not read. On this computer, the login's own files are read and written without a shell.
 
 `files::assignments` reads UTF-8 assignments such as those in `/etc/os-release`. It handles shell quoting and multiline values without running a shell. The last assignment to a name wins.
 
 ## [05]-[LOST_CONNECTION]
 
-`is_connection_lost` tells that the connection broke and the result is unknown. Nothing is repeated by itself. Call `reconnect` first.
+`MachineError::kind` answers with an [`ErrorKind`](https://doc.rust-lang.org/std/io/enum.ErrorKind.html) what a caller can do: `TimedOut` may succeed later, `PermissionDenied` needs a right or a login, and `Other` stands for a host that did not do its work. Files answer with the reason of the host, such as `StorageFull` or `ReadOnlyFilesystem`, here and over SSH. A path that cannot be read is an error, never a missing file.
+
+`is_connection_lost` tells that the connection broke and the result is unknown. Nothing is repeated by itself. `Machine::current` answers the connection that follows a broken one, opened once for all who ask, and `Machine::reconnect` always signs in anew, as a login needs after a change of its groups.
 
 - Commands of `run` and `exec` run on without further input, so look at their effect before you repeat them
 - Files, package installations and `sysctl::reconcile` can be repeated as they are. The package manager can still run meanwhile
 
-When the host loses power or a rename fails while `place` renames, the first paths can be new and the others old. After a failed rename, a hidden folder `.<random>.gone` beside a path keeps what the batch had removed there.
+Once `place` has begun to rename, it goes on to the last path without its caller. When the host loses power or a rename fails meanwhile, the first paths can be new and the others old. After a failed rename, a hidden folder `.<random>.gone` beside a path keeps what the batch had removed there.
 
-`while_locked` holds a file lock while your future runs, over SSH on a connection of its own. When that connection breaks, the lock is free and your future is dropped. A command that ignores `TERM` can then run beside the next holder.
+`while_locked` holds a file lock while your future runs, over SSH in a session of its own. The file is opened for writing, so that a lock on NFS also holds other hosts back. When the connection breaks, the lock is free and your future is dropped. This holds for a connection that falls silent too: the host gives the lock back a little later than the client gives the connection up, by `keepalive` and `unanswered` of its `ClientConfig`. A holder that comes back gets an error. A command that ignores `TERM` can then run beside the next holder.
+
+On a shared filesystem, nobody may delete, rename or replace a lock file or a folder above it. NFS clients know a file by its old name for a while, so another host could get the same lock beside yours.
+
+`with_shell` keeps one shell on the host while your future runs, and `ShellSession::exec` runs one command after the other in it. It takes the beginning of a command line that ends with the program to run, such as `flock <file>`, `nice` or a `shell` script with `exec "$@"` at its end. So your commands run in whatever that wrapper holds or has opened:
+
+```rust
+use zirbana_machine::commands::shell;
+use zirbana_machine::{Machine, MachineError, ShellSession};
+
+async fn append(machine: &Machine, line: &str) -> Result<(), MachineError> {
+    const OPEN: &str = r#"exec 9>>/srv/app/journal && flock 9 && exec "$@""#;
+    let writing = async |session: ShellSession| {
+        let number = session.exec(shell("wc -l </srv/app/journal")).await?;
+        let entry = [number.trim_ascii_end(), b" ", line.as_bytes()].concat();
+        session.exec(shell(r#"printf '%s\n' "$1" >&9"#).args([String::from_utf8_lossy(&entry).as_ref()])).await.map(drop)
+    };
+    machine.with_shell(shell(OPEN), writing, |failure| failure).await
+}
+```
+
+Commands get no input, and print text without NUL bytes. If the shell ends or its connection falls silent, `exec` fails, no later command runs, and the host ends the shell as it does with a lock.
 
 ## [06]-[FACTS]
 
-`Host::observe` reads the platform, processors, memory, load, disks, filesystems and network counters. Each fact holds its own failure, so an unreadable source hides nothing else. Network filesystems are left out. A Mac is read as this computer alone.
+`Host::observe` reads the platform, processors, memory, load, disks, filesystems and network counters. Each fact holds its own failure, so an unreadable source hides nothing else. Network filesystems are left out. [`zirbana-volumes`](../../storage/volumes/README.md) mounts disks and NFS and keeps directories on them. A Mac is read as this computer alone.
+
+`Platform::observe` and `Distribution::observe` read one of them alone, such as the architecture for a download.
 
 `facts::network::Socket::observe` lists the TCP sockets that listen and those that are connected, each with its program where your login can read it. A socket without a `peer` listens. On Linux the programs need `find` from GNU findutils, and a Mac answers through `lsof`.
 
 `cloud_init::wait` waits for the first boot of a server, also through a restart. It needs cloud-init 22.4 or later where cloud-init is installed. `CloudInit::Degraded` holds warnings of a boot that ended, and a failed boot is an error.
 
 Feature `opentelemetry` adds `Host::metrics`, with names of the semantic conventions.
-
-## [07]-[MOUNTS]
-
-Call `mounts::Format::install` before locating the device so that the machine has the filesystem tools. Pass the supplier's `BlockDevice` to `mounts::Mount::prepare`. It mounts Ext4 or XFS on a writable whole disk and grows the filesystem to the device's capacity. State what you expect on the disk.
-
-- `Expected::Ordered` takes the UUID of a new disk and formats it while it is blank
-- `Expected::Recorded` takes the `Mount` of an earlier call, and refuses another filesystem, format or path
-- `Expected::Any` takes the filesystem that is there
-
-Systemd starts the mount at boot using the device links from udev. If formatting succeeded before an interruption, repeat `prepare` with the same UUID to recover the device link and mount. An automount directs directory access to the backing filesystem. Unit files at those names with other settings are refused, never replaced.
-
-Use `Mount::directories` to manage child directories on the sole device with the recorded filesystem UUID. Pass a machine, a hidden catalog name and an async closure, which gets the open `Directories`.
-
-```rust
-use std::path::{Path, PathBuf};
-
-use zirbana_machine::mounts::{Directories, Mount};
-use zirbana_machine::{Machine, MachineError};
-
-async fn open(machine: &Machine, mount: &Mount, project: &String) -> Result<PathBuf, MachineError> {
-    mount
-        .directories(machine, Path::new(".owners"), async |directories: &Directories<'_, String>| match directories.owners().get("uploads") {
-            Some(owner) if owner == project => directories.keep("uploads", project).await,
-            _ => directories.create("uploads", project).await,
-        })
-        .await
-}
-```
-
-`owners` holds your records by directory name, and `untracked` the visible names without one, including files and symlinks. The catalog stays locked until the closure ends. A record type implements `Serialize` and `DeserializeOwned`, and the error type of the closure `From<MachineError>`.
-
-- `create` makes the directory in the catalog, records its owner and then publishes it. It refuses a name with a record or a visible entry
-- `keep` finishes a creation, replaces the record of an existing directory or claims a directory without one
-- `path` requires the recorded directory at its published path. The record of an interrupted change stays
-- `remove` moves the directory into the catalog before deleting files, so nothing opens what is left. Repeat it after an interruption
-- `require_removable` refuses what `remove` would refuse and changes nothing
-
-Give each managed directory one UTF-8 name without a leading dot, slash, newline or NUL. The filesystem must report creation times. The catalog holds one JSON file per directory with its inode and creation time, so a replacement at the same path blocks reuse and removal.
-
-`Mount::disable` stops the boot configuration from starting again. Use `Mount::release` after writers stop to unmount the filesystem and remove its systemd units. Both keep the data on disk.

@@ -1,23 +1,27 @@
 use core::{iter, num::NonZero};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
+use nonempty_collections::{NEBTreeMap, NEBTreeSet};
 use serde::Serialize;
-use zirbana::environment::Environment;
+use url::Host;
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::values::SettingValue;
-use zirbana::{names::Name, project::Document};
-use zirbana_postgres::installation::{Installation, InvalidSettings};
+use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER};
+use zirbana_reachability::paths::{Audience, Binding, Listener, Port, Transport};
 
-use self::names::derived;
-use crate::catalog::{ServiceEngine, instance};
-use crate::{placement::Candidates, postgres::installation};
+use self::names::server_name;
+use crate::catalog::{ServiceEngine, instance, interface};
+use crate::inventory::FailureDomain;
+use crate::{candidates::Candidates, postgres::installation};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod assignment;
+mod instances;
 mod names;
 mod requests;
 mod shares;
@@ -25,13 +29,13 @@ mod shares;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct Instance<P = ServiceEngine> {
+pub struct Instance<H = ServiceEngine> {
     pub name: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Id<{ Kind::Instance }>>,
     pub category: ServiceKind,
     pub shares: Vec<Share>,
-    pub placed: P,
+    pub hosting: H,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,9 +46,9 @@ pub struct Instance<P = ServiceEngine> {
     pub settings: BTreeMap<String, SettingValue>,
 }
 
-impl<P> Instance<P> {
-    const fn inferred(name: Name, category: ServiceKind, shares: Vec<Share>, placed: P) -> Self {
-        Self { name, declared: None, category, shares, placed, memory: None, cpus: None, volume: None, settings: BTreeMap::new() }
+impl<H> Instance<H> {
+    const fn inferred(name: Name, category: ServiceKind, shares: Vec<Share>, hosting: H) -> Self {
+        Self { name, declared: None, category, shares, hosting, memory: None, cpus: None, volume: None, settings: BTreeMap::new() }
     }
 
     #[must_use]
@@ -63,105 +67,143 @@ impl<P> Instance<P> {
     }
 }
 
-impl Instance<InstancePlacement<Candidates>> {
-    pub(crate) fn assigned(self, machine: impl FnOnce(&Address) -> Option<Id<{ Kind::Machine }>>) -> Option<Instance<InstancePlacement>> {
-        let address = self.address();
-        let hosting = match self.placed.hosting {
-            Hosting::Provider(offering) => Hosting::Provider(offering),
-            Hosting::Machine { engine, .. } => Hosting::Machine { engine, on: machine(&address)? },
-            Hosting::Unserved(engine) => Hosting::Unserved(engine),
-        };
-        Some(Instance { placed: InstancePlacement { hosting, ..self.placed }, ..self })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct InstancePlacement<Machine = Id<{ Kind::Machine }>> {
-    #[serde(flatten)]
-    pub hosting: Hosting<Machine>,
-    pub major: Option<NonZero<u16>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Hosting<Machine = Id<{ Kind::Machine }>> {
-    Machine { engine: ServiceEngine, on: Machine },
-    Provider(HostedService),
-    Unserved(ServiceEngine),
-}
-
-impl<Machine> Hosting<Machine> {
-    #[must_use]
-    pub fn run_by(engine: ServiceEngine, on: Machine) -> Self { if engine.is_runnable() { Self::Machine { engine, on } } else { Self::Unserved(engine) } }
-}
-
-impl<Machine> InstancePlacement<Machine> {
-    #[must_use]
-    pub const fn machine(&self) -> Option<&Machine> {
-        match &self.hosting {
-            Hosting::Machine { on, .. } => Some(on),
-            Hosting::Provider(_) | Hosting::Unserved(_) => None,
-        }
-    }
-}
-
-pub trait ServicePlacement {
-    fn engine(&self) -> Option<ServiceEngine>;
-
-    fn provider(&self) -> Option<&HostedService> { None }
-}
-
-impl ServicePlacement for ServiceEngine {
-    fn engine(&self) -> Option<ServiceEngine> { Some(*self) }
-}
-
-impl<Machine> ServicePlacement for InstancePlacement<Machine> {
-    fn engine(&self) -> Option<ServiceEngine> {
-        match self.hosting {
-            Hosting::Machine { engine, .. } | Hosting::Unserved(engine) => Some(engine),
-            Hosting::Provider(_) => None,
-        }
-    }
-
-    fn provider(&self) -> Option<&HostedService> {
-        match &self.hosting {
-            Hosting::Machine { .. } | Hosting::Unserved(_) => None,
-            Hosting::Provider(offering) => Some(offering),
-        }
-    }
-}
-
-impl<P: ServicePlacement> Instance<P> {
+impl<H: ServicePlacement> Instance<H> {
     pub(crate) fn with_defaults(self, postgres: &BTreeMap<String, SettingValue>) -> Self {
-        match self.placed.engine() {
+        match self.hosting.engine() {
             Some(ServiceEngine::Postgres) => Self { settings: self.startup(postgres), ..self },
             Some(_) | None => self,
         }
     }
 
     pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
-        (self.placed.engine() == Some(ServiceEngine::Postgres)).then(|| installation(self.shares.iter().filter_map(Share::database))).transpose()
+        (self.hosting.engine() == Some(ServiceEngine::Postgres)).then(|| installation(self.shares.iter().filter_map(Share::database))).transpose()
+    }
+
+    pub fn listener<Project: Ord>(
+        &self,
+        binding: Binding<Project>,
+        proxy: Option<&Name>,
+        published: &BTreeMap<NonZero<u16>, NonZero<u16>>,
+        named: impl Fn(&str) -> String,
+    ) -> Option<Listener<Project>> {
+        let engine = self.hosting.engine()?;
+        let containers = [(engine.to_string(), self.name.to_string()), (POOLER.to_owned(), format!("{}-{POOLER}", self.name))];
+        let ports = iter::zip(engine.ports(), containers).map(|(&inside, (name, container))| {
+            let (hostname, number) = match &binding {
+                Binding::Bridge { .. } if interface(self.category).is_proxied => (proxy.map(|proxy| named(proxy.as_ref())), published.get(&inside).copied()),
+                Binding::Bridge { .. } => (Some(named(&container)), Some(inside)),
+                Binding::Loopback | Binding::Address { .. } | Binding::Internet { .. } => (None, published.get(&inside).copied()),
+            };
+            (name, Port { transport: Transport::Plain, hostname: hostname.map(Host::Domain), number })
+        });
+        Some(Listener { ports: NEBTreeMap::try_from_map(ports.collect())?, binding, audience: Audience::Callers })
+    }
+}
+
+impl Instance<Hosting<Candidates>> {
+    pub(crate) fn assigned(self, machines: impl FnOnce(&Address) -> BTreeSet<Id<{ Kind::Machine }>>) -> Option<Instance<Hosting>> {
+        let address = self.address();
+        let hosting = match self.hosting {
+            Hosting::Machines { engine, .. } => Hosting::Machines { engine, on: NEBTreeSet::try_from_set(machines(&address))? },
+            Hosting::Provider { offering, major } => Hosting::Provider { offering, major },
+            Hosting::Unserved(engine) => Hosting::Unserved(engine),
+        };
+        Some(Instance { hosting, ..self })
+    }
+}
+
+impl Instance<Hosting> {
+    #[must_use]
+    pub fn on(&self, machine: &Name) -> Option<Instance> {
+        let hosting = self.hosting.engine().filter(|_| self.hosting.runs_on(machine))?;
+        Some(Instance { hosting, ..self.clone() })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Hosting<Members = NEBTreeSet<Id<{ Kind::Machine }>>> {
+    Machines { engine: ServiceEngine, on: Members },
+    Provider { offering: HostedService, major: Option<NonZero<u16>> },
+    Unserved(ServiceEngine),
+}
+
+impl<Members> Hosting<Members> {
+    #[must_use]
+    pub fn self_hosted(engine: ServiceEngine, on: Members) -> Self { if engine.is_runnable() { Self::Machines { engine, on } } else { Self::Unserved(engine) } }
+
+    #[must_use]
+    pub fn major(&self) -> Option<NonZero<u16>> {
+        match self {
+            Self::Machines { engine, .. } => Some(engine.major()),
+            Self::Provider { major, .. } => *major,
+            Self::Unserved(_) => None,
+        }
+    }
+}
+
+impl Hosting {
+    pub fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> + Clone {
+        let members = if let Self::Machines { on, .. } = self { Some(on) } else { None };
+        members.into_iter().flatten()
+    }
+
+    #[must_use]
+    pub fn sole_machine(&self) -> Option<&Id<{ Kind::Machine }>> { self.machines().exactly_one().ok() }
+
+    #[must_use]
+    pub fn runs_on(&self, machine: &Name) -> bool { self.machines().any(|on| on.name() == machine) }
+
+    pub fn outside<'domains>(&self, machine: &Name, domain: impl Fn(&Name) -> Option<&'domains FailureDomain>) -> impl Iterator<Item = &Id<{ Kind::Machine }>> {
+        let lost = domain(machine);
+        self.machines().filter(move |other| other.name() != machine && lost.zip(domain(other.name())).is_some_and(|(lost, other)| lost != other))
+    }
+
+    pub fn exposed<'domains>(&self, count: usize, domain: impl Fn(&Name) -> Option<&'domains FailureDomain>) -> Vec<&Id<{ Kind::Machine }>> {
+        self.machines().filter(|machine| self.outside(machine.name(), &domain).count() < count).collect()
+    }
+}
+
+pub trait ServicePlacement {
+    fn engine(&self) -> Option<ServiceEngine>;
+
+    fn provider(&self) -> Option<&HostedService>;
+}
+
+impl ServicePlacement for ServiceEngine {
+    fn engine(&self) -> Option<ServiceEngine> { Some(*self) }
+
+    fn provider(&self) -> Option<&HostedService> { None }
+}
+
+impl<Members> ServicePlacement for Hosting<Members> {
+    fn engine(&self) -> Option<ServiceEngine> {
+        match self {
+            Self::Machines { engine, .. } | Self::Unserved(engine) => Some(*engine),
+            Self::Provider { .. } => None,
+        }
+    }
+
+    fn provider(&self) -> Option<&HostedService> {
+        match self {
+            Self::Provider { offering, .. } => Some(offering),
+            Self::Machines { .. } | Self::Unserved(_) => None,
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope Environment, category: ServiceKind) -> Option<&'scope HostedService> {
-    iter::chain(&environment.hosted, &document.hosted).find(|offering| offering.terms().serves == category)
-}
-
-#[must_use]
-pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Instance<P> {
-    let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| derived(ServiceKind::ReverseProxy, machine.as_ref()));
-    Instance::inferred(name, ServiceKind::ReverseProxy, Vec::new(), placed(ServiceEngine::Traefik))
+pub fn reverse_proxy<H>(machine: Option<&Name>, hosting: impl FnOnce(ServiceEngine) -> H) -> Instance<H> {
+    let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| server_name(ServiceKind::ReverseProxy, machine.as_ref()));
+    Instance::inferred(name, ServiceKind::ReverseProxy, Vec::new(), hosting(ServiceEngine::Traefik))
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use assignment::{instances, local_instances};
+pub(crate) use instances::{instances, local_instances};
 pub(crate) use names::collisions;
 pub use names::{NativeNames, resource_name};
-pub(crate) use requests::owned;
-pub(crate) use requests::unresolved;
-pub use shares::{BucketPolicy, DeliveryMode, DirectSender, MessageBinding, Share, ShareKind};
+pub(crate) use requests::ResourceRequest;
+pub use shares::{BucketPolicy, Delivery, DirectSender, MessageBinding, Share, ShareKind};

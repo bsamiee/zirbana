@@ -4,39 +4,38 @@ use core::pin::pin;
 use std::collections::BTreeMap;
 use std::io;
 use std::process::Output;
-use std::sync::Arc;
 
-use bollard::models::{ContainerUpdateBody, ExecConfig};
-use hyper::Method;
 use rstest::rstest;
 use rustix::process::Signal;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::time::timeout;
+use zirbana::literal;
 use zirbana::reference::Address;
-use zirbana_deployment::changes::comparison::{Field, Reading};
-use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::changes::comparison::{Difference, Field, Reading};
 use zirbana_deployment::inspection::RepairReport;
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_faults::{Fault, Line};
+use zirbana_deployment::plan::drift;
+use zirbana_docker_tests::Outage;
+use zirbana_faults::{Fault, Pause};
 use zirbana_placement::catalog::Generated;
 use zirbana_state::Holder;
 use zirbana_valkey::ADMINISTRATOR;
-use zirbana_valkey::container::{Container, Engine};
 
-use crate::support::machine::{Machine, WITHIN, answering, app, field, unrouted, with};
+use crate::support::checkout::with;
+use crate::support::deployment::{Deployment, WITHIN, answering, app, eventually, unrouted};
+use crate::support::machines::{creates_a_network, writes_the_routes};
 use crate::support::services::secret;
 use crate::support::{BUSYBOX, interrupt_worker};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct Unlocked {
-    removed: Vec<Holder>,
-}
+const APPLY: [&str; 2] = ["apply", "production"];
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Ending {
@@ -44,41 +43,18 @@ enum Ending {
     WithoutDocker,
 }
 
-impl Ending {
-    const fn fault(self) -> Fault {
-        match self {
-            Self::Killed => Fault::KilledAfter,
-            Self::WithoutDocker => Fault::Dropped,
-        }
-    }
-
-    const fn claims(self) -> &'static [&'static str] {
-        match self {
-            Self::Killed => &["apply production"],
-            Self::WithoutDocker => &[],
-        }
-    }
-
-    async fn leaves_open(self, machine: &Machine, line: &Line) -> Result<bool, Box<dyn Error>> {
-        match self {
-            Self::Killed => Ok(interrupt_worker(line, &mut machine.engine(&["apply", "production"]), Signal::KILL).await?),
-            Self::WithoutDocker => {
-                let mut applying = pin!(machine.apply());
-                match line.until_killed(&mut applying).await {
-                    Some(_) => Ok(false),
-                    None => {
-                        machine.disconnect()?;
-                        let report = applying.await?;
-                        assert!(!report.failures.is_empty(), "the run ended without Docker and reports no failure: {report:?}");
-                        Ok(true)
-                    }
-                }
-            }
-        }
-    }
+#[derive(Deserialize)]
+struct Unlocked {
+    removed: Vec<Holder>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+fn release(shop: &Deployment, word: &str) -> io::Result<()> {
+    let beside = json!({ "id": "container:beside", "image": BUSYBOX, "command": ["sleep", "infinity"], "env": { "VERSION": word }, "keep": { "stop": { "signal": "KILL" } } });
+    let environment = json!({ "containers": [beside], "place": [{ "workload": "app:web/process:serve", "on": "machine:web" }] });
+    shop.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &with(shop.routed("app:web/process:serve"), &environment))
+}
 
 async fn answered<T: DeserializeOwned>(mut command: Command) -> Result<(bool, T), Box<dyn Error>> {
     let Output { status, stdout, stderr } = timeout(WITHIN, command.output()).await??;
@@ -86,122 +62,129 @@ async fn answered<T: DeserializeOwned>(mut command: Command) -> Result<(bool, T)
     Ok((status.success(), answer))
 }
 
-fn release(machine: &Machine, word: &str) -> io::Result<()> {
-    let beside = json!({ "id": "container:beside", "image": BUSYBOX, "command": ["sleep", "infinity"], "env": { "VERSION": word }, "keep": { "stop": { "signal": "KILL" } } });
-    let environment = with(machine.routed("app:web/process:serve"), &json!({ "containers": [beside], "place": [{ "workload": "app:web/process:serve", "on": "machine:web" }] }));
-    machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &environment)
+fn drifted(report: drift::Report) -> BTreeMap<String, [Reading; 3]> {
+    let fields =
+        report.differences.into_iter().flat_map(|Difference { address, fields, .. }| fields.into_iter().filter(Field::is_drifted).map(move |field| (format!("{address} {}", field.name), field)));
+    fields.map(|(name, Field { declared, recorded, observed, .. })| (name, [declared, recorded, observed])).collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn drift_reports_a_limit_added_to_an_unlimited_service() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("limits").await?;
-    let instance = json!({ "id": "instance:store", "service": "kv", "serves": ["app:web"] });
-    let web = app("web", &json!({ "keys": { "kv": {} } }), &json!({ "serve": unrouted("ready") }));
-    machine.define(&json!([web]), &json!({ "instances": [instance] }))?;
-    machine.converge().await?;
-    let server = machine.project.container_name("store");
-    let held = machine.state().await?;
-    let store = held.services.instances.get("store").ok_or("missing service record")?;
-    let engine = Engine::Valkey;
-    let statistics = Container { docker: &machine.docker, namespace: &machine.project.namespace, name: &server, engine }.statistics().await?;
-    let original = statistics.max_memory().ok_or("missing server limit")?;
-    let reduced = original / 4;
-    let env = vec![format!("{}={}", Engine::PASSWORD_VARIABLE, secret(store, Generated::Password)?.expose_secret())];
-    let command = [format!("{engine}-cli"), "-e".into(), "--user".into(), ADMINISTRATOR.into(), "CONFIG".into(), "SET".into(), "maxmemory".into(), reduced.to_string()];
-    machine.docker.output(&server, ExecConfig { env: Some(env), cmd: Some(command.into()), ..ExecConfig::default() }).await?;
-    let memory = 512_i64 << 20;
-    machine.docker.api().update_container(&server, ContainerUpdateBody { memory: Some(memory), memory_swap: Some(memory), ..ContainerUpdateBody::default() }).await?;
+async fn what_a_hand_changed_is_reported_and_put_right_and_a_power_loss_changes_nothing() -> Result<(), Box<dyn Error>> {
+    const MEMORY: u64 = 512 << 20;
+    const REWRITE: &str = r#"sed -i 's/^REGION=.*/REGION="west"/' "$(systemctl show --property=EnvironmentFiles --value "$1" | cut -d ' ' -f 1)""#;
+    let shop = Deployment::start("drift").await?;
+    let [web] = &shop.machines;
+    let define = |region: &str| {
+        let command = ["tail", "-f", "/dev/null"];
+        let daemons = json!([{ "id": "daemon:agent", "command": command }, { "id": "daemon:relay", "command": command, "env": { "REGION": region } }]);
+        let environment = json!({ "instances": [{ "id": "instance:store", "service": "kv", "serves": ["app:web"] }], "daemons": daemons });
+        shop.define(&json!([app("web", &json!({ "keys": { "kv": {} } }), &json!({ "serve": unrouted("ready") }))]), &environment)
+    };
+    define("east")?;
+    shop.converge().await?;
+    let containers = web.components().await?;
 
-    let report = machine.drift().await?;
-    let runtime = "instance:store/runtime".parse::<Address>()?;
-    let changes = report.differences.into_iter().filter(|change| change.address == runtime).flat_map(|change| change.fields).filter(Field::is_drifted);
-    let limits = changes.map(|field| (field.name, (field.declared, field.recorded, field.observed))).collect::<BTreeMap<_, _>>();
-    let before = Reading::Value(original.into());
-    let expected = BTreeMap::from([
-        ("HostConfig.Memory".to_owned(), (Reading::Absent, Reading::Absent, Reading::Value(memory.into()))),
-        ("maxmemory".to_owned(), (before.clone(), before, Reading::Value(reduced.into()))),
-    ]);
-    assert_eq!(limits, expected, "{:?}", report.unread);
-    Ok(())
+    let [agent, relay] = ["agent", "relay"].map(|daemon| format!("{}{daemon}.service", service_prefix(&shop.project)));
+    let store = containers.get(&"instance:store".parse::<Address>()?).ok_or("no key-value server runs")?;
+    let state = shop.state().await?;
+    let login = format!("REDISCLI_AUTH={}", secret(state.services.instances.get(&literal!(Name, "store")).ok_or("no key-value server is recorded")?, Generated::Password)?.expose_secret());
+    let client = ["docker", "exec", "--env", login.as_str(), store.as_str(), "valkey-cli", "-e", "--raw", "--user", ADMINISTRATOR, "CONFIG"];
+    let configure = |words: &[&str]| web.exec(&[&client[..], words].concat());
+    let limit = configure(&["GET", "maxmemory"])?.lines().last().ok_or("the server states no limit")?.parse::<u64>()?;
+    let reduced = limit / 4;
+    configure(&["SET", "maxmemory", &reduced.to_string()])?;
+    web.exec(&["docker", "update", "--memory", &MEMORY.to_string(), "--memory-swap", &MEMORY.to_string(), store])?;
+    web.exec(&["systemctl", "stop", &agent])?;
+    web.exec(&["sh", "-ec", REWRITE, "sh", &relay])?;
+    define("west")?;
+    let mut edited = drifted(shop.drift().await?);
+    assert_matches!(edited.remove("daemon:agent process"), Some([declared, recorded, observed]) if declared == recorded && recorded != observed, "a stopped daemon beside {edited:?}");
+    let [declared, recorded] = ["declared", "recorded"].map(|value| Reading::Value(value.into()));
+    let expected = [
+        ("daemon:relay variable REGION", [declared.clone(), recorded, declared]),
+        ("instance:store/runtime HostConfig.Memory", [Reading::Absent, Reading::Absent, Reading::Value(MEMORY.into())]),
+        ("instance:store/runtime maxmemory", [limit, limit, reduced].map(|bytes| Reading::Value(bytes.into()))),
+    ];
+    assert_eq!(edited, BTreeMap::from(expected.map(|(field, readings)| (field.to_owned(), readings))), "an edit of the definition hides no edit on the host");
+
+    shop.converge().await?;
+    web.exec(&["systemctl", "is-active", "--quiet", &agent])?;
+    assert_eq!(drifted(shop.drift().await?), BTreeMap::new());
+
+    let repaired = web.components().await?;
+    web.interrupt(Outage::PowerLoss).await?.end().await?;
+    eventually(async || {
+        let (returned, differences) = (web.components().await?, drifted(shop.drift().await?));
+        (returned == repaired && differences.is_empty()).ok_or_else(|| format!("after the power loss {returned:?} run in place of {repaired:?}, with {differences:?}").into())
+    })
+    .await
 }
 
 #[tokio::test]
-async fn a_withdrawn_kernel_profile_is_removed_after_preparation_loses_its_worker() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("interrupted-upkeep").await?;
-    let hostname = machine.exec(&["cat", "/proc/sys/kernel/hostname"])?;
-    let upkeep = json!({ "upkeep": { "sysctls": { "kernel.hostname": hostname } } });
-    let apps = json!([app("web", &json!({}), &json!({ "serve": unrouted("ready") }))]);
-    machine.define(&apps, &json!({ "machines": [with(machine.named("machine:web"), &upkeep)] }))?;
-    let line = Arc::new(Line::new(Fault::KilledBefore, 0));
-    machine.through(&line, |method, uri| *method == Method::POST && uri.path().ends_with("/networks/create"))?;
-    assert!(interrupt_worker(&line, &mut machine.engine(&["apply", "production"]), Signal::KILL).await?);
-    let profile = machine.exec(&["grep", "-rlFx", &format!("kernel.hostname = {hostname}"), "/etc/sysctl.d"])?;
-    machine.reconnect()?;
-    machine.define(&apps, &json!({}))?;
-    let report = machine.drift().await?;
-    let installed = field(&report, &"machine:web/runtime".parse()?, "upkeep.sysctlProfile");
-    assert_matches!(installed, Some(Field { declared: Reading::Absent, recorded: Reading::Unknown, observed: Reading::Value(_), .. }));
-    machine.converge().await?;
-    machine.exec(&["test", "!", "-e", &profile])?;
+async fn a_kernel_profile_that_a_dead_release_installed_leaves_once_nobody_declares_it() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("profile").await?;
+    let [web] = &shop.machines;
+    let define = |upkeep: &Value| shop.define(&json!([app("web", &json!({}), &json!({ "serve": unrouted("ready") }))]), &json!({ "machines": [with(web.declaration(), upkeep)] }));
+    define(&json!({ "upkeep": { "sysctls": { "kernel.hostname": web.name() } } }))?;
+    let point = Fault::CrashBefore.at(0);
+    let interception = web.intercept(&point, creates_a_network)?;
+    assert!(interrupt_worker(&point, &mut shop.engine(&APPLY), Signal::KILL).await?, "the run ends once the machine is prepared");
+    drop(interception);
+    let profile = web.exec(&["grep", "-rlFx", &format!("kernel.hostname = {}", web.name()), "/etc/sysctl.d"])?;
+
+    define(&json!({}))?;
+    shop.converge().await?;
+    web.exec(&["test", "!", "-e", &profile])?;
     Ok(())
 }
 
 #[rstest]
-#[case::by_a_killed_controller(Ending::Killed)]
+#[case::by_a_killed_worker(Ending::Killed)]
 #[case::by_docker_going_away(Ending::WithoutDocker)]
 #[tokio::test]
-async fn a_release_left_open_is_named_by_a_repair_that_creates_nothing_and_finished_by_the_next_apply(#[case] ending: Ending) -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::with_engine("repair").await?, Arc::new(Line::new(ending.fault(), 0)));
-    release(&machine, "former")?;
-    machine.converge().await?;
+async fn a_release_cut_off_is_named_by_a_repair_that_creates_nothing_and_finished_by_the_next_apply(#[case] ending: Ending) -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("repair").await?;
+    let ([web], unfinished) = (&shop.machines, "app:web/release".parse::<Address>()?);
+    release(&shop, "former")?;
+    shop.converge().await?;
 
-    release(&machine, "next")?;
-    machine.through(&line, |method, uri| *method == Method::PUT && uri.path().ends_with("/archive"))?;
-    assert!(ending.leaves_open(&machine, &line).await?, "the run ends before it switches the route");
-    let during = machine.served("example.org").await?;
-    machine.reconnect()?;
+    release(&shop, "next")?;
+    let (faults, claims) = match ending {
+        Ending::Killed => {
+            let point = Fault::CrashAfter.at(0);
+            let interception = web.intercept(&point, writes_the_routes)?;
+            assert!(interrupt_worker(&point, &mut shop.engine(&APPLY), Signal::KILL).await?, "the run ends before it reaches {point}");
+            (vec![interception], vec!["apply production", "run app:web/process:serve"])
+        }
+        Ending::WithoutDocker => {
+            let pause = Pause::after(0);
+            let interception = web.intercept(&pause.point, writes_the_routes)?;
+            let mut applying = pin!(shop.apply());
+            let paused = timeout(WITHIN, pause.during(&mut applying)).await??;
+            let outage = web.without_docker()?;
+            paused.resume();
+            let report = applying.await?;
+            assert!(!report.failures.is_empty(), "the run ended without Docker and reports no failure: {report:?}");
+            (vec![interception, outage], Vec::new())
+        }
+    };
+    let during = web.served("example.org").await?;
+    drop(faults);
 
-    let interrupted = machine.state().await?;
-    let pending = interrupted.pending().ok_or("the interrupted release has no pending revision")?;
-    let release = "app:web/release".parse::<Address>()?;
-    let open = interrupted.record(&release).and_then(|record| record.open()).map(|_| &release);
-    let (unlocked, Unlocked { removed }) = answered(machine.engine(&["state", "unlock", "--json", "production"])).await?;
-    assert_eq!((unlocked, removed.iter().map(|holder| holder.command.as_str()).collect::<Vec<_>>().as_slice()), (true, ending.claims()), "the claims that were left");
-    let ((is_settled, repaired), changed) = machine.changes(answered::<RepairReport>(machine.engine(&["state", "repair", "--json", "production"]))).await?;
-    let unsettled = repaired.resources.iter().filter_map(|(address, outcome)| outcome.is_err().then_some(address)).collect::<Vec<_>>();
-    assert_eq!((is_settled, repaired.pending.as_ref(), unsettled.as_slice()), (false, Some(pending), open.as_slice()), "the release alone is left to the next apply: {repaired:?}");
-    assert!(!changed.iter().any(|event| event.starts_with("create ")), "a repair creates no container: {changed:?}");
-    let served = [during, machine.served("example.org").await?];
-    assert!(served.iter().all(|word| ["former", "next"].contains(&word.as_str())), "the route answers {served:?} before and after the repair");
+    let (is_unlocked, Unlocked { removed }) = answered(shop.engine(&["state", "unlock", "--json", "production"])).await?;
+    assert_eq!((is_unlocked, removed.iter().map(|holder| holder.command.as_str()).collect::<Vec<_>>()), (true, claims), "the claims that were left");
+    let ((is_settled, repaired), changes) = web.changes(answered::<RepairReport>(shop.engine(&["state", "repair", "--json", "production"]))).await?;
+    let unsettled = repaired.resources.iter().filter_map(|(address, settlement)| settlement.is_open().then_some(address)).collect::<Vec<_>>();
+    assert_eq!((is_settled, repaired.pending.is_some(), unsettled), (false, true, vec![&unfinished]), "the release, and nothing else, is left to the next apply: {repaired:?}");
+    assert!(!changes.iter().any(|event| event.starts_with("create ")), "a repair creates no container: {changes:?}");
+    let pages = [during, web.served("example.org").await?];
+    assert!(pages.iter().all(|page| ["former", "next"].contains(&page.as_str())), "before and after the repair the route answers {pages:?}");
 
-    let applied = machine.apply().await?;
+    let applied = shop.apply().await?;
     assert_eq!((applied.release, applied.failures, applied.withheld), (repaired.pending, Vec::new(), BTreeMap::new()), "the next apply finishes the release the repair named");
-    let running = machine.running().await?;
-    assert_eq!((machine.served("example.org").await?.as_str(), running.keys().map(String::as_str).collect::<Vec<_>>()), ("next", vec!["app.web.serve.1", "beside", "ingress.proxy"]));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_release_that_meets_a_full_disk_names_it_keeps_what_ran_and_finishes_once_there_is_room() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("full").await?;
-    let define = |seconds: &str| machine.define(&json!([]), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", seconds] }] }));
-    let folder = EngineHome::System.path(Location::Data).display().to_string();
-    let running = || machine.exec(&["sh", "-c", &format!(r"tr '\0' '\n' < /proc/$(systemctl show --property=MainPID --value {}agent.service)/cmdline | tail -n 1", service_prefix(&machine.project))]);
-    machine.exec(&["sh", "-c", &format!("mkdir -p {folder} && mount -t tmpfs -o size=256k tmpfs {folder}")])?;
-    define("3601")?;
-    machine.converge().await?;
-    assert_eq!(running()?, "3601");
-
-    machine.exec(&["sh", "-c", &format!("! dd if=/dev/zero of={folder}/filler bs=4k count=128 2>/dev/null")])?;
-    define("3602")?;
-    let report = machine.apply().await?;
-    assert!(report.failures.iter().any(|failure| failure.to_ascii_lowercase().contains("no space left on device")), "no failure names the full disk: {report:?}");
-    assert_eq!(running()?, "3601");
-
-    machine.exec(&["rm", &format!("{folder}/filler")])?;
-    machine.converge().await?;
-    assert_eq!(running()?, "3602");
+    let running = web.running().await?;
+    assert_eq!((web.served("example.org").await?.as_str(), running.len()), ("next", 3), "one copy, the container beside it and the proxy run: {running:?}");
     Ok(())
 }

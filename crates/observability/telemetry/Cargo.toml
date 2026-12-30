@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "OpenTelemetry export, receipt, storage and queries"
+description = "OpenTelemetry export, receipt, scraping, storage and queries"
 keywords = ["opentelemetry", "prometheus", "metrics", "tracing"]
 categories = ["development-tools::profiling", "asynchronous"]
 
@@ -21,7 +21,7 @@ bench = false
 [[test]]
 name = "telemetry"
 path = "../../../tests/crates/observability/telemetry/main.rs"
-required-features = ["prometheus", "receive"]
+required-features = ["prometheus", "serve"]
 
 # --- [FEATURES] -------------------------------------------------------------------------
 
@@ -33,18 +33,54 @@ export = [
     "dep:flate2",
     "dep:fs-err",
     "dep:futures",
+    "dep:http",
     "dep:http-body-util",
     "dep:reqwest",
     "dep:serde_with",
+    "dep:tokio",
     "dep:tonic",
     "dep:tonic-types",
+    "dep:uuid",
     "prost/derive",
     "reqwest/http2",
+    "tokio/rt",
     "tokio/time",
 ]
-prometheus = ["signals", "dep:http-body-util", "dep:itertools", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt"]
-receive = ["export", "storage", "dep:axum", "dep:prometheus-client", "dep:regex", "dep:tracing", "reqwest/query", "tokio/net", "tonic/router", "tonic/server"]
+prometheus = [
+    "signals",
+    "dep:http-body-util",
+    "dep:itertools",
+    "dep:prometheus-scraper",
+    "dep:reqwest",
+    "dep:tokio",
+    "tokio/rt",
+    "tokio/time",
+]
+receive = [
+    "signals",
+    "dep:axum",
+    "dep:flate2",
+    "dep:futures",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:prometheus-client",
+    "dep:regex",
+    "dep:serde_with",
+    "dep:tokio",
+    "dep:tonic",
+    "dep:tonic-types",
+    "dep:tracing",
+    "dep:uuid",
+    "prost/derive",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/sync",
+    "tokio/time",
+    "tonic/router",
+    "tonic/server",
+]
 schema = ["dep:schemars"]
+serve = ["export", "receive", "storage", "reqwest/query"]
 signals = [
     "dep:ciborium",
     "dep:hex",
@@ -75,9 +111,10 @@ storage = [
     "tokio/sync",
     "tokio/time",
     "uuid/serde",
+    "uuid/std",
     "uuid/v7",
 ]
-viewer = ["receive"]
+viewer = ["serve"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
@@ -89,6 +126,7 @@ flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
 hex = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std"], optional = true }
@@ -105,7 +143,7 @@ schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 serde_path_to_error = { workspace = true, optional = true }
-serde_with = { workspace = true, optional = true }
+serde_with = { workspace = true, features = ["json"], optional = true }
 sqlx = { workspace = true, features = ["derive"], optional = true }
 sqlx-core = { workspace = true, features = ["json"], optional = true }
 sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
@@ -129,7 +167,6 @@ rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
-tonic-prost.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 

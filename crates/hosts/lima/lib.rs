@@ -1,9 +1,17 @@
+#![feature(mut_restriction)]
+
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod configuration;
-pub mod instances;
+mod disks;
+mod events;
+mod instances;
+mod limactl;
+mod template;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use configuration::Configuration;
-pub use instances::{Change, Instance, Lima, LimaError};
+pub use disks::Disk;
+pub use events::{Requirement, RequirementState};
+pub use instances::{Change, Instance, Login, Plan, Status};
+pub use limactl::{Capabilities, Lima, LimaError};
+pub use template::{Allocation, Containerd, Driver, Mount, PortForward, Provision, Template};

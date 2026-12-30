@@ -6,13 +6,12 @@ use std::collections::BTreeSet;
 use croner::time::{days_in_month, is_leap_year};
 use croner::{Cron, CronPattern, Weekday};
 use itertools::{Either, Itertools, iproduct};
-use jiff::tz::TimeZone;
+use jiff::{fmt::friendly::SpanPrinter, tz::TimeZone};
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::supervision::Period;
-use crate::{errors::duration, service::grouped};
+use crate::{collections::grouped, supervision::Period};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -141,3 +140,5 @@ impl Period {
 }
 
 fn restricted(values: Vec<u16>, every: impl IntoIterator<Item = u16>) -> Vec<u16> { Some(values).filter(|values| !values.iter().copied().eq(every)).unwrap_or_default() }
+
+pub(crate) fn duration(within: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&within) }

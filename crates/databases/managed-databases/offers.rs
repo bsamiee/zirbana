@@ -6,10 +6,10 @@ use bytesize::ByteSize;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana_accounts::{ProviderError, Refusal, Scope};
+use zirbana_accounts::{ProviderError, Refusal, Supplier};
 use zirbana_costs::prices::Estimate;
 
-use crate::servers::{Engine, major_version};
+use crate::servers::{Engine, Server, major_version};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -21,6 +21,8 @@ pub(crate) mod azure;
 mod digitalocean;
 #[cfg(feature = "google")]
 mod google;
+#[cfg(feature = "neon")]
+mod neon;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,32 +32,34 @@ pub struct Terms<'input> {
     pub size: &'input str,
     pub tier: Option<&'input str>,
     pub major: Option<NonZero<u16>>,
+    pub oldest_major: Option<NonZero<u16>> = None,
+    pub admits: bool = false,
     pub at: Timestamp,
 }
 
 #[async_trait]
-pub trait Catalog: Scope {
-    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres] }
-
+pub trait Catalog: Supplier<Server> {
     async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
 }
 
 impl dyn Catalog + '_ {
     pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
-        let Terms { engine, size, major, .. } = terms;
+        let Terms { engine, size, major, oldest_major, .. } = terms;
         let unavailable = || {
             let region = self.location().region.as_deref().unwrap_or("the account");
             self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"))
         };
-        self.engines().contains(engine).ok_or_else(unavailable)?;
+        self.capabilities().engines.contains(engine).ok_or_else(unavailable)?;
         let offer = self.lookup(terms).await?.ok_or_else(unavailable)?;
         let version_restriction = offer.versions.as_ref().and_then(|versions| match major {
             _ if versions.is_empty() => Some(Restriction::Unversioned),
             Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Restriction::Unlisted { major: *major }),
             _ => None,
         });
+        let ordered = major.or_else(|| offer.default_major()).zip(*oldest_major);
+        let outdated = ordered.filter(|(major, oldest)| major < oldest).map(|(major, oldest)| Restriction::Outdated { major, oldest });
         let unreported = offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
-        Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), restrictions: offer.restrictions.into_iter().chain(version_restriction).collect(), ..offer })
+        Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), restrictions: offer.restrictions.into_iter().chain(version_restriction).chain(outdated).collect(), ..offer })
     }
 }
 
@@ -64,6 +68,8 @@ impl dyn Catalog + '_ {
 pub struct Offer {
     pub engine: Engine,
     pub versions: Option<BTreeSet<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_major: Option<NonZero<u16>> = None,
     pub zones: BTreeSet<String> = BTreeSet::new(),
     pub storage: BTreeSet<String> = BTreeSet::new(),
     pub high_availability: Option<bool> = None,
@@ -87,13 +93,15 @@ pub enum Restriction {
     Unversioned,
     #[display("version {major} is not listed for this size")]
     Unlisted { major: NonZero<u16> },
+    #[display("version {major} is too old, as {oldest} is the first one that is supported")]
+    Outdated { major: NonZero<u16>, oldest: NonZero<u16> },
     #[display("{reason}")]
     Restricted { reason: String },
 }
 
 impl Offer {
     #[must_use]
-    pub fn latest_major(&self) -> Option<NonZero<u16>> { self.versions.iter().flatten().filter_map(|version| major_version(version)).max() }
+    pub fn default_major(&self) -> Option<NonZero<u16>> { self.default_major.or_else(|| self.versions.iter().flatten().filter_map(|version| major_version(version)).max()) }
 }
 
 impl fmt::Display for Offer {

@@ -1,15 +1,18 @@
+use core::fmt::Display;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use jiff::Timestamp;
+use serde::Serialize;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use zirbana::reference::Address;
-use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::progress::{Activity, Progress, Session};
-use zirbana_deployment::requests::{Answers, Reply, Request};
+use zirbana_deployment::requests::{Kind, Surface};
+use zirbana_deployment::{Cancel, DeploymentError};
+use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::program::log;
 use zirbana_terminal::status_lines::{Amount, LineWriter, Status, StatusLines, Unit};
 
@@ -27,10 +30,10 @@ pub(crate) enum Channel {
 }
 
 impl Channel {
-    pub(crate) const fn of<R: Request>(format: OutputFormat) -> Self {
-        match (R::ANSWERS, format.json) {
-            (Answers::Held, false) => Self::Results,
-            (Answers::Held, true) | (Answers::Once | Answers::Each, _) => Self::Notices,
+    pub(crate) const fn of(kind: Kind, format: OutputFormat) -> Self {
+        match (kind, format.json) {
+            (Kind::Watch { .. }, false) => Self::Results,
+            (Kind::Watch { .. }, true) | (Kind::Single | Kind::List | Kind::Process, _) => Self::Notices,
         }
     }
 
@@ -51,12 +54,12 @@ struct State {
 }
 
 #[derive(Debug)]
-pub(crate) struct Display {
+pub(crate) struct ProgressDisplay {
     lines: StatusLines,
     state: Mutex<State>,
 }
 
-impl Display {
+impl ProgressDisplay {
     fn show(&self, event: &Progress, channel: Channel) -> io::Result<()> {
         let mut state = self.state.lock();
         let State { session, writers } = &mut *state;
@@ -79,7 +82,7 @@ impl Display {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Output {
-    Text(Arc<Display>),
+    Text(Arc<ProgressDisplay>),
     Events,
     Quiet,
 }
@@ -92,7 +95,7 @@ impl Output {
                 let lines = StatusLines::open(io::stderr().as_fd())?;
                 let writer = Channel::Notices.writer(&lines, "").map_err(CliError::during("write standard error"))?;
                 log(default, Some(&filter), move || writer.clone())?;
-                Ok(Self::Text(Arc::new(Display { lines, state: Mutex::default() })))
+                Ok(Self::Text(Arc::new(ProgressDisplay { lines, state: Mutex::default() })))
             }
             ProgressFormat::Json => Ok(EnvFilter::try_new(filter).map(|_| Self::Events)?),
             ProgressFormat::None => Ok(log(default, Some(&filter), io::stderr).map(|()| Self::Quiet)?),
@@ -113,22 +116,26 @@ impl Output {
 
 // --- [ANSWERS]
 
-pub(crate) struct Answer<'command> {
+pub(crate) struct Printer<'command> {
     pub(crate) output: &'command Output,
+    pub(crate) channel: Channel,
     pub(crate) format: OutputFormat,
+    pub(crate) ended: Option<Result<ExitStatus, Cancel>>,
 }
 
-impl<R: Request> Reply<R> for Answer<'_> {
-    fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> {
-        match (self.output, Channel::of::<R>(self.format)) {
+impl Surface for Printer<'_> {
+    fn report(&mut self, report: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
+        match (self.output, self.channel) {
             (Output::Text(_), Channel::Results) => Ok(()),
             (Output::Text(display), Channel::Notices) => {
                 let _paused = display.lines.pause()?;
-                Reply::<R>::send(&mut self.format, value)
+                self.format.report(report)
             }
-            (Output::Events | Output::Quiet, _) => Reply::<R>::send(&mut self.format, value),
+            (Output::Events | Output::Quiet, _) => self.format.report(report),
         }
     }
+
+    fn ended(&mut self, ended: Result<ExitStatus, Cancel>) { self.ended = Some(ended); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

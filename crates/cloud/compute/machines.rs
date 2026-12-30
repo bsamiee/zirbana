@@ -1,12 +1,12 @@
 use core::{any::Any, fmt, net::IpAddr, num::NonZero};
 
+use async_trait::async_trait;
 use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Comparison, Difference, Observation, Provider, ProviderError, Refusal, Resource, SyncStatus, http::omit_nulls, is_same};
 
-use crate::disks::DiskKind;
-use crate::hardware::Hardware;
+use crate::hardware::{DiskKind, Hardware};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -23,32 +23,30 @@ pub mod hostinger;
 #[cfg(feature = "incus")]
 pub mod incus;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DELETION: Refusal = Refusal::State("it is being deleted");
+const UNREAD: Refusal = Refusal::State("its power state is unknown");
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OBSERVED]
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Capabilities {
-    pub resizes: bool = true,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Machine {
     pub state: String,
     pub power: PowerState,
+    pub lifecycle: Lifecycle = Lifecycle::Persistent { local: LocalStorage::None },
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
     #[serde(flatten)]
     pub hardware: Hardware,
     pub disks: Vec<MachineDisk> = Vec::new(),
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    pub ephemeral_data: bool = false,
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    pub temporary_disk: bool = false,
     pub interfaces: Vec<NetworkInterface> = Vec::new(),
     pub public: Vec<IpAddr> = Vec::new(),
     pub private: Vec<IpAddr> = Vec::new(),
-    pub removal: Removal = Removal::Stopped,
 }
 
 impl Machine {
@@ -66,51 +64,37 @@ impl Machine {
 impl Resource for Machine {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
-    type Capabilities = Capabilities;
 
+    const KIND: &'static str = "server";
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
-        let machine = &found.observed;
-        let status = match (change, machine.power) {
-            (Change::Retain(_) | Change::Power(Power::Off | Power::Cut), PowerState::Deleting | PowerState::Deleted) => SyncStatus::Synced,
-            (_, PowerState::Deleting | PowerState::Deleted) => SyncStatus::Refused(Refusal::State("it is being deleted")),
-            (Change::Power(Power::Off | Power::Cut), PowerState::Unknown) if found.failure.is_some() => SyncStatus::Synced,
-            (Change::Power(Power::Cut), PowerState::Starting | PowerState::Running | PowerState::Stopping | PowerState::Halted | PowerState::Suspended) => SyncStatus::OutOfSync,
-            (_, power) if power.is_settled() && found.is_pending() => SyncStatus::Progressing,
-            (Change::Retain(disposition), _) if machine.disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => SyncStatus::Synced,
-            (Change::Resize(size), _) if size.matches(machine, provider) => SyncStatus::Synced,
-            (Change::Resize(Size::Named(_)), _) if machine.size.is_none() => SyncStatus::Refused(Refusal::State("its provider did not report its present size")),
-            (Change::Resize(_), _) if !capabilities.resizes => SyncStatus::Refused(Refusal::Unsupported("its provider sells another size as an order of its own")),
-            (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) => SyncStatus::Synced,
-            (Change::Power(Power::On | Power::Off) | Change::Retain(_), PowerState::Starting | PowerState::Stopping) | (Change::Resize(_), PowerState::Stopping) => SyncStatus::Progressing,
-            (Change::Retain(_), _)
-            | (Change::Resize(_), PowerState::Stopped)
-            | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted | PowerState::Suspended)
-            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted | PowerState::Suspended) => SyncStatus::OutOfSync,
-            (Change::Resize(_), _) => SyncStatus::Refused(Refusal::State("it changes size while stopped")),
-            (Change::Power(_), PowerState::Unknown) => SyncStatus::Refused(Refusal::State("its power state is unknown")),
-        };
-        let difference = match change {
-            Change::Power(power) => Difference::new("power", power, machine.power),
-            Change::Resize(size) => Difference::new("size", size, &machine.size),
+    fn compare(machine: &Observation<Self>, change: &Change<'_>, provider: Provider, (): ()) -> Comparison {
+        let Self { power, size: current, disks, .. } = &machine.observed;
+        match change {
+            Change::Power(requested) => Comparison::of(requested.status(machine), Difference::new("power", requested, power)),
+            Change::Resize(size) => Comparison::of(size.status(machine, provider), Difference::new("size", size, current)),
             Change::Retain(disposition) => {
-                let (wanted, observed) = machine.disks.iter().map(|disk| (disposition.for_disk(disk), disk.retention)).collect::<(Vec<_>, Vec<_>)>();
-                Difference::new("disks", wanted, observed)
+                let (desired, observed) = disks.iter().map(|disk| (disposition.for_disk(disk), disk.retention)).collect::<(Vec<_>, Vec<_>)>();
+                let status = match power {
+                    PowerState::Deleting | PowerState::Deleted => SyncStatus::Synced,
+                    _ if machine.is_pending() => SyncStatus::Progressing,
+                    _ if desired == observed => SyncStatus::Synced,
+                    _ => SyncStatus::OutOfSync,
+                };
+                Comparison::of(status, Difference::new("disks", desired, observed))
             }
-        };
-        Comparison::of(status, difference)
+        }
     }
 
-    fn removal(found: &Observation<Self>) -> SyncStatus {
-        match found.observed.power {
-            PowerState::Deleted => SyncStatus::Synced,
-            PowerState::Deleting | PowerState::Stopping => SyncStatus::Progressing,
-            PowerState::Stopped if found.is_pending() => SyncStatus::Progressing,
-            PowerState::Stopped => SyncStatus::OutOfSync,
-            PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.removal != Removal::Stopped => SyncStatus::OutOfSync,
-            PowerState::Unknown if found.failure.is_some() => SyncStatus::OutOfSync,
-            _ => SyncStatus::Refused(Refusal::State("it must be stopped first")),
+    fn removal(machine: &Observation<Self>) -> SyncStatus {
+        match (machine.observed.power, machine.observed.lifecycle) {
+            (PowerState::Deleted, _) => SyncStatus::Synced,
+            (PowerState::Deleting | PowerState::Stopping, _) => SyncStatus::Progressing,
+            (PowerState::Stopped | PowerState::ShutDown, _) if machine.is_pending() => SyncStatus::Progressing,
+            (PowerState::Unknown, _) if machine.failure.is_some() => SyncStatus::OutOfSync,
+            (PowerState::Stopped | PowerState::ShutDown, _) | (PowerState::Starting | PowerState::Running | PowerState::Paused | PowerState::Suspended, Lifecycle::Ephemeral | Lifecycle::Prepaid) =>
+                SyncStatus::OutOfSync,
+            (PowerState::Starting | PowerState::Running | PowerState::Paused | PowerState::Suspended | PowerState::Unknown, _) => SyncStatus::Refused(Refusal::State("it must be stopped first")),
         }
     }
 }
@@ -131,8 +115,10 @@ impl fmt::Display for Machine {
 pub enum PowerState {
     Starting,
     Running,
+    Paused,
     Stopping,
-    Halted,
+    #[display("shut down")]
+    ShutDown,
     Stopped,
     Suspended,
     Deleting,
@@ -142,30 +128,47 @@ pub enum PowerState {
 
 impl PowerState {
     #[must_use]
-    pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Halted | Self::Stopped | Self::Suspended) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum AddressScope {
-    Public,
-    Private,
+    pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Paused | Self::ShutDown | Self::Stopped | Self::Suspended) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-pub enum Removal {
-    Stopped,
-    Running,
-    TermEnd,
+pub enum Lifecycle {
+    Persistent { local: LocalStorage },
+    Ephemeral,
+    Prepaid,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct MachineDisk {
-    pub id: Option<String> = None,
-    pub interface: Option<String> = None,
-    pub retention: DiskRetention,
-    pub boot: bool,
+impl Lifecycle {
+    #[must_use]
+    pub const fn loses_data_when_stopped(self) -> bool { matches!(self, Self::Ephemeral | Self::Persistent { local: LocalStorage::Data }) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalStorage {
+    None,
+    Temporary,
+    Data,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Recovery {
+    #[display("which waits for capacity")]
+    Capacity,
+    #[display("which left {_0}")]
+    FormerHost(String),
+    #[display("a member of group {_0}")]
+    Group(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "kebab-case")]
+#[display(rename_all = "lowercase")]
+pub enum AddressScope {
+    Public,
+    Private,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -208,6 +211,8 @@ impl<'input> Request<'input> {
             "disable_root": user != "root",
             "users": [{
                 "name": user,
+                "groups": [user],
+                "primary_group": user,
                 "lock_passwd": true,
                 "sudo": "ALL=(ALL) NOPASSWD:ALL",
                 "ssh_authorized_keys": [self.public_key]
@@ -249,6 +254,21 @@ pub enum Size {
 }
 
 impl Size {
+    fn status(&self, machine: &Observation<Machine>, provider: Provider) -> SyncStatus {
+        let Machine { power, lifecycle, size, .. } = &machine.observed;
+        match power {
+            PowerState::Deleting | PowerState::Deleted => SyncStatus::Refused(DELETION),
+            _ if machine.is_pending() && *power != PowerState::Unknown => SyncStatus::Progressing,
+            _ if self.matches(&machine.observed, provider) => SyncStatus::Synced,
+            _ if matches!(self, Self::Named(_)) && size.is_none() => SyncStatus::Refused(Refusal::State("its provider did not report its present size")),
+            _ if *lifecycle == Lifecycle::Prepaid => SyncStatus::Refused(Refusal::Unsupported("its provider sells another size as an order of its own")),
+            PowerState::Stopped => SyncStatus::OutOfSync,
+            PowerState::Unknown => SyncStatus::Refused(UNREAD),
+            PowerState::Starting | PowerState::Running | PowerState::Paused | PowerState::Stopping | PowerState::ShutDown | PowerState::Suspended =>
+                SyncStatus::Refused(Refusal::State("it changes size while stopped")),
+        }
+    }
+
     #[must_use]
     pub fn matches(&self, machine: &Machine, provider: Provider) -> bool {
         match self {
@@ -298,6 +318,7 @@ pub struct NetworkAttachment {
     pub network: String,
     pub subnet: String,
     pub ip_forwarding: bool,
+    pub ipv6: Option<AddressScope> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
@@ -319,6 +340,40 @@ pub enum Power {
     Cut,
 }
 
+impl Power {
+    const fn is_met_by(self, power: PowerState) -> bool {
+        match self {
+            Self::On => matches!(power, PowerState::Running),
+            Self::Off => matches!(power, PowerState::Stopped),
+            Self::Cut => matches!(power, PowerState::Stopped | PowerState::Suspended),
+        }
+    }
+
+    fn status(self, machine: &Observation<Machine>) -> SyncStatus {
+        match (self, machine.observed.power) {
+            (Self::On, PowerState::Deleting | PowerState::Deleted) => SyncStatus::Refused(DELETION),
+            (Self::Cut, PowerState::Deleting) => SyncStatus::Progressing,
+            (Self::Off | Self::Cut, PowerState::Deleting | PowerState::Deleted) => SyncStatus::Synced,
+            (_, power) if self.is_met_by(power) && machine.is_pending() => SyncStatus::Progressing,
+            (_, power) if self.is_met_by(power) => SyncStatus::Synced,
+            (Self::Off | Self::Cut, _) if machine.observed.lifecycle == Lifecycle::Ephemeral => SyncStatus::Refused(Refusal::Unsupported("only its deletion ends it")),
+            (Self::On | Self::Off, PowerState::Unknown) => SyncStatus::Refused(UNREAD),
+            (Self::On | Self::Off, _) if machine.is_pending() => SyncStatus::Progressing,
+            (Self::On | Self::Off | Self::Cut, _) => SyncStatus::OutOfSync,
+        }
+    }
+}
+
+// --- [DISKS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MachineDisk {
+    pub id: Option<String> = None,
+    pub interface: Option<String> = None,
+    pub retention: DiskRetention,
+    pub boot: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "lowercase")]
@@ -336,6 +391,13 @@ pub struct DiskDisposition {
 impl DiskDisposition {
     #[must_use]
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
+}
+
+#[async_trait]
+pub trait AttachedDisks {
+    async fn owned_disks(&self, machine: &Observation<Machine>) -> Result<Vec<Observation<()>>, ProviderError>;
+
+    async fn check_exclusive(&self, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

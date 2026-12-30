@@ -51,7 +51,7 @@ begin
             where o.job = record_step.id and o.step = record_step.step_id;
     end if;
     if recorded is null and suspends then
-        update jobs.job j set attempt = j.attempt - 1, settled = j.delivery, delivery = null, visible_at = case when undecided then jobs.now() + interval '1 second' else greatest(due, jobs.now()) end
+        update jobs.job j set attempt = j.attempt - 1, settled = j.delivery, delivery = null, suspended = true, visible_at = jobs.visibility(case when undecided then jobs.now() + interval '1 second' else due end, j.deadline)
             where j.id = record_step.id returning j.visible_at into due;
         perform jobs.notify_workers(got.queue) where due < got.visible_at or got.ordering_key is not null;
     end if;
@@ -81,18 +81,20 @@ create or replace function jobs.unread_steps(id uuid, delivery uuid, parent uuid
         and (o.delivery <> unread_steps.delivery or o.result is null))
 $$;
 
-create or replace function jobs.deliver_signal(queue text, name text, payload jsonb) returns int language sql as $$
+create or replace function jobs.deliver_signal(queue text, name text, payload jsonb, transit interval default '0') returns int language sql as $$
     select pg_advisory_xact_lock(jobs.signal_lock(deliver_signal.queue, deliver_signal.name));
     with delivered as (
         insert into jobs.signal (queue, name, payload, sent_at, expires_at)
-            select q.name, deliver_signal.name, deliver_signal.payload, clock.at, clock.at + q.retention
-            from jobs.queue q cross join (select jobs.now() as at) clock where q.name = deliver_signal.queue
+            select q.name, deliver_signal.name, deliver_signal.payload, sent.at, sent.at + q.retention
+            from jobs.queue q cross join (select jobs.now() - deliver_signal.transit as at) sent where q.name = deliver_signal.queue
             on conflict do nothing returning queue, name, sent_at
+    ), waiting as (
+        select j.id from delivered d join jobs.workflow_step o on o.name = d.name and o.kind = 'wait' and o.result is null and o.deadline >= d.sent_at join jobs.job j on j.id = o.job
+            where j.queue = d.queue and j.finished_at is null and j.delivery is null and j.visible_at > d.sent_at order by j.id for update of j
     ), woken as (
-        update jobs.job j set visible_at = jobs.now() from delivered d join jobs.workflow_step o on o.name = d.name and o.kind = 'wait' and o.result is null and o.deadline >= d.sent_at
-            where j.id = o.job and j.queue = d.queue and j.finished_at is null and j.delivery is null and j.visible_at > d.sent_at returning j.queue
+        update jobs.job j set visible_at = jobs.now() from waiting w where j.id = w.id returning jobs.notify_workers(j.queue)
     )
-    select count(*)::int from (select jobs.notify_workers(w.queue) from woken w) notified
+    select count(*)::int from woken
 $$;
 
 create or replace function jobs.signal(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -102,7 +104,7 @@ begin
     if named.stream then
         raise exception 'stream % takes no signal', signal.queue using errcode = 'JB003';
     end if;
-    if named.remote_app is null then
+    if named.stored then
         return jobs.deliver_signal(signal.queue, signal.name, signal.payload::jsonb);
     end if;
     insert into jobs.outbox (id, queue, message, signal, digest)

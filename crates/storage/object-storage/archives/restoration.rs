@@ -1,21 +1,19 @@
 use core::{fmt, num::NonZero};
 use std::{collections::BTreeMap, path::Path};
 
-use aws_s3_transfer::io::InputStream;
-use aws_sdk_s3::primitives::DateTime;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use strum::VariantArray;
-use url::form_urlencoded::Serializer;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 
-use super::{BucketArchive, BucketError, Index, Member, Object, Properties, Revision, blocking};
-use crate::buckets::{Capabilities, Enforcement};
-use crate::objects::{ObjectProperty, write_objects};
+use super::{BucketArchive, BucketError, Index, Member, Object, Observed, Revision, blocking};
+use crate::capabilities::{Capabilities, Enforcement, ObjectProperty};
+use crate::objects::write_objects;
 use crate::s3::ObjectStorage;
+use crate::transfers::{Condition, Contents, Properties, Upload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -148,20 +146,21 @@ struct Review {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Properties {
-    fn matches(&self, observed: Self) -> bool {
-        match (&self.tags, &observed.tags) {
-            (None, _) => *self == Self { tags: None, ..observed },
-            (Some(tags), None) if tags.is_empty() => *self == Self { tags: Some(BTreeMap::new()), ..observed },
-            (Some(_), _) => *self == observed,
-        }
+impl Object {
+    fn has_properties(&self, observed: &Observed) -> bool {
+        let tags = match (&self.properties.tags, &observed.properties.tags) {
+            (None, _) => None,
+            (Some(tags), None) if tags.is_empty() => Some(tags.clone()),
+            (Some(_), current) => current.clone(),
+        };
+        self.bytes == observed.bytes && self.properties == Properties { tags, ..observed.properties.clone() }
     }
 }
 
 impl ObjectStorage {
     // --- [REVIEW]
 
-    pub async fn plan_bucket_restore(&self, bucket: &str, archive: &Path, concurrency: NonZero<usize>) -> Result<BucketRestore, BucketError> {
+    pub async fn stage_bucket(&self, bucket: &str, archive: &Path, concurrency: NonZero<usize>) -> Result<BucketRestore, BucketError> {
         self.review(bucket, archive, concurrency).await.map(|review| review.plan)
     }
 
@@ -169,21 +168,17 @@ impl ObjectStorage {
         let path = archive.to_owned();
         let (etags, index) = futures::join!(self.etags(bucket), blocking(move || Index::read(&path)));
         let (etags, index) = (etags?, index?);
-        let has = |property: fn(&Properties) -> bool| index.members.values().any(|member| property(&member.object.properties));
-        let is_tagged = has(|properties| properties.tags.as_ref().is_some_and(|tags| !tags.is_empty()));
-        let is_redirected = has(|properties| properties.website_redirect_location.is_some());
-        let unsupported = |reason| self.provider.refuse(bucket, Refusal::Unsupported(reason));
-        let require_tags = |are_kept: bool| (are_kept || !is_tagged).ok_or_else(|| unsupported("it does not keep the object tags in the bucket archive"));
-        require_tags(self.capabilities.keeps(ObjectProperty::Tags))?;
-        (self.capabilities.keeps(ObjectProperty::WebsiteRedirect) || !is_redirected).ok_or_else(|| unsupported("it does not keep the website redirects in the bucket archive"))?;
+        index.members.iter().try_for_each(|(key, member)| self.require(format_args!("{bucket}/{key}"), member.object.properties.admitted(self.capabilities)))?;
+        let is_tagged = index.members.values().any(|member| member.object.properties.is_tagged());
 
         let compared = stream::iter(&etags).map(async |(key, etag)| {
-            let (current, properties) = self.read_object(bucket, key, None).await?.filter(|(revision, _)| revision.etag == *etag).ok_or_else(|| BucketError::Changed(key.clone()))?;
-            require_tags(properties.tags.is_some())?;
+            let current = self.read_object(bucket, key, None).await?.filter(|current| current.revision.etag == *etag).ok_or_else(|| BucketError::Changed(key.clone()))?;
+            let has_tags = current.properties.tags.is_some() || !is_tagged;
+            self.require(format_args!("{bucket}/{key}"), has_tags.ok_or(Refusal::Unsupported("it keeps no object tags, and the archive has some")))?;
             let operation = match index.members.get(key) {
-                None => Some(Operation::Remove(current)),
-                Some(Member { object, .. }) if self.matches_object(bucket, object, &current, properties).await? => None,
-                Some(Member { object, .. }) => Some(Operation::Replace { version: object.version.clone(), current }),
+                None => Some(Operation::Remove(current.revision)),
+                Some(member) if self.has_contents(bucket, member, &current).await? => None,
+                Some(Member { object, .. }) => Some(Operation::Replace { version: object.version.clone(), current: current.revision }),
             };
             Ok::<_, BucketError>(operation.map(|operation| (key.clone(), operation)))
         });
@@ -196,23 +191,28 @@ impl ObjectStorage {
         if plan.conditions.is_blocked() { Err(BucketError::Unsupported(Box::new(plan))) } else { Ok(Review { plan, index, etags }) }
     }
 
-    async fn matches_object(&self, bucket: &str, object: &Object, revision: &Revision, observed: Properties) -> Result<bool, BucketError> {
-        const READ: &str = "read the bucket object's contents";
-        if !object.properties.matches(observed) {
-            return Ok(false);
+    async fn has_contents(&self, bucket: &str, Member { object, checksum, .. }: &Member, current: &Observed) -> Result<bool, BucketError> {
+        match (object.has_properties(current), &current.checksum) {
+            (false, _) => Ok(false),
+            (true, Some(stored)) => Ok(stored == checksum),
+            (true, None) => Ok(self.read_digest(bucket, &object.key, &current.revision).await? == object.digest),
         }
-        let request = self.s3.get_object().bucket(bucket).key(&object.key).if_match(&revision.etag).set_version_id(revision.version.clone());
-        let answer = request.send().await.map_err(|source| self.object_read_error(&object.key, READ, source))?;
-        self.is_revision(revision, answer.e_tag(), answer.version_id()).ok_or_else(|| BucketError::Changed(object.key.clone()))?;
+    }
+
+    async fn read_digest(&self, bucket: &str, key: &str, revision: &Revision) -> Result<[u8; 32], BucketError> {
+        const READ: &str = "read the bucket object's contents";
+        let request = self.s3.get_object().bucket(bucket).key(key).if_match(&revision.etag).set_version_id(revision.version.clone());
+        let answer = request.send().await.map_err(|source| self.object_read_error(key, READ, source))?;
+        self.is_revision(revision, answer.e_tag(), answer.version_id()).ok_or_else(|| BucketError::Changed(key.to_owned()))?;
         let parts = stream::try_unfold(answer.body, async |mut body| body.try_next().await.map(|part| part.map(|part| (part, body))));
         let hash = parts.try_fold(Sha256::new(), async |hash, part| Ok(hash.chain_update(part))).await.map_err(ProviderError::sdk(self.provider, READ))?;
-        let digest: [u8; 32] = hash.finalize().into();
-        Ok(digest == object.digest)
+        Ok(hash.finalize().into())
     }
 
     // --- [CHANGES]
 
-    pub async fn restore_bucket(&self, bucket: &str, archive: &Path, plan: &BucketRestore, concurrency: NonZero<usize>) -> Result<BucketArchive, BucketError> {
+    pub async fn install_bucket(&self, archive: &Path, plan: &BucketRestore, concurrency: NonZero<usize>) -> Result<BucketArchive, BucketError> {
+        let bucket = plan.bucket.as_str();
         let Review { plan: remaining, index, etags: mut expected } = self.review(bucket, archive, concurrency).await?;
         plan.covers(&remaining)?;
         let writes = remaining.operations.iter().filter_map(|(key, operation)| {
@@ -234,45 +234,38 @@ impl ObjectStorage {
         Ok(index.contents())
     }
 
-    async fn restore_object(&self, bucket: &str, archive: &Path, Member { object, offset }: &Member, reviewed: Option<&Revision>) -> Result<(String, String), BucketError> {
-        let Object { key, properties, .. } = object;
+    async fn restore_object(&self, bucket: &str, archive: &Path, member: &Member, reviewed: Option<&Revision>) -> Result<(String, String), BucketError> {
+        let Member { object: Object { key, properties, bytes, .. }, checksum, offset } = member;
         let changed = || BucketError::Changed(key.clone());
         let replaced_tags = match reviewed {
             None => None,
-            Some(reviewed) => self.read_object(bucket, key, None).await?.filter(|(revision, _)| revision == reviewed).ok_or_else(changed)?.1.tags,
+            Some(reviewed) => self.read_object(bucket, key, None).await?.filter(|current| current.revision == *reviewed).ok_or_else(changed)?.properties.tags,
         };
-        let tags = properties.tags.as_ref().or(replaced_tags.as_ref()).filter(|tags| !tags.is_empty());
-        let failed = self.failed("restore the bucket object");
-        let upload = self
-            .transfer_client()
-            .await?
-            .upload()
-            .bucket(bucket)
-            .key(key)
-            .body(InputStream::read_from().path(archive).offset(*offset).length(properties.bytes).build().map_err(&failed)?)
-            .set_if_match(reviewed.map(|revision| revision.etag.clone()))
-            .set_if_none_match(reviewed.is_none().then(|| "*".to_owned()))
-            .set_content_type(properties.content_type.clone())
-            .set_content_encoding(properties.content_encoding.clone())
-            .set_content_disposition(properties.content_disposition.clone())
-            .set_content_language(properties.content_language.clone())
-            .set_cache_control(properties.cache_control.clone())
-            .set_website_redirect_location(properties.website_redirect_location.clone())
-            .set_expires(properties.expires.map(DateTime::from_secs))
-            .set_metadata(Some(properties.metadata.iter().map(|(name, value)| (name.clone(), value.clone())).collect()))
-            .set_tagging(tags.map(|tags| Serializer::new(String::new()).extend_pairs(tags).finish()))
-            .initiate()
-            .map_err(&failed)?;
-        let uploaded = upload.join().await.map_err(|source| BucketError::transfer(key, source, |error| failed(error).mutation()))?;
-        let written = self.read_object(bucket, key, None).await?.filter(|(revision, _)| self.is_revision(revision, uploaded.e_tag(), uploaded.version_id()));
-        let (revision, observed) = written.ok_or_else(changed)?;
-        self.matches_object(bucket, object, &revision, observed).await?.then(|| (key.clone(), revision.etag)).ok_or_else(changed)
+        let properties = Properties { tags: properties.tags.clone().or(replaced_tags), ..properties.clone() };
+        let condition = reviewed.map_or(Condition::Absent, |revision| Condition::Matches(revision.etag.clone()));
+        let checksum = self.capabilities.checksums.then(|| checksum.clone());
+        let contents = Contents { path: archive, offset: *offset, length: *bytes };
+        let failure = match self.put(bucket, key, &contents, Upload { properties, condition, checksum, lock: None }).await {
+            Err(error) if error.is_rejected() => return Err(BucketError::rejected(key, None, error)),
+            Err(error) => Some(error.into()),
+            Ok(None) => Some(changed()),
+            Ok(Some(_)) => None,
+        };
+        let restored = async {
+            let current = self.read_object(bucket, key, None).await?.ok_or_else(changed)?;
+            let is_restored = self.has_contents(bucket, member, &current).await?;
+            is_restored.then(|| (key.clone(), current.revision.etag)).ok_or_else(changed)
+        };
+        restored.await.map_err(|error| failure.unwrap_or(error))
     }
 
     async fn remove_reviewed(&self, bucket: &str, key: &str, reviewed: &Revision) -> Result<(), BucketError> {
         match self.read_object(bucket, key, None).await? {
             None => Ok(()),
-            Some((revision, _)) if revision == *reviewed => self.remove_object(bucket, key, None, Some(revision.etag), false).await.map_err(|error| BucketError::conflict(key, error)),
+            Some(Observed { revision, .. }) if revision == *reviewed => {
+                let condition = self.capabilities.conditional_deletes.is_requested().then_some(revision.etag);
+                self.remove_object(bucket, key, None, condition, false).await.map_err(|error| BucketError::rejected(key, None, error))
+            }
             Some(_) => Err(BucketError::Changed(key.to_owned())),
         }
     }

@@ -1,5 +1,4 @@
 use core::slice;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::GIB;
@@ -7,37 +6,25 @@ use futures::future;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
-use serde::Deserialize;
-use zirbana_accounts::{ProviderError, digitalocean::Client, digitalocean::Team};
-use zirbana_costs::prices::{Charge, Estimate, Period, Price, PriceList, Query};
+use zirbana_accounts::{ProviderError, digitalocean::Team};
+use zirbana_costs::prices::{Charge, Estimate, Price, PriceList, Query, Usage};
+use zirbana_costs::rates::{Currency, Period};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
 use crate::addresses::AddressFamily;
-use crate::machines::digitalocean::{Gpus, PROVIDER};
-use crate::{hardware::Hardware, machines::Size, quotas::Order};
+use crate::hardware::Hardware;
+use crate::machines::Size;
+use crate::machines::digitalocean::{DropletSize, PROVIDER, sizes};
+use crate::quotas::Order;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-pub(crate) struct DropletSize {
-    pub slug: String,
-    available: bool,
-    regions: Vec<String>,
-    vcpus: u32,
-    memory: u64,
-    disk: u64,
-    pub gpu_info: Option<Gpus>,
-    price_hourly: f32,
-    price_monthly: f32,
-}
-
 impl DropletSize {
-    fn prices(&self) -> Vec<Price> {
-        let dollars = |amount: f32| amount.to_string().parse::<Decimal>().ok().filter(|amount| *amount > Decimal::ZERO);
-        let usage = dollars(self.price_hourly).map(|amount| Price { product: self.slug.clone(), currency: "USD".to_owned(), amount, period: Period::Hour, .. });
-        let cap = usage.as_ref().zip(dollars(self.price_monthly)).filter(|(hourly, monthly)| (*monthly / hourly.amount).round() < Decimal::from(31 * 24));
-        let cap = cap.map(|(hourly, amount)| Price { amount, charge: Charge::Cap, period: Period::Month, ..hourly.clone() });
-        usage.into_iter().chain(cap).collect()
+    fn price(&self) -> Option<Price> {
+        Some(self.price_hourly).filter(|amount| *amount > Decimal::ZERO).map(|amount| {
+            let monthly_cap = Some(self.price_monthly).filter(|cap| *cap > Decimal::ZERO && cap / amount < Decimal::from(29 * 24));
+            Price { product: self.slug.clone(), currency: Currency::USD, charge: Charge::Usage(Usage { amount, period: Period::Hour, monthly_cap, .. }) }
+        })
     }
 }
 
@@ -63,7 +50,7 @@ impl Catalog for Team {
                 hardware: Hardware { gpus: droplet.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count), architectures: vec![Arch::Amd64], ..Hardware::sized(Some(droplet.vcpus), Some(droplet.memory)) },
                 storage: droplet.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
                 locations: locations.collect(),
-                estimate: Estimate { prices: droplet.prices(), ..Estimate::default() },
+                estimate: droplet.price().map_or_default(Estimate::from),
                 notes: notes.clone(),
                 ..
             }
@@ -74,14 +61,12 @@ impl Catalog for Team {
     async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
         let estimate = async |service: &str| Estimate::new(service, &self.client.products(Query { service, .. }, at).await, |_| true);
         Ok(match order {
-            Order::Machine(size) => self.offer(size, at).await?.estimate,
+            Order::Server(machine) => self.offer(machine, at).await?.estimate,
             Order::Disk(disk) => estimate("volume-volumes").await.of_bytes(disk.bytes),
             Order::Snapshot => estimate("volume-volume-snapshots").await,
             Order::Image => estimate("droplet-snapshots").await,
-            Order::Address(AddressFamily::Ipv4) => estimate("reserved-ips").await.warn(["a reserved address is free while a Droplet has it".to_owned()]),
-            Order::Address(AddressFamily::Ipv6(_)) => Estimate::default(),
+            Order::Address(AddressFamily::Ipv4) => estimate("reserved-ips").await,
+            Order::PublicAddress | Order::Address(AddressFamily::Ipv6(_)) => Estimate::free(&order.to_string()),
         })
     }
 }
-
-pub(crate) async fn sizes(client: &Client) -> Result<Arc<[DropletSize]>, ProviderError> { client.cache.get("sizes", async || client.list::<DropletSize>(["sizes"], []).await.map(Arc::from)).await }

@@ -6,23 +6,23 @@ edition = "2024"
 zirbana-declarations = "0.0.0"
 ---
 
-use zirbana_declarations::{Backend, Lifecycle, Process, Ready, app, backend, environment, json, machine, postgres, queue, rust, ssh};
+use zirbana_declarations::{Backend, Lifecycle, Process, Ready, Unnamed, app, backend, environment, json, machine, postgres, queue, rust, ssh};
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 
 fn main() -> Backend {
     let db = postgres().structure("./sql");
-    let receipts = queue().message(json!({
+    let receipts = queue(Unnamed).message(json!({
         "type": "object",
         "properties": { "order": { "type": "string" }, "cents": { "type": "integer" } },
         "required": ["order", "cents"],
     }));
     let shop = app("shop", rust("./shop"))
-        .resource("db", db)
-        .resource("receipts", receipts)
-        .process("web", Process::new().entry(["web"]).port(8080).keep(Lifecycle::new().ready(Ready::http("/"))))
-        .process("worker", Process::new().entry(["worker"]));
-    let server = machine("server", ssh().host("203.0.113.7"));
+        .resources("db", db)
+        .resources("receipts", receipts)
+        .processes("web", Process::new().entry("web").port(8080).keep(Lifecycle::new().ready(Ready::http("/"))))
+        .processes("worker", Process::new().entry("worker"));
+    let server = machine("server", ssh("203.0.113.7"));
 
-    backend("receipts").apps([shop]).environments([environment("production").machines([server])])
+    backend("receipts").apps(shop).environments(environment("production").machines(server))
 }

@@ -8,7 +8,7 @@ use zirbana_object_storage::{ObjectStorage, buckets::Holder};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const HELD: &str = "111122223333";
+const OWNER: &str = "111122223333";
 
 #[derive(Debug, Clone, Copy)]
 struct Account {
@@ -17,7 +17,7 @@ struct Account {
 
 impl HttpConnector for Account {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let is_owner = request.headers().get("x-amz-expected-bucket-owner").is_none_or(|expected| expected == HELD);
+        let is_owner = request.headers().get("x-amz-expected-bucket-owner").is_none_or(|expected| expected == OWNER);
         let status = if self.admits_key && is_owner { StatusCode::OK } else { StatusCode::FORBIDDEN };
         HttpConnectorFuture::ready(Ok(HttpResponse::new(status.into(), SdkBody::empty())))
     }
@@ -26,13 +26,13 @@ impl HttpConnector for Account {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::s3_with_the_expected_account("https://s3.eu-central-1.amazonaws.com", true, HELD, Holder::Expected)]
+#[case::s3_with_the_expected_account("https://s3.eu-central-1.amazonaws.com", true, OWNER, Holder::Expected)]
 #[case::s3_with_another_account("https://s3.eu-central-1.amazonaws.com", true, "444455556666", Holder::Another)]
-#[case::s3_with_a_key_that_may_not_list("https://s3.eu-central-1.amazonaws.com", false, HELD, Holder::Unknown)]
+#[case::s3_with_a_key_that_may_not_list("https://s3.eu-central-1.amazonaws.com", false, OWNER, Holder::Unknown)]
 #[case::r2_with_the_expected_account("https://0a1b.r2.cloudflarestorage.com", false, "0a1b", Holder::Expected)]
 #[case::r2_in_a_jurisdiction_with_another_account("https://0a1b.fedramp-high.r2.cloudflarestorage.com/", false, "2c3d", Holder::Another)]
-#[case::spaces("https://fra1.digitaloceanspaces.com", false, HELD, Holder::Unknown)]
-#[case::a_server_of_an_office("http://10.0.0.8:9000", false, HELD, Holder::Unknown)]
+#[case::spaces("https://fra1.digitaloceanspaces.com", false, OWNER, Holder::Unknown)]
+#[case::a_server_of_an_office("http://10.0.0.8:9000", false, OWNER, Holder::Unknown)]
 #[tokio::test]
 async fn a_bucket_answers_for_its_account_as_far_as_its_store_tells(#[case] url: &str, #[case] admits_key: bool, #[case] account: &str, #[case] want: Holder) -> Result<(), ProviderError> {
     let key = AccessKey { id: "id", secret: "secret", session_token: None };

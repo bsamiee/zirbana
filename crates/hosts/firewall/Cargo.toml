@@ -1,0 +1,43 @@
+[package]
+name = "zirbana-firewall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Keep nftables rules on a Linux host, here or over SSH, across reboots and beside those of others"
+keywords = ["firewall", "nftables", "linux", "ssh"]
+categories = ["network-programming", "os::linux-apis"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "firewall"
+path = "../../../tests/crates/hosts/firewall/main.rs"
+
+[dependencies]
+derive_more = { workspace = true, features = ["display", "from_str"] }
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+uuid = { workspace = true, features = ["serde", "std"] }
+zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-service-manager = { workspace = true, features = ["manager"] }
+
+[dev-dependencies]
+rstest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zirbana-docker-tests.workspace = true
+zirbana-ssh.workspace = true
+zirbana-ssh-tests.workspace = true
+
+[lints]
+workspace = true

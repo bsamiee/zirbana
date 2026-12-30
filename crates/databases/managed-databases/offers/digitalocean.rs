@@ -10,7 +10,7 @@ use zirbana_accounts::{ProviderError, Scope, digitalocean::Team};
 use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
 
 use super::{Catalog, Offer, Terms};
-use crate::{servers::Engine, servers::digitalocean::slug};
+use crate::servers::digitalocean::slug;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,8 +46,6 @@ struct VersionAvailability {
 
 #[async_trait]
 impl Catalog for Team {
-    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres, Engine::Valkey] }
-
     async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size, engine) = (self.region()?, terms.size, slug(terms.engine));
         let answer = self.client.cache.get("database-options", async || self.client.get::<DatabaseOptions>(["databases", "options"], &[]).await.map(Arc::new));
@@ -80,15 +78,17 @@ fn estimate(size: &str, [vcpus, gibibytes]: [&str; 2], products: &[Product]) -> 
         Some(_) | None => ("Dedicated", "General Purpose"),
     };
     let shape = [("cpu_type", class), ("plan_family", family), ("vcpu", vcpus), ("memory_gb", gibibytes)];
+    let is_primary = |product: &&Product| product.attribute("display_name").is_none_or(|name| name.contains("Primary"));
     let is_plan = |product: &&Product| {
-        let is_named = product.attribute("display_name").is_none_or(|name| name.contains("Primary") && processor(name) == processor(size));
-        is_named && shape.iter().all(|(attribute, value)| product.attribute(attribute).is_none_or(|actual| actual == *value))
+        product.attribute("display_name").is_none_or(|name| processor(name) == processor(size))
+            && shape.iter().all(|(attribute, value)| product.attribute(attribute).is_none_or(|actual| actual == *value))
     };
-    let (plans, storage): (Vec<_>, Vec<_>) = products.iter().partition(|product| product.attribute("vcpu").is_some());
+    let (plans, storage): (Vec<_>, Vec<_>) = products.iter().filter(is_primary).partition(|product| product.attribute("vcpu").is_some());
     let (growing, fixed): (Vec<_>, Vec<_>) = plans.into_iter().filter(is_plan).partition(|plan| plan.attribute("storage_max_gib").is_some());
-    let charged = if growing.is_empty() { fixed } else { growing.into_iter().chain(storage).collect() };
-    let count = charged.iter().filter(|product| product.attribute("vcpu").is_some()).count();
-    Estimate::of(size, charged).warn((count > 1).then(|| format!("the price list names {count} plans of this shape and not which of them {size} is")))
+    match growing.as_slice() {
+        [] => Estimate::of(size, fixed),
+        _ => [Estimate::of(size, growing), Estimate::of(&format!("the storage of {size}"), storage)].into_iter().sum(),
+    }
 }
 
 fn processor(name: &str) -> Option<String> {

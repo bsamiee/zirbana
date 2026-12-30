@@ -1,4 +1,5 @@
 #![cfg_attr(feature = "client", feature(default_field_values, error_reporter))]
+#![cfg_attr(feature = "transfers", feature(macro_metavar_expr_concat, nonpoison_mutex, sync_nonpoison))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -9,18 +10,19 @@ cfg_select! {
         #[cfg(feature = "transfers")]
         mod archives;
         pub mod buckets;
+        mod capabilities;
         #[cfg(feature = "docker")]
         pub mod container;
         mod objects;
         mod s3;
-        #[cfg(feature = "tenants")]
-        pub mod tenants;
+        #[cfg(feature = "servers")]
+        pub mod servers;
         #[cfg(feature = "transfers")]
         pub mod transfers;
 
         #[cfg(feature = "transfers")]
         pub use archives::{BucketArchive, BucketCapture, BucketChanges, BucketError, BucketRestore, BucketSnapshot, RestoreConditions};
-        pub use objects::ObjectProperty;
+        pub use capabilities::{Capabilities, Enforcement, ObjectProperty, Versioning};
         pub use s3::ObjectStorage;
     }
     _ => {}
@@ -28,4 +30,4 @@ cfg_select! {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use endpoint::{AddressingStyle, ChecksumMode, Endpoint};
+pub use endpoint::{AddressingStyle, ChecksumMode, Endpoint, PORT, REGION};

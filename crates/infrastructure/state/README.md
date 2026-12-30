@@ -1,6 +1,6 @@
 # [STATE]
 
-`zirbana-state` keeps one value per address, for programs that change the same environment and must not disturb each other. A program claims the addresses it writes, and a confirmed write survives a crash. The values are in local files, a bucket or PostgreSQL.
+`zirbana-state` keeps one value per address, for programs that change the same partition and must not disturb each other. A program claims the addresses it writes, and a confirmed write survives a crash. The values are in local files, a bucket or PostgreSQL.
 
 ## [01]-[ONE_PROGRAM]
 
@@ -26,7 +26,7 @@ use jiff::Timestamp;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use zirbana_state::{Claim, Environment, Files, Holder, Scope};
+use zirbana_state::{Claim, Files, Holder, Partition, Scope};
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Version {
@@ -37,7 +37,7 @@ enum Version {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let version = std::env::args().nth(1).ok_or("state a version")?;
-    let production = Environment { store: Arc::new(Files::new(PathBuf::from("state"))), root: Path::from("shop/production"), .. };
+    let production = Partition { store: Arc::new(Files::new(PathBuf::from("state"))), root: Path::from("shop/production"), .. };
     let holder = Holder { user: "ann".to_owned(), host: "laptop".to_owned(), program: "deploy 1.0".to_owned(), command: format!("deploy {version}"), started: Timestamp::now() };
 
     let claim: Claim<String, Version> = production.claim(Scope::write(["web"]), &holder).await?;
@@ -59,15 +59,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the holder and the address. `address` is `None` when both claim the whole environment. If it is killed inside the script, `Deploying` stays, and the next run knows that the script may have run. Write what you are about to do before you do it.
+While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the holder and the address. `address` is `None` when the conflict is about the whole partition. If it is killed inside the script, `Deploying` stays, and the next run knows that the script may have run. Write what you are about to do before you do it.
 
-Use types that implement [`Address` and `Value`](records.rs) for the keys and values. A claim on `web` covers `web/port`. The address `website` stays independent. Every claim reads the whole environment, so give large contents and growing histories a [blob or a log](#03-blobs_and_logs). A stored value that no longer fits your type stops every claim, so give new fields `#[serde(default)]`.
+Use types that implement [`Address` and `Value`](records.rs) for the keys and values. A claim on `web` covers `web/port`. The address `website` stays independent. Every claim reads the whole partition, so give large contents a [blob](#03-blobs). A stored value that no longer fits your type stops every claim, so give new fields `#[serde(default)]`.
 
 ## [02]-[CLAIMS]
 
 Calling `claim` asks once. In contrast, `claim_until(scope, &holder, stop)` waits for the claims in its way until the future `stop` completes, then returns the last `StateFailure::Held`. Pass `sleep_until(deadline)`, or a future that also ends when your program is told to stop. Waiting programs get no order among themselves.
 
-Claims conflict when they write the same address, or when one reads what another writes. `Scope::write(["web"]).reading(["db"])` keeps `db` as it is while you work. `inspect` reads everything without a claim.
+Claims conflict when they write the same address, or when one reads what another writes. `Scope::write(["web"]).reading(["db"])` keeps `db` as it is while you work. `inspect` reads everything without a claim, and `partition.read(&scope)` some addresses alone.
+
+`Scope::everything()` conflicts with every other claim, also with one on no address (`Scope::default()`). Hold such a claim to keep the partition from being moved, shared or reset while you work beside its values.
+
+`Scope::everything().except(["copies"])` leaves `copies` and all addresses below it to others. Use it when a claim lasts for hours and some values have to change meanwhile. The claim neither shows nor writes them, and cannot `reset` the partition.
 
 | [INDEX] | [EVENT]                       | [LOCAL_FILES] | [SHARED_STORE]                         |
 | :-----: | :---------------------------- | :------------ | :------------------------------------- |
@@ -75,9 +79,17 @@ Claims conflict when they write the same address, or when one reads what another
 |  [02]   | Killed, or dropped unreleased | Ends at once  | Blocks others until `lease` has passed |
 |  [03]   | Computer asleep or offline    | Stays         | Next program can take it after `lease` |
 
-`lease` is 60 seconds by default, and a Tokio task renews it. Do not block the thread of a single-threaded runtime for that long, or another program takes the addresses while yours works.
+`lease` is 60 seconds by default, and a Tokio task renews it. Do not block the thread of a single-threaded runtime for that long, or another program takes the addresses while yours works. PostgreSQL gets leases too, although a session can hold an advisory lock. Such a lock ends with the connection, and a failover or a pooler would free every address while its holders go on working.
 
-`take_over` ends conflicting claims that it saw when it first read the environment. It leaves later claims alone, even when the same program acquired them. Use it when you know the holder has stopped. A displaced holder gets `StateFailure::Ended` at its next write.
+Give addresses up while your work goes on with `claim.narrow(scope)`. It keeps the addresses of a scope inside its present one and leaves the rest to others. What the claim wrote there before stays. From then on, `state()` shows the narrower scope alone. After an error, others may already have the addresses you gave up, or still see the old scope. Your claim then keeps to what both allow, and repeating the call settles it.
+
+`partition.changes(&scope, interval)` yields at once, so read after its first item, and then whenever the values in `scope` or the claims on them change. Your own claim beside that scope does not wake you.
+
+`claim.ended().await` returns when a claim is lost, at the latest after a third of `lease`. Race long work against it.
+
+Without a claim, `partition.abandoned(&scope).await` returns once no live program writes into `scope`. Local files answer at once. Elsewhere, a killed program is recognized after its lease has stood still for its whole length. `claim.expiring(margin).await` tells a holder that cannot reach the store how much of its lease is left, and `partition.time()` reads the clock of the store.
+
+`take_over` ends conflicting claims that it saw when it first read the partition. It leaves later claims alone, even when the same program acquired them. Use it when you know the holder has stopped. A displaced holder gets `StateFailure::Ended` at its next write.
 
 Call `require_current` right before an effect you cannot repeat. `fence` serves clients that ask before each request, such as `Docker::fenced`. Keep the claim alive while the client works. Releasing or dropping the claim closes its fences immediately, even during a store read. If release stops partway through, retry `release` or drop the claim to stop renewing its lease.
 
@@ -85,62 +97,228 @@ Call `require_current` right before an effect you cannot repeat. `fence` serves 
 
 Calls of `update` that change nothing write nothing and fail once the claim ends. Object field order does not affect equality. Array order does. Repeated calls to `reading` add dependencies to the scope.
 
+Requests to PostgreSQL that lose their connection, as while a server restarts, are repeated for ten seconds. Each write carries the ID of the version it makes, so one that arrived without an answer is recognized and not taken for that of a rival.
+
 After `StateFailure::Store`, the write may have reached the store. Repeating `set` with the same value is safe. Give an `update` that increments a counter or appends an item an operation ID and record it with the change so a retry can recognize it.
 
-Call `environment.partition(name)` for another dataset below an environment with its own claims and values. A new partition inherits readers from its nearest sealed ancestor. `stored()` lists direct datasets. Transfer or share each partition using the types of its values.
+`StateFailure::kind` says in the words of `std::io::ErrorKind` what a failure asks of you. `ResourceBusy` can succeed later, `Interrupted` needs a new claim, and `PermissionDenied` another key or login. `io::Error::from(failure)` keeps that kind for a client that takes a fence, such as `Docker::fenced`.
 
-When one dataset lists others, claim its entire scope. Pass an async closure to `claim.transfer(&destination, &holder, async |snapshot| ...)` or `claim.share(&readers, async |snapshot| ...)` to move or share the children listed in its snapshot. Both operations consume the claim. Writers that also claim the list cannot add a dataset midway through the operation.
+Call `partition.child(name)` for another partition below this one, with claims and values of its own. A new child inherits readers from its nearest sealed ancestor. `stored()` lists the direct children.
 
-Moving state reserves the destination before calling the closure and closes the source after the closure completes. After an interruption, repeat the move with the same destination.
+`partition.transfer(&destination, &holder, &[])` moves a partition with everything below it: children, documents and blobs. `partition.share(&readers, &holder, &[])` seals the same tree under new keys for the readers you pass. Neither asks for the types of the values.
 
-`claim.reset()` consumes a claim on a whole dataset, gives it a new location identity and removes its values, release history and readers. The next writer can initialize the empty dataset with a different key. Child partitions have independent lifetimes.
+- Both first claim the whole tree. Any live claim in it refuses them with `StateFailure::Held` before anything changes
+- Name partitions whose claims end instead in the last argument, such as the one in which your controllers elect a leader
+- Name the partition itself there when you hold a claim on it. That claim ends even if the call is then refused
+- Until they finish, nobody can claim a partition of the tree or write a first document into it, so nothing stays behind
+- State at the destination refuses the move
 
-## [03]-[BLOBS_AND_LOGS]
+During a move, the whole tree is copied first. Then the partition leaves its old place in one write, and its children and documents follow.
 
-Blobs and logs are stored beside the values of a claim, each encrypted with a key of its own. Your value holds the handle with that key, so whoever can read the value can open them. Sharing the state with other readers rewrites neither, and a move copies both.
+| [INDEX] | [INTERRUPTED]             | [OLD_PLACE]                                      | [DESTINATION]                    |
+| :-----: | :------------------------ | :----------------------------------------------- | :------------------------------- |
+|  [01]   | Before the partition left | Goes on as before, once the lease has passed     | Answers `StateFailure::Arriving` |
+|  [02]   | After it left             | `StateFailure::Moved`, which names the new place | Answers `StateFailure::Arriving` |
+|  [03]   | Never, the call returned  | `StateFailure::Moved`, which names the new place | Holds everything                 |
 
-```toml
-[dependencies]
-futures = "0.3"
-```
+Repeat an interrupted call with the same destination or readers. In row 01, it carries what was written in between.
+
+- What you wrote without a key into a sealed tree stays plain text
+- `share`, or a key at the destination, seals all of a plain tree
+- Everything below a partition is read as a record of this package. Keep objects of your own out of it
+
+`claim.reset()` consumes a claim on a whole partition, gives it a new location identity and removes its values, release history and readers. The next writer can initialize the empty partition with a different key. Children have independent lifetimes.
+
+## [03]-[BLOBS]
+
+Blobs are stored beside the values, each under an address of the claim and encrypted with a key of its own. Your value holds the handle with that key, so whoever can read the value can open the blob. Sharing the state with other readers does not rewrite blobs, and a move copies them.
 
 ```rust
-use futures::TryStreamExt;
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
-use zirbana_state::{Blob, Claim, Environment, Log, StateFailure};
+use zirbana_state::{Blob, Claim, Partition, StateFailure};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Build {
     source: Blob,
-    output: Log<String>,
 }
 
-pub async fn build(claim: &Claim<String, Build>, id: String, archive: Vec<u8>) -> Result<(), StateFailure> {
-    let earlier = claim.state().get(&id).map(|build| build.output.clone()).unwrap_or_default();
-    let (output, mut appender) = claim.extend(earlier).await?;
-    let source = claim.save(archive).await?;
-    claim.set(id, Some(Build { source, output })).await?;
-    appender.append(&["compiling".to_owned(), "linking".to_owned()]).await?;
-    Ok(())
+pub async fn submit(claim: &Claim<String, Build>, id: String, archive: Vec<u8>) -> Result<(), StateFailure> {
+    let attachments = claim.attachments(&id);
+    let source = attachments.save(archive).await?;
+    claim.set(id, Some(Build { source: source.clone() })).await?;
+    attachments.retain(&BTreeSet::from([source])).await
 }
 
-pub async fn output(environment: &Environment, build: &Build, after: u64) -> Result<Vec<(u64, String)>, StateFailure> {
-    environment.events(&build.output, after).try_collect().await
+pub async fn source(partition: &Partition, build: &Build) -> Result<Vec<u8>, StateFailure> { partition.open(&build.source).await }
+```
+
+`attachments` takes an address the claim writes, and nobody else can store or remove anything there meanwhile. `save` returns the same `Blob` for equal contents under one claim, and `open` returns the contents. PostgreSQL keeps up to 1 GB in one attachment, and a larger one is refused.
+
+Nothing leaves by itself. `retain` keeps the blobs you pass and removes the others at this address, so call it once the value names the new one. An empty set removes them all. Handles name the address they were saved under, so they go on opening after you rename the value.
+
+## [04]-[DOCUMENTS]
+
+Use a document for one value that programs change together without holding it. It needs no claim and keeps no log. `revise` reads the value, derives the next one and writes it, unless another program wrote first. It then derives again from the newer value.
+
+```rust
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use futures::TryStreamExt;
+use zirbana_state::{Partition, StateFailure};
+
+pub async fn announce(partition: &Partition, machine: &str, address: &str) -> Result<usize, StateFailure> {
+    let machines = partition.document::<BTreeMap<String, String>>("machines");
+    machines
+        .revise(|known| {
+            let known = known.unwrap_or_default().into_iter().chain([(machine.to_owned(), address.to_owned())]).collect::<BTreeMap<_, _>>();
+            let count = known.len();
+            Ok((known, count))
+        })
+        .await
+}
+
+pub async fn follow(partition: &Partition, react: impl AsyncFn(Option<BTreeMap<String, String>>) -> Result<(), StateFailure>) -> Result<(), StateFailure> {
+    let machines = partition.document("machines");
+    machines.changes(Duration::from_secs(10)).try_for_each(async |()| react(machines.read().await?).await).await
 }
 ```
 
-`save` returns the same `Blob` for equal contents under one claim, and `open` returns the contents. Nothing removes a blob by itself. `retain` keeps the blobs you pass and removes the others. It needs a claim on the whole environment, as another writer could be about to record one.
+- Let the closure decide and start nothing, as it can run again. Its second value is the result of `revise`
+- Nothing is written when the value stays the same
+- After a lost reply, a revision counts once, also when another program wrote right behind it. After more than one such write, it can run again
+- Record an operation ID with a change that counts or appends, so that the closure recognizes it
+- `remove` erases the value. An empty record stays, so that a program writing at the same moment loses nothing
+- `read_dated` adds the time at which the store received the value, by its own clock
+- With a key, the first write seals the document for the readers of the partition around it. `share` replaces them for this document alone
+- `changes` yields at once, so read after its first item, and then once for each new version it sees. Versions between questions count as one
+- After an error, `changes` goes on with the next question
+- PostgreSQL and local files tell of a write at once. All stores are asked again after the interval you state
 
-Events of a log are numbered from 1. `extend` ends the previous writer, even a running one, and continues its numbers. Its next `append` returns `StateFailure::Ended`. Record the log that `extend` returns before you append, or the next writer starts without those events. Readers see events of the writers their copy of the log names.
+## [05]-[EXCHANGE]
 
-- `append` stores its events together and returns the last number, once its claim is confirmed to stand
-- After `StateFailure::Ended` the next writer may have those events or not
-- After `StateFailure::Store` the next `append`, also of `&[]`, first completes the failed one. Do not pass its events again
-- `close` ends the writer for good. `end()` of the log it returns is the final number
-- `last` reads the number of the last stored event, also after a writer died
-- `events` reports a missing entry as `StateFailure::Altered`
+Teams can lend each other databases, buckets or addresses while none reads the state of another. Each environment publishes what it offers and what it uses in a partition that all of them can read. Producers keep a `Ledger` in their own state, and seal each login for the readers of its consumer.
 
-## [04]-[STORES]
+Implement `Exchange` for the kind of object you lend. Environments, objects, machines and servers are strings unless you state another type, and demands count connections.
+
+```rust
+use core::num::Saturating;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zirbana_state::exchange::{Borrowing, Connection, ContractId, Exchange, Holding, Home, Ledger, Lending, Offer, Participant, Task, Use};
+use zirbana_state::{Scope, StateFailure};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Databases;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Login {
+    user: String,
+    password: String,
+}
+
+impl Exchange for Databases {
+    type Terms = Access;
+    type Supply = String;
+    type Credential = Login;
+
+    fn draw(_server: &String, _terms: &Access, generation: Uuid) -> Login { Login { user: format!("login_{}", generation.simple()), password: Uuid::new_v4().to_string() } }
+}
+
+pub async fn lend(
+    studio: &Participant<Databases>,
+    ledger: Ledger<Databases>,
+    save: impl AsyncFn(&Ledger<Databases>) -> Result<(), StateFailure>,
+    perform: impl AsyncFnOnce(Vec<Task<Databases>>) -> Vec<Result<Task<Databases>, StateFailure>>,
+) -> Result<(Ledger<Databases>, Vec<StateFailure>), StateFailure> {
+    let orders = "orders".to_owned();
+    let lent = Lending {
+        scope: Scope::write([&orders]),
+        offers: vec![Offer { object: orders.clone(), terms: Access::Read, consumers: BTreeSet::from(["shop".to_owned()]) }],
+        homes: BTreeMap::from([(orders, Home { server: "db-1".to_owned(), supply: Some("postgres://10.0.0.5/orders".to_owned()) })]),
+    };
+    studio.reconcile(ledger, &lent, save, perform).await
+}
+
+pub async fn deploy(shop: &Participant<Databases>, orders: ContractId<String>, start: impl AsyncFn(Connection<Databases>)) -> Result<(), Box<dyn Error>> {
+    let api = "api".to_owned();
+    let borrowed = |holding| Borrowing {
+        scope: Scope::write([&api]),
+        uses: BTreeMap::from([((api.clone(), orders.clone()), Use { on: BTreeSet::from(["web".to_owned()]), demand: Saturating(5), holding, yields: false })]),
+    };
+    let deployment = shop.begin(&borrowed(Holding::Awaited)).await?;
+    let connections = deployment.supply(&api, [&orders]).await?;
+    let taken = connections.values().map(|connection| connection.receipt.generation).collect();
+    for connection in connections.into_values() {
+        start(connection).await;
+    }
+    shop.publish(&borrowed(Holding::Taken(taken))).await?;
+    Ok(())
+}
+```
+
+`Participant` describes one environment: its name, the readers of its state, its `hosts` and the `Partition` that all environments share. The `key` of that partition opens the logins issued to this environment. Name every machine the environment declares in `hosts`, with `None` for one you could not observe.
+
+### [05.1]-[BORROWING]
+
+Before the producer knows of a use, `deploy` announces it and ends with `Absence::Unissued`. After the next `lend`, `deploy` starts the program. Take the `ContractId` from `Participant::read` and `Reading::offers`. It changes with the terms.
+
+- `begin` adds the uses of the programs you are about to start, and ends none
+- `Use::yields` marks a program that runs on only because others use it. The ledger keeps its login like any other
+- Producers decide whether a use with `yields` holds a program of their own
+- Logins it announced stay until the next `publish`, also when your deployment is killed after a program started
+- `supply` asks the producer again right before the start. When the store does not answer, it returns the login that was announced
+- `publish` states every use of the programs in `scope`, and an omitted one ends. Call it once all of them run
+- `begin` announces again when a producer replaced a login in between. Drop its future to give up
+- Keep a use with `Holding::Taken` and no machines for each release a rollback can return to
+- Store the `Receipt` of a connection with the program. When `Reading::import` returns another one, release the program again
+- `Exchange::fingerprint` decides which changes of a supply count. Leave out what a running program follows by itself
+
+### [05.2]-[LENDING]
+
+`reconcile` records the ledger with `save`, publishes it and only then hands the tasks to `perform`. `Effect::Issue` creates the login of a task on `server`, or changes it to the stated demand. `Effect::End` removes the login and its sessions. Return each task you completed, or its error. Errors come back beside the ledger, and their tasks return with the next call. Both effects can repeat after an interruption.
+
+| [INDEX] | [EVENT]                                       | [RESULT]                                                                   |
+| :-----: | :-------------------------------------------- | :------------------------------------------------------------------------- |
+|  [01]   | `Ledger::rotate`, or `Home` on another server | Next login beside the present one, which ends once no program uses it      |
+|  [02]   | Reader of the consumer left                   | Next login too. Readers who joined open the present one                    |
+|  [03]   | Offer left the declaration                    | Programs that use the object keep it, and no other can start to            |
+|  [04]   | `Ledger::revoke`                              | Logins end at once, for as long as the declaration offers the object to it |
+|  [05]   | `Ledger::restore`                             | Undoes `revoke` for the terms you still offer. The next use gets a login   |
+|  [06]   | Last use left the publication                 | Login ends, and `Lease::unused` holds since when                           |
+|  [07]   | Publication of the consumer cannot be read    | Nothing changes for it, except by `revoke`                                 |
+
+- `observe` returns the ledger as `reconcile` would record it. Read demands and firewall sources there before you change a server
+- `Lease::sources` names the hosts on which programs use a login, and `Lease::hosts` all of the consumer, as a gateway can stand between them
+- `Lease::holders` names those that use one login or may be starting with it. Keep what the server does for that login alone until nobody is left
+- `Ledger::observe` takes a `Reading` you already have, and `Ledger::offers` gives what the ledger offers now. Both serve a list for people
+- `is_reconciled` tells a program that watches `changes` whether a call of `reconcile` has something to do
+- `Home::supply` can be `None` when you did not observe the server
+- Without a `Home::supply`, a published login keeps its supply, and a newer one waits until you observe the server
+- `Reading::supplies` has what you published last, with the login it belongs to
+- `resupply` publishes another address or member without the ledger. `share` publishes the readers after they changed
+- `Ledger::vacate` drops the logins of a server that is gone, as nobody can end them there
+
+### [05.3]-[TRUST]
+
+Give each environment a credential for the store that reads all publications and writes its own, the object `<root>/<environment>`. The first publication also tries on that object whether the store refuses stale writes, so it needs no other. Whoever can write a publication speaks for that environment. In the name of a consumer, that decides who opens the next login and which hosts the producer lets in. In the name of a producer, it decides to which server the consumers send their logins.
+
+Publications are plain text but for the logins. A consumer can use an object longer than its producer likes, or state more demand than it needs. Bound the demand in `perform`, and end such a use with `revoke`.
+
+After you rename an object or a program, set `Participant::renames` to a function from the former to the current address. Reading and publishing then follow it, and a renamed program keeps what it used.
+
+## [06]-[STORES]
 
 | [INDEX] | [STORE]              | [VALUE]                                                       |
 | :-----: | :------------------- | :------------------------------------------------------------ |
@@ -150,19 +328,19 @@ Events of a log are numbered from 1. `extend` ends the previous writer, even a r
 |  [04]   | Azure Blob Storage   | `MicrosoftAzure`, feature `azure` of `object_store`           |
 |  [05]   | PostgreSQL 13        | `Postgres::open(options)`, feature `postgres` of this package |
 
-Create the bucket or database yourself. Its credential must read, write, list and delete objects under `root`. PostgreSQL needs `CREATE` on the schema `public` for the table `state_records`. Each environment is a prefix, so one bucket or database can hold many. Stores without conditional writes, such as Backblaze B2, are refused at the first claim.
+Create the bucket or database yourself. Its credential must read, write, list and delete objects under `root`. PostgreSQL needs `CREATE` on the schema `public` for the table `state_records`. Each partition is a prefix, so one bucket or database can hold many. Stores without conditional writes, such as Backblaze B2, are refused at the first claim or document.
 
 No earlier version of a value is kept, so a wrong value or a deleted object is final. Turn on versioning in the bucket with a lifecycle rule for old versions, or back up the database or folder. To go back, stop every program and restore one version of `head` with the objects it names. Compare restored state with the real servers before a program acts on it.
 
-`origin.transfer(&destination, &holder)` moves an environment into another store and closes the origin. Repeat it after an interruption. Without a key for the destination, it holds plain text there. `location()` returns an identity that changes with each move, `None` before initialization and an error while arriving or after departure.
+To change the store, use [`transfer`](#02-claims). Without a key for the destination, the state is plain text there. `location()` returns an identity that changes with each move, `None` before initialization and an error while arriving or after departure.
 
-## [05]-[REVIEWED_PLANS]
+## [07]-[REVIEWED_PLANS]
 
 While a person reviews a plan, nobody should hold a claim. Save `inspect().state.within(&scope).basis()` with the plan, a fingerprint of each value. Later claim the same scope and pass it to `require_basis`, which names the first address that changed. Its closure can accept what an interrupted run of the same plan wrote.
 
 To return to earlier values, keep a copy with `draft.release(revision, addresses)` inside `update`, and read it with `applied`. Copies stay until `draft.forget`.
 
-## [06]-[ENCRYPTION]
+## [08]-[ENCRYPTION]
 
 Without `key`, everything is plain text, and local files have mode `0600`. With one, values, addresses and copies are encrypted.
 
@@ -174,12 +352,12 @@ use std::sync::Arc;
 
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
-use zirbana_state::{Environment, StateKey};
+use zirbana_state::{Partition, StateKey};
 
-pub fn production() -> Result<Environment, Box<dyn Error>> {
+pub fn production() -> Result<Partition, Box<dyn Error>> {
     let bucket = AmazonS3Builder::from_env().with_bucket_name("shop-state").build()?;
     let key: StateKey = std::fs::read_to_string("key.txt")?.parse()?;
-    Ok(Environment { store: Arc::new(bucket), root: Path::from("shop/production"), key: Some(Arc::new(key)), .. })
+    Ok(Partition { store: Arc::new(bucket), root: Path::from("shop/production"), key: Some(Arc::new(key)), .. })
 }
 ```
 

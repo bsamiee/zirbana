@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::development::cleanup::{EngineFiles, plan};
 use zirbana_deployment::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
-use zirbana_deployment::machines::bootstrap::timer;
+use zirbana_deployment::machines::bootstrap::{EngineFiles, timer};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Entry;
@@ -31,7 +30,7 @@ impl Unit {
     fn files(self, services: &ServiceManager, home: EngineHome<'_>) -> Result<BTreeMap<PathBuf, Entry>, Box<dyn Error>> {
         let running = |program: &Path| Service { id: ServiceId::new(format!("{RESOURCE_PREFIX}sync"), Scope::User), program: program.display().to_string(), .. };
         Ok(match self {
-            Self::Timer => services.files(&timer(home)?)?,
+            Self::Timer => services.files(&timer(home, services.manager)?)?,
             Self::ProbedDaemon => {
                 let local = daemons::local(r#"{"id":"daemon:relay","command":["/opt/relay"],"keep":{"ready":{"exec":["test","-e","/run/relay"],"within":"30s"}}}"#)?;
                 let daemon = local.daemons.first().ok_or("relay daemon")?;
@@ -60,7 +59,7 @@ async fn only_engines_unreferenced_by_installed_units_can_be_removed(
 ) -> Result<(), Box<dyn Error>> {
     let folder = tempfile::TempDir::new()?;
     let home = folder.path().join("a&b<c> d $v%1");
-    let (services, engine_home) = (ServiceManager { manager: native, ..manager(Machine::Local, &home) }, EngineHome::User(&home));
+    let (services, engine_home) = (ServiceManager { manager: native, ..manager(Machine::LOCAL, &home) }, EngineHome::User(&home));
     let install = |(path, entry): (PathBuf, Entry)| {
         fs_err::create_dir_all(path.with_file_name(""))?;
         match entry {
@@ -76,7 +75,7 @@ async fn only_engines_unreferenced_by_installed_units_can_be_removed(
     let current = current.map(|version| engine_home.path(Location::Engine { version }));
     let installed = services.installed(RESOURCE_PREFIX, Scope::User).await.map_err(DeploymentError::from)?;
     let held = EngineFiles { current, engines: engines.into(), services: installed };
-    assert_eq!(plan(engine_home, &held), unused.iter().copied().map(str::to_owned).collect::<BTreeSet<_>>(), "{held:?}");
+    assert_eq!(held.unused(engine_home), unused.iter().copied().map(str::to_owned).collect::<BTreeSet<_>>(), "{held:?}");
     Ok(())
 }
 

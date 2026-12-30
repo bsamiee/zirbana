@@ -13,7 +13,7 @@ use validated::Validated;
 use crate::decoding::Peeked;
 use crate::errors::{Refusal, Site};
 use crate::names::VariableName;
-use crate::reference::Producer;
+use crate::reference::{Definition, Producer, Rewrite, Rewriter};
 use crate::resource::connection::{Encoding, Interface, Property};
 use crate::schema::{Annotation, builder, record};
 
@@ -119,6 +119,21 @@ where SettingValue: From<T>
     fn from(value: T) -> Self { Self::Literal(value.into()) }
 }
 
+impl<Owner> Rewrite<Owner> for Expression {
+    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
+        match self {
+            Self::Literal(SettingValue::Text(text)) => Self::Literal(SettingValue::Text(rewriter.private(text))),
+            Self::Output(output) => Self::Output(Rewrite::<Definition>::rewritten(output, rewriter)),
+            Self::LocalValue(value) => Self::LocalValue(Rewrite::<Definition>::rewritten(value, rewriter)),
+            Self::Join(join) => Self::Join(Rewrite::<Definition>::rewritten(join, rewriter)),
+            Self::Json { value } => Self::Json { value: Rewrite::<Definition>::rewritten(value, rewriter) },
+            Self::Toml { value } => Self::Toml { value: Rewrite::<Definition>::rewritten(value, rewriter) },
+            Self::Base64 { value } => Self::Base64 { value: Rewrite::<Definition>::rewritten(value, rewriter) },
+            Self::Secret(_) | Self::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) => self,
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Expression {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -154,7 +169,7 @@ impl<'de> Deserialize<'de> for Expression {
 
 // --- [TREES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, crate::Rewrite)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "Tree", transform = Annotation::Tree, description = "Structured data: an object, a list, a number, `null`, or a value that keeps its type.")]
 pub enum Tree<Leaf = Expression> {

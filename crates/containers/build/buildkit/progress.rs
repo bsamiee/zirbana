@@ -1,57 +1,59 @@
+use core::error::Error;
+use core::iter;
+use core::mem::take;
 use std::collections::{BTreeMap, VecDeque};
+use std::error::Report;
 
-use bollard_buildkit_proto::google::protobuf::Timestamp;
+use bollard_buildkit_proto::google::{protobuf::Timestamp, rpc};
 use bollard_buildkit_proto::moby::buildkit::v1::{SolveResponse, StatusResponse, Vertex, VertexLog, VertexStatus, VertexWarning};
 use itertools::Itertools;
-use secrecy::{ExposeSecret, SecretString};
-use tonic::{Response, Status};
-use zirbana_docker::containers::output::Stream;
+use prost::Message;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Deserializer;
+use tonic::{Code, Status};
+use zirbana_docker::output::Stream;
 use zirbana_docker::progress::{Event, Observer, Reporter, Step};
 
 use crate::errors::BuildError;
-use crate::secrets::Redaction;
+use crate::secrets::Mask;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Operation {
     step: Step,
-    unmasked: BTreeMap<Stream, Vec<u8>>,
+    unprinted: BTreeMap<Stream, Vec<u8>>,
     printed: VecDeque<u8>,
     ending: Option<Event>,
-    error: Option<SecretString>,
+    error: Option<String>,
+    has_inputs: bool,
 }
 
 impl Operation {
-    const fn new(step: Step) -> Self { Self { step, unmasked: BTreeMap::new(), printed: VecDeque::new(), ending: None, error: None } }
+    const fn new(step: Step) -> Self { Self { step, unprinted: BTreeMap::new(), printed: VecDeque::new(), ending: None, error: None, has_inputs: false } }
 
     fn print(&mut self, reporter: &Reporter, stream: Stream, shown: &[u8]) {
-        const KEPT: usize = 64 * 1024;
-        let (_, end) = shown.split_at(shown.len().saturating_sub(KEPT));
-        self.printed.retain_back(KEPT - end.len());
+        const LIMIT: usize = 64 * 1024;
+        let (_, end) = shown.split_at(shown.len().saturating_sub(LIMIT));
+        self.printed.retain_back(LIMIT - end.len());
         self.printed.extend(end);
         reporter.print(&self.step, stream, shown);
     }
 
-    fn flush(&mut self, reporter: &Reporter, redaction: &Redaction<'_>) {
-        for (stream, mut unmasked) in core::mem::take(&mut self.unmasked) {
-            redaction.bytes(&mut unmasked);
-            self.print(reporter, stream, &unmasked);
-        }
-    }
+    fn flush(&mut self, reporter: &Reporter, mask: &Mask) { take(&mut self.unprinted).into_iter().for_each(|(stream, unprinted)| self.print(reporter, stream, &mask.bytes(&unprinted))) }
 }
 
-pub(super) struct Progress<'build> {
+pub(super) struct Progress {
     build: Step,
     reporter: Reporter,
-    redaction: &'build Redaction<'build>,
+    mask: Mask,
     operations: BTreeMap<String, Operation>,
 }
 
-impl<'build> Progress<'build> {
-    pub(super) fn new(name: &str, observer: Option<Observer>, redaction: &'build Redaction<'build>) -> Self {
+impl Progress {
+    pub(super) fn new(name: &str, observer: Option<Observer>, mask: Mask) -> Self {
         let (build, reporter) = (Step::new(name), Reporter::new(observer));
         reporter.report(&build, Event::Started);
-        Self { build, reporter, redaction, operations: BTreeMap::new() }
+        Self { build, reporter, mask, operations: BTreeMap::new() }
     }
 
     // --- [REPORTS]
@@ -64,28 +66,28 @@ impl<'build> Progress<'build> {
         warnings.into_iter().for_each(|warning| self.warn(warning));
         for operation in self.operations.values_mut() {
             if let Some(ending) = operation.ending.take() {
-                operation.flush(&self.reporter, self.redaction);
+                operation.flush(&self.reporter, &self.mask);
                 self.reporter.report(&operation.step, ending);
             }
         }
     }
 
-    fn operation(&mut self, digest: &str) -> (&mut Operation, &Reporter) {
-        (self.operations.entry(digest.to_owned()).or_insert_with(|| Operation::new(self.build.part(digest, digest))), &self.reporter)
+    fn operation(&mut self, digest: &str) -> (&mut Operation, &Reporter, &Mask) {
+        (self.operations.entry(digest.to_owned()).or_insert_with(|| Operation::new(self.build.part(digest, digest))), &self.reporter, &self.mask)
     }
 
-    fn observe(&mut self, Vertex { digest, name, started, completed, cached, error, .. }: Vertex) {
-        let (step, reason) = (self.build.part(&digest, &self.redaction.text(name.into())), self.redaction.text(error.as_str().into()).into_owned());
-        let (operation, reporter) = self.operation(&digest);
-        operation.step = step;
+    fn observe(&mut self, Vertex { digest, inputs, name, started, completed, cached, error, .. }: Vertex) {
+        let step = self.build.part(&digest, &self.mask.text(&name));
+        let (operation, reporter, mask) = self.operation(&digest);
+        (operation.step, operation.has_inputs) = (step, !inputs.is_empty());
         started.into_iter().for_each(|_| reporter.report(&operation.step, Event::Started));
-        operation.ending = completed.map(|_| Some(reason).filter(|reason| !reason.is_empty()).map_or(Event::Completed { cached }, |reason| Event::Failed { reason }));
-        operation.error = Some(error).filter(|error| !error.is_empty()).map(SecretString::from);
+        operation.error = Some(mask.text(&error)).filter(|error| !error.is_empty());
+        operation.ending = completed.map(|_| operation.error.clone().map_or(Event::Completed { cached }, |reason| Event::Failed { reason }));
     }
 
     fn transfer(&mut self, VertexStatus { id, vertex, current, total, completed, .. }: VertexStatus) {
-        let id = self.redaction.text(id.into()).into_owned();
-        let (operation, reporter) = self.operation(&vertex);
+        let (operation, reporter, mask) = self.operation(&vertex);
+        let id = mask.text(&id);
         let step = operation.step.part(&id, &id);
         let advanced = (current > 0).then(|| Event::advanced(current, total));
         let events = [Some(Event::Started), advanced, completed.map(|_| Event::Completed { cached: false })];
@@ -98,51 +100,92 @@ impl<'build> Progress<'build> {
             STDOUT => Stream::Stdout,
             _ => Stream::Stderr,
         };
-        let redaction = self.redaction;
-        let (operation, reporter) = self.operation(&vertex);
-        let held = operation.unmasked.entry(stream).or_default();
-        held.append(&mut msg);
-        let unmasked = redaction.chunk(held);
-        let shown = core::mem::replace(held, unmasked);
+        let (operation, reporter, mask) = self.operation(&vertex);
+        let unprinted = operation.unprinted.entry(stream).or_default();
+        unprinted.append(&mut msg);
+        let shown = mask.chunk(unprinted);
         operation.print(reporter, stream, &shown);
     }
 
     fn warn(&mut self, VertexWarning { vertex, short, detail, url, .. }: VertexWarning) {
-        let text = core::iter::once(short).chain(detail).map(|line| self.redaction.text(String::from_utf8_lossy(&line)).into_owned()).join("\n");
-        let url = Some(self.redaction.text(url.into()).into_owned()).filter(|url| !url.is_empty());
-        let (operation, reporter) = self.operation(&vertex);
+        let (operation, reporter, mask) = self.operation(&vertex);
+        let text = iter::once(short).chain(detail).map(|line| String::from_utf8_lossy_owned(mask.bytes(&line))).join("\n");
+        let url = Some(mask.text(&url)).filter(|url| !url.is_empty());
         reporter.report(&operation.step, Event::Warning { text, url });
     }
 
     // --- [COMPLETION]
 
-    pub(super) fn finish(mut self, answer: Result<Result<Response<SolveResponse>, Status>, BuildError>) -> Result<SolveResponse, BuildError> {
-        self.operations.values_mut().for_each(|operation| operation.flush(&self.reporter, self.redaction));
-        let outcome = answer.and_then(|answer| match answer {
-            Ok(answer) => {
-                for Operation { step, error, .. } in self.operations.values() {
-                    if let Some(error) = error {
-                        let error = self.redaction.text(error.expose_secret().into());
-                        tracing::warn!(build = self.build.name.as_str(), step = step.name.as_str(), %error, "BuildKit finished the build without this step");
-                    }
-                }
-                Ok(answer.into_inner())
-            }
-            Err(status) => Err(self.failure(status)),
+    pub(super) fn finish(mut self, answer: Result<SolveResponse, Status>) -> Result<SolveResponse, BuildError> {
+        self.operations.values_mut().for_each(|operation| operation.flush(&self.reporter, &self.mask));
+        let outcome = answer.map_err(|status| self.failure(&status)).inspect(|_| {
+            let omitted = self.operations.values().filter_map(|operation| Some((&operation.step.name, operation.error.as_ref()?)));
+            omitted.for_each(|(step, error)| tracing::warn!(build = self.build.name.as_str(), step = step.as_str(), %error, "BuildKit finished the build without this step"));
         });
         self.reporter.report(&self.build, Event::from(&outcome));
         outcome
     }
 
-    fn failure(&mut self, status: Status) -> BuildError {
-        let errors = self.operations.iter().filter_map(|(digest, operation)| Some((digest, operation.error.as_ref()?.expose_secret())));
-        let failed = errors.filter(|(_, error)| status.message().contains(*error)).max_by_key(|(_, error)| (status.message().ends_with(*error), error.len()));
-        let failed = failed.map(|(digest, error)| (digest.clone(), error.rsplit_once("exit code: ").and_then(|(_, code)| code.trim().parse().ok())));
-        let (name, (operation, code)) = (self.build.name.clone(), failed.and_then(|(digest, code)| Some((self.operations.remove(&digest)?, code))).unzip());
-        let (step, output) = operation.map(|Operation { step, mut printed, .. }| (step.name, String::from_utf8_lossy(printed.make_contiguous()).trim().into())).unzip();
-        match (step, code.flatten()) {
-            (Some(step), Some(code)) => BuildError::Command { name, step, code, output: output.unwrap_or_default() },
-            (step, _) => BuildError::Solve { name, step, output: output.unwrap_or_default(), status: Box::new(self.redaction.status(status)) },
+    fn failure(&mut self, status: &Status) -> BuildError {
+        const UNKNOWN_EXIT: u32 = 255;
+        let (name, reason) = (self.build.name.clone(), self.mask.text(&reason(status)).into());
+        let details = rpc::Status::decode(status.details()).unwrap_or_default().details;
+        let detail = |kind: &str| details.iter().rfind(|detail| detail.type_url.rsplit('/').next() == Some(kind)).map(|detail| detail.value.as_slice());
+        let exit = detail("gatewayapi.ExitMessage+json").and_then(read::<Exit>).map(|exit| exit.code);
+        let failed = detail("errdefs.Vertex+json").and_then(read::<Failed>).and_then(|vertex| self.operations.remove(&vertex.digest));
+        let located = detail("errdefs.Source+json").and_then(read::<Located>);
+        let failed = failed.map(|Operation { step, mut printed, has_inputs, .. }| (step.name, String::from_utf8_lossy(printed.make_contiguous()).trim().into(), has_inputs));
+        let line = located.as_ref().and_then(|located| Some(located.ranges.first()?.start.line));
+        match (status.code(), failed, exit, located) {
+            (code, ..) if status.source().is_some() || matches!(code, Code::Unavailable | Code::Cancelled) => BuildError::Connection { reason },
+            (Code::ResourceExhausted, ..) => BuildError::Exhausted { name, reason },
+            (_, Some((step, output, _)), Some(code), _) if code != UNKNOWN_EXIT => BuildError::Command { name, step, code, output },
+            (_, Some((step, _, true)), None, _) => BuildError::Dockerfile { name, step: Some(step), line, reason },
+            (_, None, _, Some(_)) => BuildError::Dockerfile { name, step: None, line, reason },
+            (_, Some((step, output, _)), ..) => BuildError::Solve { name, step: Some(step), reason, output },
+            (_, None, ..) => BuildError::Solve { name, step: None, reason, output: "".into() },
         }
+    }
+}
+
+// --- [FAILURES]
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct Exit {
+    code: u32,
+}
+
+#[derive(Deserialize)]
+struct Failed {
+    digest: String,
+}
+
+#[derive(Deserialize)]
+struct Located {
+    #[serde(default)]
+    ranges: Vec<Range>,
+}
+
+#[derive(Deserialize)]
+struct Range {
+    start: Position,
+}
+
+#[derive(Deserialize)]
+struct Position {
+    #[serde(default)]
+    line: usize,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn read<T: DeserializeOwned>(detail: &[u8]) -> Option<T> { serde_path_to_error::deserialize(&mut Deserializer::from_slice(detail)).ok() }
+
+pub(super) fn reason(status: &Status) -> String {
+    match (status.source(), status.message()) {
+        (Some(cause), _) => Report::new(cause).to_string(),
+        (None, "") => status.code().to_string(),
+        (None, message) => message.to_owned(),
     }
 }

@@ -1,6 +1,3 @@
-use core::error::Error;
-use core::hash::{Hash, Hasher};
-use core::net::{Ipv4Addr, Ipv6Addr};
 use core::{fmt, iter, num::NonZero, str::FromStr, time::Duration};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -9,11 +6,8 @@ use std::{env, sync::Arc};
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use futures::{FutureExt, future::BoxFuture};
-use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, SerializeAs};
 use tokio::{task, time::timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,20 +16,13 @@ use tokio::{task, time::timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Host {
-    name: Name,
+    name: url::Host<Cow<'static, str>>,
     port: Option<NonZero<u16>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
-enum Name {
-    Domain(Cow<'static, str>),
-    Ipv4(Ipv4Addr),
-    #[display("[{_0}]")]
-    Ipv6(Ipv6Addr),
-}
-
 impl Host {
-    pub const DOCKER_HUB: Self = Self { name: Name::Domain(Cow::Borrowed("docker.io")), port: None };
+    pub const DOCKER_HUB: Self = Self { name: url::Host::Domain(Cow::Borrowed("docker.io")), port: None };
+    pub const GITHUB: Self = Self { name: url::Host::Domain(Cow::Borrowed("ghcr.io")), port: None };
 
     fn read(text: &str) -> Option<Self> {
         let lowercase = text.to_ascii_lowercase();
@@ -48,15 +35,20 @@ impl Host {
             Some(_) | None => (address, None),
         };
         let unbracketed = name.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(name);
-        let name = unbracketed.parse().map(Name::Ipv6).or_else(|_| name.parse().map(Name::Ipv4)).unwrap_or_else(|_| Name::Domain(name.to_owned().into()));
+        let name = unbracketed.parse().map(url::Host::Ipv6).or_else(|_| name.parse().map(url::Host::Ipv4)).unwrap_or_else(|_| url::Host::Domain(name.to_owned().into()));
         Some(Self { name, port })
+    }
+
+    pub(crate) fn mirror(&self) -> Option<Self> {
+        const GOOGLE: Host = Host { name: url::Host::Domain(Cow::Borrowed("mirror.gcr.io")), port: None };
+        (*self == Self::DOCKER_HUB).then_some(GOOGLE)
     }
 
     pub(crate) fn is_loopback(&self) -> bool {
         match &self.name {
-            Name::Domain(name) => name == "localhost",
-            Name::Ipv4(address) => address.is_loopback(),
-            Name::Ipv6(address) => address.is_loopback(),
+            url::Host::Domain(name) => name == "localhost",
+            url::Host::Ipv4(address) => address.is_loopback(),
+            url::Host::Ipv6(address) => address.is_loopback(),
         }
     }
 }
@@ -64,7 +56,7 @@ impl Host {
 impl From<&Reference> for Host {
     fn from(reference: &Reference) -> Self {
         let registry = reference.registry();
-        Self::read(registry).unwrap_or_else(|| Self { name: Name::Domain(registry.to_ascii_lowercase().into()), port: None })
+        Self::read(registry).unwrap_or_else(|| Self { name: url::Host::Domain(registry.to_ascii_lowercase().into()), port: None })
     }
 }
 
@@ -75,8 +67,8 @@ impl FromStr for Host {
         const REPOSITORY: &str = "library/image";
         let names_registry = || format!("{text}/{REPOSITORY}").parse::<Reference>().is_ok_and(|reference| reference.repository() == REPOSITORY);
         let host = Self::read(text).filter(|host| match host.name {
-            Name::Domain(_) => names_registry(),
-            Name::Ipv4(_) | Name::Ipv6(_) => true,
+            url::Host::Domain(_) => names_registry(),
+            url::Host::Ipv4(_) | url::Host::Ipv6(_) => true,
         });
         host.ok_or_else(|| InvalidHost(text.to_owned()))
     }
@@ -99,44 +91,19 @@ pub trait Credentials: fmt::Debug + Send + Sync {
     fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>>;
 }
 
-#[derive(derive_more::Debug, Clone, Deserialize, Serialize)]
-#[serde(remote = "Self")]
+#[derive(derive_more::Debug, Clone)]
 pub enum Credential {
-    Password(#[debug(skip)] String, #[serde(serialize_with = "expose")] SecretString),
-    Identity(#[serde(serialize_with = "expose")] SecretString),
-}
-
-impl SerializeAs<Self> for Credential {
-    fn serialize_as<S: Serializer>(credential: &Self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(credential, serializer) }
-}
-
-impl<'de> DeserializeAs<'de, Self> for Credential {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { Self::deserialize(deserializer) }
+    Password(#[debug(skip)] String, SecretString),
+    Identity(SecretString),
 }
 
 impl Credential {
-    fn basic(&self) -> (&str, &str) {
+    #[must_use]
+    pub fn basic(&self) -> (&str, &str) {
         match self {
             Self::Password(user, password) => (user, password.expose_secret()),
             Self::Identity(token) => ("00000000-0000-0000-0000-000000000000", token.expose_secret()),
         }
-    }
-}
-
-impl PartialEq for Credential {
-    fn eq(&self, other: &Self) -> bool { self.basic() == other.basic() }
-}
-
-impl Eq for Credential {}
-
-impl Hash for Credential {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.basic().hash(state) }
-}
-
-impl From<&Credential> for RegistryAuth {
-    fn from(credential: &Credential) -> Self {
-        let (user, password) = credential.basic();
-        Self::Basic(user.to_owned(), password.to_owned())
     }
 }
 
@@ -146,7 +113,17 @@ pub enum CredentialError {
     #[error("the credential for registry `{host}` cannot be read from `{}` or Docker's `config.json`. Correct its entry or the helper it names, or run `docker login {host}`", AuthConfig::VARIABLE)]
     DockerConfig { host: Host, source: Arc<io::Error> },
     #[error("no credential for registry `{host}` could be obtained")]
-    Provider { host: Host, source: Arc<dyn Error + Send + Sync> },
+    Provider { host: Host, source: Arc<io::Error> },
+}
+
+impl CredentialError {
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::DockerConfig { .. } => ErrorKind::PermissionDenied,
+            Self::Provider { source, .. } => source.kind(),
+        }
+    }
 }
 
 // --- [DOCKER_CONFIG]
@@ -203,7 +180,3 @@ impl Credentials for AuthConfig {
         .boxed()
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn expose<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }

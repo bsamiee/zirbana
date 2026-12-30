@@ -1,10 +1,13 @@
+use core::future::{pending, ready};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{assert_matches, num::NonZero};
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::interceptors::AfterDeserializationInterceptorContextRef;
-use aws_sdk_s3::config::{ConfigBag, Intercept, RequestChecksumCalculation, ResponseChecksumValidation, RuntimeComponents};
+use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::BoxError;
 use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_s3::primitives::ByteStream;
@@ -16,15 +19,13 @@ use rstest::rstest;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana_docker_tests::Service;
-use zirbana_object_storage::buckets::Enforcement;
-use zirbana_object_storage::tenants::{Engine, Server};
-use zirbana_object_storage::{BucketError, ObjectProperty, RestoreConditions};
+use zirbana_object_storage::servers::Engine;
+use zirbana_object_storage::{BucketError, Enforcement, ObjectProperty, RestoreConditions};
 
-use super::{Failure, config, intact};
+use super::{Failure, MULTIPART, bucket_on};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const MULTIPART: usize = 20 * 1024 * 1024;
 const KEY: &str = "row";
 const COMPETING: &[u8] = b"another writer";
 
@@ -60,30 +61,17 @@ impl HttpConnector for ConcurrentWriter {
     }
 }
 
-#[derive(Debug)]
-struct LostUploadReply;
+#[derive(Debug, Default)]
+struct LostConnection(AtomicBool);
 
-impl Intercept for LostUploadReply {
-    fn name(&self) -> &'static str { stringify!(LostUploadReply) }
+impl Intercept for LostConnection {
+    fn name(&self) -> &'static str { stringify!(LostConnection) }
 
     fn read_after_deserialization(&self, context: &AfterDeserializationInterceptorContextRef<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
-        match context.output_or_error().ok().and_then(|output| output.downcast_ref::<PutObjectOutput>()) {
-            Some(_) => Err("lost reply after storing the object".into()),
-            None => Ok(()),
-        }
+        let is_stored = context.output_or_error().is_ok_and(|output| output.downcast_ref::<PutObjectOutput>().is_some());
+        let is_lost = self.0.fetch_or(is_stored, Ordering::Relaxed) || is_stored;
+        (!is_lost).ok_or_else(|| "the connection was lost once the object was stored".into())
     }
-}
-
-async fn bucket_on(engine: Engine, start: fn(&str, &str) -> io::Result<Service>) -> Result<(Server, String), Failure> {
-    let [id, secret, bucket] = core::array::from_fn(|_| Uuid::new_v4().simple().to_string());
-    let endpoint = start(&id, &secret)?.url();
-    let settings = config(&endpoint, &id, &secret, &intact())
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
-        .build();
-    let server = Server::new(engine, &settings);
-    server.storage().s3().create_bucket().bucket(&bucket).send().await?;
-    Ok((server, bucket))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -109,7 +97,7 @@ async fn a_write_after_the_last_read_survives_the_restore(#[case] engine: Engine
             }
             None => None,
         };
-        let plan = storage.plan_bucket_restore(&bucket, archive.path(), bound).await?;
+        let plan = storage.stage_bucket(&bucket, archive.path(), bound).await?;
         assert_eq!(select(plan.conditions()), Some(Enforcement::Supported), "{engine:?} {method} review");
         let response = Arc::new(OnceLock::new());
         let recorded = Arc::clone(&response);
@@ -126,7 +114,7 @@ async fn a_write_after_the_last_read_survives_the_restore(#[case] engine: Engine
             })
         });
         let contested = storage.configured(|builder| builder.http_client(client));
-        let result = contested.restore_bucket(&bucket, archive.path(), &plan, bound).await;
+        let result = contested.install_bucket(archive.path(), &plan, bound).await;
         let current = s3.get_object().bucket(&bucket).key(KEY).send().await?.body.collect().await?.into_bytes();
         assert_matches!(result, Err(BucketError::Changed(_)), "{engine:?} accepted {method} over another writer");
         assert_eq!(current.as_ref(), COMPETING, "{engine:?} lost the concurrent write on {method}");
@@ -136,7 +124,7 @@ async fn a_write_after_the_last_read_survives_the_restore(#[case] engine: Engine
         Ok(())
     };
     let reviewed = Some(&b"reviewed"[..]);
-    let capture = async || storage.snapshot_bucket(&source, |_| false).await?.archive(archive.reopen()?, bound).await?.complete();
+    let capture = async || storage.snapshot_bucket(&source, |_| false).await?.capture(archive.reopen()?, bound).await?.complete();
     capture().await?;
     contest(Method::DELETE, reviewed, |review| review.remove).await?;
     let put = |body| s3.put_object().bucket(&source).key(KEY).body(body).send();
@@ -163,33 +151,33 @@ async fn a_tag_edit_invalidates_the_review_and_a_completed_addition_drops_out_on
     put("video").body(ByteStream::from(vec![7; MULTIPART])).send().await?;
     let archive = NamedTempFile::new()?;
     let bound = NonZero::<usize>::MIN;
-    let saved = storage.snapshot_bucket(&bucket, |_| false).await?.archive(archive.reopen()?, bound).await?.complete()?;
+    let saved = storage.snapshot_bucket(&bucket, |_| false).await?.capture(archive.reopen()?, bound).await?.complete()?;
     storage.delete_object(&bucket, "caption", None).await?;
     put("video").body(ByteStream::from_static(b"replacement")).send().await?;
     let extra = put("extra").body(ByteStream::from_static(b"extra")).send().await?;
-    let review = || storage.plan_bucket_restore(&bucket, archive.path(), bound);
+    let review = || storage.stage_bucket(&bucket, archive.path(), bound);
     let stale = review().await?;
     let tag = Tag::builder().key("owner").value("editor").build()?;
     let tags = Tagging::builder().tag_set(tag).build()?;
     s3.put_object_tagging().bucket(&bucket).key("extra").tagging(tags).send().await?;
-    let changed = storage.restore_bucket(&bucket, archive.path(), &stale, bound).await;
-    let held = s3.head_object().bucket(&bucket).key("extra").send().await?;
+    let changed = storage.install_bucket(archive.path(), &stale, bound).await;
+    let tagged = s3.head_object().bucket(&bucket).key("extra").send().await?;
     let etag = extra.e_tag().ok_or("the uploaded object has no ETag")?;
     assert_matches!(
         changed,
-        Err(BucketError::Changed(_)) if stale.conditions().etag_omissions.contains(&ObjectProperty::Tags) && held.e_tag() == Some(etag),
+        Err(BucketError::Changed(_)) if stale.conditions().etag_omissions.contains(&ObjectProperty::Tags) && tagged.e_tag() == Some(etag),
         "a tag-only change with the same ETag must stop the entire restore"
     );
     assert_matches!(storage.head_object(&bucket, "caption", None).await?, None, "a stale removal allowed an addition");
     let reviewed = review().await?;
-    let interrupted = storage.configured(|builder| builder.interceptor(LostUploadReply)).restore_bucket(&bucket, archive.path(), &reviewed, bound).await;
+    let interrupted = storage.configured(|builder| builder.interceptor(LostConnection::default())).install_bucket(archive.path(), &reviewed, bound).await;
     assert_matches!(interrupted, Err(BucketError::Transfer(error)) if !error.is_rejected(), "the server accepted the addition before the reply was lost");
     let remaining = review().await?;
     reviewed.covers(&remaining)?;
     assert_matches!((reviewed.conditions().add, remaining.conditions().add), (Some(_), None), "the restored caption no longer needs an absent key");
-    let restored = storage.restore_bucket(&bucket, archive.path(), &reviewed, bound).await?;
+    let restored = storage.install_bucket(archive.path(), &reviewed, bound).await?;
     assert_eq!(restored, saved, "the multipart replacement and the remaining removal must finish");
-    assert_eq!(storage.restore_bucket(&bucket, archive.path(), &reviewed, bound).await?, saved, "a fully completed restore can be retried");
+    assert_eq!(storage.install_bucket(archive.path(), &reviewed, bound).await?, saved, "a fully completed restore can be retried");
     Ok(())
 }
 
@@ -211,12 +199,12 @@ async fn a_snapshot_of_a_versioned_bucket_keeps_what_is_replaced_or_deleted_afte
     put("added", b"after").await?;
     storage.delete_object(&bucket, "deleted", None).await?;
     let is_versioned = snapshot.is_versioned();
-    snapshot.archive(archive.reopen()?, bound).await?.complete()?;
+    snapshot.capture(archive.reopen()?, bound).await?.complete()?;
 
     let copy = Uuid::new_v4().simple().to_string();
     s3.create_bucket().bucket(&copy).send().await?;
-    let plan = storage.plan_bucket_restore(&copy, archive.path(), bound).await?;
-    storage.restore_bucket(&copy, archive.path(), &plan, bound).await?;
+    let plan = storage.stage_bucket(&copy, archive.path(), bound).await?;
+    storage.install_bucket(archive.path(), &plan, bound).await?;
     for key in ["replaced", "deleted"] {
         let contents = s3.get_object().bucket(&copy).key(key).send().await?.body.collect().await?.into_bytes();
         assert_eq!(contents.as_ref(), b"before", "`{key}` as the snapshot saw it");
@@ -224,5 +212,27 @@ async fn a_snapshot_of_a_versioned_bucket_keeps_what_is_replaced_or_deleted_afte
     assert_eq!(s3.list_objects_v2().bucket(&copy).send().await?.key_count, Some(2), "an object written later is not in the copy");
     let unversioned = storage.snapshot_bucket(&copy, |_| false).await?;
     assert_eq!((is_versioned, unversioned.is_versioned()), (true, false), "whether writers may go on after the listing, in the bucket with versions and in its copy without");
+    Ok(())
+}
+
+#[rstest]
+#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
+#[case::rustfs(Engine::Rustfs, Service::rustfs)]
+#[tokio::test]
+async fn a_rehearsal_leaves_no_bucket_behind_however_it_ends(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
+    const SCRATCH: &str = "rehearsal";
+    let (server, bucket) = bucket_on(engine, start).await?;
+    let (storage, bound, [archive, damaged]) = (server.storage(), NonZero::<usize>::MIN, [NamedTempFile::new()?, NamedTempFile::new()?]);
+    let put = |bucket: &str, key: &str| storage.s3().put_object().bucket(bucket).key(key).body(ByteStream::from_static(b"row")).send();
+    put(&bucket, KEY).await?;
+    let captured = storage.snapshot_bucket(&bucket, |_| false).await?.capture(archive.reopen()?, bound).await?.complete()?;
+    fs_err::write(damaged.path(), b"no archive")?;
+
+    server.create_bucket(SCRATCH).await?;
+    put(SCRATCH, "left by a killed rehearsal").await?;
+    assert_eq!(server.rehearse(SCRATCH, archive.path(), bound, pending()).await?, Some(captured));
+    assert_eq!(server.rehearse(SCRATCH, archive.path(), bound, ready(())).await?, None, "a rehearsal stopped at its start");
+    assert_matches!(server.rehearse(SCRATCH, damaged.path(), bound, pending()).await, Err(BucketError::File(_)), "a file that is no archive");
+    assert_eq!(storage.bucket_names().await?, BTreeSet::from([bucket]));
     Ok(())
 }

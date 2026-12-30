@@ -1,4 +1,4 @@
-use core::{fmt, iter, net::Ipv4Addr, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 
 use nonempty_collections::{NEVec, nev};
 use proptest::array::{uniform3, uniform4};
@@ -10,19 +10,19 @@ use zirbana::app::process::{Lifecycle, Process, Trigger};
 use zirbana::app::source::{Base, Source};
 use zirbana::container::Container;
 use zirbana::daemon::{CommandLine, Daemon, Supervision};
-use zirbana::hosting::{HostedService, Instance, Place, Replicas, ResourceKind, Workload};
-use zirbana::machine::{Capacity, Machine, Ssh};
-use zirbana::names::{Domain, Host, Key, Name};
+use zirbana::hosting::{ComputeTargets, HostedService, Instance, Place, Replicas, ResourceKind, Workload};
+use zirbana::machine::{Capacity, Machine, MachineReference, Ssh};
+use zirbana::names::{Host, Key, Name};
 use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::provider::{DnsZone, Zone, cloudflare};
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
-use zirbana::route::{Ingress, Route, Target};
+use zirbana::route::{Ingress, Route, Subdomain, Target};
 use zirbana::{environment::Environment, errors::InvalidValue};
 use zirbana::{resource::Kv, resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
-use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_placement::inventory::{Evidence, Limits};
 use zirbana_service_manager::supervision::Logs;
 
 use crate::solutions::observed;
@@ -161,15 +161,18 @@ fn environment(definitions: &[AppDefinition], count: usize, servers: &[Option<Ve
     });
     let instances = instances.collect::<Result<Vec<_>, InvalidValue>>()?;
     let copied = definitions.iter().map(|definition| Ok(Place { workload: Workload::Declared(web(definition)?), replicas: Replicas::Count(definition.copies), .. }));
-    let pinned =
-        instances.iter().zip(ids.last()).filter(|_| has(Feature::PinnedInstance)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
+    let pinned = instances
+        .iter()
+        .zip(ids.last())
+        .filter(|_| has(Feature::PinnedInstance))
+        .map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(ComputeTargets::Machines(nev![machine.clone().into()])), .. }));
     let place = copied.chain(pinned).collect::<Result<_, InvalidValue>>()?;
     let routes = definitions.iter().enumerate().map(|(index, definition)| {
-        let subdomain = (index > 0).then(|| Domain::try_new(definition.name)).transpose()?;
+        let subdomain = (index > 0).then(|| Subdomain::try_new(definition.name)).transpose()?;
         Ok(Route { target: Target::Declared(web(definition)?), subdomain, .. })
     });
     let zone = Zone { id: "zone:example.com".parse()?, at: cloudflare::Zone { account: None }, credential: None, origin: Origin::Create, options: ResourceOptions::default() };
-    let office = Subnet { cidr: "10.30.1.0/24".parse()?, machines: ids.clone(), .. };
+    let office = Subnet { cidr: "10.30.1.0/24".parse()?, machines: ids.iter().cloned().map(MachineReference::from).collect(), .. };
     let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Lifecycle::default(), logs: Logs::default(), on: (), .. };
     let agent = Daemon { id: Id::parse_name("agent")?, command: CommandLine { program: "agent".parse()?, arguments: Vec::new() }, scope: None, keep: Supervision::default(), on: (), .. };
     Ok(Environment {
@@ -180,7 +183,7 @@ fn environment(definitions: &[AppDefinition], count: usize, servers: &[Option<Ve
         place,
         zone: has(Feature::Ingress).then_some(DnsZone::Cloudflare(zone)),
         routes: if has(Feature::Ingress) { routes.collect::<Result<_, InvalidValue>>()? } else { Vec::new() },
-        ingress: ids.into_iter().next().filter(|_| has(Feature::Ingress)).map(|machine| Ingress { machine, addresses: vec![Ipv4Addr::new(203, 0, 113, 7).into()], .. }),
+        ingress: ids.into_iter().next().filter(|_| has(Feature::Ingress)).map(|machine| Ingress { entrances: nev![machine.into()], .. }),
         containers: has(Feature::Programs).then_some(search).into_iter().collect(),
         daemons: has(Feature::Programs).then_some(agent).into_iter().collect(),
         ..

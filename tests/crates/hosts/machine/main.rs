@@ -6,6 +6,5 @@ mod cloud_init;
 mod commands;
 mod docker;
 mod facts;
+mod files;
 mod host;
-mod maintenance;
-mod packages;

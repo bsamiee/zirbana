@@ -5,17 +5,21 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from zirbana._values import Declaration, build
+lazy from zirbana._lists import ListOf
 
 __all__ = ["Tailnet", "tailnet"]
 
 
-
 class Tailnet(Declaration):
-    """Tailscale network that already connects the machines."""
+    """Tailscale network, reached with the account that owns it."""
 
     __slots__ = ()
 
 
-def tailnet(tailnet: str, /, *, credential: str | None = None) -> Tailnet:
-    """Tailscale network that already connects the machines."""
-    return build(Tailnet, {"tailnet": tailnet, "credential": credential}, tag="tailscale.tailnet")
+def tailnet(tailnet: str, /, *, credential: str | None = None, tags: ListOf[str] | None = None) -> Tailnet:
+    """Tailscale network, reached with the account that owns it.
+
+    Args:
+        tags: Tags with which machines join. The policy file of the tailnet has to name an owner for each. Without a tag, a machine belongs to the user of the credential, and its login expires.
+    """
+    return build(Tailnet, {"tailnet": tailnet, "credential": credential, "tags": tags}, tag="tailscale.tailnet")

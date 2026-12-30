@@ -2,21 +2,20 @@ use core::{fmt, time::Duration};
 use std::{collections::BTreeMap, error::Report};
 
 use bollard::models::{
-    ContainerBlkioStatEntry, ContainerCpuUsage, ContainerInspectResponse, ContainerMemoryStats, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData,
-    HealthStatusEnum, HostConfig,
+    ContainerBlkioStatEntry, ContainerCpuUsage, ContainerMemoryStats, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum, HostConfig,
 };
 use bollard::{errors::Error, query_parameters::StatsOptions};
 use bytesize::ByteSize;
-use futures::{Stream, TryFutureExt, TryStreamExt, future, stream};
+use futures::{Stream, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::Serialize;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 use zirbana_machine::facts;
 
 use crate::client::{Docker, within};
-use crate::containers::instant;
+use crate::containers::{Container, instant};
 use crate::errors::{DockerError, allow_missing};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -64,7 +63,7 @@ pub struct ContainerState {
     pub exit_code: Option<i64>,
     pub oom_killed: Option<bool>,
     pub start_error: Option<String>,
-    pub restarts: Option<i64>,
+    pub restarts: u64,
     #[schemars(with = "Option<String>")]
     pub health: Option<HealthStatusEnum>,
     pub failing_streak: Option<i64>,
@@ -75,12 +74,11 @@ pub struct ContainerState {
 }
 
 impl ContainerState {
-    pub fn new(inspection: ContainerInspectResponse, received: Timestamp) -> Result<Self, DockerError> {
+    pub fn new(Container { restarts, started, finished, inspection, .. }: Container, received: Timestamp) -> Result<Self, DockerError> {
         let state = inspection.state.unwrap_or_default();
         let health = state.health.unwrap_or_default();
         let host = inspection.host_config.unwrap_or_default();
-        let started = instant("start time of a container", state.started_at.as_deref())?;
-        let finished = instant("end time of a container", state.finished_at.as_deref())?.filter(|at| Some(*at) >= started);
+        let finished = finished.filter(|at| Some(*at) >= started);
         Ok(Self {
             time: received,
             status: state.status.ok_or_else(|| DockerError::missing("state of a container"))?,
@@ -89,7 +87,7 @@ impl ContainerState {
             exit_code: state.exit_code.filter(|code| finished.is_some() || *code != 0),
             oom_killed: state.oom_killed,
             start_error: state.error.filter(|error| !error.is_empty()),
-            restarts: inspection.restart_count,
+            restarts,
             health: health.status,
             failing_streak: health.failing_streak,
             cpu_limit: cpu_limit(&host),
@@ -110,7 +108,7 @@ impl fmt::Display for ContainerState {
             self.start_error.as_ref().map(|error| format!("start failed: {error}")),
             self.health.map(|health| health.to_string()),
             self.failing_streak.map(|count| format!("failed checks {count}")),
-            self.restarts.map(|count| format!("restarts {count}")),
+            Some(format!("restarts {}", self.restarts)),
             self.network_mode.as_ref().map(|mode| format!("network {mode}")),
             self.cpu_limit.map(|cpus| format!("limit {cpus} CPUs")),
             self.memory_limit_bytes.map(|bytes| format!("limit {}", ByteSize(bytes))),
@@ -169,7 +167,9 @@ pub struct Cores {
 
 impl Measurements {
     pub fn new(frame: ContainerStatsResponse, container: Option<&ContainerState>, previous: Option<&Self>) -> Result<Option<Self>, DockerError> {
-        let read = instant("time of a container sample", frame.read.as_deref())?;
+        let moment = |text: Option<&str>| instant(text).map_err(|source| DockerError::malformed("time of a container sample", source));
+        let (read, before) = (moment(frame.read.as_deref())?, moment(frame.preread.as_deref())?);
+        let before = before.zip(frame.precpu_stats.and_then(|processor| processor.cpu_usage));
         Ok(read.map(|time| {
             let processor = frame.cpu_stats.unwrap_or_default();
             let cpu = processor.cpu_usage.filter(|spent| spent.total_usage > Some(0)).unwrap_or_default();
@@ -178,7 +178,8 @@ impl Measurements {
             let count = |name| counted(&memory, name);
             let major_faults = count("pgmajfault");
             let owns_network = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:"));
-            let cores = started.zip(previous).and_then(|(started, earlier)| Cores::between(started, earlier, time, &cpu));
+            let earlier = previous.map(|earlier| (earlier.time, &earlier.cpu)).or_else(|| before.as_ref().map(|(at, spent)| (*at, spent)));
+            let cores = started.zip(earlier).and_then(|(started, earlier)| Cores::between(started, earlier, (time, &cpu)));
             Self {
                 time,
                 cpu,
@@ -200,15 +201,14 @@ impl Measurements {
 }
 
 impl Cores {
-    fn between(started: Timestamp, earlier: &Measurements, time: Timestamp, spent: &ContainerCpuUsage) -> Option<Self> {
-        let since = earlier.time;
+    fn between(started: Timestamp, (since, before): (Timestamp, &ContainerCpuUsage), (time, spent): (Timestamp, &ContainerCpuUsage)) -> Option<Self> {
         let window = Duration::try_from(time.duration_since(since)).ok().filter(|window| started <= since && !window.is_zero())?;
         let used = |now: Option<u64>, before: Option<u64>| Some(Duration::from_nanos(now?.checked_sub(before?)?).div_duration_f64(window));
         Some(Self {
             since,
-            total: used(spent.total_usage, earlier.cpu.total_usage)?,
-            user: used(spent.usage_in_usermode, earlier.cpu.usage_in_usermode),
-            system: used(spent.usage_in_kernelmode, earlier.cpu.usage_in_kernelmode),
+            total: used(spent.total_usage, before.total_usage)?,
+            user: used(spent.usage_in_usermode, before.usage_in_usermode),
+            system: used(spent.usage_in_kernelmode, before.usage_in_kernelmode),
         })
     }
 }
@@ -251,32 +251,25 @@ impl Docker {
     }
 
     pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
-        const WINDOW: Duration = Duration::from_secs(1);
-        let inspecting = within(deadline.saturating_duration_since(Instant::now()), id, self.api().inspect_container(id, None));
-        let (container, sampled) = future::join(inspecting.and_then(async |inspection| ContainerState::new(inspection, Timestamp::now())), self.frame(id, deadline)).await;
-        let held = container.as_ref().ok();
-        let sample = match (sampled.and_then(|frame| Measurements::new(frame, held, previous)), previous) {
-            (Ok(Some(first)), None) if held.is_some() && Instant::now() + WINDOW < deadline => {
-                sleep(WINDOW).await;
-                let second = self.frame(id, deadline).await.and_then(|frame| Measurements::new(frame, held, Some(&first)));
-                Ok(second.ok().flatten().or(Some(first)))
-            }
-            (sample, _) => sample,
+        const PAIR: Duration = Duration::from_secs(3);
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let one_shot = previous.is_some() || left() <= PAIR;
+        let inspecting = async {
+            let container = within(left(), id, self.container(id)).await?.ok_or_else(|| DockerError::missing(format!("container {id}")))?;
+            ContainerState::new(container, Timestamp::now())
         };
+        let sampling = async { within(left(), id, self.sample(id, one_shot)).await?.ok_or_else(|| DockerError::missing(format!("statistics of container {id}"))) };
+        let (container, frame) = future::join(inspecting, sampling).await;
+        let sample = frame.and_then(|frame| Measurements::new(frame, container.as_ref().ok(), previous));
         ContainerUsage { container, sample }
     }
 
     pub async fn memory(&self, id: &str) -> Result<Option<Memory>, DockerError> {
-        let frame = allow_missing(self.sample(id).await)?.flatten();
+        let frame = allow_missing(self.sample(id, true).await)?.flatten();
         Ok(frame.and_then(|frame| frame.memory_stats).as_ref().map(Memory::from))
     }
 
-    async fn frame(&self, id: &str, deadline: Instant) -> Result<ContainerStatsResponse, DockerError> {
-        let frame = within(deadline.saturating_duration_since(Instant::now()), id, self.sample(id)).await?;
-        frame.ok_or_else(|| DockerError::missing(format!("statistics of container {id}")))
-    }
-
-    async fn sample(&self, id: &str) -> Result<Option<ContainerStatsResponse>, Error> { self.api().stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await }
+    async fn sample(&self, id: &str, one_shot: bool) -> Result<Option<ContainerStatsResponse>, Error> { self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next().await }
 }
 
 // --- [DECODING]

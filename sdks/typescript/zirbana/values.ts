@@ -50,6 +50,16 @@ type Compatible<Type extends Encoding> =
     : Type extends 'integer' | 'port' ? 'integer' | 'port'
     : Type;
 
+/** Kind of the object at an address, such as `database` for `app:api/database:db`. */
+type KindOf<Address extends string> =
+    Address extends `${string}/${infer Below}` ? KindOf<Below>
+    : Address extends `${infer Kind}:${string}` ? Kind
+    : never;
+
+/** Encodings of the object at an address, or of any object where the type does not say which one it is. */
+type EncodingsAt<Encodings extends { readonly any: unknown; readonly kinds: unknown }, Address extends string> =
+    [KindOf<Address> & keyof Encodings['kinds']] extends [never] ? Encodings['any'] : Encodings['kinds'][KindOf<Address> & keyof Encodings['kinds']];
+
 /** Encoding of a value made of others: secret once one of them is, and open while the engine alone knows it. */
 type Combined<Type extends Encoding> = 0 extends Type & 1 ? Type : 'secret' extends Type ? 'secret' : Type;
 
@@ -66,6 +76,9 @@ interface Carrying<Fields> {
 }
 
 type RowsOf<Given, Field extends string> = Given extends Carrying<infer Fields> ? Field extends keyof Fields ? Fields[Field] : never : Rows<Literals[Encoding] | Entry<Encoding>>;
+
+/** What can stand in for a request, or for any request where the type does not say which one it is. */
+type Substitute<Kinds, Request> = Request extends Declared<infer Builder extends string> ? Kinds[Builder & keyof Kinds] : Kinds[keyof Kinds];
 
 type Undeclared = { readonly [declaration]?: never };
 
@@ -84,6 +97,7 @@ interface Declaration {
     readonly record?: unknown;
     readonly reference?: string | undefined;
     readonly address?: string | undefined;
+    readonly isRecorded?: boolean | undefined;
     readonly rows?: ReadonlyMap<string | undefined, unknown>;
     readonly outputs?: Outputs | undefined;
     readonly output?: { readonly field: string; readonly producer?: unknown };
@@ -95,6 +109,7 @@ interface Declaration {
 interface Conversion {
     readonly children: Child & { readonly outputs?: Outputs };
     readonly linked: { readonly tag: string; readonly shape: string; readonly child: Child };
+    readonly recorded: { readonly tag: string; readonly kind: string };
     readonly sole: Child;
     readonly copied: { readonly tag: string; readonly dropped: ReadonlyArray<string> };
     readonly tree: string;
@@ -106,7 +121,7 @@ interface Call {
     readonly tag?: string;
     readonly arguments?: ReadonlyArray<string>;
     readonly leading?: string;
-    readonly identity?: readonly [field: string, kind: string];
+    readonly identity?: readonly [field: string, kind: string | null];
     readonly shared?: readonly [field: string, kind: string];
     readonly isValue?: boolean;
     readonly constants?: Rows<string>;
@@ -182,7 +197,7 @@ const selectRow = (holder: object, value: unknown): object => {
     return createHandle({ ...mark, reference: mark.reference ?? address, address });
 };
 
-const convertField = (value: unknown, { children, linked, sole, copied, tree }: Partial<Conversion>, parent: string | undefined): unknown => {
+const convertField = (value: unknown, { children, linked, recorded, sole, copied, tree }: Partial<Conversion>, parent: string | undefined): unknown => {
     const content = recordOf(value);
     const source = copied && isRecord(content) ? content[copied.tag] : undefined;
     return sole ? selectChild(value, sole)
@@ -191,6 +206,7 @@ const convertField = (value: unknown, { children, linked, sole, copied, tree }: 
         const target = selectChild(row, linked.child);
         return declared(target)?.kind === linked.child.row ? { [linked.tag]: target } : target;
     })
+    : recorded ? mapped(value, (row) => (declared(row)?.kind === recorded.kind ? { [recorded.tag]: row } : row))
     : copied && isRecord(source) ? Object.fromEntries(Object.entries(source).filter(([key]) => !copied.dropped.includes(key)))
     : tree === undefined ? value
     : createHandle({ kind: 'data', name: 'data', data: { content: value } });
@@ -204,6 +220,7 @@ const collectDeclarations = (builder: string, declarations: Rows<string | readon
     });
     const fields = rows.entries().flatMap(([kind, items]): ReadonlyArray<readonly [string, unknown]> => {
         const field = kind === undefined ? undefined : declarations[kind];
+        if (kind === undefined && items.length > 1) throw new TypeError(`${builder}() takes one object with options`);
         if (typeof field === 'string' && items.length > 1) throw new TypeError(`${builder}() takes one ${kind}`);
         return field === undefined ? items.flatMap((options) => Object.entries(options as object)) : [typeof field === 'string' ? [field, items[0]] : [field[0], items]];
     });
@@ -217,9 +234,9 @@ const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
     const { rows, fields } = declarations === undefined ? { rows: [], fields: Object.entries(options[0] ?? {}) } : collectDeclarations(builder, declarations, options);
     const argumentsByName = names.slice(0, stated.length).map((name, index) => [name, stated[index]] as const);
     const given: Rows<unknown> = { ...Object.fromEntries([...fields, ...argumentsByName]), ...constants };
-    const address = ([field, prefix]: readonly [string, string]): string | undefined => (typeof given[field] === 'string' ? `${prefix}:${given[field]}` : undefined);
+    const address = ([field, prefix]: readonly [string, string | null]): string | undefined => (typeof given[field] === 'string' ? [prefix ?? [], given[field]].flat().join(':') : undefined);
     const id = identity && address(identity);
-    if (identity && id === undefined) throw new TypeError(`${builder}() takes its name as text, and was given ${shown(given[identity[0]])}`);
+    if (identity && id === undefined) throw new TypeError(`${builder}() takes its ${identity[1] === null ? 'address' : 'name'} as text, and was given ${shown(given[identity[0]])}`);
     const record = mapped({ ...given, ...identity && { [identity[0]]: id } }, (value, field) => convertField(value, changes[field] ?? {}, id)) as Rows<unknown>;
     const parts = Object.entries(changes).map(([field, { children, linked }]) => [children?.row ?? linked?.shape, record[field] ?? {}] as const);
     const entries = Object.values(held).map(({ field, kind: row }) => [row, record[field] ?? {}] as const);
@@ -234,6 +251,7 @@ const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
         record: tag === undefined ? record : { [tag]: record },
         reference,
         address: tag === undefined ? id : undefined,
+        isRecorded: identity?.[1] === null,
         rows: new Map<string | undefined, unknown>([...rows, ...parts, ...entries]),
         outputs,
         isValue,
@@ -257,6 +275,6 @@ const join = <const Parts extends ReadonlyArray<Literals[Encoding] | Output<Enco
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 export {
-    addressesOf, build, type Carrying, type Compatible, type Declaration, type Declared, declared, type Derived, type Encoding, type EncodingOf, type Entry, isRecord, join, keysOf, type Literals, mapped, type Output,
-    type Public, type RowsOf, type Setting, setting, shown, type Undeclared, underKeys,
+    addressesOf, build, type Carrying, type Compatible, type Declaration, type Declared, declared, type Derived, type Encoding, type EncodingOf, type EncodingsAt, type Entry, isRecord, join, keysOf, type Literals, mapped, type Output,
+    type Public, type RowsOf, type Setting, setting, shown, type Substitute, type Undeclared, underKeys,
 };

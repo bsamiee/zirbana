@@ -203,7 +203,7 @@ public sealed record StreamConnection(
     Secret PoolUrl,
     string Name,
     string App,
-    bool Tls) : IJobSender
+    bool Tls) : IJobSender, IStreamSubscriber
 {
     public Secret ConnectionString => PostgresKeywords.Direct(Url, Tls);
 
@@ -286,28 +286,40 @@ public sealed record IdentityConfidentialClientConnection(
 }
 
 /// <summary>Process of another app.</summary>
+/// <param name="Tls">Whether the server proves its name with a certificate.</param>
+/// <param name="Authority">File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.</param>
 public sealed record ProcessConnection(
     string Host,
     int Port,
-    string Url)
+    string Url,
+    bool Tls,
+    string? Authority) : IProcessConnection
 {
     public static ProcessConnection Read(Variables variables, string name) => new(
         variables.Text(Variables.Part(name, "HOST")),
         variables.Port(Variables.Part(name, "PORT")),
-        variables.Text(Variables.Part(name, "URL")));
+        variables.Text(Variables.Part(name, "URL")),
+        variables.Flag(Variables.Part(name, "TLS")),
+        variables.OptionalText(Variables.Part(name, "AUTHORITY")));
 }
 
 /// <summary>Process of an app that runs for a test.</summary>
+/// <param name="Tls">Whether the server proves its name with a certificate.</param>
+/// <param name="Authority">File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.</param>
 /// <param name="PublicUrl">Address with a host name of its own, which keeps its cookies apart from those of another lease.</param>
 public sealed record EndpointConnection(
     string Host,
     int Port,
     string Url,
-    string PublicUrl)
+    bool Tls,
+    string? Authority,
+    string PublicUrl) : IProcessConnection
 {
     public static EndpointConnection Read(Variables variables, string name) => new(
         variables.Text(Variables.Part(name, "HOST")),
         variables.Port(Variables.Part(name, "PORT")),
         variables.Text(Variables.Part(name, "URL")),
+        variables.Flag(Variables.Part(name, "TLS")),
+        variables.OptionalText(Variables.Part(name, "AUTHORITY")),
         variables.Text(Variables.Part(name, "PUBLIC_URL")));
 }

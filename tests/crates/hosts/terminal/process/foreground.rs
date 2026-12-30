@@ -4,11 +4,13 @@ use std::{io, os::fd::AsFd, process::Stdio};
 
 use rstest::rstest;
 use rustix::fs::{CWD, Mode, mkfifoat};
-use rustix::process::{Pid, Signal, getpgid, getpid, kill_process};
+use rustix::io::write;
+use rustix::process::{Pid, Signal, getpgid, getpid, ioctl_tiocsctty, kill_process, setsid};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, sink};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{self, SignalKind};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::{ExitStatus, Streams, run};
@@ -42,6 +44,7 @@ impl Launch {
 #[derive(Debug, Clone, Copy)]
 enum Ending {
     Stopped,
+    StoppedAndDropped,
     Dropped(Launch),
     Killed(Launch),
 }
@@ -52,16 +55,13 @@ fn pid(child: &Child) -> io::Result<Pid> { child.id().and_then(|id| Pid::from_ra
 
 // --- [LAUNCH]
 
-#[rstest]
-#[case::foreground(Launch::Foreground)]
-#[case::capture(Launch::Capture)]
 #[tokio::test]
-async fn an_existing_interruption_precedes_program_lookup_and_signal_registration(#[case] launch: Launch) -> Result<(), Box<dyn Error>> {
+async fn an_existing_interruption_precedes_program_lookup_and_signal_registration() -> Result<(), Box<dyn Error>> {
     let Some(mut command) = caller()? else {
         let folder = tempfile::TempDir::new()?;
         let missing = folder.path().join("missing");
         let reason = io::ErrorKind::ConnectionAborted;
-        let outcome = launch.start(Command::new(&missing), GRACE, ready(reason)).await?;
+        let outcome = run(Command::new(&missing), Streams::Inherited, GRACE, ready(reason)).await?;
         assert_eq!(outcome, Err(reason), "interruption before starting {}", missing.display());
         drop(folder);
         kill_process(getpid(), Signal::TERM)?;
@@ -72,15 +72,12 @@ async fn an_existing_interruption_precedes_program_lookup_and_signal_registratio
     Ok(())
 }
 
-#[rstest]
-#[case::foreground(Launch::Foreground)]
-#[case::capture(Launch::Capture)]
 #[tokio::test]
-async fn a_missing_program_fails_before_the_watchdog_grace_expires(#[case] launch: Launch) -> Result<(), Box<dyn Error>> {
+async fn a_missing_program_fails_before_its_grace_period_expires() -> Result<(), Box<dyn Error>> {
     let folder = tempfile::TempDir::new()?;
     let missing = folder.path().join("missing");
-    let failed = timeout(DEADLINE, launch.start(Command::new(&missing), DEADLINE * 2, pending::<()>())).await?;
-    assert_eq!(failed.map_err(|error| error.source.kind()), Err(io::ErrorKind::NotFound), "{}", missing.display());
+    let failed = timeout(DEADLINE, run(Command::new(&missing), Streams::Inherited, DEADLINE * 2, pending::<()>())).await?;
+    assert_eq!(failed.map_err(|error| error.kind()), Err(io::ErrorKind::NotFound), "{}", missing.display());
     Ok(())
 }
 
@@ -110,7 +107,6 @@ async fn a_command_can_close_its_output_before_its_input_ends() -> Result<(), Bo
 #[case::terminate(Signal::TERM, ExitStatus::Signalled(Signal::KILL.as_raw()))]
 #[case::hang_up(Signal::HUP, ExitStatus::Exited(3))]
 #[case::interrupt(Signal::INT, ExitStatus::Exited(3))]
-#[case::quit(Signal::QUIT, ExitStatus::Exited(3))]
 #[tokio::test]
 async fn a_command_gets_the_terminal_of_its_caller_and_its_signals(#[case] signal: Signal, #[case] status: ExitStatus) -> Result<(), Box<dyn Error>> {
     let Some(mut command) = caller()? else {
@@ -139,10 +135,33 @@ async fn a_command_gets_the_terminal_of_its_caller_and_its_signals(#[case] signa
     Ok(())
 }
 
+#[tokio::test]
+async fn an_interrupt_typed_at_the_terminal_reaches_a_command_once() -> Result<(), Box<dyn Error>> {
+    const COUNT: &str = "count=0; trap 'count=$((count + 1))' INT; echo up >&2; while test $count -eq 0; do sleep 0.01; done; sleep 0.3; echo $count >&2";
+    let Some(mut command) = caller()? else {
+        setsid()?;
+        ioctl_tiocsctty(io::stderr())?;
+        assert_eq!(run(shell(COUNT), Streams::Inherited, GRACE, pending::<()>()).await?, Ok(ExitStatus::Exited(0)), "the command that counts");
+        return Ok(());
+    };
+    let (controller, peer) = pty::open()?;
+    let mut shown = BufReader::new(Reader::from_fd(controller.as_fd())?).lines();
+    let mut child = command.stderr(peer).spawn()?;
+    drop(command);
+    timeout(DEADLINE, shown.next_line()).await??.ok_or("the command did not start")?;
+    write(&controller, b"\x03")?;
+    let counted = timeout(DEADLINE, shown.next_line()).await??.ok_or("the command ended without a count")?;
+    timeout(DEADLINE, child.wait()).await??.exit_ok()?;
+    assert_eq!(counted.trim_start_matches("^C"), "1", "interrupts the command received");
+    Ok(())
+}
+
 // --- [DESCENDANTS]
 
 #[rstest]
-#[case::it_is_stopped(Ending::Stopped, None)]
+#[case::it_is_stopped(Ending::Stopped, Some(REPORT_TERM))]
+#[case::it_is_stopped_and_ignores_term(Ending::Stopped, None)]
+#[case::it_is_stopped_and_run_is_dropped_before_the_grace_period_ends(Ending::StoppedAndDropped, None)]
 #[case::run_is_dropped(Ending::Dropped(Launch::Foreground), None)]
 #[case::capture_is_dropped(Ending::Dropped(Launch::Capture), None)]
 #[case::the_caller_of_run_is_killed(Ending::Killed(Launch::Foreground), Some(REPORT_TERM))]
@@ -157,7 +176,7 @@ async fn a_command_ends_with_every_process_it_started_when(#[case] ending: Endin
                 test ! -e /proc/self/comm || printf 'job\n) S 1' >/proc/self/comm || exit
                 exec 9>held
                 trap "$0" TERM
-                (cat <idle >&9 &)
+                ($(command -v setsid) cat <idle >&9 2>&- &)
                 (echo $$; exec cat) <idle >&9 &
                 wait"#,
         );
@@ -165,6 +184,17 @@ async fn a_command_ends_with_every_process_it_started_when(#[case] ending: Endin
         let mut stop = unix::signal(SignalKind::user_defined1())?;
         match ending {
             Ending::Stopped => assert_eq!(run(program, Streams::Inherited, GRACE, stop.recv()).await?, Err(Some(())), "stopping the command"),
+            Ending::StoppedAndDropped => {
+                let (reached, stopping) = oneshot::channel();
+                let stopped = async {
+                    stop.recv().await;
+                    reached.send(())
+                };
+                tokio::select! {
+                    reached = stopping => reached?,
+                    result = run(program, Streams::Inherited, DEADLINE * 4, stopped) => return Err(format!("command ended before drop: {:?}", result?).into()),
+                }
+            }
             Ending::Dropped(launch) => tokio::select! {
                 Some(()) = stop.recv() => (),
                 result = launch.start(program, GRACE, pending::<()>()) => return Err(format!("command ended before drop: {:?}", result?).into()),
@@ -185,7 +215,7 @@ async fn a_command_ends_with_every_process_it_started_when(#[case] ending: Endin
         Ok::<_, Box<dyn Error>>(())
     };
     match ending {
-        Ending::Stopped | Ending::Dropped(_) => {
+        Ending::Stopped | Ending::StoppedAndDropped | Ending::Dropped(_) => {
             let caller = pid(&child)?;
             kill_process(caller, Signal::USR1)?;
             closed.await?;

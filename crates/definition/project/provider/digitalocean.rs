@@ -1,9 +1,7 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a record that takes no option")]
 
-use crate::hosting::Admission;
-use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
-use crate::provider::ProviderName;
+use crate::provider::{Admission, AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -48,7 +46,10 @@ pub struct Launch {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "digitalocean.Postgres", description = "DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.")]
+#[schemars(
+    rename = "digitalocean.Postgres",
+    description = "DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."
+)]
 pub struct Postgres {
     #[schemars(description = "The DigitalOcean region slug.")]
     pub region: ProviderName,

@@ -12,7 +12,7 @@ use zirbana_bindings::{Builders, Language};
 use zirbana_project_tests::packages::nuget_config;
 
 use crate::ordered;
-use crate::programs::{Failure, ROOT, output_text, read_evaluation};
+use crate::programs::{Failure, ROOT, assert_lines, output_text, read_evaluation, spellings};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,21 +57,14 @@ fn a_csharp_definition_keeps_its_names_in_another_file_and_order() -> Result<(),
     let wanted = fs_err::read_to_string(Path::new(ROOT).join(MOVED).with_file_name("document.json"))?.replace("<version>", Version::VERSION);
     let (moved, sites) = Program::moved("backend.cs")?.evaluate()?;
     assert_eq!(ordered(moved), ordered(zirbana::decoding::read(wanted.as_bytes())?));
-    let written = ["/local/instances/0", "/environments/0", ""].map(|place| sites.get(place).cloned());
-    let line = |file: &str, start: &str| -> Result<_, Failure> {
-        let text = fs_err::read_to_string(Path::new(ROOT).join(MOVED).join(file))?;
-        Ok(text.lines().position(|line| line.trim_start().starts_with(start)).map(|index| (file.to_owned(), index + 1)))
-    };
-    let wanted = [line("Parts.cs", "public static Instance Shared")?, line("backend.cs", "var live")?, line("backend.cs", "return Backend")?];
-    assert_eq!(written, wanted, "a record stands where its builder was called, inside a function as well");
-    Ok(())
+    Ok(assert_lines(&sites, &Path::new(ROOT).join(MOVED), [("Parts.cs", "public static Instance Shared"), ("backend.cs", "var live"), ("backend.cs", "return Backend")])?)
 }
 
 #[test]
 fn a_csharp_compiler_refuses_each_misuse_and_nothing_else() -> Result<(), Failure> {
     let program = Program::moved("misuse.cs")?;
     let text = fs_err::read_to_string(program.0.path().join("misuse.cs"))?;
-    let listed = text.lines().enumerate().map(|(index, line)| (index + 1, line)).skip_while(|(_, line)| *line != "[").skip(1).take_while(|(_, line)| *line != "];");
+    let listed = text.lines().enumerate().map(|(index, line)| (index + 1, line)).skip_while(|(_, line)| *line != "object[] refused =").skip(2).take_while(|(_, line)| *line != "];");
     let wanted = listed.map(|(number, _)| number).collect::<BTreeSet<_>>();
     let printed = output_text(&program.dotnet(&["build"], [OsStr::new("misuse.cs")])?);
     let place = |line: &str| line.split_once(": error CS").and_then(|(place, _)| place.rsplit_once(".cs(")?.1.split(',').next()?.parse::<usize>().ok());
@@ -98,7 +91,7 @@ var api = App("api", Node("api"),
     settings: new() { ["half"] = "\ud800" },
     env: new() { ["NOWHERE"] = alone.Url, ["LOOP"] = Json(data) });
 var web = App("web", Node("web"), resources: new() { ["db"] = db });
-return Backend("studio", apps: [api, web], environments: [Environment("live", containers: [Container("c", image: "i", env: new() { ["URL"] = db.Url })])]).Write(args);"#;
+return Backend("studio", [api, web, Environment("live", [Container("c", image: "i", env: new() { ["URL"] = db.Url })])]).Write(args);"#;
     let printed = Program::new([("backend.cs", [HEAD, statements].concat())])?.evaluate().err().map_or_default(|error| error.to_string());
     let wanted = [
         "app:several has several processes. Choose web or admin",
@@ -128,7 +121,7 @@ var api = App("api", Node("api"),
         ["PORT"] = $"{db.Port}",
         ["DATA"] = Json(new() { ["none"] = null, ["half"] = 0.5, ["one"] = 1.0, ["hosts"] = [db.Host, "b", 2, $"{db.Host}/{version}"], ["empty"] = new(), ["list"] = [] }),
     });
-return Backend("studio", apps: [api], environments: [Environment("live", routes: [Route(api)])]).Write(args);"#;
+return Backend("studio", [api, Environment("live", [Route(api)])]).Write(args);"#;
     let (document, sites) = Program::new([("backend.cs", [HEAD, statements].concat())])?.evaluate()?;
     let output = |field: &str| json!({ "output": { "from": "app:api/database:db", "field": field } });
     let hosts = json!({ "array": [output("host"), "b", 2, { "join": { "parts": [output("host"), "/", "3"] } }] });
@@ -142,24 +135,21 @@ return Backend("studio", apps: [api], environments: [Environment("live", routes:
 }
 
 #[test]
+fn what_another_backend_grants_is_read_and_bound_by_its_address_in_csharp() -> Result<(), Failure> {
+    let statements = r#"var ledger = Granted.Database("studio/production/app:books/database:db");
+var shop = App("shop", Node("shop"), resources: new() { ["orders"] = Postgres() }, env: new() { ["LEDGER"] = ledger.ReadUrl });
+return Backend("shop", [shop, Environment("production", [Override(shop, resources: new() { ["orders"] = ledger })])]).Write(args);"#;
+    let (document, sites) = Program::new([("backend.cs", [HEAD, statements].concat())])?.evaluate()?;
+    let read = json!({ "output": { "from": "studio/production/app:books/database:db", "field": "readUrl" } });
+    let found = ["/apps/0/env/LEDGER", "/environments/0/overrides/0/resources/orders"].map(|place| document.pointer(place).cloned());
+    assert_eq!(found, [Some(read), Some(json!({ "granted": "studio/production/app:books/database:db" }))]);
+    assert_eq!(sites.get("/environments/0/overrides/0/resources/orders/granted").map(|(_, line)| *line), Some(6), "the call that states the address");
+    Ok(())
+}
+
+#[test]
 fn a_field_reaches_the_record_under_any_name_in_csharp() -> Result<(), Failure> {
-    let rule = |tag: &str| {
-        let payload = json!({ "properties": { "in": { "type": "string" } }, "required": ["in"] });
-        json!({ "x-builder": { "builder": ["in"] }, "properties": { tag: payload }, "required": [tag] })
-    };
-    let schema = schemars::Schema::try_from(json!({
-        "title": "Backend",
-        "x-builder": { "builder": ["max-size"] },
-        "properties": {
-            "2fa": { "type": "boolean" }, "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" },
-            "rules": { "items": { "$ref": "#/$defs/Rule" } }, "window": { "$ref": "#/$defs/Window" }
-        },
-        "required": ["max-size"],
-        "$defs": {
-            "Rest": { "type": "object" }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
-            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
-        }
-    }))?;
+    let (schema, wanted) = spellings()?;
     let rendered = Builders::compile(&schema).map_err(|errors| errors.first().to_string())?.render(Language::CSharp, "Zirbana.Definition", "1.0.0");
     let runtime =
         ["Declaration.cs", "Evaluation.cs", "Expression.cs"].map(|file| fs_err::read_to_string(Path::new(ROOT).join("sdks/dotnet/Zirbana.Definition").join(file)).map(|text| (file.into(), text)));
@@ -169,12 +159,12 @@ fn a_field_reaches_the_record_under_any_name_in_csharp() -> Result<(), Failure> 
 using Zirbana.Definition;
 using static Zirbana.Definition.Builders;
 
-return Backend(5, _2fa: true, readOnly: true, window: new() {{ From = WindowFrom.A, MaxAge = 1 }}, rest: new(), rules: [Delete("a"), None("b")]).Write(args);
+return Backend(5, _2fa: true, readOnly: true, window: new() {{ From = WindowFrom.A, MaxAge = 1 }}, rest: new(), rules: [Delete("a"), None("b")],
+    partitions: [Partition.Time("1d"), Partition.Count(7)], ports: ["http", 7], labels: new() {{ ["a"] = ["http", 7], ["b"] = "http" }}, delivery: Github("c")).Write(args);
 "#
     );
     let files = iter::chain(rendered, runtime.into_iter().collect::<Result<Vec<_>, _>>()?).chain([("backend.cs".into(), program)]);
     let (document, _) = Program::new(files)?.evaluate()?;
-    let rules = json!([{ "delete": { "in": "a" } }, { "none": { "in": "b" } }]);
-    assert_eq!(document, json!({ "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": rules }));
+    assert_eq!(document, wanted);
     Ok(())
 }

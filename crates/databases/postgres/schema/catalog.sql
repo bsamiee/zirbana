@@ -1,4 +1,6 @@
-with recursive managers(query) as (
+with recursive scope as materialized (
+    select * from jsonb_to_record(current_setting('catalog.scope')::jsonb) s(reserved text[], schema text, partitioned text[])
+), managers(query) as (
     select case e.extname
         when 'pg_partman' then format('select parent.oid as parent, template.oid as child from %I.part_config p
             left join pg_catalog.pg_namespace pn on pn.nspname = split_part(p.parent_table, ''.'', 1)
@@ -7,9 +9,11 @@ with recursive managers(query) as (
             left join pg_catalog.pg_class template on template.relnamespace = tn.oid and template.relname = split_part(p.template_table, ''.'', 2)', n.nspname)
         else format('select queue as parent, queue as child from %1$I.meta m cross join (values (''q''), (''a'')) names(prefix)
             cross join lateral (values (to_regclass(format(''%%I.%%I'', %1$L, %1$I.format_table_name(m.queue_name, prefix)))::oid)) named(queue)', n.nspname) end
-    from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname in ('pg_partman', 'pgmq') and $2::text is null
+    from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname in ('pg_partman', 'pgmq') and (select schema from scope) is null
 ), configured(parent, child) as (
     select t.parent, t.child from managers cross join lateral xmltable('/table/row' passing query_to_xml(query, false, false, '') columns parent oid, child oid) t
+    union all select to_regclass(path)::oid, null from scope cross join unnest(partitioned) path
+    union all select objoid, objoid from pg_description where classoid = 'pg_class'::regclass and objsubid = 0 and case when description is json object then description::jsonb ? 'retired_from' end
 ), partitions(oid) as (
     select parent from configured
     union select i.inhrelid from partitions p join pg_inherits i on i.inhparent = p.oid join pg_class c on c.oid = i.inhrelid and c.relispartition
@@ -21,69 +25,99 @@ with recursive managers(query) as (
     union select d.classid, d.objid from members m join pg_depend d on d.refclassid = m.classid and d.refobjid = m.objid
         where d.deptype = 'i' or d.deptype in ('a', 'P', 'S') and m.objid = any(array(select oid from managed))
 ), namespaces as (
-    select oid, nspname from pg_namespace where nspname <> 'information_schema' and not starts_with(nspname, 'pg_') and nspname <> all($1::text[]) and coalesce(nspname = $2::text, true)
+    select oid, nspname from pg_namespace cross join scope
+    where nspname <> 'information_schema' and not starts_with(nspname, 'pg_') and nspname <> all(reserved) and coalesce(nspname = schema, true)
 ), relations as materialized (
-    select c.*, n.nspname, c.oid::regclass::text as rel, concat_ws('.', n.nspname, c.relname) as path, g.oid is not null as is_managed,
-           case c.relkind when 'v' then 'view ' when 'm' then 'materialized view ' when 'S' then 'sequence ' when 'c' then 'type ' else 'table ' end || c.oid::regclass as id,
+    select c.*, n.nspname, c.oid::regclass::text as rel, g.oid is not null as is_managed,
+           case c.relkind when 'v' then 'view ' when 'm' then 'materialized-view ' when 'S' then 'sequence ' when 'c' then 'type ' else 'table ' end || c.oid::regclass as id,
            case c.relkind when 'm' then 'MATERIALIZED VIEW' when 'S' then 'SEQUENCE' else 'TABLE' end as keyword, nullif(a.amname, current_setting('default_table_access_method')) as method
     from pg_class c join namespaces n on n.oid = c.relnamespace left join managed g on g.oid = c.oid left join pg_am a on a.oid = c.relam
     where c.relkind in ('r', 'p', 'v', 'm', 'S', 'c') and (g.oid is not null or ('pg_class'::regclass::oid, c.oid) not in (select classid, objid from members))
 ), sequences as (
-    select s.seqrelid as oid, d.refobjid, d.refobjsubid, d.deptype, format_type(seqtypid, null) as spelling, array[seqmin, seqmax] as bounds,
-           nullif(not p.is_called and p.last_value = seqstart, false) as unused, case when p.is_called or p.last_value <> seqstart then p.last_value end as position,
+    select s.seqrelid as oid, d.refobjid, d.refobjsubid, d.deptype, format_type(seqtypid, null) as data_type,
+           json_object('name': s.seqrelid::regclass::text, 'bounds': array[seqmin, seqmax], 'is_unused': nullif(not p.is_called and p.last_value = seqstart, false),
+                       'position': case when p.is_called or p.last_value <> seqstart then p.last_value end absent on null) as state,
+           format('SELECT pg_catalog.setval(%L, %s(%%1$s)) FROM %%2$s HAVING %2$s(%%1$s) BETWEEN %s AND %s', s.seqrelid::regclass, case when seqincrement > 0 then 'max' else 'min' end,
+                  case when seqincrement > 0 then seqstart else seqmin end, case when seqincrement > 0 then seqmax else seqstart end) as following,
            array[format('INCREMENT BY %s', seqincrement), format('MINVALUE %s', seqmin), format('MAXVALUE %s', seqmax), format('START WITH %s', seqstart), format('CACHE %s', seqcache),
                  case when seqcycle then 'CYCLE' else 'NO CYCLE' end] as settings
     from pg_sequence s cross join lateral pg_get_sequence_data(s.seqrelid) p left join pg_depend d on d.classid = 'pg_class'::regclass and d.objid = s.seqrelid and d.refclassid = 'pg_class'::regclass and d.deptype in ('a', 'i')
+), domains(oid, base) as (
+    select oid, oid from pg_type where typtype = 'd'
+    union all select d.oid, b.oid from domains d join pg_type t on t.oid = d.base join pg_type b on b.oid = t.typbasetype and b.typtype = 'd'
+), constrained(oid, is_not_null) as (
+    select d.oid, bool_or(contype = 'n') from domains d join pg_constraint on contypid = d.base group by d.oid
 ), columns as materialized (
-    select r.oid, r.rel, r.id as relation, r.nspname, r.relname, r.relkind, a.attnum, a.attname, quote_ident(a.attname) as quoted, a.attidentity, a.attgenerated, a.attstorage, a.attcompression,
-           a.attstattarget, a.attoptions, y.typstorage, format('%s.%I', r.rel, a.attname) as name, concat_ws('.', r.path, a.attname) as path,
-           s.settings, s.oid as sequence, s.unused, s.position, s.bounds, d.oid as expression, pg_get_expr(d.adbin, d.adrelid) as value,
+    select r.oid, r.rel, r.id as relation, r.relkind, a.attnum, quote_ident(a.attname) as name, a.attname, a.attnotnull or d.is_not_null is true as is_not_null, a.attidentity, a.attgenerated, a.attstorage, a.attcompression, a.attstattarget, a.attoptions,
+           y.typstorage, format('%s.%I', r.rel, a.attname) as path, s.settings, s.oid as sequence, s.state, format(s.following, quote_ident(a.attname), r.rel) as following, e.oid as expression, pg_get_expr(e.adbin, e.adrelid) as value, pg_get_expr(y.typdefaultbin, 0) as domain_default,
+           coalesce(strpos(coalesce(e.adbin, y.typdefaultbin)::text, '{NEXTVALUEEXPR') > 0 or exists (
+               select from regexp_matches(coalesce(e.adbin, y.typdefaultbin)::text, ':(?:op)?funcid (\d+)', 'g') called join pg_proc p on p.oid = called[1]::oid where p.provolatile = 'v'
+           ), false) as is_volatile, d.oid is not null as is_constrained,
            format('ALTER %s %s ALTER COLUMN %I', case r.relkind when 'v' then 'VIEW' when 'm' then 'MATERIALIZED VIEW' else 'TABLE' end, r.rel, a.attname) as target,
-           t.spelling as data_type, concat_ws(' COLLATE ', t.spelling, nullif(a.attcollation, y.typcollation)::regcollation) as spelling,
+           format_type(a.atttypid, a.atttypmod) as base_type, concat_ws(' COLLATE ', format_type(a.atttypid, a.atttypmod), nullif(a.attcollation, y.typcollation)::regcollation) as data_type,
            case a.attidentity when 'a' then 'ALWAYS' when 'd' then 'BY DEFAULT' end as identity, a.attinhcount > 0 as is_inherited, a.attinhcount = 0 and r.relkind in ('r', 'p') as is_own,
            case when a.attinhcount = 0 and r.relkind in ('r', 'p') then format('column %s.%I', r.rel, a.attname) else r.id end as owner
     from relations r join pg_attribute a on a.attrelid = r.oid and a.attnum > 0 and not a.attisdropped join pg_type y on y.oid = a.atttypid
-    cross join lateral (values (format_type(a.atttypid, a.atttypmod))) t(spelling)
-    left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+    left join constrained d on d.oid = y.oid left join pg_attrdef e on e.adrelid = a.attrelid and e.adnum = a.attnum
     left join sequences s on s.refobjid = a.attrelid and s.refobjsubid = a.attnum and s.deptype = 'i'
     where not r.is_managed and r.relkind <> 'S'
 ), constraints as materialized (
-    select k.*, k.coninhcount > 0 or k.conparentid <> 0 as is_inherited, r.id as relation, regexp_replace(pg_get_constraintdef(k.oid), ' NOT VALID$', '') as rule,
-           case when k.convalidated or not k.conenforced then '' else ' NOT VALID' end as validity, coalesce(r.path, concat_ws('.', n.nspname, y.typname)) as path,
-           coalesce('ALTER TABLE ' || r.rel, 'ALTER DOMAIN ' || y.oid::regtype) as target, coalesce(r.rel, y.oid::regtype::text) as subject,
-           (r.relkind is distinct from 'p' or k.contype in ('c', 'f', 'n')) and k.convalidated and k.conenforced and not k.conperiod and k.contype <> 'x' and (k.conrelid <> 0 or k.contype <> 'n') as is_online
-    from pg_constraint k left join relations r on r.oid = k.conrelid and not r.is_managed
-    left join pg_type y on y.oid = k.contypid and ('pg_type'::regclass::oid, y.oid) not in (select classid, objid from members) left join namespaces n on n.oid = y.typnamespace
-    where (r.oid is not null or n.oid is not null) and k.contype <> 't'
+    select k.*, k.coninhcount > 0 or k.conparentid <> 0 as is_inherited, r.id as relation, coalesce(r.rel, y.oid::regtype::text) || '.' || quote_ident(k.conname) as path, quote_ident(k.conname) as name,
+           regexp_replace(pg_get_constraintdef(k.oid), ' NOT VALID$', '') as rule, k.conenforced and not k.convalidated as is_open, r.rel as table_name, coalesce('ALTER TABLE ' || r.rel, 'ALTER DOMAIN ' || y.oid::regtype) as target, y.oid::regtype as domain,
+           (r.relkind is distinct from 'p' or k.contype in ('c', 'f', 'n')) and k.convalidated and k.conenforced and not k.conperiod and k.contype <> 'x' and (k.conrelid <> 0 or k.contype <> 'n') and scope.schema is null as is_online,
+           case when k.contype = 'c' then 'check' when k.contype = 'f' then 'foreign-key' when k.contype = 'n' then 'not-null' when k.contype = 'x' or k.conperiod then 'exclusion' else 'key' end as class, coalesce(x.indnullsnotdistinct, k.contype <> 'x') as rejects_nulls,
+           array(select quote_ident(a.attname) from pg_attribute a where a.attrelid = k.conrelid and a.attnum = any(k.conkey) order by a.attnum) as columns
+    from pg_constraint k cross join scope left join relations r on r.oid = k.conrelid and not r.is_managed
+    left join pg_type y on y.oid = k.contypid and ('pg_type'::regclass::oid, y.oid) not in (select classid, objid from members) and y.typnamespace in (select oid from namespaces)
+    left join pg_index x on x.indexrelid = k.conindid and k.contype in ('p', 'u', 'x')
+    where (r.oid is not null or y.oid is not null) and k.contype <> 't'
 ), clauses as (
-    select c.oid, c.attnum, c.name, c.is_own, c.quoted, c.spelling, k.oid is not null as is_required,
-           concat_ws(' ', c.quoted, c.spelling, case c.attgenerated when 's' then format('GENERATED ALWAYS AS (%s) STORED', c.value) when 'v' then format('GENERATED ALWAYS AS (%s) VIRTUAL', c.value) else 'DEFAULT ' || c.value end,
-                     'GENERATED ' || c.identity || ' AS IDENTITY (' || array_to_string(c.settings, ' ') || ')', 'CONSTRAINT ' || quote_ident(k.conname) || ' NOT NULL', case when k.connoinherit then 'NO INHERIT' end) as clause
+    select c.oid, c.attnum, c.path, c.is_own, c.name, c.data_type, 'constraint ' || k.path as required,
+           concat_ws(' ', c.name, c.data_type, case c.attgenerated when 's' then format('GENERATED ALWAYS AS (%s) STORED', c.value) when 'v' then format('GENERATED ALWAYS AS (%s) VIRTUAL', c.value) else 'DEFAULT ' || c.value end,
+                     'GENERATED ' || c.identity || ' AS IDENTITY (' || array_to_string(c.settings, ' ') || ')', case when not k.is_open then format('CONSTRAINT %s NOT NULL', k.name) end, case when k.connoinherit and not k.is_open then 'NO INHERIT' end) as clause
     from columns c left join constraints k on k.conrelid = c.oid and k.contype = 'n' and k.conkey = array[c.attnum]
 ), routines as (
-    select p.*, i.identity, n.nspname, concat_ws('.', n.nspname, p.proname) as path, case p.prokind when 'a' then 'aggregate ' else 'routine ' end || i.identity as id,
+    select p.*, i.identity, n.nspname, case p.prokind when 'a' then 'aggregate ' else 'routine ' end || i.identity as id,
            case when p.pronargs = 0 then '*' else pg_get_function_arguments(p.oid) end as arguments, case when p.prokind <> 'a' then rtrim(pg_get_functiondef(p.oid)) end as definition
     from pg_proc p join namespaces n on n.oid = p.pronamespace cross join lateral pg_identify_object('pg_proc'::regclass, p.oid, 0) i where ('pg_proc'::regclass::oid, p.oid) not in (select classid, objid from members) and not exists (select from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'i')
 ), types as (
-    select t.*, t.oid::regtype::text as name, concat_ws('.', n.nspname, t.typname) as path, case t.typtype when 'd' then 'domain ' else 'type ' end || t.oid::regtype as id
+    select t.*, t.oid::regtype::text as name, case t.typtype when 'd' then 'domain ' else 'type ' end || t.oid::regtype as id
     from pg_type t join namespaces n on n.oid = t.typnamespace where t.typtype in ('d', 'e', 'r') and ('pg_type'::regclass::oid, t.oid) not in (select classid, objid from members)
 ), lists as (
-    select oid, string_agg(concat(quoted, ' ', spelling), ', ' order by attnum) as columns, string_agg(clause, ', ' order by attnum) filter (where is_own) as clauses,
-           array_agg('constraint not null on ' || name) filter (where is_required) as required
+    select oid, string_agg(concat(name, ' ', data_type), ', ' order by attnum) as columns, string_agg(clause, ', ' order by attnum) filter (where is_own) as clauses
     from clauses group by oid
 ), firing(code, word) as (
     values ('D'::"char", 'DISABLE'), ('A', 'ENABLE ALWAYS'), ('R', 'ENABLE REPLICA')
+), shown as materialized (
+    select distinct on (r.oid, origin[1]::int) r.oid, origin[1]::int as attnum, origin[2]::oid as base, quote_ident(a.attname) as name
+    from relations r join pg_rewrite w on w.ev_class = r.oid and w.rulename = '_RETURN' and r.relkind = 'v'
+    cross join lateral regexp_matches(w.ev_action::text, ':resno (\d+) :resname (?:\\.|\S)+ :ressortgroupref \d+ :resorigtbl (\d+) :resorigcol (\d+)', 'g') origin join pg_attribute a on a.attrelid = origin[2]::oid and a.attnum = origin[3]::int
+), grants(classid, objid, subid, statements) as (
+    select classid, objid, subid, concat_ws('; ', format('REVOKE ALL%s ON %s FROM PUBLIC', columns, target), string_agg(format('GRANT %s%s ON %s TO %s', privilege_type, columns, target,
+        case grantee when 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(grantee)) end || case when is_grantable then ' WITH GRANT OPTION' else '' end), '; ' order by grantee, privilege_type) filter (where grantee <> owner))
+    from (
+        select 'pg_class'::regclass::oid, oid, 0, relowner, relacl, '', rel from relations where relkind in ('v', 'm') and relacl is not null
+        union all select 'pg_class'::regclass, r.oid, a.attnum, r.relowner, a.attacl, format(' (%I)', a.attname), r.rel from relations r join pg_attribute a on a.attrelid = r.oid and a.attnum > 0 where a.attacl is not null and not r.is_managed
+        union all select 'pg_proc'::regclass, oid, 0, proowner, proacl, '', 'ROUTINE ' || identity from routines where proacl is not null
+        union all select 'pg_type'::regclass, oid, 0, typowner, typacl, '', 'TYPE ' || name from types where typacl is not null
+    ) held(classid, objid, subid, owner, acl, columns, target) left join lateral aclexplode(acl) on true group by classid, objid, subid, columns, target
+), outputs(oid, columns) as (
+    select c.oid, json_agg(json_object('name': c.name, 'data_type': c.data_type, 'base': o.name, 'privileges': g.statements absent on null) order by c.attnum)
+    from columns c left join shown o using (oid, attnum) left join grants g on (g.classid, g.objid, g.subid) = ('pg_class'::regclass::oid, c.oid, c.attnum) where c.relkind in ('v', 'm') group by c.oid
 ), products as materialized (
-    select x.indexrelid as oid, x.indrelid, x.indisreplident, x.indisclustered, k.oid is not null as is_constraint, coalesce('constraint ' || quote_ident(k.conname) || ' on ' || r.rel, 'index ' || x.indexrelid::regclass) as id, r.id as relation,
-           x.indexrelid::regclass::text as name, quote_ident(i.relname) as quoted, quote_ident(n.nspname) as namespace, concat_ws('.', n.nspname, i.relname) as path,
-           case when k.oid is null then case when i.relkind = 'I'
-                then regexp_replace(pg_get_indexdef(x.indexrelid), '^(CREATE (?:UNIQUE )?INDEX (?:"(?:[^"]|"")*"|[^" ]+) ON )ONLY ', '\1')
-                else pg_get_indexdef(x.indexrelid) end end as definition,
-           x.indislive and x.indisready and (x.indisvalid or i.relkind = 'I') as is_usable, i.relispartition as is_inherited, i.relkind = 'i' as is_online
-    from pg_index x join relations r on r.oid = x.indrelid and not r.is_managed join pg_class i on i.oid = x.indexrelid join pg_namespace n on n.oid = i.relnamespace
-    left join pg_constraint k on k.conindid = x.indexrelid and k.contype in ('p', 'u', 'x')
+    select x.indexrelid as oid, x.indrelid, x.indisreplident, x.indisclustered, k.oid is not null as is_constraint, coalesce('constraint ' || k.path, 'index ' || x.indexrelid::regclass) as id, r.id as relation,
+           x.indexrelid::regclass::text as path, quote_ident(i.relname) as name, i.relispartition as is_inherited, r.rel, form.unique_word, form.body, x.indnullsnotdistinct as rejects_null, x.indpred is null and x.indexprs is null as is_total, x.indisunique,
+           json_object('schema': quote_ident(n.nspname), 'name': quote_ident(i.relname), 'relation': r.rel, 'keyword': form.unique_word || 'INDEX', 'body': form.body,
+                       'is_usable': x.indislive and x.indisready and (x.indisvalid or i.relkind = 'I'), 'is_online': i.relkind = 'i' and scope.schema is null) as state,
+           array(select quote_ident(attname) from unnest(x.indkey::int2[]) with ordinality key(attnum, place) join pg_attribute a using (attnum) where a.attrelid = x.indrelid and place <= x.indnkeyatts order by attnum) as keys,
+           array(select quote_ident(a.attname) from pg_depend d join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                 where d.classid = 'pg_class'::regclass and d.objid = x.indexrelid and d.refclassid = 'pg_class'::regclass and d.refobjid = x.indrelid and d.refobjsubid > 0 group by a.attnum, a.attname order by a.attnum) as columns
+    from pg_index x cross join scope join relations r on r.oid = x.indrelid and not r.is_managed join pg_class i on i.oid = x.indexrelid join pg_namespace n on n.oid = i.relnamespace
+    left join constraints k on k.conindid = x.indexrelid and k.contype in ('p', 'u', 'x')
+    cross join lateral (select case when x.indisunique then 'UNIQUE ' else '' end, case when i.relkind = 'I' then 'ONLY ' else '' end) w(unique_word, only_word)
+    cross join lateral (select w.unique_word, substr(pg_get_indexdef(x.indexrelid), length(format('CREATE %sINDEX %I ON %s%s ', w.unique_word, i.relname, w.only_word, r.rel)) + 1)) form(unique_word, body)
 ), inheritances as materialized (
-    select inhrelid as oid, inhparent as parent, case when r.relispartition then 'partition ' || r.rel else format('inheritance of %s from %s', r.rel, inhparent::regclass) end as id
+    select inhrelid as oid, inhparent as parent, case when r.relispartition then 'partition ' || r.rel else format('inheritance %s from %s', r.rel, inhparent::regclass) end as id
     from pg_inherits join relations r on r.oid = inhrelid
 ), ancestry(classid, objid, subid, link) as (
     select 'pg_class'::regclass::oid, c.oid, c.attnum::int, i.id from columns c join inheritances i using (oid) join pg_attribute a on a.attrelid = i.parent and a.attname = c.attname and not a.attisdropped where c.is_inherited
@@ -96,176 +130,200 @@ with recursive managers(query) as (
 ), options(oid, scope, target, need, entry) as (
     select oid, rel, format('%s %s', keyword, rel), null, unnest(reloptions) from relations where relkind <> 'v'
     union all select r.oid, r.rel, format('%s %s', r.keyword, r.rel), null, 'toast.' || unnest(t.reloptions) from relations r join pg_class t on t.oid = r.reltoastrelid
-    union all select p.indrelid, p.id, 'INDEX ' || p.name, p.id, unnest(c.reloptions) from products p join pg_class c on c.oid = p.oid where p.is_constraint
-    union all select c.oid, c.name, substr(c.target, 7), c.owner, e from columns c cross join unnest(c.attoptions) e where starts_with(e, 'n_distinct')
-), settings(oid, name, is_inline, place, shape, hides, set, reset, need) as (
-    select r.oid, 'partition ' || r.rel, true, -1, null, false, format('ALTER TABLE ONLY %s ATTACH PARTITION %s %s', inhparent::regclass, r.rel, pg_get_expr(r.relpartbound, r.oid)), format('ALTER TABLE %s DETACH PARTITION %s', inhparent::regclass, r.rel), 'table ' || inhparent::regclass
+    union all select p.indrelid, p.path, 'INDEX ' || p.path, p.id, unnest(c.reloptions) from products p join pg_class c on c.oid = p.oid where p.is_constraint
+    union all select c.oid, c.path, substr(c.target, 7), c.owner, e from columns c cross join unnest(c.attoptions) e where starts_with(e, 'n_distinct')
+), settings(oid, id, is_inline, ordinal, is_fixed, work, definition, set, reset, need) as (
+    select r.oid, 'partition ' || r.rel, true, -1, true, 'scan', pg_get_expr(r.relpartbound, r.oid), format('ALTER TABLE ONLY %s ATTACH PARTITION %s %s', inhparent::regclass, r.rel, pg_get_expr(r.relpartbound, r.oid)), format('ALTER TABLE %s DETACH PARTITION %s', inhparent::regclass, r.rel), 'table ' || inhparent::regclass
         from pg_inherits join relations r on r.oid = inhrelid where r.relispartition
-    union all select r.oid, format('inheritance of %s from %s', r.rel, inhparent::regclass), true, -1, '', false, format('ALTER TABLE %s INHERIT %s', r.rel, inhparent::regclass), format('ALTER TABLE %s NO INHERIT %s', r.rel, inhparent::regclass), 'table ' || inhparent::regclass
+    union all select r.oid, format('inheritance %s from %s', r.rel, inhparent::regclass), true, -1, false, null, '', format('ALTER TABLE %s INHERIT %s', r.rel, inhparent::regclass), format('ALTER TABLE %s NO INHERIT %s', r.rel, inhparent::regclass), 'table ' || inhparent::regclass
         from pg_inherits join relations r on r.oid = inhrelid where not r.relispartition
-    union all select r.oid, s.kind || r.rel, s.is_inline, null, '', s.hides, format('ALTER %s %s %s', r.keyword, r.rel, s.set), format('ALTER %s %s %s', r.keyword, r.rel, s.reset), null
-        from relations r cross join lateral (values ('persistence of ', r.relpersistence = 'u', true, false, 'SET UNLOGGED', 'SET LOGGED'),
-            ('access method of ', r.method is not null, true, false, 'SET ACCESS METHOD ' || quote_ident(r.method), 'SET ACCESS METHOD DEFAULT'),
-            ('row security of ', r.relrowsecurity, false, true, 'ENABLE ROW LEVEL SECURITY', 'DISABLE ROW LEVEL SECURITY'),
-            ('forced row security of ', r.relforcerowsecurity, false, true, 'FORCE ROW LEVEL SECURITY', 'NO FORCE ROW LEVEL SECURITY')) s(kind, is_set, is_inline, hides, set, reset) where s.is_set
-    union all select oid, format('option %s of %s', name, scope), false, null, '', false, format('ALTER %s SET (%s=%L)', target, name, value), format('ALTER %s RESET (%s)', target, name), need
+    union all select r.oid, s.kind || r.rel || s.property, s.is_inline, null, false, s.work, s.set, format('ALTER %s %s %s', r.keyword, r.rel, s.set), format('ALTER %s %s %s', r.keyword, r.rel, s.reset), null
+        from relations r cross join lateral (values ('property ', ' persistence', r.relpersistence = 'u', true, 'rewrite', 'SET UNLOGGED', 'SET LOGGED'),
+            ('property ', ' access method', r.method is not null, true, 'rewrite', 'SET ACCESS METHOD ' || quote_ident(r.method), 'SET ACCESS METHOD DEFAULT'),
+            ('row-security ', '', r.relrowsecurity, false, null, 'ENABLE ROW LEVEL SECURITY', 'DISABLE ROW LEVEL SECURITY'),
+            ('forced-row-security ', '', r.relforcerowsecurity, false, null, 'FORCE ROW LEVEL SECURITY', 'NO FORCE ROW LEVEL SECURITY')) s(kind, property, is_set, is_inline, work, set, reset) where s.is_set
+    union all select oid, format('property %s %s', scope, name), false, null, false, null, value, format('ALTER %s SET (%s=%L)', target, name, value), format('ALTER %s RESET (%s)', target, name), need
         from options cross join lateral (values (split_part(entry, '=', 1), substr(entry, strpos(entry, '=') + 1))) o(name, value)
-    union all select r.oid, 'replica identity of ' || r.rel, false, null, '', false, format('ALTER TABLE ONLY %s REPLICA IDENTITY %s', r.rel, case r.relreplident when 'f' then 'FULL' when 'n' then 'NOTHING' else 'USING INDEX ' || p.quoted end),
-        format('ALTER TABLE ONLY %s REPLICA IDENTITY DEFAULT', r.rel), p.id from relations r left join products p on p.indrelid = r.oid and p.indisreplident where r.relkind in ('r', 'p') and r.relreplident <> 'd'
-    union all select r.oid, 'clustering of ' || r.rel, false, null, '', false, format('ALTER %s %s CLUSTER ON %s', r.keyword, r.rel, p.quoted), format('ALTER %s %s SET WITHOUT CLUSTER', r.keyword, r.rel), p.id from relations r join products p on p.indrelid = r.oid and p.indisclustered
-    union all select oid, s.kind || name, false, null, '', false, target || s.set, target || s.reset, owner
-        from columns cross join lateral (values ('storage of ', relkind <> 'v' and attstorage <> typstorage, ' SET STORAGE ' || case attstorage when 'p' then 'PLAIN' when 'e' then 'EXTERNAL' when 'm' then 'MAIN' else 'EXTENDED' end, ' SET STORAGE DEFAULT'),
-            ('compression of ', attcompression <> '', ' SET COMPRESSION ' || case attcompression when 'l' then 'lz4' else 'pglz' end, ' SET COMPRESSION DEFAULT'),
-            ('statistics of ', attstattarget is not null, ' SET STATISTICS ' || attstattarget, ' SET STATISTICS DEFAULT')) s(kind, is_set, set, reset) where s.is_set
-    union all select p.indrelid, format('statistics of column %s of %s', a.attnum, p.id), false, null, '', false, format('ALTER INDEX %s ALTER COLUMN %s SET STATISTICS %s', p.name, a.attnum, a.attstattarget), format('ALTER INDEX %s ALTER COLUMN %s SET STATISTICS DEFAULT', p.name, a.attnum), p.id
+    union all select r.oid, format('property %s replica identity', r.rel), false, null, false, null, i.identity, format('ALTER TABLE ONLY %s REPLICA IDENTITY %s', r.rel, i.identity),
+        format('ALTER TABLE ONLY %s REPLICA IDENTITY DEFAULT', r.rel), p.id from relations r left join products p on p.indrelid = r.oid and p.indisreplident
+        cross join lateral (values (case r.relreplident when 'f' then 'FULL' when 'n' then 'NOTHING' else 'USING INDEX ' || p.name end)) i(identity) where r.relkind in ('r', 'p') and r.relreplident <> 'd'
+    union all select r.oid, format('property %s clustering', r.rel), false, null, false, null, p.name, format('ALTER %s %s CLUSTER ON %s', r.keyword, r.rel, p.name), format('ALTER %s %s SET WITHOUT CLUSTER', r.keyword, r.rel), p.id from relations r join products p on p.indrelid = r.oid and p.indisclustered
+    union all select oid, format('property %s %s', path, s.property), false, null, false, null, s.set, target || s.set, target || s.reset, owner
+        from columns cross join lateral (values ('storage', relkind <> 'v' and attstorage <> typstorage, ' SET STORAGE ' || case attstorage when 'p' then 'PLAIN' when 'e' then 'EXTERNAL' when 'm' then 'MAIN' else 'EXTENDED' end, ' SET STORAGE DEFAULT'),
+            ('compression', attcompression <> '', ' SET COMPRESSION ' || case attcompression when 'l' then 'lz4' else 'pglz' end, ' SET COMPRESSION DEFAULT'),
+            ('statistics', attstattarget is not null, ' SET STATISTICS ' || attstattarget, ' SET STATISTICS DEFAULT')) s(property, is_set, set, reset) where s.is_set
+    union all select p.indrelid, format('property %s column %s statistics', p.path, a.attnum), false, null, false, null, a.attstattarget::text, format('ALTER INDEX %s ALTER COLUMN %s SET STATISTICS %s', p.path, a.attnum, a.attstattarget), format('ALTER INDEX %s ALTER COLUMN %s SET STATISTICS DEFAULT', p.path, a.attnum), p.id
         from products p join pg_attribute a on a.attrelid = p.oid where a.attstattarget is not null
-), objects(classid, objid, subid, id, path, parent, needs, body) as (
-    select 'pg_namespace'::regclass::oid, oid, 0, 'schema ' || quote_ident(nspname), nspname::text, null, null::text[],
-           json_object('create': format('CREATE SCHEMA %I', nspname), 'drop': format('DROP SCHEMA %I', nspname), 'loses': 'drop-schema')
-    from namespaces n where nspname <> 'public' and not exists (select from pg_extension e where e.extnamespace = n.oid) and ('pg_namespace'::regclass::oid, oid) not in (select classid, objid from members)
+), objects(classid, objid, subid, id, parent, needs, is_inherited, body) as (
+    select 'pg_namespace'::regclass::oid, oid, 0, 'schema ' || quote_ident(nspname), null, null::text[], false, json_object('definition': '', 'create': format('CREATE SCHEMA %I', nspname), 'drop': format('DROP SCHEMA %I', nspname))
+    from namespaces n where nspname <> 'public' and ((select schema from scope) is not null or not exists (select from pg_extension e where e.extnamespace = n.oid)) and ('pg_namespace'::regclass::oid, oid) not in (select classid, objid from members)
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, null, null, json_object('origin': case when r.is_managed then 'managed' end, 'shape': concat(pg_get_partkeydef(r.oid)), 'drop': 'DROP TABLE ' || r.rel, 'loses': 'drop-table',
+    select 'pg_class'::regclass, r.oid, 0, r.id, null, null, false, json_object('origin': case when r.is_managed then 'managed' end, 'definition': concat(pg_get_partkeydef(r.oid)), 'drop': 'DROP TABLE ' || r.rel,
         'create': concat_ws(' ', 'CREATE', case r.relpersistence when 'u' then 'UNLOGGED' end, 'TABLE', r.rel,
             case when r.relispartition then format('(LIKE %s INCLUDING ALL EXCLUDING COMMENTS EXCLUDING IDENTITY EXCLUDING INDEXES EXCLUDING STATISTICS)', i.parents) else format('(%s)', l.clauses) end,
             case when not r.relispartition then 'INHERITS (' || i.parents || ')' end, 'PARTITION BY ' || pg_get_partkeydef(r.oid), 'USING ' || quote_ident(r.method))
-            || case when r.relispartition then format('; ALTER TABLE ONLY %s ATTACH PARTITION %s %s', i.parents, r.rel, pg_get_expr(r.relpartbound, r.oid)) else '' end absent on null)
+            || case when r.relispartition then format('; ALTER TABLE ONLY %s ATTACH PARTITION %s %s', i.parents, r.rel, pg_get_expr(r.relpartbound, r.oid)) else '' end,
+        'detail': json_object('table': json_object('is_partitioned': r.relkind = 'p', 'is_partition': r.relispartition, 'has_children': r.relkind = 'r' and exists (select from pg_inherits where inhparent = r.oid))) absent on null)
     from relations r left join lateral (select string_agg(inhparent::regclass::text, ', ' order by inhseqno) as parents from pg_inherits where inhrelid = r.oid) i on true left join lists l on l.oid = r.oid where r.relkind in ('r', 'p')
 
     union all
-    select 'pg_class'::regclass, c.oid, c.attnum, 'column ' || c.name, c.path, c.relation, null, json_object('is_inline': true, 'origin': case when c.is_inherited then 'inherited' end, 'place': c.attnum,
-        'column': json_object('schema': c.nspname, 'table': c.relname, 'name': c.attname, 'spelling': c.spelling,
-            'drop_expression': case when c.attgenerated = 's' and c.is_own then c.target || ' DROP EXPRESSION' end),
-        'definition': concat_ws(' ', nullif(c.attgenerated, ''), c.spelling), 'shape': c.attgenerated, 'create': format('ALTER TABLE %s ADD COLUMN %s', c.rel, l.clause),
-        'alter': format('%s TYPE %s', c.target, c.spelling) || case c.attgenerated when '' then format(' USING %s::%s', c.quoted, c.data_type) else '' end,
-        'drop': format('ALTER TABLE %s DROP COLUMN %s', c.rel, c.quoted), 'loses': case when c.attgenerated <> 'v' then 'drop-column' end, 'converts': 'alter-column-type' absent on null)
+    select 'pg_class'::regclass, c.oid, c.attnum, 'column ' || c.path, c.relation, null, c.is_inherited, json_object('is_inline': true, 'ordinal': c.attnum,
+        'definition': concat_ws(' ', nullif(c.attgenerated, ''), c.data_type), 'create': format('ALTER TABLE %s ADD COLUMN %s', c.rel, l.clause), 'drop': format('ALTER TABLE %s DROP COLUMN %s', c.rel, c.name),
+        'work': case when c.attgenerated = 's' or c.is_volatile or c.sequence is not null or c.is_constrained then 'rewrite' end,
+        'alter': json_object('within': c.attgenerated, 'statement': format('%s TYPE %s', c.target, c.data_type) || case c.attgenerated when '' then format(' USING %s::%s', c.name, c.base_type) else '' end, 'work': 'rewrite'),
+        'detail': json_object('column': json_object('name': c.name, 'data_type': c.data_type, 'is_not_null': c.is_not_null,
+            'value': case when c.attgenerated = 's' then json_object('stored': json_object('drop_expression': c.target || ' DROP EXPRESSION')) when c.attgenerated = 'v' then to_json('virtual'::text) when c.attidentity = 'a' then to_json('identity-always'::text)
+                when c.attidentity = 'd' then to_json('identity-by-default'::text) when coalesce(c.value, c.domain_default) is not null then json_object('default': json_object('expression': coalesce(c.value, c.domain_default), 'is_volatile': c.is_volatile)) end,
+            'keys': array(select 'primary' from pg_constraint k where k.conrelid = c.oid and k.contype = 'p' and c.attnum = any(k.conkey)
+                          union all select 'partition' from pg_partitioned_table p where p.partrelid = c.oid and (c.attnum = any(p.partattrs::int2[]) or exists (
+                              select from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.refclassid = 'pg_class'::regclass and d.refobjid = c.oid and d.refobjsubid = c.attnum and d.deptype = 'i'))
+                          union all select 'referenced' where (c.oid, c.attnum) in (select confrelid, unnest(confkey) from pg_constraint where contype = 'f')) absent on null)) absent on null)
     from columns c join clauses l using (oid, attnum) where c.relkind in ('r', 'p')
 
     union all
-    select 'pg_attrdef'::regclass, c.expression, 0, 'default ' || c.name, c.path, case when c.is_own then 'column ' || c.name else c.relation end, i.needs, json_object('is_inline': nullif(c.is_own, false),
-        'shape': c.attgenerated, 'create': s.target || s.assigned, 'alter': s.target || s.assigned, 'drop': case c.attgenerated when '' then s.target || ' DROP DEFAULT' end absent on null)
+    select 'pg_attrdef'::regclass, c.expression, 0, 'default ' || c.path, case when c.is_own then 'column ' || c.path else c.relation end, i.needs, false, json_object('is_inline': nullif(c.is_own, false), 'definition': s.target || s.assigned,
+        'create': s.target || s.assigned, 'work': case c.attgenerated when 's' then 'rewrite' end, 'alter': json_object('within': c.attgenerated, 'statement': s.target || s.assigned, 'work': case c.attgenerated when 's' then 'rewrite' end absent on null),
+        'drop': case c.attgenerated when '' then s.target || ' DROP DEFAULT' end absent on null)
     from columns c left join lateral (
-        select array_agg(k.kind || format('%s.%s', h.inhparent::regclass, c.quoted)) as needs, bool_or(p.atthasdef) as is_defaulted
+        select array_agg(k.kind || format('%s.%s', h.inhparent::regclass, c.name)) as needs, bool_or(p.atthasdef) as is_defaulted
         from pg_inherits h join pg_attribute p on p.attrelid = h.inhparent and p.attname = c.attname cross join (values ('column '), ('default ')) k(kind) where h.inhrelid = c.oid
     ) i on c.is_inherited
-    cross join lateral (values (case c.attgenerated when '' then format('ALTER TABLE ONLY %s ALTER COLUMN %s', c.rel, c.quoted) else c.target end,
+    cross join lateral (values (case c.attgenerated when '' then format('ALTER TABLE ONLY %s ALTER COLUMN %s', c.rel, c.name) else c.target end,
         case when c.attgenerated <> '' then format(' SET EXPRESSION AS (%s)', c.value) else coalesce(' SET DEFAULT ' || c.value, ' DROP DEFAULT') end)) s(target, assigned)
     where c.value is not null or i.is_defaulted
 
     union all
-    select 'pg_class'::regclass, c.sequence, 0, 'identity ' || c.name, c.path, 'column ' || c.name, array['constraint not null on ' || c.name], json_object('is_inline': true, 'origin': case when c.is_inherited then 'inherited' end,
-        'shape': '', 'follows_column': true, 'unused': c.unused, 'position': c.position, 'bounds': c.bounds, 'create': format('%s ADD GENERATED %s AS IDENTITY (%s)', c.target, c.identity, array_to_string(c.settings, ' ')),
-        'alter': format('%s SET GENERATED %s SET %s', c.target, c.identity, array_to_string(c.settings, ' SET ')), 'drop': c.target || ' DROP IDENTITY', 'loses': 'drop-sequence' absent on null)
-    from columns c where c.sequence is not null
+    select 'pg_class'::regclass, c.sequence, 0, 'identity ' || c.path, 'column ' || c.path, array[l.required], c.is_inherited, json_object('is_inline': true, 'definition': concat_ws(' ', c.identity, array_to_string(c.settings, ' ')),
+        'create': format('%s ADD GENERATED %s AS IDENTITY (%s)', c.target, c.identity, array_to_string(c.settings, ' ')),
+        'alter': json_object('statement': format('%s SET GENERATED %s SET %s', c.target, c.identity, array_to_string(c.settings, ' SET '))), 'drop': c.target || ' DROP IDENTITY', 'following': c.following, 'detail': json_object('sequence': c.state))
+    from columns c join clauses l using (oid, attnum) where c.sequence is not null
 
     union all
-    select 'pg_constraint'::regclass, k.oid, 0, case k.contype when 'n' then 'constraint not null on ' || coalesce(c.name, k.subject) else format('constraint %I on %s', k.conname, k.subject) end, concat_ws('.', k.path, k.conname),
-        coalesce('column ' || c.name, k.relation, 'domain ' || k.subject), case k.contype when 'p' then l.required end, json_object('is_inline': nullif(c.oid is not null, false), 'origin': case when k.is_inherited then 'inherited' end,
-        'follows_column': true, 'definition': k.rule || k.validity, 'shape': k.rule, 'create': format('%s ADD CONSTRAINT %I %s%s', k.target, k.conname, k.rule, k.validity),
-        'alter': case when k.validity = '' and k.conenforced then format('%s VALIDATE CONSTRAINT %I', k.target, k.conname) end, 'drop': format('%s DROP CONSTRAINT %I', k.target, k.conname),
-        'online': case when not k.is_online then null when k.contype not in ('p', 'u') then to_json('validated'::text) else json_object('attached': json_object('index': pg_get_indexdef(k.conindid), 'discard_invalid': format('DROP INDEX CONCURRENTLY %s', k.conindid::regclass), 'constraint':
-            concat(k.target, format(' ADD CONSTRAINT %I ', k.conname), case k.contype when 'p' then 'PRIMARY KEY' else 'UNIQUE' end, format(' USING INDEX %I', k.conname),
-                case when k.condeferrable then ' DEFERRABLE' end, case when k.condeferred then ' INITIALLY DEFERRED' end))) end,
-        'index': case when k.contype in ('p', 'u', 'x') then 'index ' || k.conindid::regclass end absent on null)
-    from constraints k left join columns c on c.oid = k.conrelid and k.contype = 'n' and k.conkey[1] = c.attnum left join lists l on l.oid = k.conrelid
+    select 'pg_constraint'::regclass, k.oid, 0, 'constraint ' || k.path, coalesce('column ' || c.path, k.relation, 'domain ' || k.domain), case k.contype when 'p' then array(select format('constraint %s.%I', k.table_name, n.conname) from pg_constraint n where n.conrelid = k.conrelid and n.contype = 'n' and n.conkey[1] = any(k.conkey)) end, k.is_inherited, json_object('is_inline': nullif(c.oid is not null and not k.is_open, false),
+        'definition': k.rule, 'create': format('%s ADD CONSTRAINT %s %s%s', k.target, k.name, k.rule, case when k.is_open then ' NOT VALID' end),
+        'work': case when not k.conenforced or k.is_open then null when x.oid is not null then 'build' else 'scan' end, 'drop': format('%s DROP CONSTRAINT %s', k.target, k.name),
+        'rename': case when k.contype <> 'n' or not exists (
+            with recursive heirs(oid) as (select inhrelid from pg_inherits where inhparent = k.conrelid union select inhrelid from heirs join pg_inherits on inhparent = heirs.oid)
+            select from heirs join pg_constraint h on h.conrelid = heirs.oid and h.contype = 'n' and h.conname <> k.conname join pg_attribute a on a.attrelid = h.conrelid and a.attnum = h.conkey[1] and a.attname = c.attname
+        ) then json_object('name': k.name, 'statement': format('%s RENAME CONSTRAINT %s TO ', k.target, k.name)) end,
+        'rule': json_object('class': k.class, 'enforcement': case when not k.conenforced then 'none' when k.condeferrable then 'deferrable' else 'immediate' end, 'columns': case when x.is_total is false then array(select unnest(k.columns) union select unnest(x.columns)) else k.columns end, 'keys': x.keys, 'is_total': nullif(x.is_total, false),
+            'rejects_null': k.contype in ('c', 'n', 'p') or x.rejects_null is true or k.contype = 'f' and k.confmatchtype = 'f' and cardinality(k.conkey) > 1,
+            'references': case when k.contype = 'f' and array[k.confdeltype, k.confupdtype] && array['a', 'r']::"char"[] then json_object('table': 'table ' || k.confrelid::regclass,
+                'refuses': array_remove(array[case when k.confdeltype in ('a', 'r') then 'delete' end, case when k.confupdtype in ('a', 'r') then 'update' end], null)) end absent on null),
+        'detail': json_object('constraint': json_object('is_open': k.is_open, 'is_online': k.is_online, 'validate': format('%s VALIDATE CONSTRAINT %s', k.target, k.name), 'key': case when x.oid is not null then json_object('index': x.state,
+            'attach': array[format('%s ADD CONSTRAINT %s %s USING INDEX', k.target, k.name, case k.contype when 'p' then 'PRIMARY KEY' else 'UNIQUE' end), concat(case when k.condeferrable then ' DEFERRABLE' end, case when k.condeferred then ' INITIALLY DEFERRED' end)]) end absent on null)) absent on null)
+    from constraints k left join columns c on c.oid = k.conrelid and k.contype = 'n' and k.conkey[1] = c.attnum left join products x on x.oid = k.conindid and k.contype in ('p', 'u', 'x')
 
     union all
-    select 'pg_class'::regclass, x.oid, 0, x.id, x.path, x.relation, null, json_object('origin': case when x.is_inherited then 'inherited' end, 'follows_column': true, 'definition': case when not x.is_usable then x.definition || ' INVALID' end,
-        'create': x.definition, 'drop': 'DROP INDEX ' || x.name, 'online': case when x.is_online then 'built' end,
-        'aside': case when x.is_online then json_array(format('ALTER INDEX %s RENAME TO %I', x.name, 'former ' || md5(x.definition)), format('DROP INDEX CONCURRENTLY %s.%I', x.namespace, 'former ' || md5(x.definition))) end absent on null)
+    select 'pg_class'::regclass, x.oid, 0, x.id, x.relation, null, x.is_inherited, json_object('definition': concat(x.unique_word, 'INDEX ', x.body), 'create': format('CREATE %sINDEX %s ON %s %s', x.unique_word, x.name, x.rel, x.body), 'work': 'build', 'drop': 'DROP INDEX ' || x.path,
+        'rename': json_object('name': x.name, 'statement': format('ALTER INDEX %s RENAME TO ', x.path)), 'detail': json_object('index': x.state),
+        'rule': case when x.indisunique then json_object('class': 'key', 'enforcement': 'immediate', 'columns': x.columns, 'keys': x.keys, 'is_total': x.is_total, 'rejects_null': x.rejects_null) end absent on null)
     from products x where not x.is_constraint
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, null, null, json_object('shape': case r.relkind when 'v' then l.columns end,
-        'view': json_object('invoker': v.invoker is true, 'barrier': v.barrier is true, 'reads_protected': exists (
-            select from pg_rewrite w join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid and d.refclassid = 'pg_class'::regclass
-                join pg_class t on t.oid = d.refobjid where w.ev_class = r.oid and w.rulename = '_RETURN' and t.relrowsecurity
-        )),
-        'create': concat_ws(' ', 'CREATE', q.kind, r.rel, 'USING ' || quote_ident(r.method), q.query, case when r.relkind = 'm' and not r.relispopulated then 'WITH NO DATA' end),
-        'alter': case r.relkind when 'v' then concat_ws(' ', 'CREATE OR REPLACE VIEW', r.rel, q.query) end, 'drop': concat_ws(' ', 'DROP', q.kind, r.rel), 'definition': q.query absent on null)
-    from relations r left join lists l on l.oid = r.oid cross join lateral (select case r.relkind when 'v' then 'VIEW' else 'MATERIALIZED VIEW' end, concat_ws(' ', case r.relkind when 'v' then 'WITH (' || array_to_string(r.reloptions, ', ') || ')' end, 'AS', rtrim(pg_get_viewdef(r.oid), '; '))) q(kind, query)
-    cross join lateral (select bool_or(option_value::boolean) filter (where option_name = 'security_invoker'), bool_or(option_value::boolean) filter (where option_name = 'security_barrier')
-        from pg_options_to_table(r.reloptions)) v(invoker, barrier)
+    select 'pg_class'::regclass, r.oid, 0, r.id, null, null, false, json_object('definition': q.definition, 'create': concat_ws(' ', 'CREATE', w.keyword, r.rel, q.definition, case when r.relkind = 'm' and not r.relispopulated then 'WITH NO DATA' end),
+        'work': case when r.relkind = 'm' and r.relispopulated then 'build' end, 'alter': case r.relkind when 'v' then json_object('statement': concat_ws(' ', 'CREATE OR REPLACE VIEW', r.rel, q.definition)) end, 'drop': concat_ws(' ', 'DROP', w.keyword, r.rel),
+        'detail': json_object('view': json_object('columns': o.columns, 'is_updatable': pg_relation_is_updatable(r.oid, true) & 28 = 28, 'is_online': nullif(r.relkind = 'm' and scope.schema is null, false), 'is_populated': r.relispopulated,
+            'security': json_object('is_invoker': v.invoker is true, 'is_barrier': v.barrier is true), 'base': case when pg_relation_is_updatable(r.oid, false) <> 0 then (
+                select case when count(*) = 1 and bool_and(t.relkind in ('r', 'p')) then 'table ' || min(t.oid)::regclass end from pg_class t where t.oid <> r.oid and t.oid in (
+                    select d.refobjid from pg_rewrite b join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = b.oid and d.refclassid = 'pg_class'::regclass where b.ev_class = r.oid and b.rulename = '_RETURN')) end absent on null)) absent on null)
+    from relations r cross join scope left join outputs o on o.oid = r.oid cross join lateral (select case r.relkind when 'v' then 'VIEW' else 'MATERIALIZED VIEW' end) w(keyword)
+    cross join lateral (select concat_ws(' ', case r.relkind when 'v' then 'WITH (' || array_to_string(r.reloptions, ', ') || ')' end, 'USING ' || quote_ident(r.method), 'AS', rtrim(pg_get_viewdef(r.oid), '; '))) q(definition)
+    cross join lateral (select bool_or(option_value::boolean) filter (where option_name = 'security_invoker'), bool_or(option_value::boolean) filter (where option_name = 'security_barrier') from pg_options_to_table(r.reloptions)) v(invoker, barrier)
     where r.relkind in ('v', 'm')
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, null, null, json_object('shape': '', 'create': concat_ws(' ', 'CREATE', case r.relpersistence when 'u' then 'UNLOGGED' end, 'SEQUENCE', r.rel, q.definition),
-        'alter': concat_ws(' ', 'ALTER SEQUENCE', r.rel, q.definition), 'drop': 'DROP SEQUENCE ' || r.rel, 'loses': 'drop-sequence', 'unused': s.unused, 'position': s.position, 'bounds': s.bounds, 'owner': 'column ' || c.name absent on null)
-    from relations r join sequences s on s.oid = r.oid left join columns c on s.deptype = 'a' and c.oid = s.refobjid and c.attnum = s.refobjsubid cross join lateral (select concat_ws(' ', 'AS', s.spelling, array_to_string(s.settings, ' '))) q(definition)
+    select 'pg_class'::regclass, r.oid, 0, r.id, null, null, false, json_object('definition': q.definition, 'create': concat_ws(' ', 'CREATE', case r.relpersistence when 'u' then 'UNLOGGED' end, 'SEQUENCE', r.rel, q.definition), 'alter': json_object('statement': concat_ws(' ', 'ALTER SEQUENCE', r.rel, q.definition)),
+        'drop': 'DROP SEQUENCE ' || r.rel, 'rename': case when c.path is not null then json_object('name': quote_ident(r.relname), 'statement': format('ALTER SEQUENCE %s RENAME TO ', r.rel)) end,
+        'detail': json_object('sequence': jsonb_strip_nulls(s.state::jsonb || jsonb_build_object('owner', 'column ' || c.path))::json) absent on null)
+    from relations r join sequences s on s.oid = r.oid left join columns c on s.deptype = 'a' and c.oid = s.refobjid and c.attnum = s.refobjsubid cross join lateral (select concat_ws(' ', 'AS', s.data_type, array_to_string(s.settings, ' '))) q(definition)
     where r.relkind = 'S' and s.deptype is distinct from 'i'
 
     union all
-    select null, null, null, 'ownership of ' || r.rel, r.path, r.id, array['column ' || c.name], json_object('create': format('ALTER SEQUENCE %s OWNED BY %s', r.rel, c.name), 'drop': format('ALTER SEQUENCE %s OWNED BY NONE', r.rel))
+    select null, null, null, 'sequence-owner ' || r.rel, r.id, array['column ' || c.path], false, json_object('definition': c.path, 'create': format('ALTER SEQUENCE %s OWNED BY %s', r.rel, c.path), 'drop': format('ALTER SEQUENCE %s OWNED BY NONE', r.rel),
+        'following': (select format(s.following, c.name, c.rel) from pg_depend d where d.classid = 'pg_attrdef'::regclass and d.objid = c.expression and d.refclassid = 'pg_class'::regclass and d.refobjid = s.oid) absent on null)
     from sequences s join relations r on r.oid = s.oid join columns c on c.oid = s.refobjid and c.attnum = s.refobjsubid where s.deptype = 'a'
 
     union all
-    select 'pg_type'::regclass, t.oid, 0, t.id, t.path, null, null, json_object('drop': concat('DROP ', case t.typtype when 'd' then 'DOMAIN ' else 'TYPE ' end, t.name), 'loses': 'drop-type',
-        'labels': e.labels, 'extend': case t.typtype when 'e' then format('ALTER TYPE %s ADD VALUE ', t.name) end, 'create': case t.typtype
-            when 'd' then concat_ws(' ', 'CREATE DOMAIN', t.name, 'AS', format_type(t.typbasetype, t.typtypmod), 'COLLATE ' || nullif(t.typcollation, b.typcollation)::regcollation)
-            when 'e' then format('CREATE TYPE %s AS ENUM (%s)', t.name, array_to_string(e.labels, ', '))
-            else format('CREATE TYPE %s AS RANGE (%s)', t.name, concat_ws(', ', 'SUBTYPE = ' || format_type(g.rngsubtype, null),
-                (select format('SUBTYPE_OPCLASS = %I.%I', n.nspname, opcname) from pg_opclass o join pg_namespace n on n.oid = opcnamespace where o.oid = g.rngsubopc), 'COLLATION = ' || nullif(g.rngcollation, 0)::regcollation,
-                'CANONICAL = ' || nullif(g.rngcanonical, 0)::regproc, 'SUBTYPE_DIFF = ' || nullif(g.rngsubdiff, 0)::regproc, 'MULTIRANGE_TYPE_NAME = ' || g.rngmultitypid::regtype)) end absent on null)
-    from types t left join pg_type b on b.oid = t.typbasetype left join pg_range g on g.rngtypid = t.oid
-    left join lateral (select array_agg(quote_literal(enumlabel) order by enumsortorder) as labels from pg_enum where enumtypid = t.oid) e on true
+    select 'pg_type'::regclass, t.oid, 0, t.id, null, null, false, json_object('definition': f.form, 'create': concat('CREATE ', f.form), 'drop': concat('DROP ', case t.typtype when 'd' then 'DOMAIN ' else 'TYPE ' end, t.name),
+        'detail': json_object('type': case t.typtype when 'e' then json_object('enum': json_object('labels': e.labels, 'add': format('ALTER TYPE %s ADD VALUE ', t.name))) else json_object('composed': f.form) end))
+    from types t left join pg_type b on b.oid = t.typbasetype left join pg_range g on g.rngtypid = t.oid left join lateral (select array_agg(quote_literal(enumlabel) order by enumsortorder) as labels from pg_enum where enumtypid = t.oid) e on true
+    cross join lateral (select case t.typtype
+        when 'd' then concat_ws(' ', 'DOMAIN', t.name, 'AS', format_type(t.typbasetype, t.typtypmod), 'COLLATE ' || nullif(t.typcollation, b.typcollation)::regcollation)
+        when 'e' then format('TYPE %s AS ENUM (%s)', t.name, array_to_string(e.labels, ', '))
+        else format('TYPE %s AS RANGE (%s)', t.name, concat_ws(', ', 'SUBTYPE = ' || format_type(g.rngsubtype, null),
+            (select format('SUBTYPE_OPCLASS = %I.%I', n.nspname, opcname) from pg_opclass o join pg_namespace n on n.oid = opcnamespace where o.oid = g.rngsubopc), 'COLLATION = ' || nullif(g.rngcollation, 0)::regcollation,
+            'CANONICAL = ' || nullif(g.rngcanonical, 0)::regproc, 'SUBTYPE_DIFF = ' || nullif(g.rngsubdiff, 0)::regproc, 'MULTIRANGE_TYPE_NAME = ' || g.rngmultitypid::regtype)) end) f(form)
 
     union all
-    select null, null, null, 'default ' || t.name, t.path, t.id, null, json_object('create': format('ALTER DOMAIN %s SET DEFAULT %s', t.name, pg_get_expr(t.typdefaultbin, 0)), 'drop': format('ALTER DOMAIN %s DROP DEFAULT', t.name))
+    select null, null, null, 'default ' || t.name, t.id, null, false, json_object('definition': pg_get_expr(t.typdefaultbin, 0), 'create': format('ALTER DOMAIN %s SET DEFAULT %s', t.name, pg_get_expr(t.typdefaultbin, 0)), 'drop': format('ALTER DOMAIN %s DROP DEFAULT', t.name))
     from types t where t.typtype = 'd' and t.typdefaultbin is not null
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, null, null, json_object('shape': '', 'create': format('CREATE TYPE %s AS (%s)', r.rel, l.columns), 'definition': '', 'drop': 'DROP TYPE ' || r.rel, 'loses': 'drop-type')
+    select 'pg_class'::regclass, r.oid, 0, r.id, null, null, false, json_object('definition': '', 'create': format('CREATE TYPE %s AS (%s)', r.rel, l.columns), 'drop': 'DROP TYPE ' || r.rel, 'detail': json_object('type': json_object('composed': coalesce(l.columns, ''))))
     from relations r left join lists l on l.oid = r.oid where r.relkind = 'c'
 
     union all
-    select 'pg_class'::regclass, c.oid, c.attnum, 'attribute ' || c.name, c.path, c.relation, null, json_object('is_inline': true, 'shape': '', 'create': format('ALTER TYPE %s ADD ATTRIBUTE %s %s', c.rel, c.quoted, c.spelling),
-        'alter': format('ALTER TYPE %s ALTER ATTRIBUTE %s TYPE %s', c.rel, c.quoted, c.spelling), 'drop': format('ALTER TYPE %s DROP ATTRIBUTE %s', c.rel, c.quoted), 'loses': 'drop-column', 'converts': 'alter-column-type')
+    select 'pg_class'::regclass, c.oid, c.attnum, 'attribute ' || c.path, c.relation, null, false, json_object('is_inline': true, 'definition': c.data_type, 'create': format('ALTER TYPE %s ADD ATTRIBUTE %s %s', c.rel, c.name, c.data_type),
+        'alter': json_object('statement': format('ALTER TYPE %s ALTER ATTRIBUTE %s TYPE %s', c.rel, c.name, c.data_type)), 'drop': format('ALTER TYPE %s DROP ATTRIBUTE %s', c.rel, c.name))
     from columns c where c.relkind = 'c'
 
     union all
-    select 'pg_proc'::regclass, p.oid, 0, p.id, p.path, null, null, json_object('alter': p.definition, 'drop': case p.prokind when 'a' then format('DROP AGGREGATE %I.%I(%s)', p.nspname, p.proname, p.arguments) else 'DROP ROUTINE ' || p.identity end,
-        'shape': case when p.prokind <> 'a' then concat_ws('|', pg_get_function_result(p.oid), p.proargnames::text, p.proargmodes::text, p.pronargdefaults) end,
-        'create': coalesce(p.definition, format('CREATE AGGREGATE %I.%I(%s) (%s)', p.nspname, p.proname, p.arguments,
+    select 'pg_proc'::regclass, p.oid, 0, p.id, null, null, false, json_object('definition': f.form, 'create': f.form, 'alter': case when p.prokind <> 'a' then json_object('statement': p.definition,
+            'within': concat_ws('|', pg_get_function_result(p.oid), p.proargnames::text, p.proargmodes::text)) end,
+        'drop': case p.prokind when 'a' then format('DROP AGGREGATE %I.%I(%s)', p.nspname, p.proname, p.arguments) else 'DROP ROUTINE ' || p.identity end,
+        'detail': json_object('routine': json_object('signature': concat_ws(' ', '(' || pg_get_function_identity_arguments(p.oid) || ')', 'RETURNS ' || pg_get_function_result(p.oid)), 'defaults': p.pronargdefaults, 'returns_trigger': p.prorettype = 'trigger'::regtype,
+            'is_definer': p.prosecdef, 'is_opaque': p.prosqlbody is null, 'body': md5(concat_ws(' ', coalesce(pg_get_function_sqlbody(p.oid), p.prosrc), p.probin, p.proconfig::text, a.aggtransfn, a.aggfinalfn, a.agginitval)))) absent on null)
+    from routines p left join pg_aggregate a on a.aggfnoid = p.oid cross join lateral (select coalesce(p.definition, format('CREATE AGGREGATE %I.%I(%s) (%s)', p.nspname, p.proname, p.arguments,
             concat_ws(', ', 'SFUNC = ' || a.aggtransfn, 'STYPE = ' || format_type(a.aggtranstype, null), 'SSPACE = ' || nullif(a.aggtransspace, 0), 'FINALFUNC = ' || nullif(a.aggfinalfn, 0)::regproc, case when a.aggfinalextra then 'FINALFUNC_EXTRA' end,
                 case when a.aggfinalfn <> 0 then 'FINALFUNC_MODIFY = ' || case a.aggfinalmodify when 'r' then 'READ_ONLY' when 's' then 'SHAREABLE' else 'READ_WRITE' end end, 'COMBINEFUNC = ' || nullif(a.aggcombinefn, 0)::regproc,
                 'SERIALFUNC = ' || nullif(a.aggserialfn, 0)::regproc, 'DESERIALFUNC = ' || nullif(a.aggdeserialfn, 0)::regproc, 'INITCOND = ' || quote_literal(a.agginitval), 'MSFUNC = ' || nullif(a.aggmtransfn, 0)::regproc, 'MINVFUNC = ' || nullif(a.aggminvtransfn, 0)::regproc,
                 'MSTYPE = ' || format_type(nullif(a.aggmtranstype, 0), null), 'MSSPACE = ' || nullif(a.aggmtransspace, 0), 'MFINALFUNC = ' || nullif(a.aggmfinalfn, 0)::regproc, case when a.aggmfinalextra then 'MFINALFUNC_EXTRA' end,
                 case when a.aggmfinalfn <> 0 then 'MFINALFUNC_MODIFY = ' || case a.aggmfinalmodify when 'r' then 'READ_ONLY' when 's' then 'SHAREABLE' else 'READ_WRITE' end end, 'SUPPORT = ' || nullif(p.prosupport, 0)::regproc,
                 'MINITCOND = ' || quote_literal(a.aggminitval), (select format('SORTOP = OPERATOR(%I.%s)', n.nspname, oprname) from pg_operator o join pg_namespace n on n.oid = oprnamespace where o.oid = a.aggsortop),
-                case a.aggkind when 'h' then 'HYPOTHETICAL' end, 'PARALLEL = ' || case p.proparallel when 's' then 'SAFE' when 'r' then 'RESTRICTED' else 'UNSAFE' end))) absent on null)
-    from routines p left join pg_aggregate a on a.aggfnoid = p.oid
+                case a.aggkind when 'h' then 'HYPOTHETICAL' end, 'PARALLEL = ' || case p.proparallel when 's' then 'SAFE' when 'r' then 'RESTRICTED' else 'UNSAFE' end)))) f(form)
 
     union all
-    select 'pg_trigger'::regclass, g.oid, 0, format('trigger %I on %s', g.tgname, r.rel), concat_ws('.', r.path, g.tgname), r.id, null, json_object('drop': format('DROP TRIGGER %I ON %s', g.tgname, r.rel),
-        'create': concat_ws('; ', pg_get_triggerdef(g.oid), format('ALTER TABLE %s ', r.rel) || f.word || format(' TRIGGER %I', g.tgname)))
-    from pg_trigger g join relations r on r.oid = g.tgrelid and not r.is_managed left join firing f on f.code = g.tgenabled where not g.tgisinternal and g.tgparentid = 0
+    select 'pg_trigger'::regclass, g.oid, 0, format('trigger %s.%I', r.rel, g.tgname), r.id, null, false, json_object('definition': concat_ws(' ', g.keyword, replace(g.body, format(' ON %s ', r.rel), ' '), f.word), 'drop': format('DROP TRIGGER %I ON %s', g.tgname, r.rel),
+        'create': concat_ws('; ', format('CREATE %s %I %s', g.keyword, g.tgname, g.body), f.state), 'alter': case g.tgconstraint when 0 then json_object('statement': concat_ws('; ', format('CREATE OR REPLACE TRIGGER %I %s', g.tgname, g.body), f.state)) end, 'rename': json_object('name': quote_ident(g.tgname), 'statement': format('ALTER TRIGGER %I ON %s RENAME TO ', g.tgname, r.rel)),
+        'rule': json_object('class': 'trigger', 'enforcement': case when g.tgenabled in ('O', 'A') and g.tgtype & 28 <> 0 then 'immediate' else 'none' end,
+            'columns': array(select quote_ident(a.attname) from pg_attribute a where a.attrelid = r.oid and a.attnum = any(g.tgattr::int2[]) and g.tgtype & 28 = 16 order by a.attnum)))
+    from (select t.*, w.keyword, substr(pg_get_triggerdef(t.oid), length(format('CREATE %s %I ', w.keyword, t.tgname)) + 1) as body from pg_trigger t cross join lateral (select case when t.tgconstraint <> 0 then 'CONSTRAINT TRIGGER' else 'TRIGGER' end) w(keyword)
+        where not t.tgisinternal and t.tgparentid = 0) g
+    join relations r on r.oid = g.tgrelid and not r.is_managed left join lateral (select word, format('ALTER TABLE %s %s TRIGGER %I', r.rel, word, g.tgname) from firing where code = g.tgenabled) f(word, state) on true
 
     union all
-    select 'pg_rewrite'::regclass, w.oid, 0, format('rule %I on %s', w.rulename, r.rel), concat_ws('.', r.path, w.rulename), r.id, null, json_object('drop': format('DROP RULE %I ON %s', w.rulename, r.rel),
-        'create': concat_ws('; ', rtrim(pg_get_ruledef(w.oid), ';'), format('ALTER TABLE %s ', r.rel) || f.word || format(' RULE %I', w.rulename)))
-    from pg_rewrite w join relations r on r.oid = w.ev_class and not r.is_managed left join firing f on f.code = w.ev_enabled where w.rulename <> '_RETURN'
+    select 'pg_rewrite'::regclass, w.oid, 0, format('rule %s.%I', r.rel, w.rulename), r.id, null, false, json_object('definition': concat_ws(' ', replace(d.body, ' TO ' || r.rel, ''), f.word), 'drop': format('DROP RULE %I ON %s', w.rulename, r.rel),
+        'create': concat_ws('; ', format('CREATE RULE %I AS', w.rulename) || d.body, format('ALTER TABLE %s ', r.rel) || f.word || format(' RULE %I', w.rulename)),
+        'rename': json_object('name': quote_ident(w.rulename), 'statement': format('ALTER RULE %I ON %s RENAME TO ', w.rulename, r.rel)), 'rule': json_object('class': 'rewrite', 'enforcement': case when w.ev_enabled in ('O', 'A') then 'immediate' else 'none' end))
+    from pg_rewrite w join relations r on r.oid = w.ev_class and not r.is_managed left join firing f on f.code = w.ev_enabled
+    cross join lateral (select rtrim(substr(pg_get_ruledef(w.oid), length(format('CREATE RULE %I AS', w.rulename)) + 1), ';')) d(body) where w.rulename <> '_RETURN'
 
     union all
-    select 'pg_policy'::regclass, p.oid, 0, format('policy %I on %s', p.polname, r.rel), concat_ws('.', r.path, p.polname), r.id, null, json_object('drop': format('DROP POLICY %I ON %s', p.polname, r.rel),
-        'hides': case when not p.polpermissive then q.visibility end, 'shows': case when p.polpermissive then q.visibility end,
-        'create': concat_ws(' ', format('CREATE POLICY %I ON %s AS %s FOR %s TO %s', p.polname, r.rel, case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
-            case p.polcmd when '*' then 'ALL' when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' else 'DELETE' end, q.roles), q.condition, 'WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')') absent on null)
+    select 'pg_policy'::regclass, p.oid, 0, format('policy %s.%I', r.rel, p.polname), r.id, null, false, json_object('definition': f.form, 'create': format('CREATE POLICY %I ON %s %s', p.polname, r.rel, f.form), 'drop': format('DROP POLICY %I ON %s', p.polname, r.rel),
+        'rename': json_object('name': quote_ident(p.polname), 'statement': format('ALTER POLICY %I ON %s RENAME TO ', p.polname, r.rel)), 'rule': json_object('class': case when p.polpermissive then 'permissive' else 'restrictive' end, 'enforcement': case when r.relrowsecurity then 'immediate' else 'none' end),
+        'detail': json_object('policy': json_object('is_permissive': p.polpermissive, 'rows': concat_ws(' ', e.roles, e.condition),
+                              'accesses': case p.polcmd when '*' then json_array('read', 'update') when 'r' then json_array('read') when 'w' then json_array('update') else json_array() end)))
     from pg_policy p join relations r on r.oid = p.polrelid and not r.is_managed
     cross join lateral (select string_agg(case role when 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(role)) end, ', '), 'USING (' || pg_get_expr(p.polqual, p.polrelid) || ')' from unnest(p.polroles) role) e(roles, condition)
-    cross join lateral (select e.*, case when p.polcmd in ('*', 'r') then json_object('guard': 'row security of ' || r.rel, 'rows': concat_ws(' ', e.roles, e.condition)) end as visibility) q
+    cross join lateral (select concat_ws(' ', 'AS', case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end, 'FOR', case p.polcmd when '*' then 'ALL' when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' else 'DELETE' end,
+        'TO', e.roles, e.condition, 'WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')')) f(form)
 
     union all
-    select 'pg_statistic_ext'::regclass, s.oid, 0, format('statistics %I.%I', n.nspname, s.stxname), concat_ws('.', n.nspname, s.stxname), r.id, null, json_object('follows_column': true, 'drop': format('DROP STATISTICS %I.%I', n.nspname, s.stxname),
-        'create': concat_ws('; ', pg_get_statisticsobjdef(s.oid), format('ALTER STATISTICS %I.%I SET STATISTICS ', n.nspname, s.stxname) || s.stxstattarget))
+    select 'pg_statistic_ext'::regclass, s.oid, 0, 'statistics ' || q.name, r.id, null, false, json_object('definition': concat_ws(' ', q.body, s.stxstattarget), 'drop': 'DROP STATISTICS ' || q.name,
+        'alter': json_object('within': q.body, 'statement': format('ALTER STATISTICS %s SET STATISTICS %s', q.name, coalesce(s.stxstattarget::text, 'DEFAULT'))),
+        'create': concat_ws('; ', format('CREATE STATISTICS %s%s', q.name, q.body), format('ALTER STATISTICS %s SET STATISTICS ', q.name) || s.stxstattarget), 'rename': json_object('name': quote_ident(s.stxname), 'statement': format('ALTER STATISTICS %s RENAME TO ', q.name)))
     from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace join relations r on r.oid = s.stxrelid and not r.is_managed
+    cross join lateral (select format('%I.%I', n.nspname, s.stxname)) i(name) cross join lateral (select i.name, substr(pg_get_statisticsobjdef(s.oid), length('CREATE STATISTICS ' || i.name) + 1)) q(name, body)
 
     union all
-    select null, null, null, s.name, r.path, r.id, array[s.need],
-        json_object('is_inline': nullif(s.is_inline, false), 'place': s.place, 'follows_column': true, 'shape': s.shape, 'hides': case when s.hides then json_object('guard': s.name, 'rows': '') end, 'create': s.set, 'alter': s.set, 'drop': s.reset absent on null)
+    select null, null, null, s.id, r.id, array[s.need], false, json_object('is_inline': nullif(s.is_inline, false), 'ordinal': s.ordinal, 'definition': s.definition, 'create': s.set, 'work': s.work, 'alter': case when not s.is_fixed then json_object('statement': s.set, 'work': s.work absent on null) end, 'drop': s.reset,
+        'rule': case when s.id in ('row-security ' || r.rel, 'forced-row-security ' || r.rel) then json_object('class': 'row-security', 'enforcement': case when r.relrowsecurity then 'immediate' else 'none' end) end absent on null)
     from relations r join settings s on s.oid = r.oid where not r.is_managed
 ), keys(classid, objid, subid, id) as materialized (
     select classid, objid, subid, id from objects where classid is not null
-    union all select 'pg_namespace'::regclass, to_regnamespace('public')::oid, 0, 'schema public' where to_regnamespace('public') is not null
+    union all select 'pg_namespace'::regclass, oid, 0, 'schema public' from namespaces where nspname = 'public'
     union all select 'pg_class'::regclass, oid, 0, id from products where is_constraint
     union all select 'pg_rewrite'::regclass, w.oid, 0, r.id from pg_rewrite w join relations r on r.oid = w.ev_class where w.rulename = '_RETURN'
     union all select 'pg_type'::regclass, unnest(array[y.oid, y.typarray]), 0, r.id from relations r join pg_type y on y.oid = r.reltype
@@ -275,14 +333,20 @@ with recursive managers(query) as (
     from pg_depend d
     left join keys exact on (exact.classid, exact.objid, exact.subid) = (d.classid, d.objid, d.objsubid) left join keys whole on (whole.classid, whole.objid) = (d.classid, d.objid) and whole.subid = 0
     left join keys wanted on (wanted.classid, wanted.objid, wanted.subid) = (d.refclassid, d.refobjid, d.refobjsubid) left join keys base on (base.classid, base.objid) = (d.refclassid, d.refobjid) and base.subid = 0
-    where d.deptype <> 'e' and not (d.deptype = 'a' and starts_with(whole.id, 'sequence ')) and coalesce(exact.id, whole.id) <> coalesce(wanted.id, base.id)
-), notes(id, path, parent, body) as (
-    select format('%s of %s', coalesce('label ' || d.provider, 'comment'), k.id) || case d.objsubid when k.subid then '' else format('.%s', d.objsubid) end, i.identity, k.id,
-           json_object('follows_column': true, 'shape': '', 'create': s.verb || quote_literal(d.text), 'alter': s.verb || quote_literal(d.text), 'drop': s.verb || 'NULL')
+    where d.deptype <> 'e' and not (d.deptype = 'a' and d.classid = 'pg_class'::regclass and d.objid in (select oid from sequences)) and coalesce(exact.id, whole.id) <> coalesce(wanted.id, base.id)
+), external(id, need) as (
+    select distinct format('external %s %s', i.type, i.identity), coalesce(wanted.id, base.id)
+    from pg_depend d left join keys own on (own.classid, own.objid) = (d.classid, d.objid) left join keys wanted on (wanted.classid, wanted.objid, wanted.subid) = (d.refclassid, d.refobjid, d.refobjsubid)
+    join keys base on (base.classid, base.objid, base.subid) = (d.refclassid, d.refobjid, 0) left join members m on (m.classid, m.objid) = (d.classid, d.objid) cross join lateral pg_identify_object(d.classid, d.objid, 0) i
+    where d.deptype = 'n' and not (d.classid = 'pg_constraint'::regclass and d.refobjsubid > 0) and own.id is null and m.objid is null and not exists (
+        select from pg_depend part join keys holder on (holder.classid, holder.objid) = (part.refclassid, part.refobjid) where (part.classid, part.objid, part.deptype) = (d.classid, d.objid, 'i'))
+), notes(id, parent, body) as (
+    select concat_ws(' ', case when d.provider is null then 'comment' else 'security-label' end, case i.type when 'index' then 'index ' || i.identity else coalesce(exact.id, case when d.objsubid > 0 then 'column ' || i.identity end, whole.id) end, 'by ' || quote_ident(d.provider)), coalesce(exact.id, whole.id),
+           json_object('origin': case when whole.classid = 'pg_class'::regclass and whole.objid in (select oid from managed) then 'managed' end, 'definition': d.text, 'create': s.verb || quote_literal(d.text), 'alter': json_object('statement': s.verb || quote_literal(d.text)), 'drop': s.verb || 'NULL' absent on null)
     from (select classoid, objoid, objsubid, null as provider, description as text from pg_description
         union all select classoid, objoid, objsubid, provider, label from pg_seclabel) d
+    join scope on scope.schema is null or d.classoid <> 'pg_namespace'::regclass
     join keys whole on (whole.classid, whole.objid, whole.subid) = (d.classoid, d.objoid, 0) left join keys exact on (exact.classid, exact.objid, exact.subid) = (d.classoid, d.objoid, d.objsubid)
-    cross join lateral (select coalesce(exact.id, whole.id) as id, coalesce(exact.subid, 0) as subid) k
     cross join lateral pg_identify_object(d.classoid, d.objoid, d.objsubid) i cross join lateral (select concat(coalesce('SECURITY LABEL FOR ' || quote_ident(d.provider) || ' ON ', 'COMMENT ON '),
         case when i.type like '% column' then 'COLUMN' when i.type like '% constraint' then 'CONSTRAINT' when i.type = 'statistics object' then 'STATISTICS' else upper(i.type) end, ' ',
         case i.type when 'domain constraint' then replace(i.identity, ' on ', ' ON DOMAIN ') else i.identity end, ' IS ')) s(verb)
@@ -301,13 +365,15 @@ with recursive managers(query) as (
         union all select 'pg_language'::regclass, oid from pg_language where lanispl
         union all select 'pg_subscription'::regclass, oid from pg_subscription where subdbid = (select oid from pg_database where datname = current_database())
         union all select 'pg_extension'::regclass, e.oid from pg_extension e join pg_database d on d.datdba = e.extowner and d.datname = current_database() where e.extowner <> (select oid from pg_roles where rolname = current_user)
-    ) w where $2::text is null
+    ) w where (select schema from scope) is null
 ), needed(id, needs) as (
-    select id, string_agg(distinct to_json(need)::text, ',') from (select id, need from resolved union all select id, unnest(needs) from objects where needs is not null) n where need is not null group by id
+    select id, json_agg(distinct need) from (select id, need from resolved union all select id, need from external union all select id, unnest(needs) from objects where needs is not null) n where need is not null group by id
 )
 select json_object(
-    'objects': (select coalesce(json_object_agg(id, concat('{"path":', to_json(path), ',"parent":' || to_json(parent), ',"links":' || links, ',"needs":[', needs, '],', substr(body::text, 2))::json), '{}')
-                from (select id, path, parent, body, links from objects left join linked using (classid, objid, subid) union all select id, path, parent, body, null from notes) o left join needed using (id)),
-    'reserved': (select coalesce(json_agg(nspname order by nspname), '[]') from pg_namespace where nspname = any($1)),
+    'objects': (select coalesce(json_object_agg(id, concat('{', '"parent":' || to_json(parent) || ',', '"needs":' || needs || ',', case when is_inherited then concat('"origin":{"inherited":', coalesce(links::text, '[]'), '},') end, '"privileges":' || to_json(statements) || ',', substr(body::text, 2))::json), '{}')
+                from (select id, parent, is_inherited, body, links, statements from objects left join linked using (classid, objid, subid) left join grants using (classid, objid, subid)
+                    union all select id, parent, false, body, null, null from notes union all select id, null, false, json_object('origin': 'managed', 'definition': '', 'create': ''), null, null from external group by id) o left join needed using (id)),
+    'reserved': (select coalesce(json_agg(nspname order by nspname), '[]') from pg_namespace n cross join scope cross join lateral obj_description(n.oid, 'pg_namespace') receipt
+        where nspname = any(reserved) and (case when receipt is json object then receipt::jsonb ->> 'schema' = nspname end) is not true),
     'unsupported': (select coalesce(json_agg(concat_ws(' ', o.type, o.identity) order by o.type, o.identity), '[]') from unsupported u cross join lateral pg_identify_object(u.classid, u.objid, 0) o where (u.classid, u.objid) not in (select classid, objid from members))
 )

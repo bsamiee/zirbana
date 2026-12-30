@@ -12,14 +12,18 @@ use crate::container::Container;
 use crate::daemon::Daemon;
 use crate::environment::Environment;
 use crate::errors::{Pointer, Refusal, Site, Subject};
+use crate::file::MountPath;
+use crate::hosting::{ComputeTargets, Instance, Workload};
 use crate::literal;
 use crate::names::{Key, Name};
-use crate::overrides::{Binding, EndpointField, ExternalEndpoint, Override};
+use crate::overrides::{Binding, EndpointAuthority, EndpointField, ExternalEndpoint, Override};
 use crate::program::{Assignment, Destination, Input, Program, ProgramKind};
 use crate::project::Document;
-use crate::reference::{Address, Kind, LOCAL, Origin, Producer, Segment};
+use crate::reference::{Address, Id, Kind, LOCAL, Origin, ProcessReference, Producer, Segment};
 use crate::resource::connection::{Encoding, Property};
+use crate::resource::postgres::{self, Postgres};
 use crate::values::{Content, Expression, Field, Form, Join, Output, Secret, SettingValue, Source, Supplier};
+use crate::volume::Volume;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,9 +46,28 @@ impl<'document> View<'document> {
     #[must_use]
     pub fn containers(self) -> &'document [Container] { self.environment.map_or(&self.document.local.containers, |environment| &environment.containers) }
 
-    fn daemons(self) -> &'document [Daemon] { self.environment.map_or(&self.document.local.daemons, |environment| &environment.daemons) }
+    pub(crate) fn daemons(self) -> &'document [Daemon] { self.environment.map_or(&self.document.local.daemons, |environment| &environment.daemons) }
 
-    fn overrides(self) -> &'document [Override] { self.environment.map_or(&self.document.local.overrides, |environment| &environment.overrides) }
+    pub(crate) fn overrides(self) -> &'document [Override] { self.environment.map_or(&self.document.local.overrides, |environment| &environment.overrides) }
+
+    pub(crate) fn instances(self) -> &'document [Instance] { self.environment.map_or(&self.document.local.instances, |environment| &environment.instances) }
+
+    pub(crate) fn volumes(self) -> &'document [Volume] { self.environment.map_or(&self.document.local.volumes, |environment| &environment.volumes) }
+
+    #[must_use]
+    pub fn targets(self, workload: &Workload) -> Option<&'document ComputeTargets> {
+        let environment = self.environment?;
+        let stated = |workload: &Workload| environment.rules(workload).find_map(|rule| rule.on.as_ref());
+        let mounting = || {
+            let volume = Id::<{ Kind::Volume }>::try_from(workload.declared()?).ok()?;
+            let holds = |mounts: &BTreeMap<MountPath, Id<{ Kind::Volume }>>| mounts.values().any(|mounted| *mounted == volume);
+            let processes = self.apps().flat_map(|app| app.processes().map(move |(name, process)| (ProcessReference { app: app.id.clone(), process: name.clone() }, process)));
+            let processes = processes.filter(|(_, process)| holds(&process.mounts)).map(|(reference, _)| Workload::from(&reference));
+            let containers = environment.containers.iter().filter(|container| holds(&container.mounts)).map(|container| Workload::from(&container.id));
+            processes.chain(containers).filter_map(|program| stated(&program)).all_equal_value().ok()
+        };
+        stated(workload).or_else(mounting)
+    }
 
     // --- [APPS]
 
@@ -63,6 +86,22 @@ impl<'document> View<'document> {
 
     #[must_use]
     pub fn origin(self, app: &App, key: &Key) -> Option<Origin> { self.binding(app, key).map_or(Some(Origin::Create), |(_, binding)| binding.origin()) }
+
+    pub fn unapplied(self) -> impl Iterator<Item = (Address, &'static str)> {
+        let kept = self
+            .apps()
+            .flat_map(move |app| app.resources.iter().filter(move |(key, _)| self.binding(app, key).is_some_and(|(_, binding)| binding.keeps_schema())).map(move |(key, request)| (app, key, request)));
+        kept.filter_map(|(app, key, request)| Some((request.address(&app.id, key), request.try_as_postgres_ref()?))).flat_map(|(address, Postgres { structure, extensions, settings, limits, .. })| {
+            let declared = [
+                ("structure", structure.is_some()),
+                ("extensions", !extensions.is_empty()),
+                ("settings", !settings.is_empty()),
+                ("limits.tempFiles", limits.temp_files.is_some()),
+                ("limits.unusedSpace", limits.unused_space != postgres::Limits::default().unused_space),
+            ];
+            declared.into_iter().filter(|(_, is_declared)| *is_declared).map(move |(field, _)| (address.clone(), field))
+        })
+    }
 
     // --- [PROGRAMS]
 
@@ -131,7 +170,8 @@ impl<'document> Evaluation<'document> {
     pub(crate) fn running(&self) -> impl Iterator<Item = &Program<'document>> { self.programs.iter().filter(|program| program.is_run()) }
 
     fn with_programs(self, services: Vec<(Program<'document>, Vec<Refusal>)>) -> (Self, Vec<Refusal>) {
-        let (programs, refusals): (_, Vec<_>) = self.view.apps().flat_map(|app| self.app(app)).chain(services).unzip();
+        let contexts = self.view.apps().flat_map(|app| self.view.document.built_apps(app)).filter(|app| !self.view.runs(app)).unique_by(|app| app.id.clone()).map(|app| self.build(app));
+        let (programs, refusals): (_, Vec<_>) = self.view.apps().flat_map(|app| self.app(app)).chain(contexts).chain(services).unzip();
         (Self { programs, ..self }, refusals.concat())
     }
 
@@ -162,9 +202,12 @@ impl<'document> Evaluation<'document> {
         });
         let (own, refused) = self.inputs(app.assignments(None).filter(|assignment| !matches!(assignment.destination, Destination::File(..))));
         let command = program(None, Site::from(&app.id), ProgramKind::Command(app), (own, [unshared, refused].concat()));
-        let (built, unbuilt) = self.inputs(app.build_assignments());
-        let build = Program { address: Address::from(&app.id).child(Segment::Artifacts), at: Site::from(&app.id).key("source"), kind: ProgramKind::Build(app), inputs: built };
-        processes.chain([command, (build, unbuilt)]).collect()
+        processes.chain([command, self.build(app)]).collect()
+    }
+
+    fn build(&self, app: &'document App) -> (Program<'document>, Vec<Refusal>) {
+        let (inputs, refusals) = self.inputs(app.build_assignments());
+        (Program { address: Address::from(&app.id).child(Segment::Artifacts), at: Site::from(&app.id).key("source"), kind: ProgramKind::Build(app), inputs }, refusals)
     }
 
     // --- [INPUTS]
@@ -253,13 +296,23 @@ impl<'document> Evaluation<'document> {
         let (at, Binding::Endpoint(endpoint)) = binding(&self.site, self.overrides, app, key)? else { return None };
         let interface = app.connection(key)?.interface;
         let (from, value) = endpoint.supply(interface, property)?;
-        let at = at.keys(&["endpoint", "fields", &from.member()]);
+        let fields = at.keys(&["endpoint", "fields"]);
+        let at = fields.key(&from.member());
         let computer = match (&COMPUTER.from, self.view.environment) {
             (Producer::Declared(address), None) => Some(Source::Field(Field { output: &COMPUTER, supplier: Supplier::Machine(address), encoding: Encoding::Text })),
             (Producer::Declared(_) | Producer::Recorded(_), _) => None,
         };
-        let content = self.content(Assignment { at: at.clone(), destination: Destination::Connection(app, key, from), value }, &[path, &[(app.id.name(), key)]].concat());
-        Some(content.map(|content| Content::new(at, Form::Endpoint(EndpointField { interface, property, from, value: Box::new(content), computer }))))
+        let path = [path, &[(app.id.name(), key)]].concat();
+        let content = self.content(Assignment { at: at.clone(), destination: Destination::Connection(app, key, from), value }, &path);
+        let trusting = endpoint.fields.get(&Property::Authority).filter(|_| interface.names_authority(property) && (property != Property::Tls || from != Property::Tls)).map(|value| {
+            let at = fields.key(&Property::Authority.member());
+            self.content(Assignment { at, destination: Destination::Connection(app, key, Property::Authority), value }, &path)
+        });
+        let certificate = trusting.map_or(Validated::Good(None), |certificate| certificate.map(Some));
+        Some(content.map2(certificate, |content, certificate| {
+            let authority = certificate.map(|certificate| Box::new(EndpointAuthority { app, key, certificate }));
+            Content::new(at, Form::Endpoint(EndpointField { interface, property, from, value: Box::new(content), computer, authority }))
+        }))
     }
 }
 
@@ -293,8 +346,9 @@ impl Document {
 
     fn select<'document>(&'document self, output: &'document Output, path: &[(&Name, &Key)]) -> Result<Selection<'document>, String> {
         let Output { from, field } = output;
+        let unknown = || format!("needs {output}, which has no such field");
         let supplied = |supplier, kind| {
-            let encoding = Encoding::of(kind, *field).ok_or_else(|| format!("needs {output}, which has no such field"))?;
+            let encoding = Encoding::of(kind, *field).ok_or_else(unknown)?;
             Ok(Selection::Field(Field { output, supplier, encoding }))
         };
         let address = match from {
@@ -308,20 +362,23 @@ impl Document {
             [Segment::App(name), Segment::Setting(key)] => {
                 let app = app(name)?;
                 open(name, key)?;
-                let setting = app.settings.get_key_value(key).filter(|_| *field == Property::Value);
-                setting.map(|(key, declared)| Selection::Setting(app, key, declared)).ok_or_else(|| format!("needs undeclared setting `{key}` of `{}`", app.id))
+                let (key, declared) = app.settings.get_key_value(key).ok_or_else(|| format!("needs undeclared setting `{key}` of `{}`", app.id))?;
+                (*field == Property::Value).ok_or_else(unknown)?;
+                Ok(Selection::Setting(app, key, declared))
             }
             [Segment::App(name), part] => {
                 let app = app(name)?;
                 let (key, connection) = app.requested(part).ok_or_else(|| format!("needs undeclared resource `{address}`"))?;
                 open(name, key)?;
-                let offered = connection.fields.iter().find(|offered| offered.property == *field).ok_or_else(|| format!("needs {output}, which has no such field"))?;
+                let offered = connection.fields.iter().find(|offered| offered.property == *field).ok_or_else(unknown)?;
                 Ok(Selection::Field(Field { output, supplier: Supplier::Connection { app, key, request: connection.request }, encoding: offered.encoding }))
             }
             [Segment::Container(name)] if self.containers().any(|container| container.id.name() == name) => supplied(Supplier::Container(address), Kind::Container),
             [Segment::Machine(name)] if name.as_ref() == LOCAL || self.environments.iter().flat_map(|environment| &environment.machines).any(|machine| machine.id.name() == name) =>
                 supplied(Supplier::Machine(address), Kind::Machine),
-            [Segment::Route(domain)] if self.environments.iter().any(|environment| environment.addressed_routes(&self.apps).0.iter().any(|(_, route)| route.address.fqdn == *domain)) =>
+            [Segment::Route(host)] if let Some(domain) = host.wildcard_domain() =>
+                Err(format!("needs {output}, and `{address}` answers for every name below `{domain}`. State the name you mean as text")),
+            [Segment::Route(host)] if self.environments.iter().any(|environment| environment.addressed_routes(&self.apps).0.iter().any(|(_, route)| route.hostname == *host)) =>
                 supplied(Supplier::Route(address), Kind::Route),
             [Segment::Container(_) | Segment::Machine(_)] => Err(format!("refers to undeclared `{address}`")),
             [Segment::Route(_)] => Err(format!("refers to `{address}`, which no environment routes")),

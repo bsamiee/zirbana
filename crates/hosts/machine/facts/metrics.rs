@@ -5,7 +5,7 @@ use oci_spec::image::Os;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::{tonic::metrics::v1::Metric, tonic::metrics::v1::number_data_point::Value};
 use opentelemetry_semantic_conventions::attribute::{
-    CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_DEVICE, SYSTEM_FILESYSTEM_MODE, SYSTEM_FILESYSTEM_MOUNTPOINT, SYSTEM_FILESYSTEM_STATE, SYSTEM_FILESYSTEM_TYPE,
+    CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_FILESYSTEM_MODE, SYSTEM_FILESYSTEM_MOUNTPOINT, SYSTEM_FILESYSTEM_STATE, SYSTEM_FILESYSTEM_TYPE,
     SYSTEM_MEMORY_STATE, SYSTEM_PAGING_STATE,
 };
 use opentelemetry_semantic_conventions::metric::{
@@ -19,6 +19,7 @@ use super::{Fact, Host, Memory, PressureResource};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const DEVICE_NAME: &str = "system.device.name";
 const DEVICE_NUMBER: &str = "system.device.number";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -49,7 +50,7 @@ impl Host {
         let disks = read(&self.activity.disks).flatten().flat_map(|(device, disk)| {
             [("read", disk.read_bytes, disk.reads), ("write", disk.written_bytes, disk.writes)].into_iter().flat_map(move |(direction, bytes, count)| {
                 let numbered = disk.number.as_ref().map(|number| attribute(DEVICE_NUMBER, number));
-                let attributes = [attribute(SYSTEM_DEVICE, device), attribute(DISK_IO_DIRECTION, direction)].into_iter().chain(numbered).collect::<Vec<_>>();
+                let attributes = [attribute(DEVICE_NAME, device), attribute(DISK_IO_DIRECTION, direction)].into_iter().chain(numbered).collect::<Vec<_>>();
                 iter::once((SYSTEM_DISK_IO, "By", Counter, number(bytes), attributes.clone())).chain(count.map(|count| (SYSTEM_DISK_OPERATIONS, "{operation}", Counter, number(count), attributes)))
             })
         });
@@ -61,7 +62,7 @@ impl Host {
         });
         let filesystems = read(&self.activity.filesystems).flatten().flat_map(|filesystem| {
             let shared = vec![
-                attribute(SYSTEM_DEVICE, &filesystem.device),
+                attribute(DEVICE_NAME, &filesystem.device),
                 attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, filesystem.mount.display()),
                 attribute(SYSTEM_FILESYSTEM_TYPE, &filesystem.kind),
                 attribute(SYSTEM_FILESYSTEM_MODE, if filesystem.read_only { "ro" } else { "rw" }),

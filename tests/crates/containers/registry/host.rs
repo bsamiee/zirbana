@@ -6,14 +6,14 @@ use std::sync::Arc;
 use futures::future::join_all;
 use hyper::Method;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Descriptor, MediaType};
+use oci_spec::image::{Config, Descriptor, MediaType, Platform};
 use rstest::rstest;
 use serde_json::Value;
 use tokio::sync::Barrier;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_docker_tests::Service;
-use zirbana_faults::{Fault, Line, sweep, wire};
-use zirbana_registry::layout::{Kind, Layer};
+use zirbana_faults::{Failpoint, Fault, sweep, wire};
+use zirbana_registry::layout::Layer;
 use zirbana_registry::{AuthConfig, Client, Layout, PinnedImage, RegistryError, platforms};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -26,29 +26,28 @@ fn client() -> Client { Client::new(AuthConfig::default()) }
 
 fn named(host: &str, repository: &str, tag: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), tag.to_owned()) }
 
-async fn relayed(server: SocketAddr, line: &Arc<Line>) -> io::Result<(String, AbortOnDropHandle<io::Result<()>>)> {
-    let (relay, wire) = wire::http_over_tcp(server, line, |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
+async fn relayed(server: SocketAddr, point: &Arc<Failpoint>) -> io::Result<(String, AbortOnDropHandle<io::Result<()>>)> {
+    let (relay, wire) = wire::http_over_tcp(server, point, |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
     Ok((relay.to_string(), wire))
 }
 
-async fn packed(kinds: impl IntoIterator<Item = Kind>, content: &str) -> Result<Layout, RegistryError> {
-    let kinds = kinds.into_iter().map(|kind| {
-        let content = content.to_owned();
-        (kind, move |files: &mut Layer<'_>| {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(content.len().try_into().map_err(io::Error::other)?);
-            files.append_data(&mut header, "program", content.as_bytes())
-        })
-    });
-    Layout::pack(kinds).await
+fn holding(content: &str) -> impl FnOnce(&mut Layer<'_>) -> io::Result<()> + Send + use<> {
+    let content = content.to_owned();
+    move |files| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len().try_into().map_err(io::Error::other)?);
+        files.append_data(&mut header, "program", content.as_bytes())
+    }
 }
 
-fn images(names: &[&str]) -> Vec<Kind> { names.iter().filter_map(|name| platforms::parse(name)).map(|platform| Kind::Image(platform, Box::default())).collect() }
+async fn packed(names: &[&str], content: &str) -> Result<Layout, RegistryError> {
+    Layout::pack(names.iter().filter_map(|name| platforms::parse(name)).map(|platform: Platform| (platform, Config::default(), holding(content)))).await
+}
 
 async fn program(client: &Client, image: &PinnedImage) -> Result<String, RegistryError> {
-    let read = client.unpack(image, |_: &Value, files| {
+    let read = client.unpack(image, |_: &Value, mut layers| {
         let mut text = String::new();
-        files.entries()?.try_for_each(|entry| entry?.read_to_string(&mut text).map(drop)).map(|()| text)
+        layers.iter_mut().try_for_each(|files| files.entries()?.try_for_each(|entry| entry?.read_to_string(&mut text).map(drop))).map(|()| text)
     });
     Ok(read.await?.1)
 }
@@ -57,28 +56,28 @@ async fn program(client: &Client, image: &PinnedImage) -> Result<String, Registr
 
 #[rstest]
 #[tokio::test]
-async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault) -> Outcome<()> {
+async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Fault::CrashAfter, Fault::LostReply)] fault: Fault) -> Outcome<()> {
     let host = Service::registry(None)?.address;
     let server = host.parse::<SocketAddr>()?;
-    let (old, new) = (packed(images(&BOTH), "old").await?, packed(images(&BOTH), "new").await?);
-    let run = async |line: &Arc<Line>| {
+    let (old, new) = (packed(&BOTH, "old").await?, packed(&BOTH, "new").await?);
+    let run = async |point: &Arc<Failpoint>| {
         let repository = format!("apps-{}", uuid::Uuid::new_v4().simple());
         let (direct, tag) = (client(), named(&host, &repository, "current"));
         direct.publish(&old, &tag).await?;
-        let (relay, _wire) = relayed(server, line).await?;
-        let published = line.until_killed(client().publish(&new, &named(&relay, &repository, "current"))).await;
-        assert!(published.as_ref().is_none_or(Result::is_ok), "{published:?} after {line}");
-        let (found, _) = direct.resolve(&tag).await?;
+        let (relay, _wire) = relayed(server, point).await?;
+        let published = point.run(client().publish(&new, &named(&relay, &repository, "current"))).await;
+        assert!(published.as_ref().is_none_or(Result::is_ok), "{published:?} after {point}");
+        let found = direct.resolve(&tag).await?.image;
         let (layout, content) = if found.digest == *old.digest() { (&old, "old") } else { (&new, "new") };
         for platform in BOTH.iter().filter_map(|name| platforms::parse(name)) {
             let image = found.with_digest(layout.variant(&platform)?.manifest.clone());
-            assert_eq!(program(&direct, &image).await?, content, "{image} after {line}");
+            assert_eq!(program(&direct, &image).await?, content, "{image} after {point}");
         }
-        assert_eq!(direct.publish(&new, &tag).await?.digest, *new.digest(), "the next publish after {line}");
-        let finished = Arc::new(Line::intact());
+        assert_eq!(direct.publish(&new, &tag).await?.digest, *new.digest(), "the next publish after {point}");
+        let finished = Failpoint::off();
         let (counting, _counted) = relayed(server, &finished).await?;
         client().publish(&new, &named(&counting, &repository, "current")).await?;
-        assert_eq!(finished.met(), 1, "a finished publish writes its tag alone");
+        assert_eq!(finished.calls(), 1, "a finished publish writes its tag alone");
         Outcome::Ok(())
     };
     sweep(fault, 4, run).await.map(drop).map_err(|broken| broken.to_string().into())
@@ -88,9 +87,9 @@ async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Faul
 async fn copy_preserves_image_digests_and_referrers() -> Outcome<()> {
     const KIND: &str = "application/x.capture+json";
     let (client, [from, to]) = (client(), [Service::registry(None)?.address, Service::registry(None)?.address]);
-    let layout = packed(images(&BOTH), "relay").await?;
+    let layout = packed(&BOTH, "relay").await?;
     let image = client.publish(&layout, &named(&from, "apps/relay", "built")).await?;
-    let artifact = packed([Kind::Artifact(MediaType::from(KIND), b"{}".to_vec())], "source").await?;
+    let artifact = Layout::artifact(MediaType::from(KIND), b"{}".to_vec(), [holding("source")]).await?;
     let artifact = client.publish(&artifact, &named(&from, "apps/relay", "source")).await?;
     let part = image.with_digest(layout.variant(&platforms::parse("linux/arm64").unwrap_or_default())?.manifest.clone());
     let statement = client.attach(&image, &artifact).await?;
@@ -114,7 +113,7 @@ async fn copy_preserves_image_digests_and_referrers() -> Outcome<()> {
 async fn concurrent_tag_claims_agree_on_the_published_image() -> Outcome<()> {
     let (host, writers) = (Service::registry(None)?.address, (0..8).map(|writer| writer.to_string()).collect::<Vec<_>>());
     let (shared, together) = (named(&host, "apps", "shared"), Barrier::new(writers.len()));
-    let written = join_all(writers.iter().map(async |writer| client().publish(&packed(images(&["linux/arm64"]), writer).await?, &named(&host, "apps", writer)).await))
+    let written = join_all(writers.iter().map(async |writer| client().publish(&packed(&["linux/arm64"], writer).await?, &named(&host, "apps", writer)).await))
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;

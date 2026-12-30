@@ -1,18 +1,18 @@
 # [ROADMAP]
 
-[One machine](#01-one_machine), [unattended operation](#02-unattended_operation) and [development](#03-development) work within the supplier and deployment limits below, apart from the open items under [sessions](#032-sessions), [checkouts](#033-checkouts), [languages](#035-languages) and [outputs and references](#036-outputs_and_references). Each subsection ends with the outcome a team must be able to demonstrate. Work continues on [many machines](#04-many_machines).
+Each subsection ends with the outcome a team must be able to demonstrate, and `Open` names what its entry still lacks. A phase is done once runs have shown its outcomes. They have for [one machine](#01-one_machine), [unattended operation](#02-unattended_operation), [development](#03-development) and [many machines](#04-many_machines), except for the peak load in [build capacity](#048-build_capacity). These phases work within the supplier and deployment limits below.
 
-These phases cover development, deployment, operation and recovery for the ten workloads in the [brief](BRIEF.md#03-companies). See the [interface](SHAPE.md) for current entry points and the [designs](design/) for their behavior. Definitions can express choices that deployment refuses. Rust libraries can perform operations that no command offers.
+These phases cover development, deployment, operation and recovery for the ten workloads in the [brief](BRIEF.md#03-companies). See the [interface](SHAPE.md) for current entry points and the [designs](design/) for their behavior. Definitions can express choices that deployment refuses. Rust libraries can perform operations that no command offers. Tests order at stand-ins for the APIs of suppliers, so try an order, a restore and a removal in an account of your own before you depend on them.
 
 | [INDEX] | [PHASE]                                              | [STATE] | [STARTS_AFTER] | [WORKLOADS_COMPLETED]                                 |
 | :-----: | :--------------------------------------------------- | :------ | :------------- | :---------------------------------------------------- |
 |  [01]   | [One machine](#01-one_machine)                       | Done    |                |                                                       |
 |  [02]   | [Unattended operation](#02-unattended_operation)     | Done    | 01             |                                                       |
-|  [03]   | [Development](#03-development)                       | Partial | 01             |                                                       |
-|  [04]   | [Many machines](#04-many_machines)                   | Next    | 02             |                                                       |
-|  [05]   | [Customers and partners](#05-customers_and_partners) | Open    | 04             | Shop, marketplace, mobile backend, developer platform |
-|  [06]   | [Supplier choice](#06-supplier_choice)               | Open    | 04             |                                                       |
-|  [07]   | [Data and compute](#07-data_and_compute)             | Open    | 04             | Analytics, AI product, media pipeline                 |
+|  [03]   | [Development](#03-development)                       | Done    | 01             |                                                       |
+|  [04]   | [Many machines](#04-many_machines)                   | Done    | 02             |                                                       |
+|  [05]   | [Customers and partners](#05-customers_and_partners) | Next    | 04             | Shop, marketplace, mobile backend, developer platform |
+|  [06]   | [Supplier choice](#06-supplier_choice)               | Next    | 04             |                                                       |
+|  [07]   | [Data and compute](#07-data_and_compute)             | Next    | 04             | Analytics, AI product, media pipeline                 |
 |  [08]   | [Regions](#08-regions)                               | Open    | 05, 06         | Tenant SaaS, ledger                                   |
 |  [09]   | [Devices](#09-devices)                               | Open    | 05, 07         | Device fleet                                          |
 
@@ -50,7 +50,7 @@ Local `exec` uses the app's values for the checkout. Its [watchdog](design/devel
 
 ### [01.4]-[BUILDS]
 
-[Builds](design/builds.md#01-sources) accept pinned base images and Debian packages or an existing Dockerfile. Python accepts uv, pip and Poetry locks. pnpm can include workspace tools. MSBuild can use private feeds during evaluation.
+[Builds](design/builds.md#01-sources) accept pinned base images and Debian packages or an existing Dockerfile. Python accepts uv, pip and Poetry locks. pnpm can include workspace tools. Apps of Yarn 6 are [refused](design/builds.md#05-not_built), as its lockfile leaves the packages of a workspace to their manifests. MSBuild can use private feeds during evaluation.
 
 Keep mounted secrets out of files and output. Mutable dependencies can change a build even when the [captured inputs](design/builds.md#021-identity) match.
 
@@ -66,7 +66,7 @@ Placement keeps processes, containers and self-hosted instances with their [volu
 
 ### [01.6]-[LASTING_ROUTES]
 
-[Routes](design/routes.md#04-new_versions) use Docker DNS on the proxy's machine and a fixed port on another machine's private address. The proxy skips unhealthy copies until they recover. A [host service](design/processes.md#021-liveness) probes each route with its hostname and restarts a copy after repeated HTTP timeouts on established connections. A replacement that needs exclusive access to a routed container's volume interrupts service. Set `keepRunning` to refuse that update.
+[Routes](design/routes.md#04-new_versions) use Docker DNS on the proxy's machine and a fixed port on another machine's private address. The proxy skips unhealthy copies until they recover. Each machine [asks its routed copies](design/processes.md#021-liveness) at their serving port and restarts one that stops answering. State `keep.live` to choose the probe, also for a worker or a daemon. A replacement that needs exclusive access to a routed container's volume interrupts service. Set `keepRunning` to refuse that update.
 
 > After process death, Docker restart or host reboot, the app serves again without `apply`. A hung copy receives no new requests after it fails the probe.
 
@@ -74,15 +74,18 @@ Placement keeps processes, containers and self-hosted instances with their [volu
 
 [Backup policies](design/backup-and-movement.md#01-coverage) cover self-hosted PostgreSQL, `kv()`, SeaweedFS and RustFS buckets and declared volumes. Plans flag gaps. Separate deletion credentials from archive writers and set a retention lock where the store supports one. Stop writers before capture if more than one store must agree.
 
-When the deployment owns a [lost machine](design/machines.md#071-replacement) and can order it again, `apply --recover-machine` reserves archives for lost data, orders a replacement and remounts surviving disks. Writers wait for their data. A server supplied over SSH needs [manual recovery](design/machines.md#072-manual_recovery).
+When a definition can order a [lost machine](design/machines.md#071-replacement) again, `machine replace --apply` reserves archives for lost data, orders a server under the same name and remounts surviving disks. Writers wait for their data. A server supplied over SSH needs [manual recovery](design/machines.md#072-manual_recovery).
 
 After [state loss](design/machines.md#073-lost_state), `apply` uses the surviving disk's `.volumes` catalog to reopen named directories even when Docker has lost its mounts, and container [ownership labels](ARCHITECTURE.md#032-effects) identify what each container belongs to. Machine-local storage needs the original Docker volumes or a backup. Keep service access files or matching containers to recover logins.
 
-[`backup restore`](design/backup-and-movement.md#05-recovery) shows the selected copies and differences. `--apply` pauses known writers and relays, refuses database copies behind relay receipts or pruned history and keeps former data through `--keep-until` or the scheduled retention period. [Removal](design/releases.md#07-removal) retains lost-machine data awaiting its archive and hosted servers with an unfinished restore. Stop independent writers separately.
+[`backup restore`](design/backup-and-movement.md#05-recovery) shows the selected copies and differences. `--apply` pauses known writers and relays, refuses database copies behind relay receipts or pruned history and keeps former data through `--keep-until` or the scheduled retention period. `--withdraw` gives an open restore up. [Removal](design/releases.md#07-removal) retains lost-machine data awaiting its archive and hosted servers with an unfinished restore. Stop independent writers separately. A volume in Docker storage is cleared before its files return, so repeat a restore that was interrupted there.
 
 For a bucket, review the destination's [write conditions](design/object-storage.md#022-restore_conditions) for additions, replacements and removals. A matching ETag can miss changes to tags, headers, retention and other metadata. The plan lists those properties in `etagOmissions`.
 
-> After the supplier deletes the only machine, one `apply --recover-machine` and one `backup restore --apply` return each app to service with the data in its last archive.
+Open:
+- Name in a `plan` after a restore the [release tasks](design/processes.md#04-tasks) that the next `apply` repeats. It shows them as unchanged
+
+> After the supplier deletes the only machine, one `machine replace --apply` and one `backup restore --apply` return each app to service with the data in its last archive.
 
 ## [02]-[UNATTENDED_OPERATION]
 
@@ -100,9 +103,12 @@ Clients with access to the same state can follow, resume or cancel by run ID. `r
 
 ### [02.2]-[CONTROLLER]
 
-Use `controller install` on a declared Linux machine with [shared state](design/releases.md#041-controllers). The systemd service needs its own state key and [source access](#013-secret_sources). The leader takes [handed-off runs](#021-followed_operations), repairs the last whole release from its recorded definition and source, and continues working while the state store stops answering until its claim expires. When a machine or supplier object cannot be read, repair restores the rest, reports the unread part and leaves each app that runs on that part untouched without moving it to another machine. Standbys claim leadership and continue interrupted work when leases expire.
+Use `controller install` on a declared Linux machine with [shared state](design/releases.md#041-controllers). The systemd service needs its own state key and [source access](#013-secret_sources). The leader takes [handed-off runs](#021-followed_operations), repairs the last whole release from its recorded definition and source, and continues working while the state store stops answering until its claim expires. When a machine or supplier object cannot be read, repair restores the rest, reports the unread part and leaves each app that runs on that part untouched without moving it to another machine. When everything declared needs SSH machines that do not answer, repair [changes nothing](design/releases.md#08-not_built). Standbys claim leadership and continue interrupted work when leases expire.
 
 `controller status` shows the leader, last contact and requested and running versions. `controller update` stages the definition and engine for each enrolled architecture. Each controller installs its own update. Reinstall after moving state. Use `controller remove` to withdraw a machine.
+
+Open:
+- Repair apps in a cluster while their registry is out of reach. Apps on machines start from the images there
 
 > After handoff, the submitting machine goes offline. If the leader dies mid-release, the standby finishes the same run from the submitted inputs.
 
@@ -136,7 +142,7 @@ Use `telemetry query` for `batches`, `series`, `errors`, `routes`, `services`, `
 
 ### [02.6]-[ALERTS]
 
-[Monitoring](design/observability.md#043-continuous_evaluation) uses [collected metrics](#025-collection) and probes public routes from a second machine when available. Defaults cover unreachable routes and PostgreSQL servers, expiring certificates, full disks, restart loops and stuck relays. The controller reports dead jobs, drift and late backups. Set `monitoring.rehearsals` to schedule isolated restores and raise an alert when the last success is too old.
+[Monitoring](design/observability.md#043-continuous_evaluation) uses [collected metrics](#025-collection) and probes public routes from a second machine when available. Defaults cover unreachable routes and PostgreSQL servers, silent machines, expiring certificates, full disks, restart loops and stuck relays. The controller reports dead jobs, drift and late backups. Set `monitoring.rehearsals` to schedule isolated restores and raise an alert when the last success is too old.
 
 Controllers track [missed backup starts](design/observability.md#045-controller_alerts) by source. A newer archive cannot hide a missed run that is still within retention. An incomplete listing postpones the decision.
 
@@ -144,7 +150,7 @@ Declare objectives, change rules and send alerts by severity to a webhook, Slack
 
 When Slack may have accepted a message before the reply was lost, `alert list` identifies the [unconfirmed part](design/observability.md#046-receivers). A retry warns of possible duplication before resending that part and skips confirmed parts.
 
-Use an outside service to report missed [heartbeats](design/observability.md#044-heartbeats). Monitors on separate machines need a shared store. Installing the first controller requires a fresh report from the leader. Removing the last clears that requirement. Each command updates the deployed monitor over SSH. If the update fails, restore access and repeat the command.
+Use an outside service to report missed [heartbeats](design/observability.md#044-heartbeats). Monitors on separate machines need a shared store. From the first installed controller on, the heartbeat needs a fresh report from the leader, and removing the last controller ends that. When a monitor did not hear of the removal, restore access and repeat the command.
 
 > Stopping a database sends one alert naming it. Restarting it sends one recovery. The team hears about a missed backup and an outside service reports a lapse in evaluation.
 
@@ -168,7 +174,7 @@ External steps (`stepExternal` in TypeScript) record intent before dispatch. Aft
 
 [`delivery pipeline`](design/releases.md#06-delivery) prints a GitHub Actions workflow. Pin a [private installation](#011-installation) by repository, run and version. Give jobs access to the bundle, shared state and private dependencies. Jobs can use GitHub identity for suppliers and [secret stores](#013-secret_sources). The checkout includes Git LFS files.
 
-GitHub shows the plan in the job summary and on the pull request when it identifies one. Set required reviewers on the GitHub environment. Promotion compares the revision and proposed work again before applying. A [rollback](design/releases.md#05-rollback) holds automatic promotion until `release resume`.
+GitHub shows the plan in the job summary and on the pull request when it identifies one. Set required reviewers on the GitHub environment. With a merge queue, the job `check` plans what the whole group would change. Promotion compares the revision and proposed work again before applying. A [rollback](design/releases.md#05-rollback) holds automatic promotion until `release resume`.
 
 Run `delivery report` or let the scheduled job finish pending GitHub publications without redeploying. After a lost reply, delivery [repeats the lookup](../crates/infrastructure/code-hosts/README.md#02-delivery) before posting a comment, deployment or status again. GitHub can show the first write after that search ends, leaving a duplicate.
 
@@ -180,17 +186,17 @@ Run `delivery report` or let the scheduled job finish pending GitHub publication
 
 [Machine upkeep](design/machines.md#031-upkeep) installs packages, writes files and sets kernel parameters. The [host firewall](design/networks.md#021-host_firewall) combines the routes, private networks and operator ranges of participating environments. It keeps the applying SSH connection open. Include the controller and jump hosts among the operators for later connections.
 
-Set `maintenance` with a time zone and window. The [controller](#022-controller) or `maintain` starts security and Docker updates on one dedicated machine at a time in that environment. An active command, a shared host or changes to the managed firewall can block an update or reboot. If the window closes during an update, a required reboot waits for the next window. Maintenance restores recorded workloads and [routes](#016-lasting_routes) before advancing.
+Set `maintenance` with a time zone and window. The [controller](#022-controller) or `maintain` starts security and Docker updates on one dedicated machine at a time in that environment, after [work has left it](#043-lost_machines) where others have room. An active command or a shared host defers an update. If the window closes during an update, a required reboot waits for the next window. Maintenance restores recorded workloads and [routes](#016-lasting_routes) before advancing.
 
-Each host records package command results across systemd unit removal and reboot. Repeat `maintain` to resume at the unfinished command. When a start has no recorded exit, inspect the reported invocation before choosing `--completed` or `--retry`.
+Updates run in a systemd unit of the host, so they go on without a connection, and the next controller follows the same run. `machine status` names a command that failed. It repeats in the next window, or at once with `maintain` while a window is open. `plan` refuses the managed firewall beside `firewalld` or `ufw`.
 
 > During its window, a machine installs a pending kernel update. Every app answers again and an outside scan finds only the declared ports.
 
 ### [02.11]-[ROTATION]
 
-After removing a reader with [`state share`](design/security.md#03-state_keys), use [`rotate`](design/security.md#041-rotation) for a named environment or individual addresses. Without `--apply`, it shows which logins change, which programs restart, what is refused and which runs and backups hold a login. With `--apply`, it records both credentials, issues replacements, moves consumers, waits for running jobs and backups holding a former login without holding the claim, and retires the old credentials. Repeat `--apply` to resume, or withdraw with `--withdraw --apply` before the first former login ends. Replacement PostgreSQL logins inherit the same role, including queue and stream access. Key-value logins, bucket keys and machine SSH keys can overlap.
+After removing a reader with [`state share`](design/security.md#03-state_keys), use [`rotate`](design/security.md#041-rotation) for a named environment or individual addresses. Without `--apply`, it shows which logins change, which programs restart, what is refused and which runs and backups hold a login. With `--apply`, it records both credentials, issues replacements, moves consumers, waits for running jobs and backups holding a former login without holding the claim, and retires the old credentials. Repeat `--apply` to resume, or withdraw with `--withdraw --apply` before the first former login ends. Replacement PostgreSQL logins inherit the same role, including queue and stream access. Key-value logins, bucket keys and machine SSH keys can overlap. Keys of a [WireGuard network](design/security.md#044-mesh_keys) and of the [certificate account](design/routes.md#022-orders_of_the_engine) rotate with the same command.
 
-Programs with an exclusive port or a writable volume and unscheduled daemons stop before their replacements start, which `--interrupt` allows. Containers with `keepRunning` and server containers stay refused. RustFS rotates its administrator service account and keeps its root password until container replacement. The engine skips shared SSH logins and reports why. Replace provider-managed logins and revoke certificates with their issuers.
+Programs with an exclusive port or a writable volume and unscheduled daemons stop before their replacements start, which `--interrupt` allows. Containers with `keepRunning` and server containers stay refused. RustFS rotates its administrator service account and keeps its root password until container replacement. The engine skips shared SSH logins and reports why. An app that takes over in [steps](#044-judged_releases) has to be through first. The logins of [replication and routers](design/security.md#07-not_built) stay as they are. Replace provider-managed logins and revoke certificates with their issuers.
 
 > Replace every credential of a running environment, resume after interruption at any step and retire the former access without losing a request.
 
@@ -212,12 +218,9 @@ Repeating `up` in the same checkout shares its containers and refreshes ambient 
 
 [`up`](design/development.md#01-sessions) starts the backend or selected addresses (`zirbana up app:api`, `app:api/process:web`, containers, daemons or resources) with their dependencies. It streams build, pull and startup progress, followed by app logs, crashes, restarts and exceptions with trace links, and reports readiness and per-checkout URLs through one [session report](design/development.md#012-reports) (`--json`, SDKs, MCP). [`exec`](design/development.md#04-commands) starts the service instances one app needs and leaves Docker alone when a command needs no service, volume or process takeover. Shared dependencies stay up until the last session leaves after the [grace period](design/development.md#02-what_stays). Installed services and session containers keep separate lifetimes.
 
-`up`, `exec`, local `apply`, fixtures and local scheduled tasks start [Docker or the macOS Linux guest](design/development.md#06-docker) on demand and coordinate concurrent starts. [External endpoints](design/definition.md#033-endpoints) bind a request to a server this backend does not run, with its secret source, `owner` and optional `account`. Before `up` signs in to a database endpoint, it checks `account` with the supplier login and refuses a server found in another account. Reports mark the account as unconfirmed when no supplier login confirms it. Remote database schemas, extensions, settings, seeds and release tasks stay untouched under `schema: 'read'`.
+`up`, `exec`, local `apply`, fixtures and local scheduled tasks start [Docker or the macOS Linux guest](design/development.md#06-docker) on demand and coordinate concurrent starts. [External endpoints](design/definition.md#033-endpoints) bind a request to a server this backend does not run, with its secret source, `owner` and optional `account`. Before `up` signs in to a database endpoint, it checks `account` with the supplier login and refuses a server found in another account. Reports mark the account as unconfirmed when no supplier login confirms it. By default, schemas, extensions, settings, seeds and release tasks of a remote database stay untouched. Under `schema: 'reconcile'`, `up`, `plan` and `apply` list each statement and bring the declared schema, extensions and settings there with the login of the endpoint. That server has to run PostgreSQL 19.
 
 [Session telemetry](design/observability.md#022-sessions) receives OTLP signals and container output without a declaration, groups traces, logs, metrics and exceptions by checkout, session, process and container, reads traces as trees (`telemetry query`) and streams arriving local records with `--follow` or `telemetry serve`.
-
-Open:
-- Apply declared schemas, extensions and settings on an external database endpoint under `schema: 'reconcile'`
 
 > Start a selected app in `up`, see what it waits for and follow a failed request to the exception in its local trace.
 
@@ -227,11 +230,10 @@ Open:
 
 [`copy`](design/backup-and-movement.md#07-copies) initializes a checkout from another checkout (`zirbana copy ../main`) or from an environment's newest [sanitized archives](design/backup-and-movement.md#073-sanitized_archives) (`zirbana copy production`). It copies PostgreSQL, key-value and bucket data, and declared volumes with `--resource`. Existing checkout data changes only with `--replace`, and `--expire` schedules removal of copied data. During a checkout copy, the engine pauses app containers, declared containers, daemons, scheduled work and message relays in the source checkout for a common cutoff, and reports the wait, the first and last snapshot times and any host processes that stayed connected.
 
-Resources declare copy exclusions (`omit`) and SQL sanitizers (`sanitize`), and environments produce [sanitized archives](design/backup-and-movement.md#073-sanitized_archives) on request (`backup create --sanitized`) or on a schedule under their own store prefix and retention (`backup remove --sanitized`). [Previews](design/backup-and-movement.md#076-previews_with_data) can start from an environment's newest sanitized archives with `data` in the preview policy. Copies issue fresh grants, fork copied job schemas to omit unfinished jobs, dead letters, signals, outbox rows and pending effects, and keep copied schedules off until `--schedules` (or `schedules: true` on a preview). The engine publishes only complete copies, recovers interrupted copies on the next `copy`, `up` or `exec`, and records origin, cutoff and expiry.
+Resources declare copy exclusions (`omit`) and SQL sanitizers (`sanitize`), and environments produce [sanitized archives](design/backup-and-movement.md#073-sanitized_archives) on request (`backup create --sanitized`) or on a schedule under their own store prefix and retention (`backup remove --sanitized`). Hosted PostgreSQL is sanitized on a temporary copy at its supplier, on request without a machine in the environment and on a schedule by a [controller](#022-controller). [Previews](design/backup-and-movement.md#076-previews_with_data) can start from an environment's newest sanitized archives with `data` in the preview policy. At Neon, previews and checkouts start from a [branch](design/backup-and-movement.md#077-branches) that loads no rows. With `data`, a preview template with PostgreSQL at another supplier is refused. Copies issue fresh grants, fork copied job schemas to omit unfinished jobs, dead letters, signals, outbox rows and pending effects, and keep copied schedules off until `--schedules` (or `schedules: true` on a preview). The engine publishes only complete copies, recovers interrupted copies on the next `copy`, `up` or `exec`, and records origin, cutoff and expiry.
 
 Open:
-- Copy a checkout or preview from a branch at a database supplier
-- Sanitize hosted PostgreSQL on a temporary server copy at its supplier without a machine in the environment
+- Show in a run how `copy` orders a branch at Neon, and how a controller sanitizes hosted PostgreSQL on its schedule
 
 > Serve the original and copied checkouts together in one browser, edit the copy without changing the original and repeat no payments between them.
 
@@ -247,29 +249,21 @@ TypeScript (`fixture` in `zirbana/testing`), Python (`fixture` in `zirbana.testi
 
 TypeScript (`backend.ts`), Python (`backend.py`), C# (`backend.cs`) and Rust (`backend.rs`) evaluate [definitions](design/definition.md#01-evaluation) with source positions. TypeScript and Python report [files and folders read](design/definition.md#012-reads), C# reports builder files and Rust reports none. `up` watches their edits, [`init`](design/development.md#031-initialization) writes a starter in the language shared by discovered projects or `--language`, and [`delivery pipeline`](design/releases.md#06-delivery) installs the runtime and evaluator for the definition's language. CLI (`--definition`), MCP and TypeScript, Python and .NET SDKs accept a [compiled JSON definition](design/definition.md#011-compiled_definitions). Rust compiles documents directly.
 
-[Generated readers](design/definition.md#06-app_access) serve TypeScript, JavaScript, Python, C# and Rust. Libraries import shared connection types from `zirbana/connections`, `zirbana.connections`, `Zirbana` or `zirbana-resources` without evaluating a backend or importing an app. `zirbana generate` writes declared queue and stream [message types](SHAPE.md#031-jobs) into a credential-free file in every language (including Rust, JavaScript annotations and browser code) with `$ref`, `$defs` and `additionalProperties`. Senders and workers in every language validate [payloads](design/jobs-and-streams.md#031-payloads) against the declared `message` schema on send and receipt.
+[Generated readers](design/definition.md#06-app_access) serve TypeScript, JavaScript, Python, C# and Rust. Libraries import shared connection types from `zirbana/connections`, `zirbana.connections`, `Zirbana` or `zirbana-resources` without evaluating a backend or importing an app. `zirbana generate` writes declared queue and stream [message types](SHAPE.md#031-jobs) into a credential-free file in every language (including Rust, JavaScript annotations and browser code) with `$ref`, `$defs` and `additionalProperties`. Senders and workers in every language validate [payloads](design/jobs-and-streams.md#031-payloads) against the declared `message` schema on send and receipt. `message` takes schemas as `schemars`, Pydantic, Zod and .NET write them. The C# SDK keeps a word or case of a newer engine it does not know, and reads dead letters of any depth.
 
 [Named SQL queries](design/postgresql.md#07-named_queries) generate typed functions for Postgres.js, Psycopg, Npgsql and `sqlx`, preserving arrays, domains, enumerations, ranges, precision and per-column nullability. Composite and most extension types return as text in Node, Python and C#, and require a cast to `text` in Rust. One `generate` run reports every invalid query, ambiguous column and conflicting row or file name together before modifying generated files.
-
-Open:
-- Accept schemas emitted by `schemars`, Pydantic, Zod and .NET (`$schema`, `title`, `format`, limits and `type` lists) as `message`
-- Decode engine reports in C# when a newer engine returns an unknown enum word, and read dead letters nested past 64 levels
 
 > Define, deploy and test a typed queue in C# alone, and pass its connection to a shared library without importing the app.
 
 ### [03.6]-[OUTPUTS_AND_REFERENCES]
 
-Definitions share one [expression model](design/definition.md#041-program_values) (`output`, `secret`, `localValue`, `join`, `json`, `toml`, `base64`, literals) across settings, variables, files and build inputs. Producers expose per-kind outputs, visibility propagates through joins and documents, and environments declare cross-backend [`grant`](design/definition.md#034-grants), `granted` overrides and [`after`](design/definition.md#042-start_order) start ordering. Binding generators emit resource handles with typed field selectors (`db.poolUrl`, `api.resource(db).poolUrl`), and the state library seals individual values to their own readers alongside blobs and event logs. Build arguments accept public expressions while private values and joins with private parts stay in Dockerfile secret mounts, including binary bytes from `base64`.
+Definitions share one [expression model](design/definition.md#041-program_values) (`output`, `secret`, `localValue`, `join`, `json`, `toml`, `base64`, literals) across settings, variables, files and build inputs. Producers expose per-kind outputs, visibility propagates through joins and documents, and environments declare cross-backend [`grant`](design/definition.md#034-grants), `granted` overrides and [`after`](design/definition.md#042-start_order) start ordering. Binding generators emit resource handles with typed field selectors (`db.poolUrl`, `api.resource(db).poolUrl`), and the state library seals individual values to their own readers alongside blobs. Build arguments accept public expressions while private values and joins with private parts stay in Dockerfile secret mounts, including binary bytes from `base64`.
 
 `plan` lists each program's resolved settings, variables and files with their type, suppliers and state (`known`, `private`, `pending`, `null`, `failed`, `varies`), omits `null` variables and files, shows whether granted values are supplied and names what each change waits for (`needs`) across plans, runs and reports. Local and deployment steps order by `after` and by the value, readiness or lifetime each consumer needs.
 
-Environments export a self-hosted PostgreSQL database on a machine to other backends at a reviewed revision through a shared `exchange` store without exposing producer state. Each consumer receives its own [service login](design/security.md#051-other_backends) and a [path to the server](design/networks.md#041-other_backends) over a shared Docker network on the same machine or a private address on a common supplier, mesh or peered network. Producers track consumers across interrupted updates and retained releases and keep the database, path and logins live until the last consumer lets go.
+Environments lend databases, caches, key-value stores and buckets, the public URL of a process or container and the address of a machine to other backends at a reviewed revision through a shared `exchange` store without exposing producer state. A database can stand on a machine or at a supplier. Each consumer of a server receives its own [service login](design/security.md#051-other_backends) and a [path to it](design/networks.md#041-other_backends). `poolUrl` of a consumer leads to the PgBouncer beside a server on a machine, or to a pool where the supplier has one. Expressions can read a [single field](design/definition.md#034-grants) without a request. No lent value waits for a program, so backends can use objects of each other without a circle.
 
-Open:
-- Grant caches, key-value stores, buckets, hosted databases and process, container or machine addresses between backends
-- Report cross-definition import cycles before changing either side
-- Read single granted fields in expressions, pool consumer connections and rotate grant logins with `rotate`
-- Let controllers issue logins and start waiting apps without a second `apply` on each side
+Producers track consumers across interrupted updates and retained releases and keep the object, path and logins live until the last consumer lets go. [Controllers](#022-controller) on both sides issue logins and start waiting apps, and `rotate` replaces the logins of consumers. `grant list` shows who uses what, and `grant revoke` ends the access of one consumer at once.
 
 > Import a database connection from another backend without reading the producer's state while the producer keeps that database until the last consumer lets go.
 
@@ -285,143 +279,142 @@ Host daemons share file paths when contents, mode and owner match, and the servi
 
 ## [04]-[MANY_MACHINES]
 
-Shop gains capacity for peaks and a recoverable inventory database. Marketplace can drain live sessions during releases. Ledger gains point-in-time recovery. Each still needs the customer or partner operations in [phase 05](#05-customers_and_partners).
+Teams run an environment across machines, suppliers and Kubernetes clusters, serve through the loss of a host and return a database to an earlier instant. Shop gains capacity for peaks and a recoverable inventory database. Marketplace can drain live sessions during releases. Ledger gains point-in-time recovery. Each still needs the customer or partner operations in [phase 05](#05-customers_and_partners).
 
 ### [04.1]-[PRIVATE_PATHS]
 
-Apps can reach databases over provider networks, peering or an existing mesh. Process references resolve on one host. The mesh library can issue enrollment keys and remove Tailscale and NetBird peers.
+Machines at different suppliers join one [mesh](design/networks.md#042-meshes): WireGuard without an account, Tailscale or NetBird. A complete `apply` enrolls every declared machine and ends the membership of one that left. The engine takes the [first way that answers](design/networks.md#04-private_paths) from each program to its server, encrypted ones first. Where no mesh encrypts, servers answer with TLS and a certificate of the environment. Plans list each way with its network and whether it is encrypted, and name what crosses an open network.
 
-- Resolve process endpoints from each caller's placement. Offer client generation from a declared OpenAPI or gRPC description
-- Show each path, its reach and any unencrypted segment in the plan. Issue names and certificates for private routes
-- Enroll machines in a mesh or run WireGuard without an external account. Keep old paths until callers reach the new endpoints, then retire them
+Processes and their callers can run on different machines. A caller dials a proxy on its own machine, whose address stays while the process is released, moves or gets another number of copies. The proxy takes HTTP, gRPC and WebSocket. [Private routes](design/routes.md#013-private_routes) answer over HTTPS inside the networks of the environment. Apps that request a process with an OpenAPI document or `.proto` files get a [typed client](design/definition.md#063-typed_clients) in TypeScript, JavaScript, Python, C# and Rust.
 
-Done when an app reaches a worker and database at another supplier over encrypted connections and a removed host reaches neither.
+When a mesh or its range changes, machines have an address in both until every program uses the new one. Data services and their programs restart for that.
+
+> Apps reach a worker and database at another supplier over encrypted connections, and a removed host reaches neither.
 
 ### [04.2]-[ENTRANCES]
 
-One Traefik instance serves an environment. An [ingress move](design/routes.md#06-moves_and_removal) can copy ACME state and keep the previous routes through DNS expiry. The DNS library can delegate zones and publish ACME challenges.
+Name more than one machine in `ingress`, and [each](design/routes.md#012-several_entrances) leads to every copy of every routed process. `apply` changes the routes of all entrances in one step. A [gateway](design/routes.md#011-gateways) of a Kubernetes cluster can answer beside them. With a [controller](#022-controller), an entrance that is lost or stops serving [leaves](design/routes.md#061-withdrawal) DNS and tunnels, and comes back once it has its certificates and routes. `machine status` shows what a withdrawal waits for, with the answers of each name server and the open connections.
 
-- Keep routes and certificates ready across entrances. Use the [controller](#022-controller) to observe readiness and renewals
-- Issue certificates through DNS before publishing new names, including wildcards and customer domains
-- When moving a zone, serve both copies through the old delegation's TTL. Keep routes, addresses and renewal rights until cached answers expire
-- Withdraw failed entrances and report DNS convergence and connection loss. Trust client address and scheme only from declared proxies or tunnels
+Before a name is published, the engine orders its [certificate over DNS](design/routes.md#021-proofs) for wildcards, environments with more than one entrance and private routes in a zone at a provider. For the domain of a customer, `plan` names the records its owner adds. The controller renews these certificates at every entrance that answers. Traefik takes the address and scheme of a visitor from tunnels and the proxies in `trustedProxies` alone.
 
-Done when requests continue at a surviving entrance and a certificate renews while its peer is down.
+To move a zone, declare it at [another supplier](design/routes.md#031-other_suppliers). Both copies answer until resolvers have forgotten the former delegation. When the environment does not declare the parent zone, `apply` names the servers to enter at the registrar.
+
+Replacing the proxy of the only entrance [interrupts visitors](design/routes.md#07-not_built).
+
+Open:
+- Show a whole zone move in a run. Tests cover the library and a name that leaves during the move
+
+> Requests continue at a surviving entrance, and a certificate renews while its peer is down.
 
 ### [04.3]-[LOST_MACHINES]
 
-Placement spreads copies across zones. [`apply --recover-machine`](design/machines.md#07-loss) can replace an owned machine after the supplier confirms its loss. It retains disk records and pins archives for separate restoration.
+SSH that fails proves no [loss](design/machines.md#07-loss). The supplier, most controllers or a person confirms it. For a verdict without a supplier, install [controllers](#022-controller) on 3 machines. Visitors and copies then leave the machine, and no successor of a writer starts before the former one is proven off. The controller starts the server again or orders another under its name, and gives it the active release before it takes requests.
 
-- Observe hosts and [routes](#042-entrances) from independent locations with the [controller](#022-controller)
-- Separate loss of contact from confirmed loss
-- Fence former writers before replacement and move eligible work to surviving hosts
-- Reconcile returning hosts to the active release before routing to them
-- Add capacity first, then drain, resize or replace one machine at a time. Keep the logical name and reattach [retained disks](#015-storage)
-- Resume host duties with their monitoring history. Restore volumes or give up an unrecoverable volume by address without discarding the others
+`machine drain`, a new size, host updates and a planned [`machine replace`](design/machines.md#071-replacement) take one machine at a time, once its work has moved where others have room. A planned replacement of a machine without local data orders the new server first.
 
-Done when an unattended environment with spare capacity keeps serving after one host loses power and restores its declared capacity without a second writer.
+Recovery waits for a person where a new server would lose data, where cutting the power would erase it and where a server belongs to somebody else or serves another environment. `machine replace --apply` then reserves the archives and orders the server, `--abandon` gives up single volumes and `backup restore --apply` returns the data. `machine status` shows the state of each machine and what it waits for.
+
+Open:
+- List only what changed in the plan after a machine returned. Steps that need a second machine, as for a shared mount, show as changed and run again
+
+> Unattended environments with spare capacity keep serving after one host loses power and restore their declared capacity without a second writer.
 
 ### [04.4]-[JUDGED_RELEASES]
 
-[Releases](design/processes.md#03-handover) switch routes after readiness and drain connections under the stop budget. Rollback can restore prior routes. The telemetry library compares releases.
+Environments state how a version [takes over](design/releases.md#012-rollouts): the parts of copies and visitors it gets, how long each step serves, and limits on errors, latency and restarts against the former version. A breach brings the former version back without a person. Inconclusive readings hold the step until a person passes it with `release continue` or returns with `release abort`. Plans name ports, GPUs and volumes that both versions cannot hold at once, and schema changes that keep the former version from returning. `release status` shows the release each app and host runs.
 
-- Release in batches or shift traffic by weight. Account for ports, CPU, memory, GPU, exclusive mounts and database connections during overlap
-- Compare both versions' [errors, latency and restarts](#025-collection) after each batch. Hold on inconclusive data
-- Record the serving revision per host
-- Restore a compatible predecessor automatically on a threshold breach. Stop progression and report committed changes that prevent rollback
-- Give [live connections](#016-lasting_routes) a separate drain budget. Reauthorize on reconnect and resume the same stream generation or report a gap
-- Count open jobs by version. Keep workers and artifacts for suspended jobs until they finish or move to a compatible handler
-- Promote reviewed artifacts by digest with the destination environment's settings, routes and approval
+Copies that leave keep open connections for [`keep.drain`](design/processes.md#032-leaving_copies). Workers of a former version stay until the jobs that they alone can run are done. A client that [connects again](design/processes.md#033-live_clients) is a new request to the app, and its stream cursor leads to the next record or to a gap.
 
-Done when a batch above its error limit rolls back while an existing WebSocket stays open for its declared drain time.
+[`promote`](design/releases.md#021-promotion) releases in one environment the images another one tested, with its own settings, routes and approval. `delivery pipeline --from staging` [does so](design/releases.md#064-staging_before_production) for each push.
+
+Programs without a probe or port are [ready](design/processes.md#02-readiness) after 5 seconds. If one ends sooner, the former version goes on serving.
+
+Open:
+- Return a [rollback](design/releases.md#08-not_built) to the images that ran where a tag moved since. Declare prebuilt images by digest until then
+- Notice in `delivery pipeline --from staging` an app of `staging` from another commit. Production gets that version too
+
+> Batches above their error limit roll back while an existing WebSocket stays open for its declared drain time.
 
 ### [04.5]-[SCHEMA_UNDER_LOAD]
 
-Deployment [compares PostgreSQL catalogs](design/postgresql.md#03-declarative_schema), reports trial locks and builds indexes concurrently. A rename appears as a drop and creation. Rollback requires a matching schema digest and a live catalog that matches the fingerprint recorded at apply.
+`structure.renames` maps former names to [new ones](design/postgresql.md#037-renames), and both work until the last release with the former name has left. `up` and `down` also change the type or unit of a column. [Backfills](design/postgresql.md#038-backfills) fill it beside concurrent writes and go on at their last position after an interruption. Primary keys, identities, types and sequences wait for the last release that uses the former name.
 
-- Map old objects to new names and scope approval to each change. Keep both representations usable by active and retained releases
-- Reconcile a PostgreSQL 19+ schema in compatible stages. Include concurrent writes in backfills and resume at committed key ranges
-- Report locks, scans, rewrites and space by object. Bound lock waits, schedule maintenance and use the library's concurrent `REPACK` where eligible
-- Create and retire partitions under declared retention. Finish interrupted detachments and refresh affected materialized views
-- Allow rollback across additions compatible with earlier queries and writes
-- Drop obsolete fields after the last dependent release retires
+Each plan [rehearses](design/postgresql.md#032-plan) a change on a copy without rows and names locks, scans, rewrites and disk space by object. No query waits longer than `lockTimeout` behind a change of definitions. Each [loss](design/postgresql.md#034-losses) needs an approval of its own. [Partitions](design/postgresql.md#036-partitions) are created ahead and retired after `keep`, and [maintenance](design/postgresql.md#051-maintenance) gives unused space back in the declared window.
 
-Done when both releases can use a large table through a column rename and backfill under load within the stated lock budget.
+[Rollback](design/postgresql.md#035-order_and_failure) passes while the database has everything the returning release uses, so additions do not block it.
+
+> Both releases use a large table through a column rename and backfill under load within the stated lock budget.
 
 ### [04.6]-[DATABASE_CONTINUITY]
 
-Self-hosted PostgreSQL has one writer. Readers use the same server. The image includes pgBackRest and the library reports archiver and replication positions.
+With [`continuous`](design/backup-and-movement.md#021-continuous_archives), PostgreSQL servers on your machines archive every change. `backup restore --at` returns [one database or the whole server](design/backup-and-movement.md#051-databases) to a chosen instant, and `backup list` shows the instants in reach. An alert opens when the latest one falls behind the stated objective.
 
-- Use pgBackRest to retain physical base backups and contiguous WAL by timeline. Restore a chosen instant into a separate server
-- Sample recoverable intervals and alert when the latest recoverable point falls behind the stated objective
-- Place standbys in separate failure domains and route readers by lag. For a prior write, wait for its replay before opening the read snapshot
-- Bound `WAIT FOR LSN` to a position after commit on the same system and timeline. Read from the primary on timeout or a change of timeline
-- Require synchronous WAL flush outside each failure domain where acknowledged writes must survive
-- Fence the old writer before promoting an eligible standby
-- Show the durable position and uncertainty after asynchronous failover
-- Reconcile independent receipts and former-primary commits when available
+[`standbys`](design/postgresql.md#044-standbys) repeat a server on machines of their own. `synchronous` lets commits wait for standbys outside the failure domain of the writer. The controller [replaces a writer](design/postgresql.md#045-failover) that is lost or fails, once the former one is proven to write no more. `database status` shows what a failover lost, and the commits and messages that the former writer alone has. Standbys answer reads within `maxStaleness`, and the [SDKs](../sdks/typescript/zirbana/README.md#011-reads_after_writes) wait there for a write of their own or read at the writer.
 
-Needs [storage](#015-storage), the [controller](#022-controller) and [private paths](#041-private_paths). Major upgrades and host or supplier changes use [data moves](#063-moves).
+Apps on machines keep their URLs through a failover. Major upgrades and changes of supplier use [data moves](#063-moves).
 
-Done when a team can recover to the minute before a table drop, replace a failed writer and account for acknowledged writes under its replication policy.
+Open:
+- Keep apps in a cluster and of other backends running through a failover. They [restart](design/postgresql.md#08-not_built) with a new address
+
+> Teams recover to the minute before a table drop, replace a failed writer and account for acknowledged writes under their replication policy.
 
 ### [04.7]-[QUEUES_ACROSS_MACHINES]
 
-Deployment relays committed messages between databases on one machine. The Rust relay can connect to another PostgreSQL server over TLS.
+Senders and receivers of a queue can use databases on [different machines](design/jobs-and-streams.md#023-between_machines) or at a [supplier](design/postgresql.md#063-queues_and_streams). A relay beside the sender delivers over a private path, with retries of its own for each destination. Orders commit while the machines are apart and wait in the outbox. Messages keep their identity through a lost reply, and senders keep them for as long as a receiver on your machines can be restored.
 
-- Deliver across [private paths](#041-private_paths) and to hosted databases. Track retry state independently per destination
-- Preserve message identity through a lost reply. Keep receiver receipts for the full replay period and report incompatible retention before a move
-- Transfer the backlog, receipts, delays, schedules, workflow steps and reader positions together. Resume against the recorded database identities
+When a definition names another receiver, database or server, `apply` [moves](design/jobs-and-streams.md#081-moves) the queue or stream with its jobs, delays, schedules, workflow steps, receipts and positions. The plan shows what a shorter retention would delete and refuses a move with an obstacle. `queue forget` gives up a database that is gone.
 
-Done when the shop and mail databases reconnect after an hour, every committed order reaches mail and [one send intent](#028-single_effects) survives redelivery.
+Open:
+- Keep messages while a receiver at a supplier can be restored. Senders keep them for the queue's `keep`, and a restore names missing ones
+- Rotate the [login of a relay](design/jobs-and-streams.md#10-not_built) at a supplier
+- Deliver what an outbox at a supplier still owes after an app that ran in a cluster alone withdrew the queue
+
+> Shop and mail databases reconnect after an hour, every committed order reaches mail and [one send intent](#028-single_effects) survives redelivery.
 
 ### [04.8]-[BUILD_CAPACITY]
 
-Deployment builds on serving machines. The build library takes a BuildKit endpoint and a registry cache. The registry library copies images with attestations.
+`builds` names [where images are built](design/builds.md#03-build): the computer that deploys, a machine apart from the workloads, a BuildKit server or a server that is ordered for the build and given back. Builders share finished steps through a registry in `cache`, so an empty runner runs only the steps whose inputs changed. Plans show for each app whether its image is found, built, sent between machines or [copied from another registry](#044-judged_releases), and the digest of each outside input. Without `builds`, images are built on the machines that run the app.
 
-- Choose a local, remote or temporary builder per platform independently of serving capacity. Record allocations and resume cleanup after interruption
-- Share a registry cache by input and platform, independent of builder identity. Bind external contexts to their reviewed digests
-- Configure the local engine for the declared registry, including HTTP registries with a separate token service
-- Copy promoted artifacts across registries
-- Retain captures, manifests, layers and attestations through their last release, rollback or recovery reference
+[`images`](design/builds.md#041-retention) shows which release, rollback, open job, saved plan or archive needs an image, and with `--apply` removes the others with their captures and attestations. Nothing removes images without a person. In an environment with backups, its registry keeps a copy of the images of PostgreSQL, Valkey and Redis servers, so an archive loads and a server starts on another machine while their publisher is out of reach.
 
-Done when a clean runner releases at peak load without using a serving host and reuses unchanged layers.
+Open:
+- Build on an ordered server from a saved or approved plan where the environment has a [mesh](design/builds.md#05-not_built) and no controller
+- Hold an ordered server from its order to the build behind a mesh. Beside another deployment, one can order twice or lose its server
+- Show a build at peak load. The run that shows the outcome has 5 visitors a second
+
+> Clean runners release at peak load without using a serving host and reuse unchanged layers.
 
 ### [04.9]-[SCALING]
 
-Placement fits a fixed number of copies or one copy per machine.
+`autoscale` gives a process a [range of copies](design/machines.md#061-scaling) and targets for CPU, memory, requests or queue age. Workers can rest at zero until a job waits. The leading [controller](#022-controller) sets the count, also during a release, which divides it between its versions. From a `machinePool` it orders servers within a count, the quota of the account and a `spend`, and returns them once nothing has needed them for a while. Copies drain before they or their server leave.
 
-- Set a replica range and a target for [resource use](#025-collection), request rate or queue age. Wake a worker from zero on a durable trigger
-- Give one controller ownership of the desired count. A release changes the revision mix within that count and its temporary capacity allowance
-- Add hosts from a template within quota, count and price limits. Report missing prices and unmet demand
-- Drain [traffic](#042-entrances) and running work before [removing capacity](#043-lost_machines)
+`controller status` and the alert `demand-unmet` name the copies without a place and what is in the way, such as a missing price. [Objectives](design/observability.md#043-continuous_evaluation) can count the errors and latency of visitors' requests. Without a controller, counts stay as they are.
 
-Done when a tenfold peak adds copies and a machine, the extra capacity retires afterwards and the shop stays within its error, latency and cost limits.
+> Tenfold peaks add copies and a machine, the extra capacity retires afterwards and the shop stays within its error, latency and cost limits.
 
 ### [04.10]-[CLUSTERS]
 
-Deployment runs Docker workloads on declared Linux machines. Start with a Kubernetes namespace the team manages, then install K3s on its machines.
+Placement rules move an app to a [Kubernetes cluster](design/clusters.md) your team runs, or to one of K3s that the engine installs on your machines, and back. Routes and callers follow in one step, and the database keeps its address. Release tasks run where their version starts, and a move alone repeats none. If a copy never gets ready, the former version serves on. Plans ask the cluster about each version, name [what it handles in another way](design/clusters.md#05-guarantees) and leave the objects of others as they are. Daemons and self-hosted databases, caches and buckets stay on machines.
 
-- Move one image-backed process with its database address intact. Switch [routes](#042-entrances) after readiness and restore the source on failure
-- Adopt only declared objects and fields. Show which guarantees the scheduler can preserve
-- Place release tasks and enforce storage, limits, [private paths](#041-private_paths) and drain policy
-- Keep host daemons on the host supervisor
-- Install, upgrade and [replace members](#043-lost_machines) in order. Maintain control-plane quorum across the declared failure domains
-- Recover K3s from its snapshot and matching token. Restore persistent data separately
-- Keep ingress and registry choices independent of installation
+`apply` installs K3s, upgrades it and replaces its [members](design/clusters.md#021-members) one at a time while the others keep the quorum. `cluster recover` returns a cluster to a [snapshot](design/clusters.md#071-k3s_snapshots) with the token of its time, and `backup restore` returns its volumes.
 
-Done when a [release](#044-judged_releases) can move an app into a cluster and back without changing its requests or removing a neighboring workload.
+Files do not move with an app. Take them through an [archive](design/clusters.md#03-at_an_apply), while the app is away.
+
+Open:
+- Run processes [on a schedule or by hand](design/clusters.md#08-not_built) in a cluster
+
+> [Releases](#044-judged_releases) move an app into a cluster and back without changing its requests or removing a neighboring workload.
 
 ### [04.11]-[SHARED_FILES]
 
-[Volumes](#015-storage) provide mounts on one host. Replicas of a media app can need one shared filesystem for existing file-based tools.
+[`sharedFilesystem`](design/machines.md#054-shared_filesystems) gives programs on different machines the same files: from a disk of the environment over NFS, another NFS server, Amazon EFS, Filestore or Azure Files. Programs on every machine can write to a volume there, or read published versions. `volume publish` adds a version and `volume select` returns to a former one. Programs change one copy after the other, and none reads half a version. Versions expire after `keep` once nothing reads them.
 
-- Plan team-run NFS or a hosted filesystem such as EFS
-- Name mount identity, locality, capacity, permissions and [private paths](#041-private_paths)
-- Publish read-only versions or explicitly share writers on a compatible filesystem. Coordinate snapshots with writers and track retention by version
-- Restore or move a version before switching its readers. Detach each mount independently and keep data while any consumer needs it
+Each machine mounts and leaves a filesystem by itself. The data stays until `destroy --delete` names it and no machine has it mounted. Backups hold the files of one moment, for which writers on every machine stand still for at most a minute. `volume move` takes all versions to another shared filesystem before their readers change. Plans show prices and name the machines whose files nothing encrypts.
 
-Done when workers on different hosts read one dataset revision and replacing either host leaves the other mounted.
+Open:
+- Move a volume for one machine by itself when its machine is [drained or lost](design/machines.md#10-not_built). It waits for an `apply`
+
+> Workers on different hosts read one dataset revision, and replacing either host leaves the other mounted.
 
 ## [05]-[CUSTOMERS_AND_PARTNERS]
 
@@ -429,7 +422,7 @@ Shop can settle payments against inventory holds. Marketplace ties payouts to se
 
 ### [05.1]-[BROWSER_FILES]
 
-Apps sharing a named SeaweedFS or RustFS bucket receive the same key. Deployment exposes a service address and can restore current objects. The storage library exposes versioning and an S3 client for signing.
+Apps of one backend that share a named SeaweedFS or RustFS bucket receive the same key, while [another backend](#036-outputs_and_references) gets a login of its own. A [route](#042-entrances) cannot target a bucket, so files pass through an app. Deployment exposes a service address and can restore current objects. The storage library exposes versioning and an S3 client for signing.
 
 - Give a bucket proxy its own key. Publish a stable [URL](#012-program_values) through an [entrance](#042-entrances) with the signed host and path
 - Give each consumer a revocable grant. Sign downloads and multipart uploads by object, operation and expiry. Plan outstanding grants through a move
@@ -532,13 +525,14 @@ Teams choose accounts and suppliers independently for each service. They can ado
 
 ### [06.1]-[HOSTED_POSTGRES]
 
-Deployment orders [plain PostgreSQL](design/postgresql.md#06-hosted_servers) at RDS, Cloud SQL, Azure and DigitalOcean, verifies server identity against the supplier's authority or public roots and checks requested extensions against RDS offers before purchase. It refuses declared schemas, queues and streams, and requested extensions on new servers whose supplier publishes no list. [Endpoints](design/definition.md#033-endpoints) connect to team-run PostgreSQL under `schema: 'read'`. Rust libraries accept private networks, disk sizes and standby counts.
+Deployment orders [plain PostgreSQL](design/postgresql.md#06-hosted_servers) at RDS, Cloud SQL, Azure, DigitalOcean and Neon, verifies server identity against the supplier's authority or public roots and [admits the machines](design/postgresql.md#061-admission) that use it. From PostgreSQL 19 on, databases there hold [queues and streams](design/postgresql.md#063-queues_and_streams). At RDS and Neon, plans check requested extensions before purchase. On new servers elsewhere they refuse them, and everywhere they refuse declared schemas. PostgreSQL that somebody else runs takes a declared schema as an [endpoint](#032-sessions). Rust libraries accept private networks, disk sizes and standby counts.
 
 - Resolve PostgreSQL 19+ support, credentials, settings and extensions per offer before ordering. Report unavailable or unknown capabilities
-- Compare [schema](design/postgresql.md#08-not_built) in a scratch database on the selected server with its collation, settings and extensions
+- Apply declared [schemas](design/postgresql.md#08-not_built), as the library can. Compare them under the server's collation, settings and extensions
 - Expose [private paths](#041-private_paths), node and disk choices. Reconcile RDS security groups for consumers
-- Take administrator credentials for `existing` and `adopt` at Cloud SQL and Azure. Reconcile schemas on external PostgreSQL endpoints
-- Provide a pool where the supplier has none. Reconcile grants, queues and streams where the server can honor their contract
+- Take administrator credentials for `existing` and `adopt` at Cloud SQL and Azure
+- [Rotate](#0211-rotation) the administrator passwords that DigitalOcean, Neon and RDS draw
+- Provide a pool at RDS, Cloud SQL and Azure, where `poolUrl` reaches the server itself
 - Show recovery cost, retention and recoverable range before restore. Restore deleted servers from retained supplier copies where available
 - Keep the former server's identity and charges visible after restore. Let `destroy --delete` retire it explicitly
 
@@ -558,7 +552,7 @@ Done when an app moves uploads to R2 in one environment with access to its bucke
 
 ### [06.3]-[MOVES]
 
-Deployment [refuses moves](design/backup-and-movement.md#06-moves) that strand data on another instance, machine or supplier. Library transfers can copy data but leave subsequent writes behind.
+Deployment [refuses moves](design/backup-and-movement.md#06-moves) that strand data on another instance, machine or supplier. [Queues and streams](#047-queues_across_machines), [DNS zones](#042-entrances) and [published versions](#0411-shared_files) of a volume already move. Library transfers can copy other data but leave subsequent writes behind.
 
 - Record source and target identities, expected pause and last reversible step. Prepare, copy and follow changes, or pause writes for the full copy
 - Fence writers, compare the final state and switch access. Resume each stage after interruption. Retain the source through the recovery window
@@ -566,11 +560,12 @@ Deployment [refuses moves](design/backup-and-movement.md#06-moves) that strand d
 - For logical replication, transfer schema, roles, large objects and unlogged data separately. Reconcile [queue state](#047-queues_across_machines)
 - After fencing, use PostgreSQL 19's `REFRESH SEQUENCES` where supported. Wait for all sequences and rows to synchronize before allowing writes
 - Preserve absolute key expirations when transferring durable key-value data
-- Coordinate volume snapshots with writers. Fence old bucket keys and signed URLs. Finish or abort multipart uploads
+- Move volumes that programs write to between filesystems, disks and Docker storage. Stop writers from the last copy to the switch
+- Fence old bucket keys and signed URLs. Finish or abort multipart uploads
 - Map versions, metadata, delete markers and holds by object. Compare bytes by checksum. Refuse lost history or shorter holds
 - Once the target accepts writes, transfer those writes back before returning to the source
 
-Needs [database continuity](#046-database_continuity) for a live PostgreSQL move.
+Live PostgreSQL moves build on the archived log and the failover of [database continuity](#046-database_continuity).
 
 Done when a database under load moves to a hosted server and back within the planned pauses and both copies agree at each switch.
 
@@ -582,13 +577,13 @@ Done when a database under load moves to a hosted server and back within the pla
 - Discover objects by account and location before a definition exists. Draft declarations from selected identities, parents and dependencies
 - Name unread or write-only inputs and unsupported fields before adoption. Show any proposed changes alongside retained settings
 - Retain unmanaged fields and neighbors. Give native supplier extensions the same plan, observation, recovery, drift and removal operations
-- Plan targeted AWS capacity reservations and remaining quota for boot disks, addresses, images, disk growth, IOPS and throughput
+- Count targeted AWS capacity reservations. Plans count [quotas](design/machines.md#021-quotas) and the reservations open to every matching server
 
 Done when importing the machines, network and DNS zone of an existing account yields a plan that leaves them unchanged.
 
 ### [06.5]-[SPEND]
 
-Plans quote compute, disks and databases and identify unpriced resources. `cost` quotes machines, disks, snapshots, images, reserved addresses and hosted PostgreSQL and reads account bills.
+Plans quote compute, disks and databases and identify unpriced resources. `cost` quotes machines, disks, snapshots, images, reserved addresses, shared filesystems and hosted PostgreSQL and reads account bills. `spend` limits what a [machine pool](#049-scaling) costs.
 
 - Price addresses, snapshots and images in plans alongside buckets, DNS, disk performance and traffic, and show post-retirement charges
 - Assign bill lines to apps, environments and recorded objects. Report shared and unassigned charges separately
@@ -611,7 +606,7 @@ Done when a file-backed app can move hosts with its committed data and a fixture
 
 Teams create [state and archive stores](design/definition.md#05-stores) before deployment. Shared state requires conditional writes. Selecting an empty store can repeat orders.
 
-`state move` transfers controller, monitoring and workload records, run sources, events and results, then retained releases and the environment record. Runs reopen with current state settings. The saved plan's definition fingerprint excludes the state store and its credential sources.
+`state move` transfers controller, monitoring and workload records, run sources, events and results, then retained releases and the environment record. Runs reopen with current state settings. The saved plan's definition fingerprint excludes the state store and its credential sources. Archives in a [store the environment left](design/backup-and-movement.md#033-former_stores) stay within reach of `backup list`, `backup restore` and `backup prune`.
 
 - Plan creation or adoption of these stores independently of the environment that uses them. Keep their ownership records available during recovery
 - Show location, retention, cost and access changes for each store before moving it. Keep source archives until all referenced content is available
@@ -627,11 +622,11 @@ Analytics ingests events and publishes consistent exports. AI product adds vecto
 
 ### [07.1]-[SHARED_STREAMS]
 
-`stream()` keeps history and group positions in PostgreSQL for its declaring app. A reader behind retention skips the gap and increments a loss count.
+`stream()` keeps history and group positions in PostgreSQL for its declaring app. A consumer group behind retention skips the gap and increments a loss count. [Live readers](design/jobs-and-streams.md#072-live_reading) without a group receive the gap and continue from a cursor.
 
 - Share named streams across apps with separate publish and subscribe grants. Give each reader filters, capacity and a start time or position
 - Restore pending deliveries and acknowledgements with the reader's position. Resume by stream generation, partition and position
-- Report the first missing and first available position to a reader as a typed gap. Offer stop, continue or rebuild. Report unread sources separately
+- Report the first missing and first available position to a group as a typed gap. Offer stop, continue or rebuild. Report unread sources separately
 - Start a table feed from a consistent snapshot and matching WAL position. Follow changes in commit order
 - Advance a feed or acknowledge a remote delivery only after the consumer commits the work or queues it durably. Reuse event identity on retry
 - Bound retained WAL, [observe lag](#025-collection) and rebuild from a new snapshot after slot loss
@@ -727,7 +722,7 @@ Tenant SaaS serves customers behind one name and keeps their data in the chosen 
 
 ### [08.1]-[CELLS]
 
-Definitions can declare environments with separate stores, queues, settings and release histories. A cell runs an independently recoverable copy of the backend.
+Definitions can declare environments with separate stores, queues, settings and release histories, and [`promote`](#044-judged_releases) takes tested images from one to another. A cell runs an independently recoverable copy of the backend.
 
 - Declare a set of cells once, with differences in location, accounts and stores
 - Pin [imported fields](#036-outputs_and_references) for shared services
@@ -746,7 +741,7 @@ Done when a tenant moves within the planned pause, in-flight jobs finish under o
 
 ### [08.3]-[RESIDENCY]
 
-Compute suppliers report regions. An SSH machine can serve an environment without a declared location.
+Compute suppliers report regions. An SSH machine can serve an environment without a declared location, and its `site` names what fails together and no jurisdiction.
 
 - Establish permitted and observed locations per tenant, app and store, including replicas, archives, restores, telemetry and temporary copies
 - Include exports and control state that carry customer data. Refuse placements and transfers with unknown or conflicting locations before any effect
@@ -756,7 +751,9 @@ Done when a plan refuses an archive outside the permitted regions before creatin
 
 ### [08.4]-[REGIONAL_LOSS]
 
-- Place [standbys](#046-database_continuity) or [store copies](#062-hosted_stores) in an [eligible region](#083-residency)
+[Standbys](#046-database_continuity) take over between the failure domains of one environment.
+
+- Place standbys or [store copies](#062-hosted_stores) in an [eligible region](#083-residency)
 - Set recovery time and recovery point objectives for each store. Report the latest achievable recovery point and any shortfall
 - Apply the acknowledgement policy across regions. Fence the former writer before promoting a target and [moving the name](#042-entrances)
 - Record the durable boundary, possible loss and DNS convergence. Reconcile independent receipts and [transfer changes](#063-moves) before returning
@@ -769,7 +766,7 @@ Device fleet accepts readings through broker restarts, withdraws access from ind
 
 ### [09.1]-[DEVICE_MESSAGES]
 
-Routes serve HTTP. Provider firewall libraries can open other ports.
+Routes and [calls between machines](#041-private_paths) carry HTTP and gRPC. Provider firewall libraries can open other ports.
 
 - Route MQTT over TCP or TLS through an [entrance](#042-entrances) to a declared broker. Bind topic rights to the [device](#092-device_credentials)
 - Return a receipt keyed by device and event after durable [stream acceptance](#071-shared_streams). Keep this distinct from MQTT acknowledgement
@@ -798,12 +795,12 @@ Done when a faulty update stops during its first stage and the rest of the fleet
 
 Extend the scope when a workload needs behavior the preceding phases cannot supply.
 
-- Adopt externally managed clusters or hosted execution when a team must deploy there. Plan its workload, storage and ownership limits
+- Support hosted execution without machines when a team must deploy there. Plan its workload, storage and ownership limits
 - Order at OVHcloud, Scaleway, Vultr or Linode when SSH access alone leaves the team provisioning machines by hand
 - Use provider load balancers, private endpoints, fixed egress, UDP or Envoy when declared entrances cannot carry the required traffic
-- Add IPv6 subnet creation beyond AWS and separate peering owners for networks that require them
+- Add IPv6 subnet creation beyond AWS and Google Cloud and separate peering owners for networks that require them
 - Support RFC 2136, zone transfers and DNSSEC for teams that operate their own authoritative DNS
-- Offer Garage, Neon or Supabase when a team needs a storage, branching or recovery guarantee that existing suppliers lack
+- Offer Garage or Supabase when a team needs a storage or recovery guarantee that existing suppliers lack
 - Give Google Cloud Storage and Azure Blob app grants when a workload needs their native interfaces. Keep the S3 client contract where supported
 - Add sharding or managed caches such as ElastiCache, Memorystore or Upstash for isolation, availability or capacity beyond a single server
 - Adopt MySQL, MariaDB or SQL Server for existing apps that require their SQL dialects, drivers and schema behavior

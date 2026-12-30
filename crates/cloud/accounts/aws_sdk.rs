@@ -5,7 +5,8 @@ use aws_credential_types::{Credentials, provider::error::CredentialsError};
 use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
 #[cfg(feature = "aws")]
 use aws_sdk_sts::operation::{assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError};
-use aws_smithy_http_client::{Builder, Connector, proxy::ProxyConfig, tls, tls::rustls_provider::CryptoMode};
+use aws_smithy_http_client::tls::{self, TlsContext, rustls_provider::CryptoMode};
+use aws_smithy_http_client::{Builder, Connector, proxy::ProxyConfig};
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse, OrchestratorError};
@@ -77,15 +78,18 @@ impl HttpConnector for Redacting {
 
 #[must_use]
 pub fn http_client() -> SharedHttpClient {
-    static CLIENT: LazyLock<SharedHttpClient> = LazyLock::new(|| {
-        let pooled = Builder::new().build_with_connector_fn(|settings, components| {
-            let mut builder = Connector::builder().proxy_config(ProxyConfig::from_env()).tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc));
-            builder.set_connector_settings(settings.cloned()).set_sleep_impl(components.and_then(RuntimeComponents::sleep_impl));
-            builder.build()
-        });
-        http_client_fn(move |settings, components| SharedHttpConnector::new(Redacting(pooled.http_connector(settings, components))))
-    });
+    static CLIENT: LazyLock<SharedHttpClient> = LazyLock::new(|| http_client_with(ProxyConfig::from_env(), TlsContext::default()));
     CLIENT.clone()
+}
+
+#[must_use]
+pub fn http_client_with(proxy: ProxyConfig, trust: TlsContext) -> SharedHttpClient {
+    let pooled = Builder::new().build_with_connector_fn(move |settings, components| {
+        let mut builder = Connector::builder().proxy_config(proxy.clone()).tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc)).tls_context(trust.clone());
+        builder.set_connector_settings(settings.cloned()).set_sleep_impl(components.and_then(RuntimeComponents::sleep_impl));
+        builder.build()
+    });
+    http_client_fn(move |settings, components| SharedHttpConnector::new(Redacting(pooled.http_connector(settings, components))))
 }
 
 #[must_use]

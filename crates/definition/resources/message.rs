@@ -1,6 +1,6 @@
 use core::{fmt, marker::PhantomData, ops::Deref};
 
-use crate::reading::{Value, Variables};
+use crate::reading::{Rejection, Value, Variables};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,7 +31,7 @@ impl<Connection, Message> Deref for Channel<Connection, Message> {
 }
 
 impl<Connection: Value, Message> Value for Channel<Connection, Message> {
-    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+    fn read(variables: &mut Variables<'_>) -> Result<Self, Rejection> {
         Connection::read(variables).map(Self::from)
     }
 }

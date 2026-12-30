@@ -35,11 +35,6 @@ use crate::provider::Provider;
 #[cfg(feature = "aws")]
 use crate::{aws, supplier::Scope};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-#[cfg(feature = "azure")]
-const AZURE_SCOPE: &str = "https://storage.azure.com/.default";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,12 +150,10 @@ impl aws::Account {
 
     pub async fn object_store(&self, bucket: &str, profile: Profile) -> Result<AmazonS3, ProviderError> {
         let region = self.region()?;
-        let domain = match aws::home_region(region).as_str() {
-            "cn-northwest-1" => "amazonaws.com.cn",
-            "eusc-de-east-1" => "amazonaws.eu",
-            _ => "amazonaws.com",
+        let endpoint = match self.config().endpoint_url() {
+            Some(endpoint) => endpoint.to_owned(),
+            None => format!("https://s3.{}", aws::regional_domain(region)?),
         };
-        let endpoint = self.config().endpoint_url().map_or_else(|| format!("https://s3.{region}.{domain}"), str::to_owned);
         let credentials = SdkCredentials::from(self.credentials_provider()?);
         credentials.issue().await?;
         s3(Provider::Aws, credentials, &endpoint, region, bucket, profile)
@@ -178,7 +171,7 @@ fn s3(provider: Provider, credentials: SdkCredentials, endpoint: &str, region: &
 #[cfg(feature = "azure")]
 impl azure::Client {
     pub async fn object_store(&self, account: &str, container: &str, profile: Profile) -> Result<MicrosoftAzure, ProviderError> {
-        self.token(AZURE_SCOPE).await?;
+        self.token(azure::STORAGE_SCOPE).await?;
         let (options, retries) = profile.limits();
         let builder = MicrosoftAzureBuilder::new().with_account(account).with_container_name(container).with_endpoint(self.blob_endpoint(account));
         let builder = builder.with_credentials(Arc::new(self.clone())).with_client_options(options).with_retry(retries);
@@ -191,7 +184,7 @@ impl azure::Client {
 impl CredentialProvider for azure::Client {
     type Credential = AzureCredential;
 
-    async fn get_credential(&self) -> Result<Arc<AzureCredential>> { Ok(Arc::new(AzureCredential::BearerToken(self.token(AZURE_SCOPE).await?))) }
+    async fn get_credential(&self) -> Result<Arc<AzureCredential>> { Ok(Arc::new(AzureCredential::BearerToken(self.token(azure::STORAGE_SCOPE).await?))) }
 }
 
 #[cfg(feature = "google")]
@@ -217,9 +210,6 @@ impl From<ProviderError> for Error {
 }
 
 // --- [ANSWERS]
-
-#[must_use]
-pub fn status(error: &Error) -> Option<StatusCode> { Answer::of(error).status }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let status = match cause.downcast_ref() {

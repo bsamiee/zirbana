@@ -1,100 +1,155 @@
 # [EDGE]
 
-`zirbana-edge` publishes a server that accepts no connection from the internet. It creates a Cloudflare Tunnel, sends hostnames through it to your server, and sets the cache rules of these hostnames.
+`zirbana-edge` publishes servers that accept no connection from the internet. It creates a Cloudflare Tunnel, sends hostnames through it to your servers, and lets hosts join and leave while visitors go on. It also sets the cache rules of these hostnames.
 
 You install and run `cloudflared` yourself. The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). What a Zirbana deployment does with tunnels is in [routes](../../../docs/design/routes.md#05-tunnels).
-
-Providers implement `Supplier<Tunnel>` to manage tunnels and `TunnelProvider` to issue credentials and report which configuration each connected replica runs.
 
 ## [01]-[PUBLISH_A_SERVER]
 
 ```toml
 [dependencies]
+reqwest = "0.13"
 secrecy = "0.10"
 url = "2"
 uuid = "1"
 zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["cloudflare"] }
-zirbana-dns = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["cloudflare"] }
 zirbana-edge = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
-This function publishes a local server, for example `http://localhost:3000`, at `www.example.com`.
+This function serves `www.example.com` from a server on this machine, for example `http://localhost:3000`. It returns the name your DNS record has to point at and the ID of the connector.
 
 ```rust
+#![feature(default_field_values)]
+
+use core::cell::RefCell;
 use core::error::Error;
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::process::Command;
-use std::sync::Arc;
 
 use secrecy::ExposeSecret;
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::{Account, Client};
-use zirbana_accounts::{Lookup, Refusal, Scope, Supplier};
-use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::{Publication, ZoneClient};
-use zirbana_edge::{Connector, Tunnel, Tunnels, serve};
+use zirbana_accounts::Supplier;
+use zirbana_edge::{Routes, RunParameters, Tunnel, Tunnels};
 
-pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publication, Box<dyn Error>> {
-    let account = Account { client: Client::connect(token)?, id: None };
-    let tunnels = Tunnels::open(account.clone()).await?;
+pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<(String, Uuid), Box<dyn Error>> {
+    let within = Duration::from_mins(2);
+    let tunnels = Tunnels::open(Account { client: Client::connect(token)?, id: None }).await?;
     let supplier: &dyn Supplier<Tunnel> = &tunnels;
-    let tunnel = match supplier.read(Lookup::Owner(owner)).await? {
-        Some(tunnel) => tunnel,
-        None => {
-            tunnels.create((), owner).await?;
-            supplier.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?
+    let routes = Routes::new([("www.example.com", Some(origin))])?;
+    let (tunnel, published) = supplier.order(&(), owner, None, &[routes], within).await?;
+
+    let connector = tunnels.connector(&tunnel, RunParameters { .. }).await?;
+    let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
+    let process = RefCell::new(Command::new(connector.program).args(&connector.arguments).envs(environment).spawn()?);
+
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let ask = async |path: &'static str| -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+        match http.get(format!("http://{}{path}", connector.metrics)).send().await {
+            Err(error) if error.is_connect() => process.borrow_mut().try_wait()?.map_or(Ok(None), |status| Err(format!("the connector ended with {status}").into())),
+            answer => Ok(Some(answer?.bytes().await?.into())),
         }
     };
-    let held = supplier.record(&tunnel, Some(owner)).await?;
-    let routes = BTreeMap::from([("www.example.com".to_owned(), Some(origin))]);
-    let run = async |connector: Connector| -> Result<(), Box<dyn Error>> {
-        let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
-        Command::new(connector.program).args(&connector.arguments).envs(environment).spawn()?;
-        Ok(())
-    };
-    let hostname = serve(&tunnels, &held, &routes, Duration::from_mins(2), run).await?;
-
-    let zones = Account { id: held.account, ..account };
-    let zone = ZoneClient::open(Arc::new(zones), "example.com", None).await?;
-    let record = RecordSet::parse("www.example.com", "CNAME", Ttl::Automatic, [hostname.as_str()])?.proxied()?;
-    let plan = zone.plan(&Publication::new(zone.zone().clone(), owner, vec![record]), false).await?;
-    Ok(zone.settle(&plan, Duration::from_mins(5)).await?)
+    let id = tunnels.confirm(&tunnel, &routes, ask, within).await?;
+    Ok((published.observed.hostname, id))
 }
 ```
 
-Create `owner` once and keep it, as the tunnel is found by it. After an interruption, call `publish` again, and it continues with the same tunnel.
+Create `owner` once and keep it, as the tunnel is found by it. After an interruption, call `publish` again, and it continues with the same tunnel. Each run starts another connector, so in your own program leave a running one alone.
 
-Each run starts another connector, so in your own program let `run` leave a running one alone. Store the returned `Publication`, which you need to change or delete the record with [`zirbana-dns`](../dns/README.md).
+Then point a proxied `CNAME` for `www.example.com` at the returned name, for example with [`zirbana-dns`](../dns/README.md). Zone and tunnel must be in one account.
 
-Your token needs `Cloudflare Tunnel Edit` for the account, `Zone Read` and `DNS Edit` for the zone, `Cache Rules Edit` if you set cache rules, and `SSL and Certificates Read` if you check deeper hostnames. If it lists more than one account, `Tunnels::open` refuses it, unless `Account` states the ID. Zone and tunnel must be in one account, and the record must be proxied.
+### [01.1]-[PERMISSIONS]
 
-Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations). `check_certificate` looks for an active certificate in the zone’s certificate packs and uploaded certificates and refuses a hostname that none covers.
+| [INDEX] | [PERMISSION]                                  | [SCOPE] | [NEEDED_FOR]                                 |
+| :-----: | :-------------------------------------------- | :------ | :------------------------------------------- |
+|  [01]   | `Cloudflare One Connector: cloudflared Write` | Account | Tunnels, their routes, connectors and tokens |
+|  [02]   | `Zone Read` and `DNS Write`                   | Zone    | DNS record                                   |
+|  [03]   | `Cache Settings Write`                        | Zone    | Cache rules                                  |
+|  [04]   | `SSL and Certificates Read`                   | Zone    | `check_certificate` for deeper hostnames     |
 
-## [02]-[CONNECTOR]
+These are the names in Cloudflare's API. The dashboard says `Edit` for `Write` and `Cache Rules` for `Cache Settings`. If the token lists more than one account, `Tunnels::open` refuses it unless `Account` states the ID.
 
-`Connector` names the program and gives its arguments and environment. Cloudflare uses `cloudflared`. Run it where it reaches your server. In a container, `localhost` is that container. It needs outgoing port 7844 over UDP or TCP.
+## [02]-[SEVERAL_HOSTS]
 
-- Keep `TUNNEL_TOKEN` secret. It does not expire, and whoever has it can receive the requests of your visitors
-- While no connector runs, visitors get an error page. Start it under a service manager that restarts it
-- Run a second one on another machine if the hostname must survive the loss of the first
+One tunnel leads visitors to up to 25 connectors with the same routes. Cloudflare sends each request to the closest one and tries another when a connection fails. It offers no weights. Every host needs its server at the address in the routes, such as `http://proxy:8080` in a container network of its own.
 
-`serve` gets the connector credentials before changing any route. One deadline covers the change, startup and confirmation by every connected replica. A replica waiting to reconnect cannot confirm a route. During confirmation, `serve` only reads. If another writer changes the tunnel, the new configuration must still serve the requested routes. On timeout, the error includes the last pending connector or read failure when available. Cloudflare can finish a submitted update after a timeout, and a started connector can keep running. Call `serve` with the same owner to reuse the connector.
+### [02.1]-[JOIN]
+
+1. Start the server on the new host
+2. Publish the routes once for all hosts, with `Supplier::settle` or `Supplier::change`
+3. Run what `Tunnels::connector` describes
+4. Call `Tunnels::confirm`. It returns the ID of this connector once it runs the current routes and Cloudflare counts it as connected
+
+Keep `TUNNEL_TOKEN` secret. It does not expire, and whoever has it can receive the requests of your visitors.
+
+`confirm` looks at this one connector. Others can be stopped, unreachable or behind. It asks the connector for `/ready`, `/config` and `/ready` again through your closure, as only you know how to reach the address in `RunParameters::metrics`. Both `/ready` have to name the same ID, or a restart lay between the answers and `confirm` asks again. Return the body whatever the status is, and `None` while nothing listens there yet. An error ends `confirm` at once, so return one when the connector is gone. Give each request a time limit.
+
+When the tunnel no longer has the routes, `confirm` ends at once with `Refusal::State`. Publish them again, as another writer replaced them.
+
+`cloudflared` needs outgoing port 7844 over UDP or TCP. In a container, `localhost` is that container. `Connector::healthcheck` is a command that succeeds while the connector has a connection. It works in the image of `cloudflared`, which has no shell.
+
+### [02.2]-[LEAVE]
+
+Send `SIGTERM` once and wait for the process to end. The connector takes no new requests from then on, and visitors reach the others. Open requests have `RunParameters::grace_period` to end, 30 seconds by default. With more than 3 minutes, `cloudflared` refuses to start. Without open requests it ends within seconds.
+
+Give whoever stops it at least `Connector::stop_timeout` before the kill. Docker waits 10 seconds unless the container states a `StopTimeout`, systemd reads `TimeoutStopSec`, and Kubernetes `terminationGracePeriodSeconds`. A second signal ends the open requests.
+
+### [02.3]-[LOST_HOSTS]
+
+When a host dies, visitors reach the others, and you have nothing to call. A host you cannot reach may still serve them. Keep it out like this:
+1. Call `Tunnels::rotate_token`. The former token opens no connection any more. Connectors that are connected stay
+2. Replace the connector on each other host in turn: run what `Tunnels::connector` describes now, and wait for `confirm`
+3. Call `Tunnels::disconnect` with the ID of the lost connector
+
+Do step 2 without a pause, as a connector that loses its connections before its turn cannot come back. `disconnect` needs no answer from the lost host and leaves the others connected. It succeeds when the connector or the tunnel is already gone. Without a new token, a disconnected connector that still runs [connects again by itself](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/#disconnect-replicas).
+
+`cloudflared` draws a new ID at each start, so the one from `confirm` holds until the next restart. `Tunnels::replicas` lists the connectors Cloudflare counts, with the public addresses they connect from. Only Cloudflare knows who gets visitors: the `/ready` of a disconnected connector goes on claiming its connections for a while. That is why `confirm` asks both sides.
 
 ## [03]-[ROUTES]
 
-Routes lead from a hostname to a scheme, host and port. `*.example.com` is possible, and a route with the full hostname wins over it.
+Routes lead from a hostname to a scheme, host and port, or to a `unix:` socket. `*.example.com` covers every name below, and a route with the full hostname wins over it. `*` takes every name without a route of its own. Without it, those names get 404.
 
-`serve` and `change` accept one change per hostname. Case and a final dot make no difference. `None` withdraws all rules for that hostname that cover every path, including those hidden behind a wildcard. Path-specific rules stay. Withdraw DNS first because the next matching rule can send visitors elsewhere.
+`Routes` holds one change per hostname and leaves all other rules of the tunnel in place. Case and a final dot make no difference. `None` withdraws all rules for that hostname that cover every path, including those hidden behind a wildcard. Path-specific rules stay. Withdraw DNS first because the next matching rule can send visitors elsewhere.
 
-`Tunnel.routes` lists the effective origins for all paths. `Tunnel.shadowed` names hostnames whose rule follows a broader match. A locally configured tunnel reports `None` for `routes`.
+`Tunnel::routes` maps each hostname to the origin that answers it. When a broader rule stands before its own, that is the origin of the broader one. Tunnels that are configured where their connector runs have `None`. `Tunnel::path_routes` lists the rules that lead part of a hostname elsewhere, by a pattern for its path.
 
-If processes change one tunnel at the same moment, the later one can remove what the earlier one wrote. It then fails and says so, although its own change is in place. Send the other change again.
+### [03.1]-[OTHER_WRITERS]
 
-To remove a tunnel, delete its DNS records, stop the connector and call `remove`.
+Cloudflare stores the routes of a tunnel as one document and accepts no condition on a write. Changes through one `Client` and its clones wait for each other. When programs write at the same moment, the later one can replace the change of the earlier one:
+- Later writers get an unconfirmed `Refusal::State`. Their own routes are in place
+- Earlier writers get `Refusal::State` from their next `confirm`, and have to publish their routes again
 
-## [04]-[CACHE_RULES]
+Give each program that writes routes a tunnel of its own, and put routes that belong together into one `Routes`. With a single route for `*` and a proxy behind it, the tunnel changes once. The proxy and the DNS records then decide which hostnames are served.
+
+To remove a tunnel, delete its DNS records, stop the connectors and call `Supplier::remove`.
+
+## [04]-[VISITORS]
+
+`cloudflared` connects to your server itself, so the peer address is that of the connector. These headers describe the visitor:
+
+| [INDEX] | [HEADER]            | [CONTENT]                                                                     |
+| :-----: | :------------------ | :---------------------------------------------------------------------------- |
+|  [01]   | `CF-Connecting-IP`  | Address of the visitor. Cloudflare replaces what the visitor sent             |
+|  [02]   | `X-Forwarded-For`   | Address of the visitor, after the entries the visitor sent                    |
+|  [03]   | `X-Forwarded-Proto` | `http` or `https`, as the visitor used it. Cloudflare replaces what they sent |
+|  [04]   | `Host`              | Requested hostname, which picks the route in the proxy                        |
+
+Set up the proxy behind the connector like this:
+- Trust these headers from the address of the connector alone, and let nobody else reach that port. Others could state any address
+- Pass `CF-Connecting-IP` on unchanged. In `X-Forwarded-For`, only the last entry is from Cloudflare
+- Keep `X-Forwarded-Proto`. If the proxy replaces it with `http`, an app that redirects to HTTPS redirects without end
+
+[Request headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
+
+## [05]-[CERTIFICATES]
+
+Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations).
+
+`check_certificate` looks for an active certificate in the zone’s certificate packs and uploaded certificates and refuses a hostname that none covers.
+
+## [06]-[CACHE_RULES]
 
 By default Cloudflare caches files by extension, and no HTML or JSON. `CacheRules::respect_origin` lets your server decide for a whole hostname: Cloudflare caches what `Cache-Control` permits, and nothing without that header.
 

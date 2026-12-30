@@ -6,16 +6,17 @@ use schemars::JsonSchema;
 use serde_with::DeserializeFromStr;
 use zirbana::environment::Environment;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
+use zirbana::machine::Machine;
 use zirbana::names::Name;
-use zirbana::project::{Declaration, Document};
-use zirbana::reference::{Address, Id, Kind, LOCAL, Origin};
+use zirbana::project::Document;
+use zirbana::reference::{Address, Declaration, Id, Kind, LOCAL, Origin};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::{Intent, placed};
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::NativeNames;
+use zirbana_service_manager::supervision::Manager;
 
 use crate::DeploymentError;
-use crate::host::SYSTEM;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,17 +33,41 @@ pub enum Target {
 impl FromStr for Target {
     type Err = InvalidValue;
 
-    fn from_str(text: &str) -> Result<Self, Self::Err> { if text == LOCAL { Ok(Self::Local) } else { Name::try_new(text).map(Self::Named) } }
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            LOCAL => Ok(Self::Local),
+            name => Name::try_new(name).map(Self::Named),
+        }
+    }
 }
 
 impl Target {
     #[must_use]
-    pub const fn name(&self) -> Option<&Name> { if let Self::Named(name) = self { Some(name) } else { None } }
+    pub const fn name(&self) -> Option<&Name> {
+        match self {
+            Self::Local => None,
+            Self::Named(name) => Some(name),
+        }
+    }
+
+    pub(crate) fn selecting(&self, apps: &Apps) -> Result<Option<&Name>, DeploymentError> {
+        match self {
+            Self::Local if !apps.is_empty() =>
+                Err(DeploymentError::Destination { name: LOCAL.to_owned(), reason: "local plans cover the services of every app. Name an environment to select apps".to_owned() }),
+            Self::Local => Ok(None),
+            Self::Named(name) => Ok(Some(name)),
+        }
+    }
 
     pub fn environment<'document>(&self, document: &'document Document) -> Result<Option<&'document Environment>, DeploymentError> { self.name().map(|name| environment(document, name)).transpose() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn machine<'environment>(environment: &'environment Environment, id: &Id<{ Kind::Machine }>) -> Result<&'environment Machine, DeploymentError> {
+    let undeclared = || DeploymentError::Undeclared { kind: Kind::Machine, name: id.name().clone(), held: environment.machines.iter().map(|machine| machine.id.name().clone()).collect() };
+    environment.machines.iter().find(|machine| machine.id == *id).ok_or_else(undeclared)
+}
 
 pub(crate) fn environment<'document>(document: &'document Document, name: &Name) -> Result<&'document Environment, DeploymentError> {
     document.environment(name).ok_or_else(|| DeploymentError::Undeclared {
@@ -59,10 +84,10 @@ pub(crate) fn placement(document: &Document, named: &Environment, native: &Nativ
 pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Result<Resources, DeploymentError> { local_intent(document, native).map(|intent| intent.resources) }
 
 pub(crate) fn local_intent(document: &Document, native: &NativeNames) -> Result<Intent<(), ServiceEngine>, DeploymentError> {
-    let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let own = document.declarations(None).into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
-    NEVec::try_from_vec(own.filter_map(|declaration| unavailable(&declaration, &BTreeSet::new())).collect()).map_or(Ok(()), |refusals| Err(refused(refusals)))?;
-    Intent::local(document, SYSTEM, native).map_err(refused)
+    let refusals = own.filter_map(|declaration| unavailable(&declaration, &BTreeSet::new())).collect();
+    let intent = NEVec::try_from_vec(refusals).map_or_else(|| Intent::local(document, Manager::LOCAL, native), Err);
+    intent.map_err(|refusals| DeploymentError::Refused { refusals, environment: None })
 }
 
 pub(crate) fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Option<Refusal> {
@@ -78,8 +103,4 @@ pub(crate) fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Addre
         _ => return None,
     };
     Some(at.clone().refuse(reason))
-}
-
-pub(crate) fn unselectable() -> DeploymentError {
-    DeploymentError::Destination { name: LOCAL.to_owned(), reason: "local plans cover the services of every app. Name an environment to select apps".to_owned() }
 }

@@ -48,6 +48,7 @@ Attached disks and addresses share the machine's account. A [detached asset](mac
 |  [20]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
 |  [21]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
 |  [22]   | PostgreSQL    | `PGPASSWORD`                                                       |                        |
+|  [23]   | Neon          | `NEON_API_KEY`                                                     |                        |
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
 - Incus over a Unix socket uses access to that socket
@@ -74,6 +75,8 @@ Set `AZURE_TOKEN_CREDENTIALS` to `prod` or `ManagedIdentityCredential` to select
 
 [Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights needed for orders and quota reads.
 
+Azure, Google Cloud and Neon refuse a change while another one of the same object runs. The engine sends it again once the object is free, for up to four minutes.
+
 ## [02]-[SUPPORT]
 
 Definitions select a supplier for each operation.
@@ -87,6 +90,7 @@ Definitions select a supplier for each operation.
 |  [05]   | Hostinger    |    Yes     |   No    |     No      |     No     |  No   | No                  | No         |
 |  [06]   | Incus        |    Yes     |   Yes   |     No      |     No     |  No   | No                  | No         |
 |  [07]   | Cloudflare   |     No     |   No    |     No      |  Tunnels   |  Yes  | R2                  | No         |
+|  [08]   | Neon         |     No     |   No    |     No      |     No     |  No   | No                  | PostgreSQL |
 
 Other supported stores include S3-compatible endpoints and PostgreSQL for state, and Backblaze B2 for backups. Tailscale and hosted or self-managed NetBird supply mesh observations. `plan` reads hosted buckets at AWS, Cloudflare and DigitalOcean. The [object storage package](../../crates/storage/object-storage/README.md) manages them in Rust, and deployment withholds apps that require them. See [PostgreSQL](postgresql.md#06-hosted_servers) for hosted database guarantees.
 
@@ -94,13 +98,13 @@ Definitions choose from registered suppliers. In Rust, implement [`Scope` and `S
 
 ## [03]-[OWNERSHIP]
 
-State relates a [declaration address](definition.md#02-identity) to the provider, native ID, immutable identity and known account, region and zone. `existing` records a reference. `adopt` also records an owning request and allows the engine to change the object on the same apply. Another owner or a replacement at the same native ID blocks a change.
+State relates a [declaration address](definition.md#02-identity) to the kind of object, its provider, native ID, immutable identity and known account, region and zone. `existing` records a reference. `adopt` also records an owning request and allows the engine to change the object on the same apply. Another owner or a replacement at the same native ID blocks a change.
 
 Recorded lookups and retries require the same provider and access to the recorded account. Region and zone must agree wherever both sides supply them. This keeps a lookup in another location from counting as proof of deletion. For networks, `plan` also refuses a different account because a new order could duplicate the network there. Hostinger exposes no account ID. Switching tokens can make a running server appear absent while its subscription continues to renew.
 
-Suppliers store the owning request as an `owning-request` tag or label where supported. Incus uses `user.owning-request`, DigitalOcean uses `owning-request:<id>`, and Cloud SQL uses a label qualified by a hash of the server name so a clone cannot claim its source's mark. Cloudflare DNS records use their comment and Azure DNS records their metadata. Releasing a mark sets its UUID to zero. [`mark`](definition.md#032-lost_state) reclaims an object after state loss when its mark still proves the former request.
+Suppliers store the owning request as an `owning-request` tag or label where supported. Incus uses `user.owning-request`, DigitalOcean uses `owning-request:<id>`, and Cloud SQL uses a label qualified by a hash of the server name so a clone cannot claim its source's mark. Neon keeps it at the end of the name of a project or branch, as its annotations cannot change. Tailscale devices have it at the end of their host name, and NetBird peers are in a group with it in the name. Cloudflare DNS records use their comment and Azure DNS records their metadata. Releasing a mark sets its UUID to zero. [`mark`](definition.md#032-lost_state) reclaims an object after state loss when its mark still proves the former request.
 
-Objects carry no mark where their supplier has no writable tag, label, comment or metadata for them. That includes servers at Hostinger, tunnels, mesh peers, connection pools, buckets at R2 and Spaces, and the firewall rules of a network. A generated name or description can still identify some orders. Different projects can independently adopt the same unmarked object, so account for other users before deleting it. In Rust, `marks()` of a supplier answers for each kind of object.
+Objects carry no mark where their supplier has no writable tag, label, comment or metadata for them. That includes servers at Hostinger, tunnels, connection pools, buckets at R2 and Spaces, and the firewall rules of a network. A generated name or description can still identify some orders. Different projects can independently adopt the same unmarked object, so account for other users before deleting it. In Rust, `guarantees().ownership` of a supplier answers for each kind of object: `Writable`, `ReadOnly` or `Unrecorded`.
 
 ### [03.1]-[INVENTORY]
 
@@ -112,13 +116,13 @@ DNS records and mesh peers can share a declaration's name and still appear under
 
 DNS observations include the parent zone and native record, even for unsupported types. A public route must have published the same name and type in that zone. A marked record must carry the publication's owner. An unmarked record must match the TTL and proxy setting and contain only published values. A zone can appear even when its records are unreadable.
 
-Mesh observations include the peer ID, addresses, groups and readiness. Inventory connects over SSH to read the machine's interfaces. Exactly one ready peer must match its name and share a routable address. [Placement](networks.md#04-private_paths) also requires a unique name among ready peers.
+Mesh observations include the peer ID, addresses, groups and readiness. A peer belongs to the machine whose recorded [membership](networks.md#043-members_of_a_mesh) has its ID, whatever name either has.
 
 Use the native ID in [`existing` or `adopt`](definition.md#03-existing_objects). On the first plan, compare the identity and holder in the account survey with the changes proposed for that address. A size difference on an adopted machine can stop the server during resize. To [mount a disk](machines.md#05-disks_and_addresses) from inventory, declare its current filesystem.
 
 ## [04]-[LOST_REPLIES]
 
-Orders get a request UUID before dispatch. On retry, `apply` looks for the native ID if one came back, otherwise for evidence of the request. It continues with the object it finds. It can repeat an unanswered order only while the supplier recognizes the request token or refuses a duplicate name.
+Orders get a request UUID before dispatch. When a reply is lost, `apply` looks for the native ID if one came back, otherwise for evidence of the request, in the same run or in the next. It continues with the object it finds. It can repeat an unanswered order only while the supplier recognizes the request token or refuses a duplicate name. A change without an answer goes out again after a pause unless the object shows it. When a supplier refuses an order, `apply` looks once more before it ends the request, as the supplier's own client can have sent it twice. If that look fails, the next run looks again before it orders. In Rust, each supplier [states both](../../crates/cloud/accounts/README.md#041-lost_replies) for each kind of object, and the compiler refuses one that does not.
 
 | [INDEX] | [SUPPLIER]               | [OBJECT]                               | [FOUND_BY]   | [NOT_FOUND]                   |
 | :-----: | :----------------------- | :------------------------------------- | :----------- | :---------------------------- |
@@ -137,6 +141,7 @@ Orders get a request UUID before dispatch. On retry, `apply` looks for the nativ
 |  [13]   | Azure, Google Cloud      | PostgreSQL server                      | Name or mark | Retry                         |
 |  [14]   | AWS, Azure, Google Cloud | DNS zone                               | Mark or name | Retry                         |
 |  [15]   | Cloudflare, DigitalOcean | DNS zone                               | No mark      | Wait                          |
+|  [16]   | Neon                     | PostgreSQL server                      | Name         | Wait                          |
 
 If `apply` waits, take the request UUID from its message or `zirbana state inspect production`. Look for it in the supplier's console. Generated names omit the UUID's dashes. For a reserved address, compare creation times. Record the native ID and run `apply` again.
 
@@ -145,19 +150,21 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123
 zirbana apply production
 ```
 
-At Hostinger, an ordered server may still await setup in hPanel. Set it up there with the host name `vm-<uuid-without-dashes>.internal` so the next `apply` can find it.
+At Hostinger, a purchase without an answer can leave a server that nobody set up. It lacks the host name of its order and is billed. `apply` names the purchases of the same plan that nobody set up, the last one first. `--id` sets the server up as ordered and gives it the host name.
+
+Settle with `--absent` only once hPanel shows no purchase for the order. It also closes an order that waits for its payment, unless the account shows the server of that order. The report then names the risk, as a payment can settle hours later. While a purchase of the plan without an answer waits for its setup, the command refuses. Set it up or turn off its renewal in hPanel first.
 
 Use [`--absent`](../../cli/README.md#043-order_without_answer) in place of `--id` only after confirming the supplier has no object for that request. The command asks the supplier once more and closes the request where it shows none. The next `apply` orders again, and any overlooked object stays billable.
 
 ### [04.1]-[FAILED_ORDERS]
 
-Accepted orders can fail later and leave a billable object. `state inspect` shows the native ID when available. Remove the object or use `adopt` with its ID to take it over where supported. When creation succeeds but a later change fails, `apply` can continue with the object.
+Accepted orders can fail later and leave a billable object. A step orders nothing more while such an object is left. It takes the object if the declaration names its ID, and otherwise lists each one with its request. `state inspect` shows the native ID when available. Remove the object or use `adopt` with its ID to take it over where supported. When creation succeeds but a later change fails, `apply` can continue with the object.
 
-When `destroy` lists a separate failed order, pass its full address to [`--delete`](releases.md#07-removal). The `/order:<uuid>` suffix selects the request whose receipt identifies the object. This works for machines, disks, snapshots, images, reserved addresses, hosted PostgreSQL servers, DNS zones and tunnels. Removing a [failed machine order](machines.md#08-retirement) deletes its boot disk and leaves the current server in place.
+When `destroy` lists a separate failed order, pass its full address to [`--delete`](releases.md#07-removal). The `/order:<uuid>` suffix selects the request whose receipt identifies the object. This works for machines, disks, snapshots, images, reserved addresses, hosted PostgreSQL servers, DNS zones and tunnels. Removing a [failed machine order](machines.md#08-retirement) deletes its boot disk and leaves the current server in place. An object whose adoption failed was there before its environment, so `--delete` releases it and deletes nothing. To take it over after all, declare `adopt` with its ID.
 
 ## [05]-[COSTS]
 
-`zirbana cost production` reads prices with each resource's login. A disk uses its own `credential` when set and otherwise inherits the machine's login. With `--billed-from` and `--billed-until`, the engine requests statements by machine account and credential prefix. [Cost](observability.md#05-cost) describes each supplier's figures and the [costs package](../../crates/cloud/costs/README.md) explains their breakdown.
+`zirbana cost production` reads prices with each resource's login. A disk uses its own `credential` when set and otherwise inherits the machine's login. With `--billed-from` and `--billed-until`, the engine requests one statement for each account and credential prefix that the environment uses, also when it holds a database alone. [Cost](observability.md#05-cost) describes each supplier's figures and the [costs package](../../crates/cloud/costs/README.md) explains their breakdown.
 
 ## [06]-[NOT_BUILT]
 
@@ -165,8 +172,4 @@ When `destroy` lists a separate failed order, pass its full address to [`--delet
 - Let inventory start from an account and location so a team can explore a running system before writing a definition
 - Draft declarations from native identities and dependencies, leaving unread inputs for the operator to supply before adoption
 - Report unsupported fields across an adoption draft before taking over any object, so partial management is an explicit choice
-- Order hosted [buckets](object-storage.md#03-not_built) and [Valkey](caches-and-key-value.md#05-not_built) with a deployment, which so far orders PostgreSQL alone
-- Read the bill of an account that holds hosted databases or buckets alone, as costs follow the accounts of the environment's machines
-- If a purchase at Hostinger gets no answer, the VPS can stay without the mark of its order. Nothing is ordered twice, and the [library](../../crates/cloud/compute/README.md) says how to find it by hand
-- Plans count `v5p` chips at Google against the general quota for TPU families, so they can misjudge whether an order fits
-- Azure snapshots are priced and counted as locally redundant, also where Azure keeps them in every zone. Price and quota can be wrong there
+- Order hosted [buckets](object-storage.md#03-not_built) and [Valkey](caches-and-key-value.md#05-not_built) with a deployment, so far PostgreSQL alone

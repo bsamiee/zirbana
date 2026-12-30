@@ -2,35 +2,36 @@ use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
+use zirbana_rollouts::autoscaling;
+use zirbana_rollouts::rollout::{Bake, Limits, Strategy};
 
-use crate::app::App;
+use crate::app::{App, process::Process};
+use crate::backups::Backups;
+use crate::builds::Builds;
+use crate::cluster::Cluster;
 use crate::container::Container;
-use crate::daemon::{BACKUP, BACKUP_PRUNE, BACKUP_SANITIZED, COLLECTOR, Daemon, LIVENESS, MONITOR, OUTBOX_RELAY, WORKLOADS};
-use crate::errors::{Refusal, Site, Subject, divided, listed, repeated};
+use crate::daemon::Daemon;
+use crate::errors::{InvalidValue, Refusal, Site, grouped};
+use crate::filesystem::{self, SharedFilesystem};
 use crate::grant::Grant;
-use crate::hosting::{HostedService, Instance, Place, SelfHostedService, Workload};
-use crate::machine::assets::{self, Asset, Disk, DiskSnapshot, Image, ReservedAddress};
-use crate::machine::upkeep::Maintenance;
-use crate::machine::{Machine, Reach, Retirement, check_jumps};
-use crate::monitoring::{Monitoring, Objective};
-use crate::names::{Domain, Name, VariableName};
-use crate::network::{Subnet, Vpc};
+use crate::hosting::{HostedService, Instance, Place, Replicas, SelfHostedService, Workload};
+use crate::machine::assets::{Asset, Disk, DiskSnapshot, Image, ReservedAddress};
+use crate::machine::upkeep::{AutomaticRecovery, Maintenance, Recovery};
+use crate::machine::{Machine, MachinePool, MachineReference, Reach, Retirement};
+use crate::monitoring::{Indicator, Monitoring, Objective};
+use crate::names::{Hostname, Name};
+use crate::network::{Mesh, Subnet, Vpc};
 use crate::overrides::Override;
-use crate::project::{Declaration, DeclarationIndex, Document};
-use crate::provider::{DnsZone, ProviderName, Store, google};
-use crate::quantities::{Duration, Interval};
-use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
-use crate::resource::Request;
-use crate::resource::postgres::check_settings;
-use crate::resource::queue::Role;
-use crate::route::{Addressed, Edge, Ingress, Route};
+use crate::provider::{DnsZone, ProviderName, google};
+use crate::quantities::Duration;
+use crate::reference::{Address, Declaration, Id, Kind, Origin, ProcessReference, Segment, declared};
+use crate::registry::ImageRepository;
+use crate::route::{Acme, Addressed, Challenge, Edge, Ingress, Issuance, Route, Target, Unprovable, Visibility};
 use crate::schema::{builder, record};
 use crate::secrets::Sources;
 use crate::telemetry::{Alert, AlertReceiver, Collection, Scrape, Telemetry};
-use crate::values::{Evaluation, SettingValue};
-use crate::volume::{self, Volume};
-use crate::{app::process::Process, app::source::ImageRepository};
-use crate::{grant, hosting, network, overrides, route};
+use crate::values::SettingValue;
+use crate::volume::Volume;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,7 +44,7 @@ pub struct Environment {
     pub preview: bool = false,
     #[serde(skip)]
     #[schemars(skip)]
-    pub preview_routes: BTreeMap<Domain, Domain> = BTreeMap::new(),
+    pub preview_routes: BTreeMap<Hostname, Hostname> = BTreeMap::new(),
     #[schemars(description = "Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.")]
     pub postgres: BTreeMap<String, SettingValue> = BTreeMap::new(),
     #[schemars(description = "Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it.")]
@@ -52,13 +53,23 @@ pub struct Environment {
     pub label: Option<Name> = None,
     #[schemars(description = "Machines available to this environment. Each machine belongs to one environment.")]
     pub machines: Vec<Machine> = Vec::new(),
+    #[schemars(description = "Machines that the engine orders while the others lack room, and retires once the work fits without them.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub machine_pools: Vec<MachinePool> = Vec::new(),
+    #[schemars(description = "Kubernetes clusters available to processes of this environment.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<Cluster> = Vec::new(),
     #[schemars(description = "Recurring window for security and Docker updates and the reboots they require.")]
     pub maintenance: Option<Maintenance> = None,
+    #[schemars(description = "What controllers do when a machine is lost. State `manual` to leave each act to a person.")]
+    pub recovery: Recovery = Recovery::Automatic(AutomaticRecovery { .. }),
     #[schemars(description = "SSH source CIDRs for host and provider firewalls. A network with its own operators uses those instead.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<ipnet::IpNet> = Vec::new(),
     #[schemars(description = "Disks owned independently of any machine.")]
     pub disks: Vec<Disk> = Vec::new(),
+    #[schemars(description = "Filesystems that several machines of this environment mount over NFS.")]
+    pub shared_filesystems: Vec<SharedFilesystem> = Vec::new(),
     #[schemars(description = "Named storage mounted by processes, containers and service instances.")]
     pub volumes: Vec<Volume> = Vec::new(),
     #[schemars(description = "Copies of disks.")]
@@ -73,6 +84,8 @@ pub struct Environment {
     pub billing_exports: BTreeMap<ProviderName, google::BillingExport> = BTreeMap::new(),
     #[schemars(description = "Private address spaces, subnet membership and static routes. Each network has its own routing table.")]
     pub networks: Vec<Vpc> = Vec::new(),
+    #[schemars(description = "Encrypted network that the machines of this environment join. Defaults to the backend's `mesh`.")]
+    pub mesh: Option<Mesh> = None,
     #[schemars(description = "Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.")]
     pub hosted: Vec<HostedService> = Vec::new(),
     #[schemars(description = "Secret source overrides for this environment, inheriting other scopes from the backend.")]
@@ -81,6 +94,8 @@ pub struct Environment {
     pub self_hosted: Vec<SelfHostedService> = Vec::new(),
     #[schemars(description = "Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`.")]
     pub registry: Option<ImageRepository> = None,
+    #[schemars(description = "Builders and shared steps of this environment. What it leaves out comes from the backend's `builds`.")]
+    pub builds: Builds = Builds { .. },
     #[schemars(description = "Destination and schedule of recovery copies of databases, key-value stores, buckets, and volumes.")]
     pub backup: Option<Backups> = None,
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
@@ -91,11 +106,12 @@ pub struct Environment {
     pub place: Vec<Place> = Vec::new(),
     #[schemars(description = "Explicit hostname and path mappings for app processes, containers, and identity endpoints.")]
     pub routes: Vec<Route> = Vec::new(),
-    #[schemars(description = "Stable entry point for routes in this environment.")]
+    #[schemars(description = "Entrances that receive the requests for all routes in this environment.")]
     pub ingress: Option<Ingress> = None,
     #[schemars(description = "Override the telemetry collector for this environment.")]
     pub telemetry: Option<Telemetry> = None,
-    #[schemars(description = "Collect metrics, container output and service journals on each machine continuously.")]
+    #[schemars(description = "Collect metrics, container output and service journals on each machine continuously. Alerts, objectives over requests, limits of a rollout and ranges of copies by use \
+        collect them by themselves.")]
     pub collection: Option<Collection> = None,
     #[schemars(description = "Prometheus endpoints to scrape while observing the environment.")]
     pub prometheus: Vec<Scrape> = Vec::new(),
@@ -103,7 +119,7 @@ pub struct Environment {
     pub alerts: Vec<Alert> = Vec::new(),
     #[schemars(description = "Destinations for environment alerts, routed by severity. The last declaration of a receiver name takes effect.")]
     pub receivers: Vec<AlertReceiver> = Vec::new(),
-    #[schemars(description = "Availability objectives and their burn rate rules.")]
+    #[schemars(description = "Shares of probes or requests that have to be answered well, and their burn rate rules.")]
     pub objectives: Vec<Objective> = Vec::new(),
     #[schemars(description = "Placement, lifetime, and default rules of unattended monitoring.")]
     pub monitoring: Option<Monitoring> = None,
@@ -117,16 +133,42 @@ pub struct Environment {
     pub daemons: Vec<Daemon> = Vec::new(),
 }
 
-macro_rules! declared {
-    ($scope:expr, $root:expr, $($list:ident),+ $(,)?) => {
-        iter::empty()$(.chain($root.rows(stringify!($list), &$scope.$list).map(|(at, item)| Declaration::new(Address::from(&item.id), at).managed(&item.origin, &item.options))))+
-    };
-}
-
-pub(crate) use declared;
-
 impl Environment {
     pub fn alert_receivers(&self) -> impl Iterator<Item = &AlertReceiver> { self.receivers.iter().rev().unique_by(|receiver| &receiver.name) }
+
+    #[must_use]
+    pub fn is_observed(&self) -> bool {
+        let is_scaled = |rule: &Place| matches!(&rule.replicas, Replicas::Autoscale(policy) if policy.targets().into_iter().any(|target| !matches!(target, autoscaling::Target::QueueAge(_))));
+        let is_limited = |stated: &Override| {
+            let limits = stated.rollout.as_ref().and_then(|strategy| strategy.bake.as_ref()).map(Bake::limits);
+            limits.is_some_and(|Limits { errors, latency, restarts, .. }| errors.is_some() || latency.is_some() || restarts.is_some())
+        };
+        let is_counted = |objective: &Objective| matches!(objective.of, Indicator::Requests { .. });
+        let is_declared = self.collection.is_some() || self.monitoring.is_some() || !self.alerts.is_empty() || !self.receivers.is_empty();
+        is_declared || self.place.iter().any(is_scaled) || self.overrides.iter().any(is_limited) || self.objectives.iter().any(is_counted)
+    }
+
+    #[must_use]
+    pub(crate) fn with_pool_members(self) -> Self {
+        let members = self.machine_pools.iter().flat_map(MachinePool::members).collect_vec();
+        let networks = self.networks.into_iter().map(|network| {
+            let subnets = network.subnets.into_iter().map(|subnet| {
+                let is_joining = |member: &Machine| matches!(subnet.machines.iter().filter(|reference| reference.includes(member)).collect_vec().as_slice(), [MachineReference::Pool(_)]);
+                let joined = members.iter().filter(|member| is_joining(member)).map(|member| MachineReference::from(member.id.clone())).collect_vec();
+                Subnet { machines: subnet.machines.into_iter().chain(joined).collect(), ..subnet }
+            });
+            Vpc { subnets: subnets.collect(), ..network }
+        });
+        let networks = networks.collect();
+        let machines = self.machines.into_iter().filter(Machine::is_permanent).chain(members).collect();
+        Self { machines, networks, ..self }
+    }
+
+    pub(crate) fn machine_sites(&self) -> impl Iterator<Item = (Site, &Machine)> + Clone {
+        let root = Site::from(&self.id);
+        let pools = root.rows("machinePools", &self.machine_pools).map(|(at, pool)| (&pool.id, at)).collect::<BTreeMap<_, _>>();
+        root.rows("machines", &self.machines).map(move |(at, machine)| (machine.pool.as_ref().and_then(|pool| pools.get(pool)).cloned().unwrap_or(at), machine))
+    }
 
     pub(crate) fn asset_sites(&self) -> impl Iterator<Item = (Site, Asset<'_>)> {
         let root = Site::from(&self.id);
@@ -141,7 +183,8 @@ impl Environment {
     pub fn zones(&self) -> impl Iterator<Item = (Site, &DnsZone)> {
         let root = Site::from(&self.id);
         let own = self.zone.as_ref().map(|zone| (root.key("zone"), zone));
-        iter::chain(own, root.rows("routes", &self.routes).filter_map(|(at, route)| Some((at.key("zone"), route.zone.as_ref()?))))
+        let routed = root.rows("routes", &self.routes).filter_map(|(at, route)| Some((at.key("zone"), route.zone.as_ref()?)));
+        iter::chain(own, routed).chain(self.challenge_zone().map(|zone| (root.keys(&["ingress", "certificates", "challenge"]), zone)))
     }
 
     pub(crate) fn declarations(&self) -> Vec<Declaration<'_>> {
@@ -153,35 +196,87 @@ impl Environment {
                 iter::chain([Declaration::new(address, at).managed(&subnet.origin, &subnet.options)], nat)
             })
         });
-        let addressed = root.rows("routes", &self.routes).filter_map(|(at, route)| Some((at, route, self.route_address(route).ok().flatten()?)));
-        let routes = addressed.flat_map(|(at, route, host)| {
-            let edge = route.edge.as_ref().map(|Edge::Tunnel(tunnel)| {
+        let routes = root.rows("routes", &self.routes).flat_map(|(at, route)| {
+            let tunnel = route.edge.as_ref().zip(self.route_zone(route)).map(|(Edge::Tunnel(tunnel), zone)| {
                 let at = at.keys(&["edge", "cloudflare.tunnel"]);
-                Declaration::new(Address::from(host.zone.id()).child(Segment::Tunnel), at).managed(&tunnel.origin, &tunnel.options)
+                Declaration::new(Address::from(zone.id()).child(Segment::Tunnel), at).managed(&tunnel.origin, &tunnel.options)
             });
-            iter::chain([Declaration::new(Segment::Route(host.fqdn).into(), at).managed(&Origin::Create, &route.options)], edge)
+            let hostname = self.hostname(route).ok().flatten();
+            iter::chain(hostname.map(|hostname| Declaration::new(Segment::Route(hostname).into(), at).managed(&Origin::Create, &route.options)), tunnel)
         });
         let zones = self.zones().map(|(at, zone)| {
             let (origin, options) = zone.managed().unzip();
             Declaration { address: Address::from(zone.id()), at: at.key(zone.tag()), options, origin: origin.unwrap_or(&Origin::Create) }
         });
-        declared!(self, root, machines, disks, volumes, snapshots, addresses, images, networks, instances, containers, daemons).chain(subnets).chain(routes).chain(zones).collect()
+        let clusters = root.rows("clusters", &self.clusters).map(|(at, cluster)| Declaration::new(Address::from(&cluster.id), at).managed(&Origin::Create, &cluster.options));
+        let machines = self.machine_sites().map(|(at, machine)| Declaration::new(Address::from(&machine.id), at).managed(&machine.origin, &machine.options));
+        let pools = root.rows("machinePools", &self.machine_pools).map(|(at, pool)| Declaration::new(Address::from(&pool.id), at).managed(&Origin::Create, &pool.options));
+        let filesystems = root.rows("sharedFilesystems", &self.shared_filesystems);
+        let filesystems = filesystems.map(|(at, filesystem)| Declaration::new(Address::from(&filesystem.id), at).managed(filesystem.origin(), &filesystem.options));
+        let volumes = root.rows("volumes", &self.volumes).map(|(at, volume)| Declaration::new(Address::from(&volume.id), at).managed(&Origin::Create, &volume.options));
+        declared!(self, root, disks, snapshots, addresses, images, networks, instances, containers, daemons)
+            .chain(filesystems)
+            .chain(volumes)
+            .chain(machines)
+            .chain(pools)
+            .chain(clusters)
+            .chain(subnets)
+            .chain(routes)
+            .chain(zones)
+            .collect()
     }
+
+    // --- [APPS]
 
     #[must_use]
     pub fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
 
     #[must_use]
+    pub fn rollout(&self, app: &Id<{ Kind::App }>) -> Option<&Strategy<Duration>> { self.overrides.iter().find(|row| row.app == *app)?.rollout.as_ref() }
+
+    #[must_use]
     pub fn sized(&self, reference: &ProcessReference, process: &Process) -> Process {
-        let workload = Workload::from(reference);
-        match self.place.iter().find(|row| row.workload == workload) {
+        match self.rule(&Workload::from(reference)) {
             Some(Place { memory, cpus, gpus, .. }) => Process { memory: memory.or(process.memory), cpus: cpus.or(process.cpus), gpus: gpus.or(process.gpus), ..process.clone() },
             None => process.clone(),
         }
     }
 
+    pub(crate) fn rules(&self, workload: &Workload) -> impl Iterator<Item = &Place> {
+        let app = workload.declared().and_then(|address| ProcessReference::try_from(address).ok()).map(|process| Workload::from(&process.app));
+        iter::chain([workload.clone()], app).filter_map(|workload| self.place.iter().find(|rule| rule.workload == workload))
+    }
+
+    #[must_use]
+    pub fn rule(&self, workload: &Workload) -> Option<&Place> { self.rules(workload).next() }
+
+    // --- [STORAGE]
+
+    #[must_use]
+    pub fn disk(&self, id: &Id<{ Kind::Disk }>) -> Option<&Disk> { self.disks.iter().find(|disk| disk.id == *id) }
+
+    #[must_use]
+    pub fn shared_filesystem(&self, id: &Id<{ Kind::SharedFilesystem }>) -> Option<&SharedFilesystem> { self.shared_filesystems.iter().find(|filesystem| filesystem.id == *id) }
+
+    #[must_use]
+    pub fn filesystem_server(&self, id: &Id<{ Kind::SharedFilesystem }>) -> Option<filesystem::Server<'_>> {
+        Some(match &self.shared_filesystem(id)?.source {
+            filesystem::Source::Nfs { disk } => filesystem::Server::Machine(&self.disk(disk)?.on),
+            filesystem::Source::NfsExport { location } => filesystem::Server::External(location),
+            filesystem::Source::AwsEfs(filesystem) => filesystem::Server::Supplier(filesystem.scope()),
+            filesystem::Source::AzureFiles(share) => filesystem::Server::Supplier(share.scope()),
+            filesystem::Source::GoogleFilestore(instance) => filesystem::Server::Supplier(instance.scope()),
+        })
+    }
+
+    // --- [MACHINES]
+
+    pub fn hosts(&self) -> impl Iterator<Item = &Machine> + Clone { self.machines.iter().filter(|machine| machine.reach() != Reach::Priced) }
+
+    // --- [NETWORKS]
+
     pub fn subnets_for<'environment>(&'environment self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'environment Vpc, &'environment Subnet)> {
-        self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.machines.contains(machine)).map(move |subnet| (network, subnet)))
+        self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.contains(machine)).map(move |subnet| (network, subnet)))
     }
 
     pub fn members<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = &'environment Machine> {
@@ -198,15 +293,15 @@ impl Environment {
     }
 
     pub fn ingress_ports(&self, network: &Vpc, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
-        let entered = ingress.filter(|gateway| self.guarded(network).any(|machine| machine.id == gateway.machine));
+        let entered = ingress.filter(|ingress| self.guarded(network).any(|machine| ingress.machines().contains(&machine.id)));
         entered.map(Ingress::ports).into_iter().flatten()
     }
 
     pub fn reserved_ports<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> impl Iterator<Item = ((Id<{ Kind::Machine }>, NonZero<u16>), Site)> {
         let entrance = Site::from(&self.id).key("ingress");
-        let entered = self.public_ingress(routes).into_iter().flat_map(|ingress| ingress.ports().filter_map(NonZero::new).map(move |port| (ingress.machine.clone(), port)));
+        let entered = self.public_ingress(routes).into_iter().flat_map(|ingress| ingress.machines().cloned().cartesian_product(ingress.ports().filter_map(NonZero::new)));
         let logins = self.machines.iter().filter_map(|machine| {
-            let at = Site::from(&machine.id);
+            let at = Site::from(machine.declaration());
             let (login, source) = match machine.reach() {
                 Reach::Direct(_, login) => (login, at.keys(&["capacity", "ssh", "port"])),
                 Reach::Created(login) | Reach::Found(login) => (login, at.keys(&["connection", "port"])),
@@ -220,241 +315,87 @@ impl Environment {
     pub fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (&'environment Machine, NonZero<u16>)> {
         self.guarded(network).filter_map(|machine| Some((machine, machine.server().filter(|login| login.private != Some(true))?.port)))
     }
-}
 
-#[derive(Debug)]
-pub(crate) struct Scope<'document> {
-    pub(crate) evaluation: &'document Evaluation<'document>,
-    pub(crate) document: &'document Document,
-    pub(crate) environment: &'document Environment,
-    pub(crate) site: Site,
-    pub(crate) running: Vec<&'document App>,
-    pub(crate) routes: Vec<(Site, Addressed)>,
-    pub(crate) unaddressed: Vec<Refusal>,
-    apps: &'document DeclarationIndex<'document, Id<{ Kind::App }>, App>,
-    machines: DeclarationIndex<'document, Id<{ Kind::Machine }>, Machine>,
-    declared: BTreeSet<&'document Address>,
-}
+    // --- [ROUTES]
 
-impl<'document> Scope<'document> {
-    pub(crate) fn new(
-        evaluation: &'document Evaluation<'document>,
-        environment: &'document Environment,
-        apps: &'document DeclarationIndex<'document, Id<{ Kind::App }>, App>,
-        declarations: &'document [Declaration<'document>],
-    ) -> Self {
-        let document = evaluation.view.document;
-        let (routes, unaddressed) = environment.addressed_routes(&document.apps);
-        Self {
-            evaluation,
-            document,
-            environment,
-            site: Site::from(&environment.id),
-            running: document.apps.iter().filter(|app| environment.runs(&app.id)).collect(),
-            routes,
-            unaddressed,
-            apps,
-            machines: DeclarationIndex::new(&environment.machines, |machine| &machine.id),
-            declared: declarations.iter().map(|declaration| &declaration.address).collect(),
-        }
-    }
-
-    pub(crate) fn absent(&self, id: impl Into<Address>) -> Option<String> {
-        let address = id.into();
-        (!self.declared.contains(&address)).then(|| format!("`{}` holds no `{address}`", self.environment.id))
-    }
-
-    pub(crate) fn machine(&self, id: &Id<{ Kind::Machine }>) -> Option<&'document Machine> { self.machines.find(id).ok().flatten() }
-
-    pub(crate) fn app(&self, app: &Id<{ Kind::App }>) -> Result<Option<&'document App>, String> {
-        let found = self.apps.find(app)?;
-        self.environment.runs(app).then_some(found).ok_or_else(|| format!("`{app}` does not run in `{}`", self.environment.id))
-    }
-
-    pub(crate) fn process(&self, reference: &ProcessReference) -> Result<Option<&'document Process>, String> { self.app(&reference.app)?.map(|app| app.declared(&reference.process)).transpose() }
-}
-
-#[record]
-#[schemars(description = "Store and policy for recovery copies of durable data.", transform = builder(&["store"]))]
-pub struct Backups {
-    #[schemars(description = "Existing bucket, separate from the backend's state.")]
-    pub store: Store,
-    #[schemars(description = "Copies to take while the engine keeps running. Omit to take copies on request.")]
-    pub schedule: Option<BackupSchedule> = None,
-    #[schemars(description = "Sanitized archives to make while the engine keeps running, from which checkouts and previews start. They hold the resources that state `copies`. \
-        Omit to make them on request.")]
-    pub sanitized: Option<BackupSchedule> = None,
-    #[schemars(description = "Duration of the object lock placed on every completed archive, starting at upload.")]
-    pub lock: Option<Duration> = None,
-    #[schemars(description = "Distinct credential used to remove expired archives and unfinished uploads.")]
-    pub deletion: Option<ArchiveDeletion> = None,
-}
-
-#[record]
-pub struct ArchiveDeletion {
-    #[schemars(description = "Credential variable prefix for deletion. The writer uses a different credential.")]
-    pub credential: VariableName,
-    #[schemars(description = "Machine that runs retention. It must not write archives. Omit to run retention through the operator.")]
-    pub on: Option<Id<{ Kind::Machine }>> = None,
-}
-
-#[record(Copy)]
-#[schemars(description = "An explicit schedule and retention policy for recovery copies in the selected bucket.")]
-pub struct BackupSchedule {
-    #[schemars(description = "Time between scheduled backup attempts for one database or key-value store.")]
-    pub every: Interval,
-    #[schemars(description = "Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed.")]
-    pub within: Option<Duration> = None,
-    #[schemars(description = "Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them.")]
-    pub keep: Duration,
-}
-
-impl BackupSchedule {
     #[must_use]
-    pub fn limit(&self) -> Duration { self.within.unwrap_or(self.every.into()) }
-}
+    pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn check<'document>(scopes: &[Scope<'document>], declared: &Evaluation<'document>) -> impl Iterator<Item = Refusal> {
-    let within = scopes.iter().flat_map(|scope| {
-        let Scope { environment, site, unaddressed, .. } = scope;
-        let zones = divided(environment.zones().map(|(at, zone)| (zone.id(), zone, at)), |zone| format!("`{zone}` is one zone, and `{}` states it differently elsewhere", environment.id));
-        check_apps(scope)
-            .into_iter()
-            .chain(overrides::check((scope.evaluation, declared), &environment.overrides, |app| scope.app(app)))
-            .chain(grant::check(scope))
-            .chain(check_workloads(site, &environment.containers, &environment.daemons))
-            .chain(check_machines(scope))
-            .chain(check_retirements(scope))
-            .chain(assets::check(scope))
-            .chain(volume::check(scope.evaluation))
-            .chain(network::check(scope))
-            .chain(hosting::check(scope))
-            .chain(hosting::check_hosted(site, &environment.hosted))
-            .chain(listed(&site.key("selfHosted"), &environment.self_hosted))
-            .chain(check_settings(site.key("postgres"), &environment.postgres))
-            .chain(zones)
-            .chain(unaddressed.iter().cloned())
-            .chain(route::check(scope))
-            .chain(check_telemetry(scope))
-            .chain(check_backups(scope))
-    });
-    iter::chain(route::hosts(scopes), within)
-}
-
-// --- [APPS]
-
-fn received<'app>(apps: impl IntoIterator<Item = &'app App>) -> BTreeSet<Address> {
-    apps.into_iter().flat_map(App::queues).filter(|&(_, role, _)| role == Role::Receiver).map(|(.., queue)| queue).collect()
-}
-
-fn check_apps(scope: &Scope<'_>) -> Vec<Refusal> {
-    let Scope { document, environment, site, running, .. } = scope;
-    let stated = environment.apps.iter().flatten();
-    let unknown = site.rows("apps", stated.clone()).filter_map(|(at, app)| Some(at.refuse(scope.app(app).err()?)));
-    let missing = &received(&document.apps) - &received(running.iter().copied());
-    let queues = running.iter().flat_map(|app| app.queues().map(move |(key, _, queue)| (app.request_site(key), queue)));
-    let unreceived = queues.filter(|(_, queue)| missing.contains(queue));
-    let unreceived = unreceived.map(|(at, queue)| at.refuse(format!("`{}` runs no app that receives `{queue}`. Add the receiver to its `apps`", environment.id)));
-    unknown.chain(listed(&site.key("apps"), stated)).chain(unreceived).collect()
-}
-
-// --- [WORKLOADS]
-
-pub(crate) fn check_workloads<'definition>(root: &Site, containers: &'definition [Container], daemons: &'definition [Daemon]) -> impl Iterator<Item = Refusal> + use<'definition> {
-    let is_local = root.subject == Subject::Local;
-    let daemons = root.rows("daemons", daemons).flat_map(move |(at, daemon)| {
-        let purpose = match daemon.id.name().as_ref() {
-            WORKLOADS => Some("run scheduled and on-demand commands"),
-            _ if is_local => None,
-            BACKUP => Some("archive durable data"),
-            BACKUP_PRUNE => Some("expire archives"),
-            BACKUP_SANITIZED => Some("sanitize archives"),
-            COLLECTOR => Some("collect observations"),
-            LIVENESS => Some("restart unresponsive routed containers"),
-            MONITOR => Some("evaluate and deliver alerts"),
-            OUTBOX_RELAY => Some("deliver PostgreSQL messages"),
-            _ => None,
+    pub fn hostname(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
+        let Some(zone) = self.route_zone(route) else { return Ok(None) };
+        let implied = match route.target {
+            Target::Identity => "auth",
+            Target::Declared(_) => "",
         };
-        let reserved = purpose.map(|purpose| at.key("id").refuse(format!("the engine installs a `{}` of its own to {purpose}. Choose another name", daemon.id)));
-        daemon.check(&at).chain(reserved)
-    });
-    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at)).chain(daemons)
-}
+        let subdomain = route.subdomain.as_ref().map_or(implied, AsRef::as_ref);
+        let (wildcard, name) = subdomain.strip_prefix('*').map_or(("", subdomain), |name| ("*", name.trim_start_matches('.')));
+        let labelled = iter::chain(self.label.as_ref().map(AsRef::<str>::as_ref), [name]).filter(|part| !part.is_empty()).join("-");
+        [wildcard, &labelled, zone.id().domain().as_ref()].into_iter().filter(|part| !part.is_empty()).join(".").parse().map(Some)
+    }
 
-// --- [MACHINES]
+    #[must_use]
+    pub fn addressed_routes(&self, apps: &[App]) -> (Vec<(Site, Addressed)>, Vec<Refusal>) {
+        let root = Site::from(&self.id);
+        let addressed = |at: Site, field: Site, route: Route| {
+            let zone = self.route_zone(&route)?.clone();
+            let hostname = self.hostname(&route).transpose()?;
+            Some(hostname.map(|hostname| (at, Addressed { hostname, zone, route })).map_err(|invalid| field.refuse(invalid.to_string())))
+        };
+        let stated = root.rows("routes", &self.routes).filter_map(|(at, route)| addressed(at.clone(), at.key("subdomain"), route.clone())).collect_vec();
+        let is_free = |hostname: &Hostname| stated.iter().flatten().all(|(_, routed)| routed.hostname != *hostname);
+        let implied = self.implied_route(apps).and_then(|route| addressed(root.key("zone"), root.key("label"), route));
+        let implied = implied.filter(|implied| implied.as_ref().map_or(true, |(_, routed)| is_free(&routed.hostname)));
+        iter::chain(stated, implied).partition_result()
+    }
 
-fn check_machines(scope: &Scope<'_>) -> Vec<Refusal> {
-    let Scope { environment, site, routes, .. } = scope;
-    let machines = site.rows("machines", &environment.machines).flat_map(|(at, machine)| machine.check(&at, scope));
-    let reserved = environment.reserved_ports(routes.iter().map(|(_, route)| route)).collect::<BTreeSet<_>>();
-    let shared = repeated(reserved, |(machine, port)| format!("public routes enter `{machine}` on TCP port {port}. Use another port for SSH"));
-    let ingress = environment.ingress.as_ref().map(|ingress| (site.keys(&["ingress", "machine"]), &ingress.machine));
-    let unlocated = ingress.into_iter().filter_map(|(at, machine)| Some(at.refuse(scope.absent(machine)?)));
-    machines.chain(check_jumps(scope)).chain(unlocated).chain(shared).collect()
-}
+    fn implied_route(&self, apps: &[App]) -> Option<Route> {
+        self.zone.as_ref()?;
+        let only = apps.iter().filter(|app| self.runs(&app.id)).flat_map(App::listening).unique().exactly_one().ok()?;
+        let target = Target::Declared(only);
+        self.routes.iter().all(|route| route.target != target).then_some(Route { target, .. })
+    }
 
-fn check_retirements(scope: &Scope<'_>) -> Vec<Refusal> {
-    let Scope { environment, site, .. } = scope;
-    let refused = site.rows("retireMachines", &environment.retire_machines).filter_map(|(at, retirement @ Retirement { machine, .. })| match scope.absent(machine) {
-        None => Some(at.key("machine").refuse(format!("`{machine}` is still declared. Remove it from `machines` to retire it")).beside(Site::from(machine))),
-        Some(_) => retirement.check(&at),
-    });
-    refused.chain(listed(&site.key("retireMachines"), environment.retire_machines.iter().map(|retirement| &retirement.machine))).collect()
-}
+    #[must_use]
+    pub fn served_zones<'definition>(&'definition self, routes: impl IntoIterator<Item = &'definition Addressed>) -> BTreeSet<&'definition DnsZone> {
+        let answering = grouped::<_, _, BTreeSet<_>>(routes.into_iter().map(|routed| (routed.zone.id(), [routed.is_published()])));
+        self.zones().map(|(_, zone)| zone).filter(|zone| answering.get(zone.id()).is_none_or(|published| published.contains(&true))).collect()
+    }
 
-// --- [OBSERVATION]
+    pub fn public_ingress<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> Option<&Ingress> {
+        self.ingress.as_ref().filter(|_| routes.into_iter().any(|routed| routed.route.is_direct()))
+    }
 
-fn check_telemetry(scope: &Scope<'_>) -> impl Iterator<Item = Refusal> {
-    let Scope { environment, site, .. } = scope;
-    let scrapes = site.rows("prometheus", &environment.prometheus);
-    let endpoints = repeated(scrapes.clone().map(|(at, scrape)| (&scrape.endpoint, at.key("endpoint"))), |endpoint| format!("another entry already reads `{endpoint}`"));
-    let targets = repeated(scrapes.map(|(at, scrape)| (scrape.identity(), at.key("instance"))), |target| format!("another endpoint already reports as `{target}`"));
-    let rules = site.rows("alerts", &environment.alerts).map(|(at, alert)| (alert.rule.name.as_str(), at.key("rule")));
-    let objectives = site.rows("objectives", &environment.objectives);
-    let names = repeated(objectives.clone().map(|(at, held)| (&held.name, at.key("name"))), |name| format!("another objective is already named `{name}`"));
-    let monitor = environment.monitoring.as_ref();
-    let rehearsals = monitor.and_then(|monitor| monitor.rehearsals.as_ref());
-    let missing = rehearsals.filter(|_| environment.backup.is_none()).map(|_| site.keys(&["monitoring", "rehearsals"]).refuse("a restore rehearsal needs a backup store"));
-    let assignments = [
-        (site.keys(&["collection", "store", "on"]), environment.collection.as_ref().and_then(|held| held.store.as_ref()).map(|store| &store.on)),
-        (site.keys(&["monitoring", "on"]), monitor.and_then(|held| held.on.as_ref())),
-        (site.keys(&["monitoring", "probeFrom"]), monitor.and_then(|held| held.probe_from.as_ref())),
-        (site.keys(&["monitoring", "rehearsals", "on"]), rehearsals.and_then(|held| held.on.as_ref())),
-    ];
-    let absent = assignments.into_iter().chain(objectives.map(|(at, held)| (at.key("on"), held.on.as_ref()))).filter_map(move |(at, machine)| {
-        let machine = machine?;
-        let unassigned = scope.machine(machine).is_some_and(|machine| machine.reach() == Reach::Priced);
-        Some(at.refuse(scope.absent(machine).or_else(|| unassigned.then(|| format!("{machine} has a price but no deployment target")))?))
-    });
-    endpoints.into_iter().chain(targets).chain(repeated(rules, |name| format!("another rule is already named `{name}`"))).chain(names).chain(missing).chain(absent)
-}
+    // --- [CERTIFICATES]
 
-// --- [BACKUPS]
+    #[must_use]
+    pub fn certificates<'definition>(&'definition self, routes: impl IntoIterator<Item = &'definition Addressed>) -> BTreeMap<&'definition Hostname, Result<Issuance<'definition>, Unprovable>> {
+        let public_first = routes.into_iter().sorted_by_key(|routed| routed.claim());
+        public_first.filter_map(|routed| Some((&routed.hostname, self.issuance(routed)?))).unique_by(|&(hostname, _)| hostname).collect()
+    }
 
-fn check_backups(Scope { document, environment, site, running, .. }: &Scope<'_>) -> Vec<Refusal> {
-    let refused = environment.backup.iter().flat_map(|Backups { store, schedule, sanitized, lock, deletion }| {
-        let at = site.key("backup");
-        let unfit = matches!(store, Store::Postgres(_)).then(|| at.key("store").refuse("a PostgreSQL store holds state alone. Backups need object storage"));
-        let shared = document.state.as_ref().filter(|state| state.shares_bucket(store));
-        let shared = shared.map(|_| at.key("store").refuse("the backend keeps its state in this bucket. Backups need another").beside(Site::from(Subject::Backend).key("state")));
-        let [overlong, overlong_sanitized] = [("schedule", schedule), ("sanitized", sanitized)].map(|(field, schedule)| {
-            let BackupSchedule { every, .. } = schedule.filter(|schedule| schedule.limit() > schedule.every.into())?;
-            Some(at.keys(&[field, "within"]).refuse(format!("is longer than the {every} between two runs")))
-        });
-        let is_empty = sanitized.is_some() && !running.iter().flat_map(|app| app.resources.values()).any(Request::is_copied);
-        let empty = is_empty.then(|| at.key("sanitized").refuse(format!("no database, key-value store or bucket in `{}` states `copies`, so these archives would hold nothing", environment.id)));
-        let unsupported = lock.filter(|_| !matches!(store, Store::Aws(_) | Store::Backblaze(_) | Store::Compatible(_)));
-        let unsupported = unsupported.map(|_| at.key("lock").refuse("the selected store does not support an object lock on an individual archive"));
-        let repeated = deletion.as_ref().filter(|deletion| store.credential_scope() == Some(&deletion.credential));
-        let repeated = repeated.map(|_| at.keys(&["deletion", "credential"]).refuse("must name a different credential from the archive writer"));
-        let unknown = deletion
-            .as_ref()
-            .and_then(|deletion| deletion.on.as_ref())
-            .filter(|machine| schedule.or(*sanitized).is_none() || !environment.machines.iter().any(|declared| declared.id == **machine))
-            .map(|machine| at.keys(&["deletion", "on"]).refuse(format!("retention on {machine} needs a declared machine and a backup schedule")));
-        [unfit, shared, overlong, overlong_sanitized, empty, unsupported, repeated, unknown].into_iter().flatten()
-    });
-    refused.collect()
+    fn issuance<'definition>(&'definition self, Addressed { hostname, zone, route }: &'definition Addressed) -> Option<Result<Issuance<'definition>, Unprovable>> {
+        let Ingress { entrances, certificates, .. } = self.ingress.as_ref().filter(|ingress| !ingress.is_clustered())?;
+        let Route { target: Target::Declared(_), edge: None, visibility, .. } = route else { return None };
+        let own = Some(zone).filter(|zone| zone.managed().is_some());
+        let over_http = |account| match (entrances.len().get(), hostname.wildcard_domain()) {
+            (1, None) => Ok(Issuance::Http(account)),
+            (1, Some(_)) => Err(Unprovable::Wildcard),
+            _ => Err(Unprovable::Entrances),
+        };
+        let over_dns = |account| {
+            let delegated = self.challenge_zone().or(self.zone.as_ref()).filter(|zone| zone.managed().is_some());
+            own.or(delegated).map(|zone| Issuance::Dns(account, zone)).ok_or(Unprovable::Zone)
+        };
+        let is_beside_wildcard = own.is_some() && self.routes.iter().any(|route| route.is_direct() && route.is_wildcard());
+        Some(match (visibility, certificates) {
+            (Visibility::Public, None) => return None,
+            (Visibility::Public, Some(account @ Acme { challenge: None, .. })) if !is_beside_wildcard => over_http(account).or_else(|_| over_dns(account)),
+            (Visibility::Public, Some(account @ Acme { challenge: Some(Challenge::Http), .. })) => over_http(account),
+            (Visibility::Public, Some(account @ Acme { challenge: None | Some(Challenge::Dns | Challenge::Zone(_)), .. })) => over_dns(account),
+            (Visibility::Private, None | Some(Acme { challenge: Some(Challenge::Http), .. })) => Ok(Issuance::Private),
+            (Visibility::Private, Some(account)) => Ok(own.map_or(Issuance::Private, |zone| Issuance::Dns(account, zone))),
+        })
+    }
+
+    pub(crate) fn challenge_zone(&self) -> Option<&DnsZone> { self.ingress.as_ref()?.certificates.as_ref()?.challenge.as_ref()?.try_as_zone_ref() }
 }

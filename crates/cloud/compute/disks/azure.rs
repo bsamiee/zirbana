@@ -8,17 +8,20 @@ use oci_spec::image::Arch;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, DISK_API, Resource, ResourceIndex, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission, http::omit_nulls, is_same, observed_with};
+use zirbana_accounts::azure::{COMPUTE_API, Resource, ResourceIndex, ResourceType, Subscription, VIRTUAL_MACHINES};
+use zirbana_accounts::{Discovery, Guarantees, Idempotency, Kind, Lookup, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission, http::omit_nulls, is_same, observed_with};
 
-use super::{Attachment, Change, Disk, DiskKind, GuestDevice, Image, Request, Snapshot, bytes};
-use crate::machines::Machine;
-use crate::machines::azure::{PROVIDER, VirtualMachine, current};
-use crate::offers::azure::STANDARD_DISK;
+use super::{Change, Disk, Image, Request, Snapshot, bytes};
+use crate::attachments::{Attachment, GuestDevice, Placement};
+use crate::hardware::DiskKind;
+use crate::machines::azure::{DISKS, PROVIDER, VirtualMachine, current, virtual_machine};
+use crate::machines::{Machine, MachineDisk};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const DISKS: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "disks", version: DISK_API };
+pub(crate) const STANDARD_DISK: &str = "Standard_LRS";
+
+const REATTACHED: Refusal = Refusal::State("the machine's disk attachment changed");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,6 +69,7 @@ impl Kind<Subscription> for Disk {
     type Native = Resource<Value>;
 
     const ENDPOINT: ResourceType = DISKS;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let machines = subscription.related(VIRTUAL_MACHINES, users(&native).map(str::to_owned).collect()).await?;
@@ -74,6 +78,7 @@ impl Kind<Subscription> for Disk {
 
     fn discover<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
         observed_with(
+            subscription.limits(),
             Self::rows(subscription, lookup),
             |disks| subscription.related::<VirtualMachine>(VIRTUAL_MACHINES, disks.iter().flatten().flat_map(users).map(str::to_owned).collect()),
             |native, machines| ready(observed(native, &machines.unwrap_or_default())),
@@ -98,27 +103,38 @@ impl Kind<Subscription> for Disk {
         subscription.put::<Self>(&request, owner, body).await
     }
 
-    async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = &found.identity.id;
-        let (place, body) = match change {
-            Change::Grow(bytes) => return subscription.patch(found, request, json!({ "properties": { "diskSizeGB": PROVIDER.gibibytes::<u32>(*bytes)? } })).await,
-            Change::Attach(place) => {
-                let unit = place.interface.map(|unit| unit.parse::<u32>().map_err(|_| PROVIDER.refuse(unit, "a disk attaches at a logical unit number"))).transpose()?;
-                let caching = found.observed.bytes.is_some_and(|held| held >= 4 * TIB).then_some("None");
-                (place, json!({ "dataDisksToAttach": [{ "diskId": id, "deleteOption": "Detach", "lun": unit, "caching": caching }] }))
+    async fn apply(subscription: &Subscription, disk: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = &disk.identity.id;
+        match change {
+            Change::Grow(bytes) => subscription.patch(disk, request, json!({ "properties": { "diskSizeGB": PROVIDER.gibibytes::<u32>(*bytes)? } })).await,
+            Change::Attach(place) | Change::ForceAttach(place) => attach(subscription, disk, place, request).await,
+            Change::Detach(place) => {
+                let slot = slot(&current(subscription, place.machine).await?, id);
+                let is_reviewed = slot.is_some_and(|slot| !slot.boot && place.interface.is_none_or(|interface| slot.interface.as_deref() == Some(interface)));
+                is_reviewed.ok_or_else(|| PROVIDER.refuse(id, REATTACHED))?;
+                change_disks(subscription, &place.machine.identity.id, json!({ "dataDisksToDetach": [{ "diskId": id }] }), request).await
             }
-            Change::Detach(place) => (place, json!({ "dataDisksToDetach": [{ "diskId": id }] })),
-        };
-        let machine = current(subscription, place.machine).await?;
-        let attached = machine.disks().find(|slot| slot.id.as_deref().is_some_and(|held| is_same(PROVIDER, held, id)));
-        match (change, attached) {
-            (Change::Detach(_), Some(slot)) if !slot.boot && place.interface.is_none_or(|wanted| slot.interface.as_deref() == Some(wanted)) => (),
-            (Change::Attach(_), None) => (),
-            _ => return Err(PROVIDER.refuse(id, Refusal::State("the machine's disk attachment changed"))),
+            Change::ForceDetach(halted) => match halted.confirm(PROVIDER, virtual_machine(subscription, &halted.server().id).await?)? {
+                None => Ok(None),
+                Some(machine) => change_disks(subscription, &machine.identity.id, json!({ "dataDisksToDetach": [{ "diskId": id, "detachOption": "ForceDetach" }] }), request).await,
+            },
         }
-        subscription.act::<Machine>(&place.machine.identity.id, "attachDetachDataDisks", &[], request, Some(&omit_nulls(body))).await
     }
 }
+
+async fn attach(subscription: &Subscription, disk: &Observation<Disk>, place: &Placement<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    let id = &disk.identity.id;
+    let unit = place.interface.map(|unit| unit.parse::<u32>().map_err(|_| PROVIDER.refuse(unit, "a disk attaches at a logical unit number"))).transpose()?;
+    let caching = disk.observed.bytes.is_some_and(|bytes| bytes >= 4 * TIB).then_some("None");
+    slot(&current(subscription, place.machine).await?, id).is_none().ok_or_else(|| PROVIDER.refuse(id, REATTACHED))?;
+    change_disks(subscription, &place.machine.identity.id, json!({ "dataDisksToAttach": [{ "diskId": id, "deleteOption": "Detach", "lun": unit, "caching": caching }] }), request).await
+}
+
+async fn change_disks(subscription: &Subscription, machine: &str, body: Value, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    subscription.act::<Machine>(machine, "attachDetachDataDisks", &[], request, Some(&omit_nulls(body))).await
+}
+
+fn slot(machine: &VirtualMachine, disk: &str) -> Option<MachineDisk> { machine.disks().find(|slot| slot.id.as_deref().is_some_and(|id| is_same(PROVIDER, id, disk))) }
 
 fn observed(native: Resource<Value>, machines: &ResourceIndex<VirtualMachine>) -> Result<Observation<Disk>, ProviderError> {
     let managed = native.decode::<ManagedDisk>()?;
@@ -132,13 +148,12 @@ fn users(disk: &Resource<Value>) -> impl Iterator<Item = &str> {
 }
 
 fn attachments(disk: &Resource<Value>, machines: &ResourceIndex<VirtualMachine>) -> Vec<Attachment> {
-    let is_this = |held: &str| disk.id.as_deref().is_some_and(|id| is_same(PROVIDER, held, id));
-    let slot = |user: &str| machines.properties(user)?.disks().find(|held| held.id.as_deref().is_some_and(is_this))?.interface;
+    let interface = |user: &str| slot(machines.properties(user)?, disk.id.as_deref()?)?.interface;
     let guest = |unit: &String| GuestDevice { links: ["/dev/disk/azure/data/by-lun/", "/dev/disk/azure/scsi1/lun"].map(|prefix| format!("{prefix}{unit}").into()).into(), .. };
     let attachment = |user: &str| {
-        let interface = slot(user);
+        let interface = interface(user);
         let device = interface.as_ref().map(guest);
-        Attachment { machine: user.to_owned(), interface, device }
+        Attachment { machine: user.to_owned(), interface, device, .. }
     };
     users(disk).map(attachment).collect()
 }
@@ -149,14 +164,16 @@ fn attachments(disk: &Resource<Value>, machines: &ResourceIndex<VirtualMachine>)
 impl Kind<Subscription> for Snapshot {
     type Native = Resource<Value>;
 
-    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "snapshots", version: DISK_API };
+    const ENDPOINT: ResourceType = ResourceType { name: "snapshots", ..DISKS };
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let taken = native.decode::<ManagedDisk>()?;
-        let observed = Self { bytes: bytes(taken.gibibytes), source: taken.creation_data.and_then(|data| data.source_resource_id), created_at: taken.time_created };
-        let found = native.observe(taken.unique_id, observed)?;
-        let failure = found.failure.or_else(|| taken.copy_completion_error.map(|failure| failure.error_message));
-        Ok(Observation { ready: found.ready && failure.is_none() && taken.snapshot_access_state != Some(SnapshotAccess::Pending), failure, ..found })
+        let kind = native.sku.as_ref().and_then(|sku| sku.name.clone());
+        let observed = Self { bytes: bytes(taken.gibibytes), kind, source: taken.creation_data.and_then(|data| data.source_resource_id), created_at: taken.time_created };
+        let observation = native.observe(taken.unique_id, observed)?;
+        let failure = observation.failure.or_else(|| taken.copy_completion_error.map(|failure| failure.error_message));
+        Ok(Observation { ready: observation.ready && failure.is_none() && taken.snapshot_access_state != Some(SnapshotAccess::Pending), failure, ..observation })
     }
 
     async fn create(subscription: &Subscription, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -179,7 +196,8 @@ impl Kind<Subscription> for Snapshot {
 impl Kind<Subscription> for Image {
     type Native = Resource<Value>;
 
-    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
+    const ENDPOINT: ResourceType = ResourceType { name: "images", version: COMPUTE_API, ..DISKS };
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let size = native.properties.as_ref().and_then(|image| image.pointer("/storageProfile/osDisk/diskSizeGB")?.as_u64());

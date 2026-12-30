@@ -7,7 +7,8 @@ Organize packages by the capabilities callers use, files by subject and declarat
 Choose the narrowest field that covers a package. Use the same term across languages. Keep distinct fields such as networking and storage separate.
 
 - Put Rust libraries under `crates/<category>/<package>`, the executable under `cli/` and SDKs under `sdks/<language>/`
-- Open a category for more than one product, present or planned. Name the package for the capability callers install
+- Open a category for more than one product, present or planned
+- Name a package for its subject and let parent folders supply the field (`networking/dns`). Its published name adds the product (`zirbana-dns`)
 - Group SDKs by language and developer tools by the host that runs them
 - Keep manifests and source in packages. Category folders contain packages, narrower fields and settings their packages share
 
@@ -32,11 +33,10 @@ Provide each target with the entry its host or language loads. Keep implementati
 - Program entries parse arguments, run the program once and translate the result into an exit status
 - Host entries register commands and callbacks under the names the host loads
 - Declare each Rust target path in its package manifest. Use `lib.rs` for the public API and `main.rs` for executable composition
-- Declare a module in one target. Import the library by crate name from the binary and integration tests
 
 ## [04]-[MODULES]
 
-Keep a concept whole. Group a record with its cases, constructors, operations, trait implementations and private dependencies.
+Keep a concept whole. Group a record with its cases, constructors, trait implementations and private dependencies, and with the operations that act on it, also when another module is their only caller.
 
 - Put a private step beside its caller. Give a distinct algorithm, codec or resource lifetime its own module when it has an independent contract
 - Keep a shared type with the concept it describes. Give it a module when callers use its operations independently
@@ -53,7 +53,8 @@ Keep a sparse package flat. Put the manifest, README, target roots and primary c
 
 - Divide each level by one distinction. Use a plural for kinds of one concept and a noun for parts of a subsystem
 - Name folders by subject. Keep vendors, formats and processing stages within the domain they serve
-- Lift a sole child when it shares its parent's subject. Keep a distinct operation such as `accounts/aws/pricing.rs` under its provider
+- Nest a narrower subject once it has a sibling, and lift a sole child that shares its parent's subject
+- Keep a distinct operation such as `accounts/aws/pricing.rs` under its provider
 - Pair a Rust module with its children as in `zones.rs` and `zones/route53.rs`. Elsewhere, keep a folder's entry inside it
 - Declare a concept shared by implementations one level above them. Put a step used by one module in that module
 - Keep assets beside their reader. Inline a small value read once when its format has no independent use

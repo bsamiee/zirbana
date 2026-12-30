@@ -9,8 +9,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use secrecy::SecretSlice;
 use uuid::Uuid;
-use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
-use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
+use zirbana_build::{Application, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Evaluation, Evaluator, Image, VariableName, WorkingTree};
 use zirbana_docker::{Docker, DockerError, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, engine_socket, own, unique_name};
 use zirbana_filesystem::Cache;
@@ -41,7 +40,7 @@ fn checkout(case: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join(
 
 fn application(ecosystem: Ecosystem) -> Application { Application { project: "shop".to_owned(), ecosystem, .. } }
 
-fn evaluating(docker: &Docker, platform: &Platform, secrets: BTreeMap<String, SecretSlice<u8>>) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
+fn evaluating(docker: &Docker, platform: &Platform, secrets: BTreeMap<VariableName, SecretSlice<u8>>) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
     let namespace = Namespace::from(unique("zirbana-evaluation"));
     own(None, &[Object::Labelled(&namespace.key(Label::Project), &Project::helper(namespace.clone()).to_string())])?;
     let readings = Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), env!("CARGO_MANIFEST_DIR").into());
@@ -51,12 +50,7 @@ fn evaluating(docker: &Docker, platform: &Platform, secrets: BTreeMap<String, Se
 
 async fn captured(docker: &Docker, case: &str, content: Content, generated: &[(&str, &str)], label: &str) -> Outcome<Capture> {
     let platform = docker.daemon().await?.platform;
-    let image = Image {
-        content,
-        platforms: NEVec::new(platform.clone()),
-        generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(),
-        labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]),
-    };
+    let image = Image { content, generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(), labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]) };
     Ok(WorkingTree::read(&checkout(case), None).await?.capture(&image, evaluating(docker, &platform, BTreeMap::new())?).await?)
 }
 
@@ -69,8 +63,9 @@ fn repository() -> io::Result<Reference> {
 }
 
 async fn loaded(docker: &Docker, capture: &Capture, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
-    let registry = Client::new(AuthConfig::default());
-    capture.build(&Build { registry: &registry, repository, destination: Destination::Engines(&nev![docker]), .. }).await
+    let (registry, builders) = (Client::new(AuthConfig::default()), [Builder::docker(docker).await?]);
+    let platform = docker.daemon().await.map_err(BuildError::from)?.platform;
+    capture.build(Destination::Engines(repository, &nev![(docker, &platform)]), &Build { builders: &builders, registry: &registry, .. }).await
 }
 
 async fn built(docker: &Docker, case: &str, content: Content, generated: &[(&str, &str)]) -> Outcome<PinnedImage> {

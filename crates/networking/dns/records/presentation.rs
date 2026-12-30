@@ -3,12 +3,10 @@ use core::{error::Error, iter, str::FromStr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hickory_resolver::proto::ProtoError;
 use hickory_resolver::proto::rr::rdata::svcb::{Alpn, EchConfigList, IpHint, Mandatory, SvcParamKey, SvcParamValue, Unknown};
-use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB, TXT};
+use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NAPTR, NS, PTR, SRV, SVCB, TXT};
 use hickory_resolver::proto::rr::{Label, Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecoder, Restrict};
 use itertools::Itertools;
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-use serde_json::{Map, Value};
 
 use super::RecordKey;
 use crate::errors::DnsError;
@@ -46,6 +44,16 @@ impl PresentationFormat {
                 let size = u8::try_from(tag.len()).map_err(DnsError::protocol("encode the CAA tag"))?;
                 from_wire(RecordType::CAA, &[[parse_field(flags)?, size].as_slice(), &tag, &self.string(value)?].concat())
             }
+            (RecordType::DS, [tag, algorithm, digest_type, digest @ ..]) =>
+                from_wire(key.kind, &[parse_field::<u16>(tag)?.to_be_bytes().as_slice(), &[parse_field::<u8>(algorithm)?, parse_field(digest_type)?], &hexadecimal(digest)?].concat()),
+            (RecordType::SSHFP, [algorithm, fingerprint_type, fingerprint @ ..]) =>
+                from_wire(key.kind, &[[parse_field::<u8>(algorithm)?, parse_field(fingerprint_type)?].as_slice(), &hexadecimal(fingerprint)?].concat()),
+            (RecordType::TLSA, [usage, selector, matching, certificate @ ..]) =>
+                from_wire(key.kind, &[[parse_field::<u8>(usage)?, parse_field(selector)?, parse_field(matching)?].as_slice(), &hexadecimal(certificate)?].concat()),
+            (RecordType::NAPTR, [order, preference, flags, services, expression, replacement]) => {
+                let [flags, services, expression] = [flags, services, expression].try_map(|field| self.string(field).map(Vec::into_boxed_slice))?;
+                Ok(RData::NAPTR(NAPTR::new(parse_field(order)?, parse_field(preference)?, flags, services, expression, name(replacement)?)))
+            }
             (RecordType::HTTPS | RecordType::SVCB, [priority, target, parameters @ ..]) => {
                 let parameters = parameters.iter().map(|field| self.parameter(field)).collect::<Result<_, _>>()?;
                 let binding = SVCB::new(parse_field(priority)?, name(target)?, parameters);
@@ -76,7 +84,7 @@ impl PresentationFormat {
             let octets = self.unescaped(label)?;
             if label.is_ascii() { Label::from_raw_bytes(&octets) } else { Label::from_utf8(&String::from_utf8_lossy(&octets)) }
         };
-        let name = labels.iter().try_fold(Name::new(), |held, label| held.append_label(read(label)?)).and_then(|relative| relative.append_domain(origin));
+        let name = labels.iter().try_fold(Name::new(), |name, label| name.append_label(read(label)?)).and_then(|relative| relative.append_domain(origin));
         name.map(|absolute| absolute.to_lowercase()).map_err(DnsError::protocol(format_args!("read the DNS name {text:?}")))
     }
 
@@ -132,6 +140,12 @@ impl PresentationFormat {
             RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => self.name(target),
             RData::MX(mail) => format!("{} {}", mail.preference, self.name(&mail.exchange)),
             RData::SRV(service) => format!("{} {} {} {}", service.priority, service.weight, service.port, self.name(&service.target)),
+            RData::NAPTR(rule) => {
+                let [flags, services, expression] = [&rule.flags, &rule.services, &rule.regexp].map(|part| self.quoted(part));
+                format!("{} {} {flags} {services} {expression} {}", rule.order, rule.preference, self.name(&rule.replacement))
+            }
+            RData::Unknown { code: RecordType::DS, rdata } if let [high, low, algorithm, digest_type, digest @ ..] = rdata.anything.as_slice() =>
+                format!("{} {algorithm} {digest_type} {}", u16::from_be_bytes([*high, *low]), hex::encode_upper(digest)),
             RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) => {
                 let parameters = binding.svc_params.iter().map(|(key, parameter)| self.write_parameter(*key, parameter));
                 [binding.svc_priority.to_string(), self.name(&binding.target_name)].into_iter().chain(parameters).join(" ")
@@ -180,12 +194,14 @@ pub(super) fn from_wire(kind: RecordType, data: &[u8]) -> Result<RData, DnsError
 
 fn parse_field<T: FromStr<Err: Into<Box<dyn Error + Send + Sync>>>>(field: &str) -> Result<T, DnsError> { field.parse().map_err(DnsError::protocol(format_args!("read {field:?} in a DNS record"))) }
 
+fn hexadecimal(fields: &[&str]) -> Result<Vec<u8>, DnsError> { hex::decode(fields.concat()).map_err(|error| DnsError::protocol(format_args!("read {}", fields.concat()))(error.to_string())) }
+
 const fn is_reserved(byte: u8) -> bool { matches!(byte, 0..=b' ' | b'"' | b'$' | b'(' | b')' | b'.' | b';' | b'@' | b'\\' | 0x7F) }
 
 fn parse_parameter_key(name: &str) -> Result<SvcParamKey, DnsError> { ADDITIONAL_PARAMETERS.iter().find(|(_, later)| *later == name).map_or_else(|| parse_field(name), |(key, _)| Ok(*key)) }
 
 fn parameter_key_name(key: SvcParamKey) -> String {
-    let later = ADDITIONAL_PARAMETERS.iter().find(|(held, _)| *held == key).map(|(_, name)| (*name).to_owned());
+    let later = ADDITIONAL_PARAMETERS.iter().find(|(additional, _)| *additional == key).map(|(_, name)| (*name).to_owned());
     later.unwrap_or_else(|| if let SvcParamKey::Unknown(number) = key { format!("key{number}") } else { key.to_string() })
 }
 
@@ -205,33 +221,4 @@ fn unescaped_match(is_sought: impl Fn(char) -> bool) -> impl FnMut(char) -> bool
         is_escaped = stands_alone && character == '\\';
         stands_alone && is_sought(character)
     }
-}
-
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) fn decode(key: &RecordKey, names: &[&str], fields: &Value) -> Result<RData, DnsError> {
-    let stated = |name: &&str| match fields.get(*name) {
-        Some(Value::String(text)) if key.kind == RecordType::CAA && Some(name) == names.last() || key.kind == RecordType::TXT && !text.starts_with('"') =>
-            Ok(text.as_bytes().chunks(u8::MAX.into()).pad_using(1, |_| &[]).map(|part| PresentationFormat::ZONE.quoted(part)).join(" ")),
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(Value::Number(number)) => Ok(number.to_string()),
-        Some(Value::Array(parts)) if let Some(parts) = parts.iter().map(Value::as_str).collect::<Option<Vec<_>>>() =>
-            Ok(parts.into_iter().map(|part| PresentationFormat::ZONE.quoted(part.as_bytes())).join(" ")),
-        _ if [RecordType::HTTPS, RecordType::SVCB].contains(&key.kind) => Ok(String::new()),
-        _ => Err(DnsError::refused(key, "the provider does not state each part of its value")),
-    };
-    PresentationFormat::ZONE.parse(key, &names.iter().map(stated).collect::<Result<Vec<_>, _>>()?.join(" "))
-}
-
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) fn encode(value: &RData, names: &[&str]) -> Result<Map<String, Value>, DnsError> {
-    let written = match value {
-        RData::CAA(issuer) => format!("{} {} {}", issuer.flags(), issuer.tag, str::from_utf8(&issuer.value).map_err(DnsError::protocol("write the value of a CAA record as text"))?),
-        other => PresentationFormat::ZONE.write(other),
-    };
-    let texts = written.splitn(names.len(), ' ').chain(iter::repeat(""));
-    let stated = iter::zip(names, texts).map(|(name, text)| match text.parse::<u16>() {
-        Ok(number) if Some(name) != names.last() => ((*name).to_owned(), number.into()),
-        _ => ((*name).to_owned(), text.into()),
-    });
-    Ok(stated.collect())
 }

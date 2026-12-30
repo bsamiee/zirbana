@@ -1,0 +1,224 @@
+use core::{iter, ptr};
+use std::collections::{BTreeMap, BTreeSet};
+
+use itertools::{EitherOrBoth, Itertools};
+use serde_json::Value;
+use zirbana::resource::message::{Form, Integer, JsonType, JsonTypeSet, Object, Reference, Scalar, Subschema, json_type};
+
+use crate::messages::{Direction, Mark, Type};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'schemas> {
+    pub(super) direction: Direction,
+    pub(super) schemas: &'schemas BTreeMap<Reference, Subschema>,
+}
+
+#[derive(Default)]
+pub(super) struct Alternatives {
+    pub(super) is_nullable: bool,
+    pub(super) tag: Option<String>,
+    pub(super) schemas: Vec<Subschema>,
+}
+
+impl Alternatives {
+    pub(super) fn annotation(&self, value: Type) -> Type { if self.is_nullable { value.nullable() } else { value } }
+
+    pub(super) fn is_json(&self, reference: &Reference) -> bool {
+        let has = |form: &dyn Fn(&Form) -> bool| self.schemas.iter().any(|schema| form(&schema.form));
+        let is_whole = |part: &Subschema| part.form == Form::Any || part.reference() == Some(reference);
+        self.is_nullable
+            && [Scalar::String, Scalar::Number, Scalar::Boolean].into_iter().all(|scalar| has(&|form| *form == Form::Scalar(scalar)))
+            && has(&|form| matches!(form, Form::Array(items) if is_whole(items)))
+            && has(&|form| matches!(form, Form::Object(object) if object.properties.is_empty() && is_whole(&object.others)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Facts {
+    pub(super) types: JsonTypeSet,
+    constants: BTreeMap<String, Vec<Value>>,
+    properties: BTreeSet<String>,
+    pub(super) required: BTreeSet<String>,
+    is_closed: bool,
+}
+
+impl Facts {
+    pub(super) fn new(types: impl Into<JsonTypeSet>) -> Self {
+        let types: JsonTypeSet = types.into();
+        Self { types: types.remove(JsonType::Null), ..Self::default() }
+    }
+
+    fn or(self, other: Self) -> Self {
+        let constants = self.constants.into_iter().merge_join_by(other.constants, |(key, _), (name, _)| key.cmp(name)).filter_map(EitherOrBoth::both);
+        let constants = constants.map(|((key, values), (_, others))| (key, [values, others].concat()));
+        Self {
+            types: self.types.union(other.types),
+            constants: constants.collect(),
+            properties: &self.properties | &other.properties,
+            required: &self.required & &other.required,
+            is_closed: self.is_closed && other.is_closed,
+        }
+    }
+
+    fn is_object(&self) -> bool { self.types == JsonType::Object.into() }
+
+    pub(super) fn is_wrapper(&self) -> bool { self.is_closed && self.properties.len() == 1 && self.properties == self.required }
+
+    pub(super) fn label(&self, mark: Option<&Mark>) -> Option<String> {
+        let tag = mark.and_then(|mark| if let Mark::Constant { key, values } = mark { Some((key, values.as_slice())) } else { None });
+        let words = || self.constants.values().find_map(|values| if let [Value::String(word)] = values.as_slice() { Some(word.clone()) } else { None });
+        match tag {
+            Some((_, [Value::String(word)])) => Some(word.clone()),
+            Some((key, [value])) => Some(format!("{key} {value}")),
+            Some(_) => None,
+            None => words(),
+        }
+    }
+}
+
+impl Scope<'_> {
+    pub(super) fn alternatives(self, schema: &Subschema) -> Alternatives {
+        let schema = self.normal(schema, &[]);
+        match schema.form {
+            Form::AnyOf { members, tag } => {
+                let members = members.iter().map(|member| self.alternatives(member)).collect_vec();
+                Alternatives {
+                    is_nullable: members.iter().any(|member| member.is_nullable),
+                    tag: tag.or_else(|| members.iter().find_map(|member| member.tag.clone())),
+                    schemas: members.into_iter().flat_map(|member| member.schemas).unique().collect(),
+                }
+            }
+            Form::Constants(values) => {
+                let (nulls, values): (Vec<_>, Vec<_>) = values.into_iter().partition(Value::is_null);
+                let rest = Subschema { form: Form::constants(values), ..schema };
+                Alternatives { is_nullable: !nulls.is_empty(), tag: None, schemas: Some(rest).filter(|rest| rest.form != Form::Never).into_iter().collect() }
+            }
+            Form::Never | Form::Scalar(Scalar::Null) => Alternatives { is_nullable: schema.form != Form::Never, tag: None, schemas: Vec::new() },
+            Form::Any | Form::Scalar(_) | Form::Object(_) | Form::Array(_) | Form::Tuple(_) | Form::AllOf(_) | Form::Reference(_) =>
+                Alternatives { is_nullable: false, tag: None, schemas: vec![schema] },
+        }
+    }
+
+    pub(super) fn facts(self, schema: &Subschema, tag: Option<&str>, passed: &[Reference]) -> Facts {
+        match self.normal(schema, passed).form {
+            Form::Reference(reference) if passed.contains(&reference) => Facts::default(),
+            Form::Reference(reference) => match self.schemas.get(&reference) {
+                Some(target) => self.facts(target, tag, &[passed, &[reference]].concat()),
+                None => Facts::new(JsonTypeSet::all()),
+            },
+            Form::AnyOf { members, .. } => members.iter().map(|member| self.facts(member, tag, passed)).reduce(Facts::or).unwrap_or_default(),
+            Form::Object(Object { properties, required, others, .. }) => {
+                let written = properties.iter().filter(|(key, _)| required.contains(*key) || tag == Some(key.as_str()));
+                let constants = written.filter_map(|(key, property)| Some((key.clone(), self.constants(property)?))).collect();
+                Facts { types: JsonType::Object.into(), constants, properties: properties.into_keys().collect(), required, is_closed: others.form == Form::Never }
+            }
+            form => Facts::new(form.types()),
+        }
+    }
+
+    fn constants(self, schema: &Subschema) -> Option<Vec<Value>> {
+        let is_compared = |value: &Value| matches!(json_type(value), JsonType::Boolean | JsonType::Integer | JsonType::String);
+        if let Form::Constants(values) = self.resolved(schema, &[]) { Some(values).filter(|values| values.iter().all(is_compared)) } else { None }
+    }
+
+    pub(super) fn words(self, schema: &Subschema) -> Option<Vec<String>> {
+        let values = self.constants(schema)?.into_iter();
+        values.map(|value| if let Value::String(word) = value { Some(word) } else { None }).collect()
+    }
+
+    // --- [INTERSECTIONS]
+
+    pub(super) fn normal(self, schema: &Subschema, passed: &[Reference]) -> Subschema {
+        let Form::AllOf(parts) = &schema.form else { return schema.clone() };
+        let met = parts.iter().cloned().reduce(|left, right| self.meet(&left, &right, passed)).unwrap_or_default();
+        let description = schema.description.clone().or(met.description);
+        self.normal(&Subschema { description, default: schema.default.clone(), is_deprecated: schema.is_deprecated, form: met.form }, passed)
+    }
+
+    fn resolved(self, schema: &Subschema, passed: &[Reference]) -> Form {
+        match self.normal(schema, passed).form {
+            Form::Reference(reference) if passed.contains(&reference) => Form::Any,
+            Form::Reference(reference) => match self.schemas.get(&reference) {
+                Some(target) => self.resolved(target, &[passed, &[reference]].concat()),
+                None => Form::Any,
+            },
+            form => form,
+        }
+    }
+
+    fn meet(self, left: &Subschema, right: &Subschema, passed: &[Reference]) -> Subschema {
+        let [one, other] = [left, right].map(|schema| self.resolved(schema, passed));
+        let met = match (&one, &other) {
+            (Form::Any, form) | (form, Form::Any) => form.clone(),
+            (Form::AnyOf { members, tag }, _) => Form::any_of(members.iter().map(|member| self.meet(member, right, passed)).collect(), tag.clone()),
+            (_, Form::AnyOf { members, tag }) => Form::any_of(members.iter().map(|member| self.meet(left, member, passed)).collect(), tag.clone()),
+            (Form::Object(one), Form::Object(other)) => Form::Object(merged(one, other)),
+            (Form::Object(Object { is_typed: false, .. }), form) | (form, Form::Object(Object { is_typed: false, .. })) => form.clone(),
+            (Form::Constants(values), form) | (form, Form::Constants(values)) => Form::constants(values.iter().filter(|value| form.admits(value)).cloned().collect()),
+            (Form::Array(one), Form::Array(other)) => Form::Array(Box::new(Subschema::all_of([one, other].map(|items| (**items).clone())))),
+            (Form::Array(_), tuple @ Form::Tuple(_)) => tuple.clone(),
+            (Form::Scalar(Scalar::Number), integer @ Form::Scalar(Scalar::Integer(_))) | (integer @ Form::Scalar(Scalar::Integer(_)), Form::Scalar(Scalar::Number)) => integer.clone(),
+            (Form::Scalar(Scalar::Integer(one)), Form::Scalar(Scalar::Integer(other))) => {
+                let (minimum, maximum) = (iter::chain(one.minimum, other.minimum).max(), iter::chain(one.maximum, other.maximum).min());
+                Form::Scalar(Scalar::Integer(Integer { minimum, maximum }))
+            }
+            (one, other) if one.types() == other.types() => one.clone(),
+            _ => Form::Never,
+        };
+        match met {
+            met if met == one => left.clone(),
+            met if met == other => right.clone(),
+            form => Subschema {
+                description: left.description.clone().or_else(|| right.description.clone()),
+                default: left.default.clone().or_else(|| right.default.clone()),
+                is_deprecated: left.is_deprecated || right.is_deprecated,
+                form,
+            },
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn marks(facts: &[Facts], tag: Option<&str>) -> Vec<Option<Mark>> {
+    let objects = facts.iter().filter(|facts| facts.types.contains(JsonType::Object)).collect_vec();
+    let is_apart = |key: &String| {
+        let constants = objects.iter().map(|object| object.constants.get(key)).collect::<Option<Vec<_>>>();
+        objects.len() > 1 && constants.is_some_and(|constants| constants.into_iter().flatten().all_unique())
+    };
+    let tag = objects.first().and_then(|first| first.constants.keys().sorted_by_key(|key| tag != Some(key.as_str())).find(|key| is_apart(key)));
+    let distinct = |own: &Facts| {
+        let others = objects.iter().filter(|other| !ptr::eq(**other, own)).flat_map(|other| &other.properties).collect::<BTreeSet<_>>();
+        let keys = own.properties.iter().filter(|key| !others.contains(key)).cloned().collect::<BTreeSet<_>>();
+        Some(&keys & &own.required).filter(|required| !required.is_empty()).unwrap_or(keys)
+    };
+    let has_default = objects.iter().all(|object| object.is_object()) && objects.iter().filter(|object| distinct(object).is_empty()).count() == 1;
+
+    let mark = |own: &Facts| {
+        let is_alone = facts.iter().filter(|other| !ptr::eq(*other, own)).all(|other| other.types.intersect(own.types).is_empty());
+        let keys = distinct(own);
+        match tag {
+            Some(key) if own.is_object() => Some(Mark::Constant { key: key.clone(), values: own.constants.get(key)?.clone() }),
+            _ if own.is_object() && !keys.is_empty() && (!is_alone || own.is_wrapper()) => Some(Mark::Property(keys)),
+            _ if is_alone || own.is_object() && has_default => Some(Mark::Types(own.types)),
+            _ => None,
+        }
+    };
+    facts.iter().map(mark).collect()
+}
+
+fn merged(one: &Object, other: &Object) -> Object {
+    let properties = one.properties.iter().merge_join_by(&other.properties, |(key, _), (name, _)| key.cmp(name)).map(|pair| match pair {
+        EitherOrBoth::Left((key, property)) | EitherOrBoth::Right((key, property)) => (key.clone(), property.clone()),
+        EitherOrBoth::Both((key, left), (_, right)) => (key.clone(), Subschema::all_of([left, right].map(Clone::clone))),
+    });
+    Object {
+        properties: properties.collect(),
+        required: &one.required | &other.required,
+        names: one.names.clone().or_else(|| other.names.clone()),
+        others: Box::new(Subschema::all_of([&one.others, &other.others].map(|others| (**others).clone()))),
+        is_typed: one.is_typed || other.is_typed,
+    }
+}

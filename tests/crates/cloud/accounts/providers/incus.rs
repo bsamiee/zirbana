@@ -1,6 +1,8 @@
-use http::{HeaderValue, StatusCode, header::ETAG};
+use http::StatusCode;
+use http::header::{ETAG, HeaderValue, IF_MATCH};
 use itertools::Itertools;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::{Call, Objects, json_reply, merged, text};
 use crate::proxy::Reply;
@@ -11,16 +13,21 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let (method, path) = call.route();
     let path = path.get(1..).unwrap_or_default();
     let place = path.join("/");
+    let is_overtaken = |known: &HeaderValue| objects.resources.get(&place).is_some_and(|held| *known != revision(held));
     match (method, path) {
-        ("GET", ["operations"]) => done(&json!({})),
-        ("GET", ["operations", _]) => done(objects.template("operations").unwrap_or(&Value::Null)),
+        ("PUT" | "PATCH" | "DELETE", _) if call.headers.get(IF_MATCH).is_some_and(is_overtaken) => failed(StatusCode::PRECONDITION_FAILED),
+        ("GET", ["operations"]) => done(&json!({ "running": objects.values("operations").collect_vec() })),
+        ("GET", ["operations", _]) => done(objects.resources.get(&place).or_else(|| objects.template("operations")).unwrap_or(&Value::Null)),
         ("GET", ["profiles"]) => done(&json!([objects.template("profiles")])),
-        ("GET", [.., collection]) if objects.template(collection).is_some() => done(&json!(objects.rows(&place).map(|(held, _)| resource(objects, held)).collect_vec())),
+        ("GET", [.., collection]) if objects.template(collection).is_some() => {
+            let is_whole = call.parameter("recursion").is_some();
+            done(&json!(objects.rows(&place).map(|(path, _)| if is_whole { json!(resource(objects, path)) } else { json!(format!("/1.0/{path}")) }).collect_vec()))
+        }
         ("GET", _) => resource(objects, &place).map_or_else(
             || failed(StatusCode::NOT_FOUND),
             |held| {
                 let mut answer = done(&held);
-                answer.headers_mut().insert(ETAG, HeaderValue::from_static("revision"));
+                answer.headers_mut().insert(ETAG, revision(&held));
                 answer
             },
         ),
@@ -31,11 +38,19 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             if objects.resources.contains_key(&held) {
                 return failed(StatusCode::CONFLICT);
             }
-            let born = json!({ (field): name, "created_at": format!("2026-12-24T00:00:{number:02}Z"), "config": { "volatile.uuid": number.to_string() }, "expires_at": "0001-01-01T00:00:00Z" });
+            let born = json!({ (field): name, "created_at": format!("2026-12-24T00:{:02}:{:02}Z", number / 60, number % 60), "config": { "volatile.uuid": number.to_string() }, "expires_at": "0001-01-01T00:00:00Z" });
             objects.stock(collection, &held, &merged(call.body.clone(), &born));
             started(objects)
         }
-        ("PUT" | "PATCH", _) if objects.edit(&place, &call.body).is_some() => started(objects),
+        ("PUT", ["instances", name, "state"]) => {
+            let status_code = if text(&call.body, "/action") == "stop" { 102 } else { 103 };
+            if objects.edit(&format!("instances/{name}"), &json!({ "status_code": status_code })).is_some() { started(objects) } else { failed(StatusCode::NOT_FOUND) }
+        }
+        ("PUT", _) if objects.edit(&place, &cleared(&call.body)).is_some() => {
+            objects.edit(&place, &call.body);
+            started(objects)
+        }
+        ("PATCH", _) if objects.edit(&place, &call.body).is_some() => started(objects),
         ("DELETE", _) if objects.remove(&place).is_some() => started(objects),
         _ => failed(StatusCode::NOT_FOUND),
     }
@@ -43,7 +58,19 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
 
 fn resource(objects: &Objects, place: &str) -> Option<Value> {
     let snapshots = objects.values(&format!("{place}/snapshots")).collect_vec();
-    objects.resources.get(place).map(|held| merged(held.clone(), &json!({ "snapshots": snapshots })))
+    let held = objects.resources.get(place)?;
+    let expanded = ["config", "devices"].into_iter().filter_map(|field| {
+        let inherited = format!("expanded_{field}");
+        Some((inherited.clone(), merged(held.get(&inherited)?.clone(), &held[field])))
+    });
+    Some(merged(merged(held.clone(), &json!({ "snapshots": snapshots })), &Value::Object(expanded.collect())))
+}
+
+fn cleared(stated: &Value) -> Value { Value::Object(stated.as_object().into_iter().flat_map(Map::keys).map(|field| (field.clone(), Value::Null)).collect()) }
+
+fn revision(held: &Value) -> HeaderValue {
+    let editable = ["architecture", "config", "devices", "description", "ephemeral", "profiles"].map(|field| &held[field]);
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, json!(editable).to_string().as_bytes()).as_u64_pair().0.into()
 }
 
 fn done(metadata: &Value) -> Reply { json_reply(StatusCode::OK, &json!({ "type": "sync", "metadata": metadata })) }

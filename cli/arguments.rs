@@ -6,21 +6,20 @@ use std::{path::PathBuf, process::ExitCode, sync::LazyLock};
 use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint, error::ErrorKind};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use futures::future::LocalBoxFuture;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::OnceCell;
 use zirbana::quantities::Duration;
 use zirbana_deployment::definition::Language;
-use zirbana_deployment::requests::{self, Failure, OperationResult, Reply, Request, Visitor, each};
-use zirbana_deployment::{DeploymentError, FailureClass};
-use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::ignore_closed;
+use zirbana_deployment::requests::{Answer, Kind, Operation, OperationResult, Surface, Visitor, each};
+use zirbana_deployment::{Cancel, DeploymentError, Failure, FailureClass};
+use zirbana_terminal::process::{ExitStatus, ignore_closed};
 
-use crate::commands::servers::{TelemetryServer, telemetry};
-use crate::commands::service::ServiceCommand;
 use crate::errors::CliError;
 use crate::output::Output;
+use crate::service::ServiceCommand;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,25 +34,25 @@ pub(crate) struct Arguments {
     #[command(flatten)]
     pub(crate) verbosity: Verbosity<WarnLevel>,
     #[arg(help = "Filter directives of the events written to stderr, which replace the level `-v` and `-q` set", long_help = None)]
-    #[arg(long, env = "ZIRBANA_LOG", hide = true, global = true)]
+    #[arg(id = "shared.log", long = "log", env = "ZIRBANA_LOG", hide = true, global = true, value_name = "FILTER")]
     pub(crate) log: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct ProjectOptions {
-    #[arg(short = 'C', long, env = "ZIRBANA_DIR", global = true, value_hint = ValueHint::DirPath)]
+    #[arg(id = "shared.directory", short = 'C', long = "directory", env = "ZIRBANA_DIR", global = true, value_name = "DIRECTORY", value_hint = ValueHint::DirPath)]
     #[arg(help = format!("Start looking for {} in this folder, then its parents. Defaults to the current folder", Language::value_variants().iter().format(" or ")))]
     pub(crate) directory: Option<PathBuf>,
-    #[arg(long, global = true, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    #[arg(id = "shared.definition", long = "definition", global = true, value_name = "FILE", value_hint = ValueHint::FilePath)]
     #[arg(help = "Use a compiled definition, as `config` prints it, whose paths start in the folder of `-C`. `-` reads it from standard input")]
     pub(crate) definition: Option<CompiledDefinition>,
-    #[arg(long = "timeout", env = "ZIRBANA_TIMEOUT", global = true, help = "Maximum time for a project operation")]
+    #[arg(id = "shared.timeout", long = "timeout", env = "ZIRBANA_TIMEOUT", global = true, value_name = "TIME", help = "Maximum time for a project operation")]
     pub(crate) within: Option<Duration>,
-    #[arg(long, global = true, value_enum, help = "Show what an operation is doing as text or JSON, or hide it")]
+    #[arg(id = "shared.progress", long = "progress", global = true, value_enum, value_name = "FORMAT", help = "Show what an operation is doing as text or JSON, or hide it")]
     pub(crate) progress: Option<ProgressFormat>,
-    #[arg(long, global = true, hide = true)]
+    #[arg(id = "shared.home", long = "home", global = true, value_name = "DIRECTORY", hide = true)]
     pub(crate) home: Option<PathBuf>,
-    #[arg(long, global = true, hide = true, default_value_t = Timestamp::now())]
+    #[arg(id = "shared.started", long = "started", global = true, value_name = "TIME", hide = true, default_value_t = Timestamp::now())]
     pub(crate) started: Timestamp,
     #[arg(skip)]
     pub(crate) input: OnceCell<Vec<u8>>,
@@ -94,83 +93,66 @@ impl Command {
 pub(crate) struct RegisteredCommand(Box<dyn FnOnce(&ProjectOptions, &Output) -> Result<ExitCode, CliError>>);
 
 impl RegisteredCommand {
-    fn parse_with<A: Args + 'static>(matches: &ArgMatches, execute: fn(&ProjectOptions, &Output, A) -> Result<ExitCode, CliError>) -> Result<Self, clap::Error> {
-        A::from_arg_matches(matches).map(|arguments| Self(Box::new(move |project, output| execute(project, output, arguments))))
-    }
-
     pub(crate) fn execute(self, project: &ProjectOptions, output: &Output) -> Result<ExitCode, CliError> { (self.0)(project, output) }
 
-    pub(crate) async fn invoke(project: &ProjectOptions, name: &str) -> OperationResult<Value> {
-        match REGISTRATIONS.0.iter().find(|registration| registration.path == name).and_then(|registration| registration.invoke) {
-            Some(invoke) => invoke(project).await,
-            None => OperationResult::Failed { failure: Box::new(Failure::diagnostic(FailureClass::Refused, format!("no operation named `{name}`"))) },
+    pub(crate) async fn invoke(project: &ProjectOptions, id: &str) -> OperationResult<Value> {
+        match REGISTRATIONS.0.iter().find(|registration| registration.id == id) {
+            Some(registration) => (registration.invoke)(project).await,
+            None => OperationResult::Failed { failure: Box::new(Failure::diagnostic(FailureClass::Refused, format!("no operation `{id}`"))) },
         }
     }
 }
 
 impl Subcommand for RegisteredCommand {
-    fn augment_subcommands(command: clap::Command) -> clap::Command {
-        let groups = REGISTRATIONS
-            .0
-            .iter()
-            .map(|&Registration { path, about, arguments, .. }| {
-                let (group, name) = path.split_once(' ').map_or((None, path), |(group, name)| (Some(group), name));
-                (group, arguments(clap::Command::new(name).about(about)))
-            })
-            .into_group_map();
-        command.subcommands(groups.into_iter().sorted_unstable_by_key(|(group, _)| *group).flat_map(|(group, commands)| match group {
-            None => commands,
-            Some(name) => vec![clap::Command::new(name).about(commands.iter().map(clap::Command::get_name).join(", ")).subcommand_required(true).arg_required_else_help(true).subcommands(commands)],
-        }))
-    }
+    fn augment_subcommands(command: clap::Command) -> clap::Command { command.subcommands(subcommands(REGISTRATIONS.0.iter().map(|registration| (registration.name, registration)))) }
 
     fn augment_subcommands_for_update(command: clap::Command) -> clap::Command { Self::augment_subcommands(command) }
 
-    fn has_subcommand(name: &str) -> bool { REGISTRATIONS.0.iter().any(|registration| registration.path.split(' ').next() == Some(name)) }
+    fn has_subcommand(name: &str) -> bool { REGISTRATIONS.0.iter().any(|registration| registration.name.split(' ').next() == Some(name)) }
 }
 
 impl FromArgMatches for RegisteredCommand {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
-        let parse_selected = |registration: &Registration| registration.path.split(' ').try_fold(matches, ArgMatches::subcommand_matches).map(registration.parse);
-        REGISTRATIONS.0.iter().find_map(parse_selected).unwrap_or_else(|| Err(clap::Error::new(ErrorKind::MissingSubcommand)))
+        let selected = REGISTRATIONS.0.iter().filter_map(|registration| {
+            let words = registration.name.split(' ');
+            Some((words.clone().count(), registration, words.clone().try_fold(matches, ArgMatches::subcommand_matches)?))
+        });
+        let (_, registration, matches) = selected.max_by_key(|(depth, ..)| *depth).ok_or_else(|| clap::Error::new(ErrorKind::MissingSubcommand))?;
+        (registration.parse)(matches)
     }
 
     fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|selected| *self = selected) }
 }
 
 struct Registration {
-    path: &'static str,
+    name: &'static str,
+    id: &'static str,
     about: &'static str,
     arguments: fn(clap::Command) -> clap::Command,
     parse: fn(&ArgMatches) -> Result<RegisteredCommand, clap::Error>,
-    invoke: Option<fn(&ProjectOptions) -> LocalBoxFuture<'_, OperationResult<Value>>>,
+    invoke: fn(&ProjectOptions) -> LocalBoxFuture<'_, OperationResult<Value>>,
 }
 
 struct Registrations(Vec<Registration>);
 
 impl Visitor for Registrations {
-    fn request<R: Request>(&mut self) {
+    fn operation<O: Operation>(&mut self) {
         self.0.push(Registration {
-            path: R::NAME,
-            about: R::ABOUT,
-            arguments: RequestArguments::<R>::augment_args,
-            parse: |matches| RegisteredCommand::parse_with(matches, ProjectOptions::answer::<R>),
-            invoke: Some(|project| Box::pin(project.invoke(requests::invoke::<R>))),
-        });
-    }
-
-    fn command<C: requests::Command>(&mut self) {
-        self.0.push(Registration {
-            path: C::NAME,
-            about: C::ABOUT,
-            arguments: C::augment_args,
-            parse: |matches| RegisteredCommand::parse_with(matches, ProjectOptions::attach::<C>),
-            invoke: Some(|project| {
-                Box::pin(project.invoke(async |command: C, run, host| {
-                    let encode = |execution| json!(execution);
-                    command.capture(run, host, Capture::default).await.map(encode).map_err(|(error, partial)| (error, partial.map(encode)))
-                }))
-            }),
+            name: O::NAME,
+            id: O::ID,
+            about: O::ABOUT,
+            arguments: |command| match <O::Answer<'static> as Answer>::KIND {
+                Kind::Process => O::augment_args(command),
+                Kind::Single | Kind::List | Kind::Watch { .. } => OutputFormat::augment_args(O::augment_args(command)),
+            },
+            parse: |matches| {
+                let format = match <O::Answer<'static> as Answer>::KIND {
+                    Kind::Process => OutputFormat::default(),
+                    Kind::Single | Kind::List | Kind::Watch { .. } => OutputFormat::from_arg_matches(matches)?,
+                };
+                O::from_arg_matches(matches).map(|operation| RegisteredCommand(Box::new(move |project, output| project.perform(operation, output, format))))
+            },
+            invoke: |project| Box::pin(project.invoke::<O>()),
         });
     }
 }
@@ -184,31 +166,39 @@ pub(crate) enum ProgressFormat {
     None,
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct RequestArguments<R: Args> {
-    #[command(flatten)]
-    pub(crate) request: R,
-    #[command(flatten)]
-    pub(crate) format: OutputFormat,
-}
-
 #[derive(Debug, Clone, Copy, Default, Args)]
 pub(crate) struct OutputFormat {
-    #[arg(long, global = true, help = "Print each result as compact JSON")]
+    #[arg(id = "shared.json", long = "json", global = true, help = "Print each result as compact JSON")]
     pub(crate) json: bool,
 }
 
-impl OutputFormat {
-    pub(crate) fn print(self, value: &impl Display, json: impl FnOnce() -> serde_json::Result<String>) -> Result<(), DeploymentError> {
-        self.json.then(json).transpose()?.map_or_else(|| print_result(format_args!("{value}")), |encoded| print_result(format_args!("{encoded}\n")))
+impl Surface for OutputFormat {
+    fn report(&mut self, report: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
+        if self.json { print_result(format_args!("{}\n", serde_json::to_string(report)?)) } else { print_result(format_args!("{report}")) }
     }
-}
 
-impl<R: Request> Reply<R> for OutputFormat {
-    fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> { self.print(value, || R::json(value)) }
+    fn ended(&mut self, _: Result<ExitStatus, Cancel>) {}
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn subcommands<'held>(registered: impl IntoIterator<Item = (&'static str, &'held Registration)>) -> Vec<clap::Command> {
+    let words = registered.into_iter().enumerate().map(|(position, (path, registration))| {
+        let (word, rest) = path.split_once(' ').map_or((path, None), |(word, rest)| (word, Some(rest)));
+        (word, (position, rest, registration))
+    });
+    let ordered = words.into_group_map().into_iter().sorted_unstable_by_key(|(_, held)| held.first().map(|(position, ..)| *position));
+    ordered
+        .map(|(word, held)| {
+            let (own, nested): (Vec<_>, Vec<_>) = held.into_iter().partition_map(|(_, rest, registration)| rest.map_or(Either::Left(registration), |rest| Either::Right((rest, registration))));
+            let (command, nested) = (clap::Command::new(word), subcommands(nested));
+            match own.as_slice() {
+                [registration, ..] => (registration.arguments)(command.about(registration.about)).subcommands(nested),
+                [] => command.about(nested.iter().map(clap::Command::get_name).join(", ")).subcommand_required(true).arg_required_else_help(true).subcommands(nested),
+            }
+        })
+        .collect()
+}
 
 pub(crate) fn print_result(result: fmt::Arguments<'_>) -> Result<(), DeploymentError> {
     let mut out = io::stdout().lock();
@@ -218,13 +208,7 @@ pub(crate) fn print_result(result: fmt::Arguments<'_>) -> Result<(), DeploymentE
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 static REGISTRATIONS: LazyLock<Registrations> = LazyLock::new(|| {
-    let mut registrations = Registrations(vec![Registration {
-        path: "telemetry serve",
-        about: "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver",
-        arguments: TelemetryServer::augment_args,
-        parse: |matches| RegisteredCommand::parse_with(matches, telemetry),
-        invoke: None,
-    }]);
+    let mut registrations = Registrations(Vec::new());
     each(&mut registrations);
     registrations
 });

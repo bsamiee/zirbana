@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Team, network_tag};
-use zirbana_accounts::{Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Supplier, http::omit_nulls};
+use zirbana_accounts::{Discovery, Guarantees, Idempotency, MutationBatch, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Supplier, http::omit_nulls};
 
 use super::PROVIDER;
 use crate::networks::{NAME, named};
-use crate::resources::{Firewall, FirewallRequest, INTERNET, IngressRule, NativeRule, Network, Ports, Protocol};
+use crate::resources::{Firewall, FirewallRequest, INTERNET, IngressRule, NativeRule, Network, Ports, Protocol, Verdict};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,9 +55,9 @@ struct FirewallRule {
 }
 
 impl FirewallRule {
-    fn denies(&self) -> bool { self.action.as_deref().is_some_and(|action| action != "allow") }
+    fn verdict(&self) -> Verdict { if self.action.as_deref().is_none_or(|action| action == "allow") { Verdict::Allow } else { Verdict::Deny } }
 
-    fn admitted(&self) -> Option<BTreeSet<IngressRule>> { self.traffic().filter(|_| !self.denies()) }
+    fn admitted(&self) -> Option<BTreeSet<IngressRule>> { self.traffic().filter(|_| self.verdict() == Verdict::Allow) }
 
     fn traffic(&self) -> Option<BTreeSet<IngressRule>> {
         self.sources.iter().all(|(kind, named)| kind == "addresses" || named.is_null() || named.as_array().is_some_and(Vec::is_empty)).then_some(())?;
@@ -79,6 +79,8 @@ struct Droplet {
 
 #[async_trait]
 impl Supplier<Firewall> for Team {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, Firewall> {
         let read = async move {
             let (networks, held) = join(Supplier::<Network>::list(self).try_collect::<Vec<_>>(), firewalls_and_droplets(self)).await;
@@ -99,16 +101,18 @@ impl Supplier<Firewall> for Team {
         Ok(Some(observe(wanted.network, &held, own, &wanted.ingress)))
     }
 
-    fn marks(&self) -> bool { false }
-
     async fn apply(&self, _: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (owner, tag, current) = (wanted.owner, network_tag(wanted.network), firewalls_and_droplets(self).await?);
         let own = owned(wanted.network, &current.0, owner)?;
         let held = observe(wanted.network, &current, own, &wanted.ingress).observed;
         let inbound = held.managed(wanted);
-        if own.is_some_and(|own| own.is_tagged(&tag)) && held.ingress == inbound {
+        let has_rules = own.is_some() && held.ingress == inbound;
+        let guard = async {
             let exposed = inside(wanted.network, &current.1).filter(|droplet| !droplet.tags.contains(&tag)).map(|droplet| droplet.id.to_string()).collect_vec();
-            return self.client.tag(&tag, "droplet", exposed.iter().map(String::as_str)).await.map(|()| None);
+            self.client.tag(&tag, "droplet", exposed.iter().map(String::as_str)).await.map(|()| None)
+        };
+        if has_rules && own.is_some_and(|own| own.is_tagged(&tag)) {
+            return guard.await;
         }
         let unread = own.into_iter().flat_map(FirewallResponse::rules).filter(|rule| rule.admitted().is_none()).map(|rule| json!(rule));
         let outbound = || json!(["tcp", "udp", "icmp"].map(|protocol| json!({ "protocol": protocol, "ports": "0", "destinations": { "addresses": INTERNET } })));
@@ -122,7 +126,7 @@ impl Supplier<Firewall> for Team {
         let (method, path) = own.map_or((Method::POST, vec![PATH]), |own| (Method::PUT, vec![PATH, &own.id]));
         let attach = async { self.client.tag(&tag, "droplet", []).await.map(|()| None) };
         let apply = async { self.client.submit(method, path, Some(&omit_nulls(body))).await.map(|()| None) };
-        MutationBatch::default().then([attach]).await?.then([apply]).await.map(|sent| sent.operation)
+        MutationBatch::default().then([attach]).await?.then([apply]).await?.then(has_rules.then_some(guard)).await.map(|sent| sent.operation)
     }
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -157,7 +161,7 @@ fn observe(network: &str, (firewalls, droplets): &(Vec<FirewallResponse>, Vec<Dr
     let stands = |firewall: &&FirewallResponse| is_own(firewall) || firewall.is_tagged(&tag) || droplets.iter().any(|droplet| firewall.guards(droplet));
     let rules = firewalls.iter().filter(stands).flat_map(|firewall| firewall.rules().map(move |rule| (firewall, rule)));
     let others = rules.filter(|(firewall, rule)| !is_own(firewall) || rule.admitted().is_none()).map(|(firewall, rule)| NativeRule {
-        denies: rule.denies(),
+        verdict: rule.verdict(),
         traffic: rule.traffic().filter(|_| is_own(firewall) || firewall.is_tagged(&tag)),
         text: format!("{}: {rule}", firewall.name),
         ..
@@ -167,7 +171,7 @@ fn observe(network: &str, (firewalls, droplets): &(Vec<FirewallResponse>, Vec<Dr
         NativeRule { mark: owner, traffic: Some(combine_protocol_rules(&admitted, wanted)), text: own.name.clone(), .. }
     });
     let is_covered = own.is_some_and(|own| own.is_tagged(&tag)) && droplets.iter().all(|droplet| droplet.tags.contains(&tag));
-    let held = Firewall::new(owner, None, others.chain(ours), wanted, |_| Some(0));
+    let held = Firewall::read(owner, others.chain(ours), wanted, |_| Some(0));
     let firewall = Firewall { exposes_machines: !is_covered, unmanaged: combine_protocol_rules(&held.unmanaged, &BTreeSet::new()), ..held };
     let failure = own.filter(|own| own.status == "failed").map(|own| format!("{} {}", own.status, own.pending_changes.iter().flatten().format(", ")));
     let failure = failure.or_else(|| firewall.obstacle(wanted));

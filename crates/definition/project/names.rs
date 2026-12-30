@@ -1,16 +1,18 @@
-use core::{net::IpAddr, ops::Deref, str::FromStr};
+use core::{fmt, net::IpAddr, ops::Deref, str::FromStr};
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
-use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
+use email_address::{EmailAddress, Options};
+use heck::{AsShoutySnakeCase, AsSnakeCase};
+use http::uri::PathAndQuery;
 use itertools::Itertools;
+use percent_encoding::percent_decode_str;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 use sha2::{Digest, Sha256};
-use strum::VariantArray;
 use url::{Position, Url};
 
-use crate::resource::connection::{Interface, Property};
 use crate::{errors::InvalidValue, reference::Kind};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -18,6 +20,8 @@ use crate::{errors::InvalidValue, reference::Kind};
 pub(crate) const NAME: &str = "[a-z](?:-?[a-z0-9])*";
 
 const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
+
+pub(crate) const PATH: &str = r"/(?:[^/?#\x00-\x20\x7f][^?#\x00-\x20\x7f]*)?";
 
 pub const DOTNET_MEMBERS: &[&str] = &["Clone", "Deconstruct", "EqualityContract", "Equals", "Finalize", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"];
 
@@ -74,6 +78,7 @@ pub(crate) use text;
 text! {
     Name(named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
     Domain(named "a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens between its dots, at most 63 characters each, with no port, path or final dot", &domain(), 253);
+    Hostname(named "a hostname such as `shop.example.com`, or `*.example.com` for every name one level below `example.com`", &format!(r"(?:\*\.)?{}", domain()), 253);
     Host(withheld "a host: an IP address, or a lowercase name such as `web.example.com`, with no port and no brackets")
         where |host: &str| host.parse::<IpAddr>().is_ok() || Domain::check(host).is_ok() && !host.rsplit('.').next().is_some_and(is_number);
     UserName(withheld "a user name such as `deploy`: no `:` or `/`, no space at either end, and no number alone", r"[^\x00-\x1F\x7F:/]+")
@@ -83,10 +88,14 @@ text! {
     Platform(named "a platform such as `linux/amd64` or `linux/arm64/v8`, in lowercase", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
         where |platform: &str| platform.split('/').all(|part| part.parse::<Kind>().is_err());
     VariableName(withheld "a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
+    TailscaleTag(named "a Tailscale tag such as `tag:server`: `tag:`, an ASCII letter, then ASCII letters, digits and hyphens", "tag:[A-Za-z][A-Za-z0-9-]*") like "tag:server";
     HeaderName(named "an HTTP header name such as `x-api-key`: ASCII letters, digits, `-` and `_`", "[A-Za-z0-9_-]+");
     ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
-    Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL")
-        where |path: &str| !path.contains('\0') && !path.contains("://") && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL", r"(?:[^/\x00][^\x00]*)?")
+        where |path: &str| !path.contains("://") && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    RoutePath(withheld "a path starting with one slash, such as `/api`, with no query, fragment or space", PATH) where |path: &str| parse_path(path).is_some();
+    Email(named "an email address such as `ops@example.com`, with no name before it")
+        where |address: &str| EmailAddress::parse_with_options(address, Options::default().without_display_text()).is_ok();
 }
 
 impl Name {
@@ -99,23 +108,29 @@ impl Name {
     }
 }
 
-impl Default for UserName {
-    fn default() -> Self { Self("root".to_owned()) }
+impl Hostname {
+    #[must_use]
+    pub fn wildcard_domain(&self) -> Option<&str> { self.0.strip_prefix("*.") }
 }
 
-impl Key {
-    #[must_use]
-    pub fn is_dotnet_member(&self) -> bool {
-        const GENERATED: &[&str] = &["Load", "ResourceValues", "Resources"];
-        let name = AsUpperCamelCase(&self.0).to_string();
-        [DOTNET_MEMBERS, GENERATED].iter().any(|members| members.contains(&name.as_str())) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
+impl UserName {
+    pub(crate) fn is_portable(&self) -> bool {
+        const LONGEST: usize = 32;
+        self.0.len() <= LONGEST && !self.0.starts_with('-') && self.0.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     }
 
-    #[must_use]
-    pub fn is_javascript_member(&self) -> bool {
-        const MEMBERS: &[&str] = &["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toJSON", "toLocaleString", "toString", "valueOf"];
-        MEMBERS.contains(&self.as_ref())
+    pub(crate) fn is_service_account(&self) -> bool {
+        match self.0.as_str() {
+            "adm" | "backup" | "bin" | "chrony" | "daemon" | "dbus" | "dhcpcd" | "dnsmasq" | "ftp" | "fwupd-refresh" | "games" | "gnats" | "halt" | "http" | "irc" | "landscape" | "list" | "lp"
+            | "lxd" | "mail" | "man" | "messagebus" | "news" | "nobody" | "nscd" | "operator" | "polkitd" | "pollinate" | "postfix" | "proxy" | "rpc" | "rpcuser" | "shutdown" | "sshd" | "sssd"
+            | "sync" | "sys" | "syslog" | "tcpdump" | "tss" | "unbound" | "usbmux" | "uucp" | "uuidd" | "wwwrun" | "www-data" => true,
+            name => name.starts_with('_') || name.starts_with("systemd-"),
+        }
     }
+}
+
+impl Default for UserName {
+    fn default() -> Self { Self("root".to_owned()) }
 }
 
 impl From<&Name> for Label {
@@ -133,7 +148,7 @@ impl VariableName {
     pub(crate) fn scoped(app: &Name, key: &Key) -> Self { Self(format!("{}{}__{}", Self::APP_PREFIX, AsShoutySnakeCase(&app.0), AsShoutySnakeCase(&key.0))) }
 
     #[must_use]
-    pub(crate) fn suffixed(&self, property: Property) -> Self { Self(format!("{self}_{property}")) }
+    pub(crate) fn suffixed(&self, suffix: impl fmt::Display) -> Self { Self(format!("{self}_{suffix}")) }
 }
 
 impl From<&Key> for VariableName {
@@ -150,31 +165,37 @@ impl Folder {
     pub fn parent(&self) -> Option<Self> { Path::parent(self)?.to_str().map(|parent| Self(parent.to_owned())) }
 }
 
+impl RoutePath {
+    pub fn segments(&self) -> impl Iterator<Item = Cow<'_, [u8]>> { self.0.split('/').map(|segment| percent_decode_str(segment).into()) }
+}
+
 impl Deref for Folder {
     type Target = Path;
 
     fn deref(&self) -> &Path { Path::new(&self.0) }
 }
 
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Debug, derive_more::Deref, derive_more::From, derive_more::Into)]
+#[debug("private text")]
+#[deref(forward)]
+#[serde(transparent)]
+pub struct PrivateText(String);
+
 macro_rules! endpoint {
-    ($($name:ident($($scheme:literal)|+, $expected:literal);)+) => {$(
-        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::AsRef, derive_more::Debug, derive_more::Display)]
+    ($($name:ident($($scheme:literal)|+, $expected:literal) $(where $held:expr)?;)+) => {$(
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::AsRef, derive_more::Debug, derive_more::Display, $crate::Rewrite)]
         #[schemars(with = "Url")]
         #[display("{}", redacted_url(_0))]
         #[debug("{self}")]
         pub struct $name(Url);
-
-        impl $name {
-            #[must_use]
-            pub fn disclosed(&self) -> Self { Self(redacted_url(&self.0)) }
-        }
 
         impl FromStr for $name {
             type Err = InvalidValue;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
                 let url = Url::parse(text).map_err(|reason| InvalidValue::withheld(format!("{} ({reason})", $expected)))?;
-                [$($scheme),+].contains(&url.scheme()).then_some(Self(url)).ok_or_else(|| InvalidValue::withheld($expected))
+                let held = [$($scheme),+].contains(&url.scheme()) $(&& ($held)(&url))?;
+                held.then_some(Self(url)).ok_or_else(|| InvalidValue::withheld($expected))
             }
         }
     )+};
@@ -183,6 +204,18 @@ macro_rules! endpoint {
 endpoint! {
     Endpoint("http" | "https", "an HTTP or HTTPS URL such as `https://otel.example.com:4318`");
     HttpsEndpoint("https", "an HTTPS URL such as `https://netbird.example.com/api`");
+    BuildkitEndpoint("tcp" | "unix", "the address of a BuildKit server such as `tcp://builder.internal:1234` or `unix:///run/buildkit/buildkitd.sock`") where |url: &Url| {
+        let is_hosted = url.host_str().is_some_and(|host| !host.is_empty());
+        match url.scheme() {
+            "unix" => !is_hosted && url.path().len() > 1,
+            _ => is_hosted && url.port().is_some() && matches!(url.path(), "" | "/"),
+        }
+    };
+}
+
+impl BuildkitEndpoint {
+    #[must_use]
+    pub fn is_socket(&self) -> bool { self.0.scheme() == "unix" }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -192,6 +225,18 @@ pub fn python_identifier(word: &str) -> String {
     const RESERVED: &str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with \
         yield";
     identifier(AsSnakeCase(word).to_string(), RESERVED)
+}
+
+#[must_use]
+pub fn csharp_identifier(name: String) -> String {
+    const KEYWORDS: &str = "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float \
+        for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short \
+        sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while";
+    match name {
+        name if KEYWORDS.split(' ').any(|word| word == name) => format!("@{name}"),
+        name if name.starts_with(char::is_alphabetic) => name,
+        name => format!("_{name}"),
+    }
 }
 
 #[must_use]
@@ -223,6 +268,11 @@ pub fn redacted_url(url: &Url) -> Url {
 
 #[expect(clippy::expect_used, reason = "Each pattern is a literal of the engine")]
 pub(crate) fn pattern(grammar: &str) -> regex::Regex { regex::Regex::new(&format!("^(?:{grammar})$")).expect("a regular expression") }
+
+pub(crate) fn parse_path(text: &str) -> Option<PathAndQuery> {
+    let is_target = text.strip_prefix('/').is_some_and(|rest| !rest.starts_with('/') && !rest.contains(char::is_whitespace));
+    text.parse::<PathAndQuery>().ok().filter(|path| is_target && path.as_str() == text)
+}
 
 pub(crate) fn domain() -> String {
     const LABEL: &str = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";

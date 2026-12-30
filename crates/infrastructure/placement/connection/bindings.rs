@@ -1,17 +1,22 @@
+use core::iter;
 use std::collections::HashMap;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
+use nonempty_collections::NEVec;
+use secrecy::SecretString;
 use zirbana::app::App;
-use zirbana::names::Key;
+use zirbana::errors::grouped;
+use zirbana::names::{Key, VariableName};
 use zirbana::overrides::{self, ExternalEndpoint};
-use zirbana::reference::{Address, Kind, ProcessReference, RecordedAddress};
+use zirbana::reference::{Address, ProcessReference, RecordedAddress};
 use zirbana::resource::Request;
-use zirbana::resource::connection::Connection;
-use zirbana::resource::queue::Role;
+use zirbana::resource::connection::{Connection, Property};
 use zirbana::values::View;
 
+use super::Servers;
 use crate::PlanError;
-use crate::services::{Instance, MessageBinding, Share, owned};
+use crate::errors::UnconnectedReason;
+use crate::services::{Instance, MessageBinding, ResourceRequest, ServicePlacement, Share};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,86 +29,98 @@ pub enum Binding<'definition, P> {
 }
 
 #[derive(Debug)]
-pub struct ServiceBinding<'instance, P> {
-    pub instance: &'instance Instance<P>,
-    pub share: &'instance Share,
-    pub message: Option<&'instance MessageBinding>,
-    credential: (&'instance Address, &'instance str),
+pub struct ServiceBinding<'definition, P> {
+    pub instance: &'definition Instance<P>,
+    pub share: &'definition Share,
+    pub message: Option<&'definition MessageBinding>,
+    pub principal: &'definition Address,
+    pub login: &'definition str,
 }
 
-impl<'instance, P> ServiceBinding<'instance, P> {
-    #[must_use]
-    pub const fn credential_owner(&self) -> &'instance Address { self.credential.0 }
+impl<P> Clone for ServiceBinding<'_, P> {
+    fn clone(&self) -> Self { *self }
+}
 
-    #[must_use]
-    pub const fn credential_name(&self) -> &'instance str { self.credential.1 }
+impl<P> Copy for ServiceBinding<'_, P> {}
+
+impl<'definition, P> ServiceBinding<'definition, P> {
+    fn all(instance: &'definition Instance<P>, share: &'definition Share) -> impl Iterator<Item = Self> {
+        let own = Self { instance, share, message: None, principal: &share.owner, login: &share.native_name };
+        let messages = share.kind.messages().flat_map(move |message| {
+            let owned = Self { message: Some(message), ..own };
+            iter::chain([owned], message.delivery.senders().map(move |(principal, sender)| Self { principal, login: &sender.role, ..owned }))
+        });
+        iter::chain([own], messages)
+    }
 }
 
 #[derive(Debug)]
 pub struct Bindings<'definition, P> {
-    served: HashMap<&'definition Address, Option<(&'definition Instance<P>, &'definition Share)>>,
+    logins: HashMap<(&'definition Address, Option<&'definition Address>), ServiceBinding<'definition, P>>,
+    homes: HashMap<&'definition Address, (&'definition Instance<P>, &'definition Share)>,
 }
 
 impl<'definition, P> Bindings<'definition, P> {
     #[must_use]
     pub fn new(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> Self {
-        let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-        let served = shares.flat_map(|held @ (_, share)| share.sources().unique().map(move |address| (address, Some(held))));
-        Self { served: served.into_grouping_map().reduce(|_, _, _| None) }
+        let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))).collect_vec();
+        let logins = shares.iter().flat_map(|&(instance, share)| ServiceBinding::all(instance, share));
+        let stored = shares.iter().flat_map(|&home| home.1.kind.messages().filter(|message| message.delivery.is_stored()).map(move |message| (&message.name, home)));
+        Self { logins: logins.map(|binding| ((binding.principal, binding.message.map(|message| &message.name)), binding)).collect(), homes: stored.collect() }
     }
 
     #[must_use]
-    pub fn work_database(&self, owner: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> {
-        self.served.get(owner).copied().flatten().filter(|(_, share)| share.kind.received().any(|(message, _)| message.name == *owner))
-    }
+    pub fn home(&self, message: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> { self.homes.get(message).copied() }
 
     pub fn resolve(&self, view: View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
-        app.connections().map(move |(key, need)| {
-            let binding = self.bind(view, app, (key, need.request));
-            (key, need, binding)
+        app.connections().map(move |(key, connection)| {
+            let binding = self.bind(view, ResourceRequest { app, key, request: connection.request });
+            (key, connection, binding)
         })
     }
 
     pub fn get(&self, view: View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
-        app.resources.get(key).map(|request| self.bind(view, app, (key, request))).transpose()
+        app.resources.get_key_value(key).map(|(key, request)| self.bind(view, ResourceRequest { app, key, request })).transpose()
     }
 
-    pub(super) fn bind(&self, view: View<'definition>, app: &App, (key, request): (&Key, &'definition Request)) -> Result<Binding<'definition, P>, PlanError> {
-        match (view.binding(app, key), request) {
+    fn bind(&self, view: View<'definition>, request: ResourceRequest<'definition>) -> Result<Binding<'definition, P>, PlanError> {
+        match (view.binding(request.app, request.key), request.request) {
             (Some((_, overrides::Binding::Endpoint(endpoint))), _) => Ok(Binding::Endpoint(endpoint)),
             (Some((_, overrides::Binding::Granted(contract))), _) => Ok(Binding::Granted(contract)),
             (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, Request::Process(reference)) => Ok(Binding::Process(reference)),
-            (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, _) => self.service(app, key, request).map(Binding::Service),
-        }
-    }
-
-    fn service(&self, app: &App, key: &Key, request: &Request) -> Result<ServiceBinding<'definition, P>, PlanError> {
-        let owner = source(app, key, request);
-        let (instance, share) = match self.served.get(&owner) {
-            Some(Some(held)) => *held,
-            Some(None) => return Err(PlanError::unconnected(owner.into(), "has more than one service binding")),
-            None => return Err(PlanError::Unbound { owner }),
-        };
-        let message = |address| share.kind.messages().find(|message| message.name == address).ok_or(PlanError::Unbound { owner: address });
-        let login = (&share.owner, share.native_name.as_str());
-        let (message, credential) = match (request.queue_role(), owner.kind()) {
-            (Some(Role::Sender), Kind::Database) => (Some(message(request.address(&app.id, key))?), login),
-            (Some(Role::Sender), _) => {
-                let queue = message(owner)?;
-                let publisher = owned(app, key, request);
-                let (address, sender) = queue.delivery.senders().and_then(|senders| senders.get_key_value(&publisher)).ok_or(PlanError::Unbound { owner: publisher })?;
-                (Some(queue), (address, sender.role.as_str()))
+            (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, _) => {
+                let (principal, message) = (request.principal(), request.message());
+                let service = self.logins.get(&(&principal, message.as_ref())).copied();
+                service.map(Binding::Service).ok_or_else(|| PlanError::Unbound { owner: request.address() })
             }
-            (_, Kind::Queue | Kind::Stream) => (Some(message(owner)?), login),
-            _ => (None, login),
-        };
-        Ok(ServiceBinding { instance, share, message, credential })
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn source(app: &App, key: &Key, request: &Request) -> Address {
-    let outbox = request.queue_role().filter(|role| *role == Role::Sender).and_then(|_| app.publishing_database(key));
-    outbox.and_then(|database| app.address(database)).unwrap_or_else(|| request.address(&app.id, key))
+impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
+    pub fn connect(&self, view: View<'definition>, app: &'definition App, servers: &Servers<'_>) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
+        let connections = self.resolve(view, app).map(|(_, connection, binding)| -> Result<Vec<_>, PlanError> {
+            let binding = binding?;
+            let values = connection.fields.into_iter().filter_map(|field| servers.value(app, &binding, field.property).transpose().map(|value| Ok((field.variable, value?))));
+            values.collect()
+        });
+        let (values, refused): (Vec<_>, Vec<_>) = connections.partition_result();
+        let (unissued, others): (Vec<_>, Vec<_>) = refused.into_iter().partition_map(|error| match error {
+            PlanError::Unissued { producer, values } => Either::Left((producer, values)),
+            error => Either::Right(error),
+        });
+        let unissued = grouped(unissued).into_iter().map(|(producer, values)| PlanError::Unissued { producer, values });
+        NEVec::try_from_vec(others.into_iter().chain(unissued).collect()).map_or_else(|| Ok(values.into_iter().flatten().collect()), Err)
+    }
+
+    pub fn field(&self, view: View<'definition>, app: &'definition App, (key, property): (&Key, Property), servers: &Servers<'_>) -> Result<Option<SecretString>, PlanError> {
+        let has_property = app.connection(key).is_some_and(|connection| connection.fields.iter().any(|field| field.property == property));
+        let binding = self.get(view, app, key)?.filter(|_| has_property).ok_or_else(|| {
+            let resource = app.address(key).unwrap_or_else(|| (&app.id).into());
+            PlanError::unconnected(resource.into(), UnconnectedReason::Property(property))
+        })?;
+        servers.value(app, &binding, property)
+    }
 }

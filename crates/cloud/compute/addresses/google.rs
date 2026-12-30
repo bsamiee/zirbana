@@ -6,13 +6,14 @@ use google_cloud_compute_v1::model::address::{IpVersion, Ipv6EndpointType};
 use google_cloud_compute_v1::model::network_interface::StackType;
 use google_cloud_compute_v1::model::{self, AccessConfig, NetworkInterface, access_config, address, instances};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{NAME_PREFIX, Native, current, resource_path, zone_of};
+use zirbana_accounts::google::compute_engine::{NAME_PREFIX, Native, current, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Kind, Lookup, MutationBatch, Observation, Operation, ProviderError, Refusal, STEP_LIMIT, Scope, Submission, observed_with};
+use zirbana_accounts::{Discovery, Guarantees, Idempotency, Kind, Lookup, MutationBatch, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission, observed_with};
 
 use super::{Address, AddressFamily, Change, Endpoint, Request, SubnetRange, require_interface};
+use crate::attachments::Attachment;
 use crate::machines::Machine;
-use crate::machines::google::{Instances, PROVIDER};
+use crate::machines::google::{AttachedInstance, EXTERNAL_IPV6, Instances, PROVIDER};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +45,7 @@ impl Assignment<'_> {
                 call.set_body(config.set_type(access_config::Type::OneToOneNat).set_or_clear_nat_ip(reserved.address)).submit(self.project).await
             }
             IpAddr::V6(_) => {
-                let config = config.set_type(access_config::Type::DirectIpv6).set_name("External IPv6").set_or_clear_external_ipv_6(reserved.address);
+                let config = config.set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6).set_or_clear_external_ipv_6(reserved.address);
                 let config = config.set_or_clear_external_ipv_6_prefix_length(reserved.prefix_length);
                 self.update(&self.read().await?, NetworkInterface::new().set_stack_type(StackType::Ipv4Ipv6).set_ipv_6_access_configs([config])).await
             }
@@ -70,14 +71,14 @@ impl Assignment<'_> {
 
     async fn vacate(&self, current: &NetworkInterface, config: AccessConfig) -> Result<Option<Operation>, ProviderError> {
         let sent = self.release(current, config).await?;
-        self.project.finish(Some(&sent), "release the interface's ephemeral address", STEP_LIMIT).await.map(|()| None)
+        self.project.finish(Some(&sent), "release the interface's ephemeral address", self.project.limits().step).await.map(|()| None)
     }
 
-    async fn reserved(&self, found: &Observation<Address>, interface: &NetworkInterface, config: Option<&AccessConfig>) -> Result<model::Address, ProviderError> {
-        let id = &found.identity.id;
-        let is_near = found.location.region(PROVIDER).is_some_and(|region| self.machine.location.region(PROVIDER) == Some(region));
+    async fn reserved(&self, address: &Observation<Address>, interface: &NetworkInterface, config: Option<&AccessConfig>) -> Result<model::Address, ProviderError> {
+        let id = &address.identity.id;
+        let is_near = address.location.region(PROVIDER).is_some_and(|region| self.machine.location.region(PROVIDER) == Some(region));
         is_near.ok_or_else(|| PROVIDER.refuse(id, "a machine takes a regional address of its own region"))?;
-        let (reserved, rival) = join(current::<model::Address, _>(self.project, found), reservation(self.project, config)).await;
+        let (reserved, rival) = join(current::<model::Address, _>(self.project, address), reservation(self.project, config)).await;
         let (_, reserved) = reserved?;
         let occupied = "its network interface holds another reserved address, which must be unassigned first";
         rival?.is_none().ok_or_else(|| PROVIDER.refuse(&self.machine.identity.id, Refusal::State(occupied)))?;
@@ -95,6 +96,7 @@ impl Kind<Project> for Address {
     type Native = model::Address;
 
     const ENDPOINT: &'static str = NAME_PREFIX;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<model::Address, ProviderError>> {
         model::Address::list(project, Some("addressType = \"EXTERNAL\"".to_owned()))
@@ -107,6 +109,7 @@ impl Kind<Project> for Address {
 
     fn discover<'scope>(project: &'scope Project, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
         observed_with(
+            project.limits(),
             Self::rows(project, lookup),
             |addresses| Instances::read(project, addresses.iter().flatten().flat_map(|address| &address.users).cloned().collect()),
             |native, instances| ready(observed(project, &native, &instances.unwrap_or_default())),
@@ -119,7 +122,7 @@ impl Kind<Project> for Address {
             (AddressFamily::Ipv6(Some(SubnetRange { subnet, endpoint })), _) => ranged(subnet, endpoint),
             (AddressFamily::Ipv6(None), Some(machine)) => {
                 let (_, instance) = current::<model::Instance, _>(project, machine).await?;
-                let subnet = instance.network_interfaces.first().and_then(|held| held.subnetwork.as_deref());
+                let subnet = instance.network_interfaces.first().and_then(|interface| interface.subnetwork.as_deref());
                 ranged(subnet.ok_or_else(|| ProviderError::incomplete(PROVIDER, &machine.identity.id))?, Endpoint::Machine)
             }
             (AddressFamily::Ipv6(None), None) => return Err(PROVIDER.refuse("an external IPv6 range", Refusal::Invalid("it needs a subnet and an endpoint type, or the machine it is for"))),
@@ -127,9 +130,8 @@ impl Kind<Project> for Address {
         project.insert::<Self, _>(&request, owner, address).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let ip = found.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.identity.id))?;
-        let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
+    async fn apply(project: &Project, address: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (place, ip) = (change.place(), address.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, &address.identity.id))?);
         let assignment = Assignment { project, zone: zone_of(project, &place.machine.location)?, machine: place.machine, interface: require_interface(place, PROVIDER)?, ip };
         let current = assignment.read().await?;
         let config = match ip {
@@ -142,7 +144,7 @@ impl Kind<Project> for Address {
         match (change, config) {
             (Change::Unassign(_), Some(config)) if is_assigned => assignment.release(&current, config).await.map(Some),
             (Change::Assign(_) | Change::Move { .. }, config) if !is_assigned => {
-                let reserved = assignment.reserved(found, &current, config.as_ref()).await?;
+                let reserved = assignment.reserved(address, &current, config.as_ref()).await?;
                 let released = MutationBatch::default().then(config.map(|config| assignment.vacate(&current, config))).await?;
                 released.then([assignment.assign(reserved)]).await.map(|sent| sent.operation)
             }
@@ -154,10 +156,11 @@ impl Kind<Project> for Address {
 fn observed(project: &Project, native: &model::Address, instances: &Instances) -> Result<Observation<Address>, ProviderError> {
     let ip = native.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
     let interface = |instance: &model::Instance| {
-        let reached = |held: &NetworkInterface| held.access_configs.iter().chain(&held.ipv_6_access_configs).any(|config| ip.is_some_and(|ip| is_at(config, ip)));
-        instance.network_interfaces.iter().find(|held| reached(held))?.name.clone()
+        let is_reached = |interface: &NetworkInterface| interface.access_configs.iter().chain(&interface.ipv_6_access_configs).any(|config| ip.is_some_and(|ip| is_at(config, ip)));
+        instance.network_interfaces.iter().find(|interface| is_reached(interface))?.name.clone()
     };
-    let assigned = instances.attachments(project, &native.users, interface);
+    let attachment = |AttachedInstance { machine, location, instance }: AttachedInstance<'_>| Attachment { machine, location, interface: instance.and_then(interface), .. };
+    let assigned = instances.attached(project, &native.users).map(attachment).collect();
     native.observation(matches!(native.status, Some(address::Status::Reserved | address::Status::InUse)), Address { ip, assigned, .. })
 }
 
@@ -169,9 +172,9 @@ fn ranged(subnet: &str, endpoint: Endpoint) -> model::Address {
     model::Address::new().set_ip_version(IpVersion::Ipv6).set_subnetwork(subnet).set_ipv_6_endpoint_type(endpoint)
 }
 
-fn external(config: &AccessConfig) -> Option<&str> { [&config.nat_ip, &config.external_ipv_6].into_iter().flatten().map(String::as_str).find(|held| !held.is_empty()) }
+fn external(config: &AccessConfig) -> Option<&str> { [&config.nat_ip, &config.external_ipv_6].into_iter().flatten().map(String::as_str).find(|address| !address.is_empty()) }
 
-fn is_at(config: &AccessConfig, ip: IpAddr) -> bool { external(config).is_some_and(|held| held.parse::<IpAddr>() == Ok(ip)) }
+fn is_at(config: &AccessConfig, ip: IpAddr) -> bool { external(config).is_some_and(|address| address.parse::<IpAddr>() == Ok(ip)) }
 
 async fn reservation(project: &Project, config: Option<&AccessConfig>) -> Result<Option<model::Address>, ProviderError> {
     match config.and_then(external) {

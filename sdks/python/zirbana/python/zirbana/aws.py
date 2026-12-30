@@ -4,23 +4,25 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-import zirbana
-
-lazy from typing import NotRequired
+lazy import zirbana
 lazy from zirbana._lists import ListOf
+lazy from typing import Literal, NotRequired, TypedDict
 
 __all__ = [
     "Ec2",
+    "Efs",
     "Launch",
     "ObjectStorage",
     "Rds",
     "Route53",
     "S3",
     "SecretsManager",
+    "Throughput",
+    "ThroughputProvisioned",
     "Vpc",
     "ec2",
+    "efs",
     "object_storage",
     "rds",
     "route53",
@@ -30,8 +32,7 @@ __all__ = [
 ]
 
 
-
-class Launch(TypedDict):
+class Launch(TypedDict, closed=True):
     """Image and network of an EC2 instance to create."""
 
     ami: str
@@ -44,6 +45,16 @@ class Launch(TypedDict):
     """Name of an existing EC2 key pair to admit beside the engine's own key."""
     subnet: NotRequired[str]
     """An existing subnet ID. Leave it out when a declared subnet lists this machine."""
+
+
+type Throughput = Literal["elastic", "bursting"] | ThroughputProvisioned
+"""Throughput mode of an EFS filesystem."""
+
+
+class ThroughputProvisioned(TypedDict, closed=True):
+    """Hold a fixed throughput in MiB per second."""
+
+    provisioned: int
 
 
 class Ec2(Declaration):
@@ -76,23 +87,74 @@ def ec2(
     )
 
 
-class Rds(Declaration):
-    """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams."""
+class Efs(Declaration):
+    """Amazon EFS filesystem in an AWS region. It grows and shrinks with its files."""
 
     __slots__ = ()
 
 
-def rds(*, class_: str, region: str, credential: str | None = None, security_groups: ListOf[str] | None = None) -> Rds:
-    """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams.
+def efs(
+    *,
+    region: str,
+    adopt: str | None = None,
+    automatic_backups: bool | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    mark: str | None = None,
+    security_groups: ListOf[str] | None = None,
+    subnets: ListOf[str] | None = None,
+    throughput: Throughput | None = None,
+    zone: str | None = None,
+) -> Efs:
+    """Amazon EFS filesystem in an AWS region. It grows and shrinks with its files.
 
     Args:
-        class_: The RDS database instance class.
         region: The AWS region.
+        adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
+        automatic_backups: Daily backups that AWS keeps and charges for. Omit to leave them to AWS, which makes them for a filesystem in a single `zone`. The `backup` of an environment is separate and writes archives of its own.
+        credential: Credential variable prefix for the AWS account.
+        existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+        security_groups: IDs of existing security groups, whose rules decide who connects to the filesystem. Leave it out when declared subnets list the machines that mount it.
+        subnets: IDs of existing subnets to mount the filesystem from, one per Availability Zone. Leave it out when declared subnets list the machines that mount it.
+        throughput: Throughput of the filesystem. Defaults to `elastic`.
+        zone: An Availability Zone in that region that alone keeps the files. Omit to keep them in several zones.
+    """
+    return build(
+        Efs,
+        {
+            "region": region,
+            "adopt": adopt,
+            "automaticBackups": automatic_backups,
+            "credential": credential,
+            "existing": existing,
+            "mark": mark,
+            "securityGroups": security_groups,
+            "subnets": subnets,
+            "throughput": throughput,
+            "zone": zone,
+        },
+        tag="aws.efs",
+    )
+
+
+class Rds(Declaration):
+    """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files."""
+
+    __slots__ = ()
+
+
+def rds(*, region: str, class_: str, credential: str | None = None, security_groups: ListOf[str] | None = None) -> Rds:
+    """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files.
+
+    Args:
+        region: The AWS region.
+        class_: The RDS database instance class.
         security_groups: IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. Omit to use the default group of the VPC, which admits its own members alone.
     """
     return build(
         Rds,
-        {"class": class_, "region": region, "credential": credential, "securityGroups": security_groups},
+        {"region": region, "class": class_, "credential": credential, "securityGroups": security_groups},
         tag="aws.rds",
     )
 

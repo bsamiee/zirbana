@@ -56,22 +56,16 @@ impl Runtime {
     }
 
     pub(crate) fn assert_typed(self, project: &Path, stems: &[impl AsRef<str>]) -> io::Result<()> {
-        let (checker, options): (_, &[&str]) = match self {
-            Self::TypeScript => (concat!(env!("CARGO_MANIFEST_DIR"), "/../../../node_modules/.bin/tsc"), &[
-                "--noEmit",
-                "--strict",
-                "--exactOptionalPropertyTypes",
-                "--module",
-                "nodenext",
-                "--allowImportingTsExtensions",
-                "--types",
-                "node",
-                "--pretty",
-                "false",
-            ]),
-            Self::Python => ("ty", &["check", "--project", ROOT, "--extra-search-path", PYTHON_PACKAGES]),
+        let files = stems.iter().map(|stem| project.join(self.filename(stem.as_ref()))).collect_vec();
+        let output = match self {
+            Self::TypeScript => {
+                let (root, settings) = (Path::new(ROOT), self.project()?);
+                let options = json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": { "types": ["node"] }, "files": files });
+                fs_err::write(settings.path().join("tsconfig.json"), options.to_string())?;
+                Command::new(root.join("node_modules/.bin/tsc")).args(["--pretty", "false", "-p"]).arg(settings.path()).output()?
+            }
+            Self::Python => Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path", PYTHON_PACKAGES]).args(files).output()?,
         };
-        let output = Command::new(checker).args(options).args(stems.iter().map(|stem| project.join(self.filename(stem.as_ref())))).output()?;
         assert!(output.status.success(), "{}", output_text(&output));
         Ok(())
     }
@@ -89,15 +83,15 @@ impl Runtime {
         read_evaluation(written.path())
     }
 
-    pub(crate) fn evaluate_statements(self, statements: &str) -> Result<Value, Failure> {
-        let names = "app, backend, bucket, environment, grant, json, local, node, postgres, queue, route";
+    pub(crate) fn evaluate_statements(self, statements: &str) -> Result<(Value, BTreeMap<String, (String, usize)>), Failure> {
+        let names = "app, backend, bucket, environment, grant, granted, json, local, node, override, postgres, queue, route";
         let import = match self {
             Self::TypeScript => format!("import {{ {names} }} from 'zirbana';"),
             Self::Python => format!("from zirbana import {names}"),
         };
         let project = self.project()?;
         fs_err::write(project.path().join(self.filename("backend")), format!("{import}\n{statements}\n"))?;
-        self.evaluate(project.path(), "backend").map(|(document, _)| document)
+        self.evaluate(project.path(), "backend")
     }
 }
 
@@ -238,8 +232,11 @@ impl<'schema> Program<'schema> {
             None if built(node).is_some_and(|function| returned.get(function) == Some(&1)) => Order::Declaration,
             None => Order::Option,
         };
+        let required = record.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect_vec();
+        let mut options = fields.iter().filter(|(key, node)| order(key, node) == Order::Option && node.get(EXTENSION).is_none_or(|word| word != "version"));
+        let has_options_first = matches!(language, Runtime::TypeScript) && options.any(|(key, _)| required.contains(key));
         let stated = fields.iter().filter(|(_, node)| node.get(EXTENSION).is_none_or(|word| word != "version")).filter_map(|(&key, &node)| Some((order(key, node), key, node, given.get(key)?)));
-        let (arguments, options): (Vec<_>, Vec<_>) = stated.sorted_by_key(|(rank, ..)| *rank).partition_map(|(rank, key, node, held)| {
+        let (arguments, options): (Vec<_>, Vec<_>) = stated.sorted_by_key(|(rank, ..)| (has_options_first && *rank == Order::Declaration, *rank)).partition_map(|(rank, key, node, held)| {
             let place = format!("{place}/{key}");
             match rank {
                 Order::Declaration => (),
@@ -259,12 +256,14 @@ impl<'schema> Program<'schema> {
             Runtime::TypeScript if !options.is_empty() => vec![format!("{{ {} }}", options.join(", "))],
             _ => options,
         };
+        let (leading, held) = arguments.split_at(positional.iter().filter(|key| given.get(**key).is_some()).count());
+        let written = if has_options_first { [leading, &options, held].concat() } else { [leading, held, &options].concat() };
 
         for (key, _) in fields.iter().filter(|(_, node)| role(node, "copied").is_some()) {
             let copied = self.document.pointer_mut(&format!("{place}/{key}")).and_then(Value::as_object_mut);
             copied.into_iter().for_each(|source| source.retain(|held, _| !fields.contains_key(held.as_str())));
         }
-        format!("\n{}({})", language.function(name), [arguments, options].concat().join(", "))
+        format!("\n{}({})", language.function(name), written.join(", "))
     }
 
     fn find_tagged_variant(&self, tag: &str) -> Option<&'schema Value> {
@@ -284,6 +283,37 @@ impl<'schema> Program<'schema> {
     }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn spellings() -> Result<(schemars::Schema, Value), Failure> {
+    let rule = |tag: &str| {
+        let payload = json!({ "properties": { "in": { "type": "string" } }, "required": ["in"] });
+        json!({ "x-builder": { "builder": ["in"] }, "properties": { tag: payload }, "required": [tag] })
+    };
+    let partition = |variant: &str, every: &str| json!({ "title": variant, "properties": { "every": { "type": every } }, "required": ["every"] });
+    let port = json!({ "anyOf": [{ "title": "Name", "type": "string" }, { "title": "Number", "type": "integer" }] });
+    let ports = json!({ "anyOf": [port, { "title": "List", "type": "array", "items": port }] });
+    let schema = json!({
+        "title": "Backend",
+        "x-builder": { "builder": ["max-size"] },
+        "properties": {
+            "2fa": { "type": "boolean" }, "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" },
+            "partitions": { "items": { "$ref": "#/$defs/Partition" } },
+            "delivery": { "$ref": "#/$defs/Delivery" }, "ports": ports, "labels": { "type": "object", "additionalProperties": ports },
+            "rules": { "items": { "$ref": "#/$defs/Rule" } }, "window": { "$ref": "#/$defs/Window" }
+        },
+        "required": ["max-size"],
+        "$defs": {
+            "Delivery": { "anyOf": [rule("github")] }, "Partition": { "anyOf": [partition("Time", "string"), partition("Count", "integer")] },
+            "Rest": { "type": "object" }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
+            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
+        }
+    });
+    let (partitions, rules) = (json!([{ "every": "1d" }, { "every": 7 }]), json!([{ "delete": { "in": "a" } }, { "none": { "in": "b" } }]));
+    let document = json!({ "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": rules, "partitions": partitions, "ports": ["http", 7], "labels": { "a": ["http", 7], "b": "http" }, "delivery": { "github": { "in": "c" } } });
+    Ok((schema.try_into()?, document))
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn read_evaluation(written: &Path) -> Result<(Value, BTreeMap<String, (String, usize)>), Failure> {
@@ -291,6 +321,17 @@ pub(crate) fn read_evaluation(written: &Path) -> Result<(Value, BTreeMap<String,
     let sites = zirbana::decoding::read::<Vec<(Vec<Value>, String, usize)>>(&fs_err::read(written.join("positions.json"))?)?;
     let place = |steps: Vec<Value>| steps.iter().fold(String::new(), |above, step| format!("{above}/{}", step.as_str().map_or_else(|| step.to_string(), str::to_owned)));
     Ok((document, sites.into_iter().map(|(steps, file, line)| (place(steps), (file, line))).collect()))
+}
+
+pub(crate) fn assert_lines(sites: &BTreeMap<String, (String, usize)>, folder: &Path, starts: [(&str, &str); 3]) -> io::Result<()> {
+    let line = |(file, start): (&str, &str)| {
+        let text = fs_err::read_to_string(folder.join(file))?;
+        Ok(text.lines().position(|line| line.trim_start().starts_with(start)).map(|index| (file.to_owned(), index + 1)))
+    };
+    let wanted = starts.into_iter().map(line).collect::<io::Result<Vec<_>>>()?;
+    let written = ["/local/instances/0", "/environments/0", ""].map(|place| sites.get(place).cloned());
+    assert_eq!(written.as_slice(), wanted, "a record stands where its builder was called, inside a function as well");
+    Ok(())
 }
 
 pub(crate) fn output_text(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }

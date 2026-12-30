@@ -1,25 +1,29 @@
-use core::{mem::DropGuard, net::Ipv4Addr, time::Duration};
-use std::collections::HashMap;
+use core::net::Ipv4Addr;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use bollard::models::{ContainerCreateBody, ContainerSummary, HostConfig, Volume};
+use futures::future::OptionFuture;
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use tokio::runtime::Handle;
 use zirbana::names::Name;
-use zirbana_docker::containers::ports::{PublishedPort, publish, served};
-use zirbana_docker::containers::{id_of, is_running, labels};
+use zirbana_docker::containers::Container;
+use zirbana_docker::ports::{PublishedPort, publish};
 use zirbana_docker::{ContainerSpec, DockerError, Gateway, Label, Project, expiry::Lifetime};
-use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::POOLER_PORT;
 use zirbana_valkey::Changes;
 
-use super::containers::{ServiceLifetime, specs};
-use super::traefik::Overwrites;
-use super::{ServiceTarget, object_storage, valkey};
+use super::containers::{ServiceHost, ServiceLifetime, specs};
+use super::{ServiceEngine, ServiceTarget, members, object_storage, valkey};
 use crate::DeploymentError;
 use crate::changes::operation_timeout;
 use crate::host::ownership::{Component, ServiceRole, WorkloadLabel, labelled};
-use crate::state::record::{Instance, InstanceRecord};
+use crate::state::record::{Engine, InstanceRecord, Member, MemberRecord};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const AWAITING_ARCHIVE: [&str; 3] = ["wal_level=logical", "archive_mode=on", "archive_command="];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,7 +54,8 @@ impl ServiceTarget<'_> {
     }
 
     pub(crate) async fn occupants(self) -> Result<Occupants, DeploymentError> {
-        let Self { docker, project, stored: InstanceRecord { name, instance }, .. } = self;
+        let Self { docker, project, stored, .. } = self;
+        let name = stored.name;
         let volume = self.volume();
         let engine = self.stored.ownership()?.engine.to_string();
         let [server, pooler] = [ServiceRole::Server, ServiceRole::Pooler].map(|role| Some(Component::Service { instance: name.clone(), role }));
@@ -58,11 +63,11 @@ impl ServiceTarget<'_> {
         let (listed, current, consumers) = tokio::join!(docker.project_containers(project), docker.container(&canonical), docker.volume_consumers(&volume));
         let (listed, current, consumers) = (listed?, current?, consumers?);
         let helper = current.as_ref().filter(|held| {
-            Self::is_isolated(project, name, labels(held))
-                && labelled(labels(held), WorkloadLabel::ServiceEngine) == Some(engine.as_str())
-                && held.mounts.iter().flatten().any(|mount| mount.name.as_ref() == Some(&volume))
+            Self::is_isolated(project, name, held.labels())
+                && labelled(held.labels(), WorkloadLabel::ServiceEngine) == Some(engine.as_str())
+                && held.inspection.mounts.iter().flatten().any(|mount| mount.name.as_ref() == Some(&volume))
         });
-        let helper = helper.map(id_of).transpose()?;
+        let helper = helper.map(|held| held.id.as_str());
         let holds = |held: &ContainerSummary| {
             labelled(held.labels.as_ref(), WorkloadLabel::ServiceEngine) == Some(engine.as_str())
                 && Component::read(held.labels.as_ref()) == server
@@ -76,7 +81,7 @@ impl ServiceTarget<'_> {
             (_, Some(other)) => return Err(self.occupied(other.id.as_deref().unwrap_or(&canonical))),
             (Some(server), None)
                 if current.as_ref().is_some_and(|held| {
-                    held.id == server.id && is_running(held) && served(held).any(|port| port.port.is_some() && instance.ports.get(&port.container.number) == port.port.as_ref())
+                    server.id.as_ref() == Some(&held.id) && held.is_running() && held.served().any(|port| port.port.is_some() && stored.member.ports.get(&port.container.number) == port.port.as_ref())
                 }) =>
                 Reach::Answering,
             (Some(_), None) => Reach::Running,
@@ -88,6 +93,7 @@ impl ServiceTarget<'_> {
     fn occupied(self, id: &str) -> DeploymentError { DeploymentError::Unsupported { target: self.stored.name.clone(), reason: format!("container {id} is using volume {}", self.volume()) } }
 
     async fn vacate(self, Occupants { containers, .. }: &Occupants) -> Result<(), DeploymentError> {
+        OptionFuture::from(self.stored.member.slot.is_some().then(|| members::dismiss(members::machine_of(self.docker), self.project, self.stored.name))).await.transpose()?;
         Ok(self.docker.remove_each(self.project, containers.iter().map(String::as_str), self.bound).await?)
     }
 
@@ -100,12 +106,13 @@ impl ServiceTarget<'_> {
         }
     }
 
-    pub(crate) async fn dispose(self, share: &str) -> Result<(), DeploymentError> {
-        match self.stored.ownership()?.engine {
-            ServiceEngine::Postgres => super::postgres::discard(self, [share]).await,
-            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => object_storage::dispose(self, share).await,
-            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::change(self, &Changes { retired_namespaces: vec![share], erased_namespaces: vec![share], .. }).await,
-            engine => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: format!("{engine} keeps no data of its own") }),
+    pub(crate) async fn discard(self, shares: BTreeSet<&str>) -> BTreeMap<&str, Result<(), DeploymentError>> {
+        match self.stored.ownership().map(|ownership| &ownership.engine) {
+            Ok(Engine::Postgres(_)) => alike(&shares, super::postgres::discard(self, &shares).await),
+            Ok(Engine::ObjectStorage(_)) => stream::iter(shares).map(async |share| (share, object_storage::dispose(self, share).await)).buffer_unordered(self.bound.get()).collect().await,
+            Ok(Engine::KeyValue(_)) => alike(&shares, valkey::change(self, &Changes { retired_namespaces: shares.clone(), erased_namespaces: shares.clone(), .. }).await),
+            Ok(engine @ Engine::ReverseProxy) => alike(&shares, Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: format!("{engine} keeps no data of its own") })),
+            Err(unrecorded) => alike(&shares, Err(unrecorded.into())),
         }
     }
 
@@ -120,53 +127,42 @@ impl ServiceTarget<'_> {
     // --- [ISOLATION]
 
     async fn alone<T>(self, occupants: &Occupants, work: impl AsyncFnOnce(ServiceTarget<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let Self { docker, stored: InstanceRecord { name, instance }, .. } = self;
+        let Self { docker, stored, .. } = self;
         let spec = self.isolated(docker.daemon().await?.gateway)?;
         self.vacate(occupants).await?;
-        let runtime = Handle::current();
-        let id = DropGuard::new(docker.create(&spec).await?, |id| {
-            let client = docker.clone();
-            docker.release_later(&runtime, async move {
-                client.stop_and_remove(&id).await.unwrap_or_else(|error| tracing::warn!(%error, %id, "could not retire the isolated server"));
-            });
-        });
-        let worked = async {
-            docker.populate(&spec, &id).await?;
-            if let Some((consumer, _)) = docker.volume_consumers(&self.volume()).await?.into_iter().find(|(_, active)| *active) {
-                return Err(self.occupied(&consumer));
-            }
-            docker.start(&spec, &id).await?;
-            let started = docker.container(&id).await?.ok_or_else(|| DockerError::Missing { subject: format!("container {}", spec.name) })?;
-            let ports = served(&started).filter_map(|published| Some((published.container.number, published.port?))).collect();
-            work(ServiceTarget { stored: InstanceRecord { name, instance: &Instance { ports, ..instance.clone() } }, ..self }).await
+        let serving = async |started: &Container| {
+            let ports = started.served().filter_map(|published| Some((published.container.number, published.port?))).collect();
+            work(ServiceTarget { stored: MemberRecord { member: &Member { ports, ..stored.member.clone() }, ..stored }, ..self }).await
         };
-        let result = DeploymentError::cleaned(worked.await, docker.stop_and_remove(&id).await.map_err(DeploymentError::from));
-        drop(DropGuard::dismiss(id));
-        result
+        docker.isolated(&spec, serving).await
     }
 
     fn isolated(self, gateway: Gateway) -> Result<ContainerSpec, DeploymentError> {
-        let Self { project, stored: InstanceRecord { name, instance }, .. } = self;
-        let service = self.service(ServiceLifetime::Durable, Overwrites::Refused)?;
+        let Self { project, stored, .. } = self;
+        let InstanceRecord { name, instance } = *stored;
+        let service = self.service(ServiceLifetime::Durable, &[])?;
         let engine = service.engine;
         let missing = || DeploymentError::from(DockerError::missing(format!("container of {name}")));
-        let server = specs(project, vec![service], &[], gateway, ServiceLifetime::Durable)?.into_iter().flatten().next().ok_or_else(missing)?;
-        let ports = instance.ports.keys().filter(|&&port| engine != ServiceEngine::Postgres || port != POOLER_PORT);
+        let server = specs(project, ServiceHost { gateway, lifetime: ServiceLifetime::Durable, .. }, vec![service], &[])?.into_iter().flatten().next().ok_or_else(missing)?;
+        let ports = engine.ports().iter().filter(|&&port| port != POOLER_PORT);
         let published = publish(ports.map(|&port| PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), None)));
-        let lifetime = expiring(project, operation_timeout(&instance.address(name)))?;
-        let labels = server.body.labels.into_iter().flatten().chain(lifetime).chain([(project.namespace.key(Label::Invocation), server.name.clone())]);
+        let within = SignedDuration::try_from(operation_timeout(&instance.address(name))).unwrap_or(SignedDuration::MAX);
+        let lifetime = Lifetime::new(within, false)?;
+        let labels = server.body.0.labels.into_iter().flatten().chain([(project.namespace.key(Label::Invocation), server.name.clone())]);
+        let awaiting = (engine == ServiceEngine::Postgres).then_some(AWAITING_ARCHIVE).into_iter().flatten().flat_map(|setting| ["-c".to_owned(), setting.to_owned()]);
         let body = ContainerCreateBody {
+            cmd: server.body.0.cmd.map(|command| command.into_iter().chain(awaiting).collect()),
             exposed_ports: Some(published.keys().cloned().sorted().collect()),
             labels: Some(labels.collect()),
-            host_config: Some(HostConfig { network_mode: None, port_bindings: Some(published), restart_policy: None, ..server.body.host_config.unwrap_or_default() }),
+            host_config: Some(HostConfig { network_mode: None, port_bindings: Some(published), restart_policy: None, ..server.body.0.host_config.unwrap_or_default() }),
             networking_config: None,
-            ..server.body
+            ..server.body.0
         };
-        Ok(ContainerSpec { body, ..server })
+        Ok(ContainerSpec { body: body.into(), ..server }.expiring(lifetime, lifetime.after(Timestamp::now())))
     }
 }
 
-fn expiring(project: &Project, within: Duration) -> Result<HashMap<String, String>, DockerError> {
-    let lifetime = Lifetime::new(SignedDuration::try_from(within).unwrap_or(SignedDuration::MAX), false)?;
-    Ok(lifetime.labels(&project.namespace, lifetime.after(Timestamp::now())))
+pub(crate) fn alike<'share>(shares: &BTreeSet<&'share str>, outcome: Result<(), DeploymentError>) -> BTreeMap<&'share str, Result<(), DeploymentError>> {
+    let outcome = outcome.map_err(Arc::new);
+    shares.iter().map(|&share| (share, outcome.clone().map_err(DeploymentError::from))).collect()
 }

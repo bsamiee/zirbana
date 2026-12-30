@@ -4,42 +4,60 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-import zirbana
-
-lazy from typing import NotRequired
+lazy import zirbana
 lazy from zirbana._lists import ListOf
+lazy from typing import NotRequired, TypedDict
 
 __all__ = [
     "CloudSql",
     "Compute",
     "Dns",
+    "Filestore",
     "Launch",
+    "Location",
+    "LocationRegion",
+    "LocationZone",
     "SecretManager",
     "Storage",
     "Vpc",
     "cloud_sql",
     "compute",
     "dns",
+    "filestore",
     "secret_manager",
     "storage",
     "vpc",
 ]
 
 
-
-class Launch(TypedDict):
+class Launch(TypedDict, closed=True):
     """Image and network of a Compute Engine instance to create."""
 
-    externalIp: NotRequired[bool]
-    """Assign a public IPv4 address."""
     image: str
     """The source image resource path for the boot disk."""
+    externalIp: NotRequired[bool]
+    """Assign a public IPv4 address."""
     network: NotRequired[str]
     """An existing network resource path. Omit when a subnetwork identifies its network."""
     subnetwork: NotRequired[str]
     """An existing subnetwork resource path. Leave it out when a declared subnet lists this machine."""
+
+
+type Location = LocationRegion | LocationZone
+"""Region or zone that keeps the files of a Filestore instance."""
+
+
+class LocationRegion(TypedDict, closed=True):
+    """Keep the files in several zones of a region, such as `europe-west3`."""
+
+    region: str
+
+
+class LocationZone(TypedDict, closed=True):
+    """Keep the files in one zone, such as `europe-west3-a`."""
+
+    zone: str
 
 
 class Compute(Declaration):
@@ -50,30 +68,84 @@ class Compute(Declaration):
 
 def compute(
     *,
-    machine_type: str,
     project: str,
     zone: str,
+    machine_type: str,
     credential: str | None = None,
     launch: Launch | None = None,
 ) -> Compute:
     """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
-        machine_type: The Compute Engine machine type name.
         project: The Google Cloud project ID.
         zone: The Compute Engine zone.
+        machine_type: The Compute Engine machine type name.
         credential: Credential variable prefix for Google Cloud.
         launch: Image and network of the instance to create.
     """
     return build(
         Compute,
-        {"machineType": machine_type, "project": project, "zone": zone, "credential": credential, "launch": launch},
+        {"project": project, "zone": zone, "machineType": machine_type, "credential": credential, "launch": launch},
         tag="google.compute",
     )
 
 
+class Filestore(Declaration):
+    """Filestore instance in a Google Cloud project."""
+
+    __slots__ = ()
+
+
+def filestore(
+    *,
+    project: str,
+    location: Location,
+    adopt: str | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    iops: int | None = None,
+    mark: str | None = None,
+    network: str | None = None,
+    reserved_range: str | None = None,
+    size: zirbana.Size | None = None,
+    tier: str | None = None,
+) -> Filestore:
+    """Filestore instance in a Google Cloud project.
+
+    Args:
+        project: The Google Cloud project ID.
+        location: Region or zone that keeps the files.
+        adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
+        credential: Credential variable prefix for Google Cloud.
+        existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        iops: Provisioned IOPS, for a tier and size that take them. Omit to let the size decide.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+        network: An existing network resource path to mount the instance from. Leave it out when a declared network holds the machines that mount it.
+        reserved_range: Name of an allocated address range for private services access. Omit to peer the instance with the network directly.
+        size: Capacity. Required for a new instance. A larger size grows it.
+        tier: Service tier as Google names it, such as `ENTERPRISE`. Omit for the regional tier in a region and the zonal one in a zone.
+    """
+    return build(
+        Filestore,
+        {
+            "project": project,
+            "location": location,
+            "adopt": adopt,
+            "credential": credential,
+            "existing": existing,
+            "iops": iops,
+            "mark": mark,
+            "network": network,
+            "reservedRange": reserved_range,
+            "size": size,
+            "tier": tier,
+        },
+        tag="google.filestore",
+    )
+
+
 class CloudSql(Declaration):
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams."""
+    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
 
     __slots__ = ()
 
@@ -86,7 +158,7 @@ def cloud_sql(
     admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
 ) -> CloudSql:
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams.
+    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
 
     Args:
         project: The Google Cloud project ID.

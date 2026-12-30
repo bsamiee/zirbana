@@ -1,43 +1,54 @@
-use core::assert_matches;
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use core::{assert_matches, iter};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use bollard::models::ExecConfig;
+use bollard::models::{ContainerSummary, ExecConfig};
 use itertools::Itertools;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
+use rcgen::generate_simple_self_signed;
 use rstest::rstest;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
+use sysexits::ExitCode;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
-use zirbana::reference::{Address, Segment};
-use zirbana_deployment::host::ownership::{Component, NAMESPACE, checkout, checkout_name};
+use zirbana::literal;
+use zirbana::reference::Address;
+use zirbana_deployment::host::ownership::{Component, NAMESPACE, checkout_name};
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::host::progress::{Current, Phase, Session};
-use zirbana_docker::DockerError;
-use zirbana_docker_tests::Object;
-use zirbana_placement::catalog::ServiceEngine;
+use zirbana_deployment::host::progress::{Current, External, Session};
+use zirbana_deployment::requests::workloads::{Status, WorkloadHistory, WorkloadRun};
+use zirbana_deployment::state::checkouts::{self, BranchedDatabase};
+use zirbana_deployment::state::copies::{CopiedResource, CopySource, DataCopy, PublishedCopy};
+use zirbana_docker::containers::names;
+use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::installation::{POOLER_PORT, PORT};
+use zirbana_state_tests::holder;
 use zirbana_telemetry::storage::{BatchFilter, Page, Query, Trace};
 use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryStore};
+use zirbana_valkey::container::{Certificate, Container, ServerConfig, Storage};
+use zirbana_valkey::{ADMINISTRATOR, Access, Engine, Login, Scope, TLS_PORT, key_prefix};
 
-use crate::support::checkout::{Checkout, Up, serving, whole};
+use crate::support::checkout::{Checkout, Up, httpd, page, printing, serving, whole, with};
 use crate::support::endpoint::local_docker;
-use crate::support::services::recorded_port;
-use crate::support::{BUSYBOX, own, own_project, session_on, succeeded, unique};
+use crate::support::fixtures::until;
+use crate::support::services::{credential, database_server, postgres, recorded_port};
+use crate::support::stores::login;
+use crate::support::{BUSYBOX, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const HANGS: &str = "exec sleep 600";
 
 const NOTES: &str = "app:notes/process:web";
 
@@ -58,528 +69,247 @@ const SHOP: &str = "app:shop/process:web";
 
 const SITE: &str = "app:site/process:web";
 
-const START: &str = "exec httpd -f -p 8080 -h /shop";
-
 const WITHIN: Duration = Duration::from_secs(30);
-
-const WORKER: &str = "app:worker/process:web";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-pub(super) fn site(trial: &Checkout, page: &str) -> Result<Value, Box<dyn Error>> {
-    own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{}/*", trial.project))])?;
-    let public = trial.root.path().join("public");
-    fs_err::create_dir(&public)?;
-    fs_err::write(public.join("index.html"), page)?;
-    Command::new("git").args(["init", "--quiet"]).arg(trial.root.path()).status()?.exit_ok()?;
-    Ok(json!({ "id": "app:site", "source": { "files": { "folder": "public" } } }))
-}
-
-fn httpd() -> Value { json!({ "entry": ["httpd", "-f", "-p", "8080", "-h", "/srv"], "port": 8080, "keep": { "stop": { "signal": "KILL" } } }) }
-
-pub(super) fn printing(name: &str, page: &str) -> Value {
-    json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "files": { "/srv/index.html": page }, "processes": { "web": httpd() } })
-}
-
-fn with(app: &Value, fields: &Value) -> Value { [app, fields].into_iter().filter_map(Value::as_object).flatten().map(|(name, value)| (name.clone(), value.clone())).collect() }
-
-fn compiling(trial: &Checkout, files: &[(&str, &str)]) -> Result<Value, Box<dyn Error>> {
-    own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{}/*", trial.project))])?;
-    let recipe = format!("FROM {BUSYBOX}\nCOPY . /shop\nRUN sh /shop/build.sh\nCMD [\"sh\", \"/shop/start.sh\"]\n");
-    fs_err::create_dir(trial.root.path().join("shop"))?;
-    let common = [("Dockerfile", recipe.as_str()), ("build.sh", "echo first > /shop/index.html"), ("start.sh", START)];
-    common.iter().chain(files).try_for_each(|(name, text)| write(trial, &format!("shop/{name}"), text))?;
-    let web = json!({ "port": 8080, "keep": { "ready": { "http": "/", "within": "3s" }, "stop": { "signal": "KILL" } } });
-    Ok(json!({ "id": "app:shop", "source": { "dockerfile": { "path": "shop/Dockerfile" } }, "processes": { "web": web } }))
-}
-
-fn write(trial: &Checkout, file: &str, text: &str) -> std::io::Result<()> { fs_err::write(trial.root.path().join(file), text) }
-
-fn update<'session>(session: &'session Session, component: &Address) -> Option<&'session Phase> { session.components.get(component)?.update.as_ref() }
-
-pub(super) async fn page(session: &Session, process: &str) -> Result<String, Box<dyn Error>> {
-    let port = serving(session, process)?.ports.first().ok_or("the process serves no port")?;
-    Ok(reqwest::get(format!("http://{}/", port.host)).await?.error_for_status()?.text().await?)
-}
-
-async fn components(trial: &Checkout) -> Result<BTreeSet<Address>, DockerError> {
-    let containers = trial.docker.project_containers(&trial.project).await?;
-    Ok(containers.iter().filter_map(|container| Component::read(container.labels.as_ref())).map(|component| Address::from(&component)).collect())
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [ACCOUNTS]
-
-#[rstest]
-#[case::suppliers_of_a_cached_image(|trial: &Checkout, sealed: &Value| Ok(json!({ "apps": [printing("site", trial.backend.as_ref())], "secrets": { "suppliers": sealed } })))]
-#[case::application_of_a_static_site(|trial: &Checkout, sealed: &Value| {
-    let telemetry = json!({ "endpoint": "http://collector.example:4318", "headers": { "authorization": "COLLECTOR_LOGIN" } });
-    Ok(json!({ "apps": [site(trial, trial.backend.as_ref())?], "secrets": { "application": sealed }, "telemetry": telemetry }))
-})]
-#[tokio::test]
-async fn an_app_starts_without_the_account_it_takes_nothing_from(#[case] declare: fn(&Checkout, &Value) -> Result<Value, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "accounts")?;
-    trial.define(&declare(&trial, &json!({ "sealedFile": { "file": "absent.age", "identity": { "file": "absent.identity" } } }))?)?;
-    let up = trial.up().await?;
-    whole(&up.session)?;
-    assert_eq!(page(&up.session, SITE).await?, trial.backend.as_ref());
-    up.interrupted().await
-}
-
-// --- [SHARING]
+// --- [TERMINALS]
 
 #[tokio::test]
-async fn exec_from_an_app_folder_reuses_the_database_of_an_up_at_the_project_root() -> Result<(), Box<dyn Error>> {
-    let docker = local_docker().await?;
-    let trial = Checkout::new(&docker, "up")?;
-    let notes = json!({
-        "id": "app:notes", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": { "structure": "./schema" } } },
-        "processes": { "seed": { "entry": ["sh", "-c", SEED], "run": { "seed": "db" }, "env": { "DATABASE_URL": { "output": { "from": "app:notes/database:db", "field": "poolUrl" } } } } }
-    });
-    trial.define(&json!({ "apps": [site(&trial, "served")?, notes] }))?;
-    fs_err::create_dir(trial.root.path().join("schema"))?;
-    write(&trial, "schema/greeting.sql", "create table greeting (word text);")?;
-    let (definition, evaluations) = (trial.root.path().join("backend.ts"), trial.home.path().join("evaluations"));
-    let counting = format!("import {{ appendFileSync }} from 'node:fs';\nappendFileSync({}, '.');\n{}", json!(evaluations), fs_err::read_to_string(&definition)?);
-    fs_err::write(definition, counting)?;
-    let held = async || Ok::<_, DockerError>(docker.project_containers(&trial.project).await?.into_iter().filter_map(|container| container.id).collect::<BTreeSet<_>>());
+async fn sessions_of_two_terminals_share_what_both_start_and_leave_nothing_but_data_once_the_last_is_killed() -> Result<(), Box<dyn Error>> {
+    const CARTS: &str = "instance:carts";
+    const WORKER: &str = "app:worker/process:web";
+    let trial = Checkout::new(&local_docker().await?, "terminals")?;
+    let apps = ["site", "notes", "worker"].map(|name| with(printing(name, name), &json!({ "resources": { "carts": { "kv": {} } } })));
+    trial.define(&json!({ "apps": apps, "local": { "instances": [{ "service": "kv", "id": CARTS }] } }))?;
+    let running = async || Ok::<_, Box<dyn Error>>(trial.components().await?.into_keys().collect::<Vec<_>>());
+    let mut session = trial.session_process().await?;
 
-    let mut session = session_on(trial.home.path(), &docker, false).await?;
-    let up = Up::start(&mut trial.engine(&["up"])?).await?;
-    whole(&up.session)?;
-    assert_eq!((page(&up.session, SITE).await?.as_str(), fs_err::read_to_string(evaluations)?.as_str()), ("served", "."), "the built site, and evaluations of the definition");
-    let serving = held().await?;
-    let services = trial.state().await?.services;
-    let server = services.instances.values().filter(|node| node.ports.contains_key(&PORT)).exactly_one().map_err(|servers| format!("expected one PostgreSQL server, found {}", servers.count()))?;
+    let first = Up::start(&mut trial.engine(&["up", "app:site", "app:notes"])?).await?;
+    whole(&first.session)?;
+    assert_eq!(running().await?, [NOTES, SITE, CARTS], "what one terminal named, with its server");
+    let second = Up::start(&mut trial.engine(&["up", "app:site", "app:worker"])?).await?;
+    whole(&second.session)?;
+    assert_eq!(running().await?, [NOTES, SITE, WORKER, CARTS], "beside a terminal that uses the same server");
 
-    let printed = succeeded(
-        trial.engine(&["exec", "app:notes", "--", "sh", "-c", r#"pwd -P && printf '%s\n' "$ZIRBANA_DB_URL" "$ZIRBANA_DB_POOL_URL""#])?.current_dir(trial.root.path().join("public")).output().await?,
-    )?;
-    let [folder, direct, pooled] = printed.lines().collect_array().ok_or("exec must report its working directory and both database URLs")?;
-    assert_eq!(Path::new(folder), fs_err::canonicalize(trial.root.path())?, "an image runs from the definition's directory");
-    let (direct, pooled) = (direct.parse::<PgConnectOptions>()?, pooled.parse::<PgConnectOptions>()?);
-    assert_eq!([direct.get_port(), pooled.get_port()], [recorded_port(server, PORT)?.get(), recorded_port(server, POOLER_PORT)?.get()], "exec uses both ports opened by up");
-    let mut writer = PgConnection::connect_with(&direct).await?;
-    let mut reader = PgConnection::connect_with(&pooled).await?;
-    let original = sqlx::query_scalar::<_, String>("SELECT word FROM greeting").fetch_all(&mut writer).await?;
-    sqlx::query("INSERT INTO greeting VALUES ('nested')").execute(&mut writer).await?;
-    let shared = sqlx::query_scalar::<_, String>("SELECT word FROM greeting ORDER BY word").fetch_all(&mut reader).await?;
-    assert_eq!(original, ["indigo"], "the seed inserted one row after the declared table was there");
-    assert_eq!(shared, ["indigo", "nested"], "the pool sees the seed and the write through the direct connection");
-    let (closed_writer, closed_reader) = tokio::join!(writer.close(), reader.close());
-    closed_writer.and(closed_reader)?;
-    assert_eq!((held().await?, page(&up.session, SITE).await?.as_str()), (serving, "served"), "the session goes on as before `exec`");
-
-    up.interrupted().await?;
-    timeout(WITHIN, session.wait()).await??.exit_ok()?;
-    let left = docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
-    let networks = left.networks.iter().filter(|network| trial.project.owns(network.labels.as_ref())).count();
-    assert_eq!((left.containers.len(), networks, left.volumes.len()), (0, 0, 1), "containers, networks and the database's volume");
-    assert!(left.volumes.iter().all(|volume| trial.project.owns_volume(volume, None)), "the checkout owns the database volume between sessions");
+    first.killed().await?;
+    assert_eq!(until(&running, |now| *now == [SITE, WORKER, CARTS]).await?, [SITE, WORKER, CARTS], "what the terminal that is left uses");
+    assert_eq!(page(&second.session, SITE).await?, "site");
+    second.killed().await?;
+    trial.closed().await?;
+    let left = trial.docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
+    let networks = left.networks.into_iter().filter(|network| trial.project.owns(network.labels.as_ref())).filter_map(|network| network.name);
+    let objects = left.listed.iter().flat_map(names).map(str::to_owned).chain(networks).chain(left.volumes.into_iter().map(|volume| volume.name));
+    assert_eq!(objects.collect::<Vec<_>>(), [trial.project.container_name("carts")], "containers, networks and volumes, of which the data stays");
+    timeout(WITHIN, session.wait()).await.map_err(|_| "the session process outlives its last session")??.exit_ok()?;
     Ok(())
 }
 
 #[tokio::test]
-async fn sessions_of_two_terminals_start_what_each_needs_and_share_its_server() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "selected")?;
-    let [site, worker] = ["site", "worker"].map(|name| with(&printing(name, name), &json!({ "resources": { "carts": { "kv": {} } } })));
-    let shared = json!({ "instances": [{ "service": "kv", "id": "instance:carts" }] });
-    trial.define(&json!({ "apps": [site, worker, printing("notes", "idle")], "local": shared }))?;
-    let _session = session_on(trial.home.path(), &trial.docker, false).await?;
-    let processes = [SITE.parse::<Address>()?, WORKER.parse()?, NOTES.parse()?];
-    let present = async || {
-        let components = components(&trial).await?;
-        let servers = components.iter().filter(|component| matches!(component.root(), Segment::Instance(_))).count();
-        Ok::<_, DockerError>((processes.each_ref().map(|process| components.contains(process)), servers))
+async fn sessions_of_two_terminals_take_one_edit_without_a_crash() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "edit")?;
+    trial.define(&json!({ "apps": [printing("site", "first")] }))?;
+    let mut first = Up::start(&mut trial.engine(&["up"])?).await?;
+    let mut second = Up::start(&mut trial.engine(&["up"])?).await?;
+    let process = SITE.parse::<Address>()?;
+    let has_crashed = |session: &Session| matches!(session.components.get(&process).map(|component| &component.current), Some(Current::Exited { .. }));
+    let followed = async |up: &mut Up| {
+        let session = up.reports.until(|session| has_crashed(session) || session.settled && session.revision != up.session.revision).await?;
+        whole(&session)?;
+        page(&session, SITE).await
     };
-
-    let first = Up::start(&mut trial.engine(&["up", "app:site"])?).await?;
-    let second = Up::start(&mut trial.engine(&["up", "app:worker"])?).await?;
-    whole(&first.session)?;
-    whole(&second.session)?;
-    assert_eq!(present().await?, ([true, true, false], 1), "processes and servers of both");
-    assert_eq!((page(&first.session, SITE).await?.as_str(), page(&second.session, WORKER).await?.as_str()), ("site", "worker"));
-
+    trial.define(&json!({ "apps": [printing("site", "second")] }))?;
+    let (one, other) = tokio::join!(followed(&mut first), followed(&mut second));
+    assert_eq!([one?, other?], ["second", "second"]);
     first.interrupted().await?;
-    let leaving = async {
-        while present().await?.0[0] {
-            sleep(Duration::from_millis(100)).await;
-        }
-        present().await
-    };
-    assert_eq!(timeout(WITHIN, leaving).await??, ([false, true, false], 1), "processes and servers after the first ended");
-    assert_eq!(page(&second.session, WORKER).await?, "worker");
     second.interrupted().await
-}
-
-#[tokio::test]
-async fn a_command_with_nothing_to_start_leaves_docker_alone_and_names_the_address_its_peer_gets_later() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "peer")?;
-    let caller = with(&printing("caller", "idle"), &json!({ "env": { "NOTES_URL": { "output": { "from": NOTES, "field": "url" } } } }));
-    trial.define(&json!({ "apps": [caller, printing("notes", "idle")] }))?;
-    let stopped = format!("unix://{}", trial.home.path().join("stopped.sock").display());
-    let mut exec = trial.engine(&["exec", "app:caller", "--", "sh", "-c", r#"echo "$NOTES_URL"; cat"#])?.env("DOCKER_HOST", stopped).stdin(Stdio::piped()).spawn()?;
-    let mut printed = BufReader::new(exec.stdout.take().ok_or("`exec` has no output")?).lines();
-    let url = timeout(WITHIN, printed.next_line()).await??.ok_or("`exec` ended before its command ran")?.parse::<Url>()?;
-
-    let port = url.port().ok_or("the address names no port")?;
-    let called = timeout(Duration::from_secs(5), TcpStream::connect((url.host_str().ok_or("the address names no host")?, port))).await?;
-    assert_eq!(called.err().map(|failure| failure.kind()), Some(ErrorKind::ConnectionRefused), "{url}");
-    let up = trial.up().await?;
-    assert_eq!(serving(&up.session, NOTES)?.ports.first().map(|published| published.host.port()), Some(port), "{url}");
-    drop(exec.stdin.take());
-    exec.wait().await?.exit_ok()?;
-    up.interrupted().await
 }
 
 #[tokio::test]
 async fn settings_of_the_youngest_shell_hold_in_every_terminal_until_the_last_session_ends() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "settings")?;
     let [title, color] = ["TITLE", "COLOR"].map(|name| json!({ "secret": { "name": name } }));
-    let site = with(&printing("site", ""), &json!({ "files": { "/srv/index.html": { "content": title } }, "env": { "TITLE": title, "COLOR": color } }));
+    let site = with(printing("site", ""), &json!({ "files": { "/srv/index.html": { "content": title } }, "env": { "TITLE": title, "COLOR": color } }));
     trial.define(&json!({ "apps": [site] }))?;
-    let settings = EngineHome::User(trial.home.path()).path(Location::Settings { project: &trial.project.name });
+    let recorded = EngineHome::User(trial.home.path()).path(Location::Settings { project: &trial.project.name });
     let printed = async |shell: &[(&str, &str)]| succeeded(trial.engine(&["exec", "app:site", "--", "sh", "-c", r#"echo "$TITLE $COLOR""#])?.envs(shell.iter().copied()).output().await?);
 
-    let mut session = session_on(trial.home.path(), &trial.docker, false).await?;
+    let _session = trial.session_process().await?;
     let older = Up::start(trial.engine(&["up"])?.env("TITLE", "first").env("COLOR", "red")).await?;
-    assert_eq!((page(&older.session, SITE).await?.as_str(), printed(&[]).await?.as_str()), ("first", "first red\n"));
+    whole(&older.session)?;
+    assert_eq!(page(&older.session, SITE).await?, "first");
+    assert_eq!(printed(&[]).await?, "first red\n");
     let younger = Up::start(trial.engine(&["up"])?.env("TITLE", "second")).await?;
     whole(&younger.session)?;
-    assert_eq!((page(&younger.session, SITE).await?.as_str(), printed(&[]).await?.as_str()), ("second", "second red\n"), "a shell that sets one of both");
-    assert_eq!((printed(&[("TITLE", "own")]).await?.as_str(), printed(&[]).await?.as_str()), ("own red\n", "second red\n"), "a command that sets its own, and the next one");
+    assert_eq!(page(&younger.session, SITE).await?, "second");
+    assert_eq!(printed(&[]).await?, "second red\n", "a shell that sets one of both");
+    assert_eq!(printed(&[("TITLE", "own")]).await?, "own red\n", "a command that sets its own");
+    assert_eq!(printed(&[]).await?, "second red\n", "the command after it");
+    let cleared = trial.engine(&["exec", "app:site", "--", "true"])?.env("TITLE", "").output().await?;
+    assert_eq!(ExitCode::try_from(cleared.status), Ok(ExitCode::DataErr), "a command whose shell clears it: {cleared:?}");
 
-    assert!(fs_err::exists(&settings)?);
     younger.interrupted().await?;
+    assert!(fs_err::exists(&recorded)?, "the settings go with one of two sessions");
     older.interrupted().await?;
-    timeout(WITHIN, session.wait()).await??.exit_ok()?;
-    assert!(!fs_err::exists(&settings)?, "the settings outlast the last session");
+    trial.closed().await?;
+    assert!(!fs_err::exists(&recorded)?, "the settings outlast the last session");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_killed_up_takes_its_containers_and_network_along_and_leaves_the_session_beside_it() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "killed")?;
-    let beside = trial.beside()?;
-    trial.define(&json!({ "apps": [printing("site", "killed")] }))?;
-    beside.define(&json!({ "apps": [printing("site", "beside")] }))?;
-    let _session = session_on(trial.home.path(), &trial.docker, false).await?;
-    let (up, other) = (trial.up().await?, beside.up().await?);
-    up.killed().await?;
-    let left = async {
-        loop {
-            let left = trial.docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
-            match (left.containers.as_slice(), left.networks.iter().filter(|network| trial.project.owns(network.labels.as_ref())).count()) {
-                ([], 0) => break Ok::<_, Box<dyn Error>>(()),
-                _ => sleep(Duration::from_millis(100)).await,
-            }
-        }
-    };
-    timeout(WITHIN, left).await??;
-    assert_eq!(page(&other.session, SITE).await?, "beside");
-    other.interrupted().await
-}
-
-// --- [BUILDS]
-
-#[tokio::test]
-async fn the_first_build_of_a_checkout_reads_the_address_its_program_is_served_at() -> Result<(), Box<dyn Error>> {
-    let docker = local_docker().await?;
-    let trial = Checkout::new(&docker, "builds")?;
-    let source = json!({ "dockerfile": { "path": "Dockerfile", "env": { "ORIGIN": { "output": { "from": "app:site/process:web", "field": "publicUrl" } } } } });
-    let app = json!({ "id": site(&trial, "unread")?.get("id"), "source": source, "processes": { "web": { "port": 8080 } } });
-    let recipe = format!("FROM {BUSYBOX}\nARG ORIGIN\nRUN mkdir /www && printf %s \"$ORIGIN\" > /www/index.html\nCMD [\"httpd\", \"-f\", \"-p\", \"8080\", \"-h\", \"/www\"]\n");
-    fs_err::write(trial.root.path().join("Dockerfile"), recipe)?;
-    trial.define(&json!({ "apps": [app] }))?;
-
-    let up = trial.up().await?;
-    let origin = reqwest::get(format!("http://{}/", up.address)).await?.error_for_status()?.text().await?;
-    assert_eq!(origin.parse::<Url>()?.port(), Some(up.address.port()), "{origin}");
-    up.interrupted().await
-}
-
-// --- [EDITS]
-
-#[tokio::test]
-async fn an_edit_replaces_its_own_app_alone_and_an_undone_one_brings_back_what_served() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "edits")?;
-    trial.define(&json!({ "apps": [site(&trial, "first")?, printing("notes", "beside")] }))?;
-    let write = |text: &str| write(&trial, "public/index.html", text);
-    let mut up = trial.up().await?;
-    whole(&up.session)?;
-
-    write("second")?;
-    let second = up.reports.edited(&up.session).await?;
-    assert_eq!(page(&second, SITE).await?, "second");
-    write("third")?;
-    let third = up.reports.edited(&second).await?;
-    assert_eq!(page(&third, SITE).await?, "third");
-
-    let process = SITE.parse()?;
-    write("fourth")?;
-    up.reports.until(|session| update(session, &process).is_some()).await?;
-    write("third")?;
-    let undone = up.reports.until(|session| session.settled && session.revision == third.revision).await?;
-    whole(&undone)?;
-    assert_eq!(page(&undone, SITE).await?, "third", "after an edit that was undone while its container started");
-
-    let beside = serving(&undone, NOTES)?;
-    assert_eq!(beside, serving(&up.session, NOTES)?);
-    assert!(trial.running().await?.values().any(|id| Some(id) == beside.container.as_ref()), "the app beside it: {beside:?}");
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn up_follows_its_definition_and_keeps_what_serves_beside_one_it_refuses() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "definition")?;
-    let renamed = unique("renamed").parse()?;
-    let other = checkout(&renamed, &fs_err::canonicalize(trial.root.path())?);
-    own_project(&trial.docker, &other.name)?;
-    let (site, notes) = (printing("site", "first"), printing("notes", "beside"));
-    trial.define(&json!({ "apps": [site, notes] }))?;
-    let mut up = Up::start(&mut trial.engine(&["up"])?).await?;
-    whole(&up.session)?;
-    let before = trial.running().await?;
-
-    write(&trial, "backend.ts", "export default {")?;
-    let refused = up.reports.until(|session| session.settled && session.failure.is_some()).await?;
-    assert_eq!((trial.running().await?, page(&refused, SITE).await?.as_str()), (before.clone(), "first"), "beside {:?}", refused.failure);
-    trial.define(&json!({ "backend": renamed, "apps": [site, notes] }))?;
-    up.reports.until(|session| !session.settled).await?;
-    let moved = up.reports.until(|session| session.settled).await?;
-    assert_eq!((trial.running().await?, trial.docker.project_containers(&other).await?), (before.clone(), Vec::new()), "beside {:?}", moved.failure);
-
-    trial.define(&json!({ "apps": [site] }))?;
-    let alone = up.reports.until(|session| session.settled && session.failure.is_none()).await?;
-    assert_eq!((serving(&alone, NOTES).ok(), trial.running().await?.len()), (None, before.len() - 1), "an app that left the definition");
-    trial.define(&json!({ "apps": [printing("site", "second"), notes] }))?;
-    let both = up.reports.edited(&alone).await?;
-    whole(&both)?;
-    assert_eq!((page(&both, SITE).await?.as_str(), page(&both, NOTES).await?.as_str()), ("second", "beside"), "an app that came back");
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn a_process_and_a_container_go_with_their_declaration_while_their_app_stays() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "leaving")?;
-    let site = printing("site", "open");
-    let extra = json!({ "entry": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } });
-    let wider = with(&site, &json!({ "processes": { "web": httpd(), "extra": extra } }));
-    let search = json!({ "id": "container:search", "image": BUSYBOX, "command": ["httpd", "-f"], "keep": { "stop": { "signal": "KILL" } } });
-    trial.define(&json!({ "apps": [wider], "local": { "containers": [search] } }))?;
-    let mut up = Up::start(&mut trial.engine(&["up"])?).await?;
-    whole(&up.session)?;
-    let before = trial.running().await?;
-
-    trial.define(&json!({ "apps": [site] }))?;
-    let left = up.reports.edited(&up.session).await?;
-    whole(&left)?;
-    let gone = ["app:site/process:extra", "container:search"].map(|workload| serving(&left, workload).is_err());
-    assert_eq!((gone, before.len() - trial.running().await?.len()), ([true; 2], 2), "in the session, and containers fewer than {before:?}");
-    assert_eq!((page(&left, SITE).await?.as_str(), serving(&left, SITE)?), ("open", serving(&up.session, SITE)?));
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn a_repaired_file_outside_git_ends_the_failure_it_caused() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "ignored")?;
-    trial.define(&json!({ "apps": [printing("site", "<title>")] }))?;
-    let definition = fs_err::read_to_string(trial.root.path().join("backend.ts"))?.replace(r#""<title>""#, "title");
-    let reading = "import { readFileSync } from 'node:fs';\nconst title = readFileSync('title.txt', 'utf8');\nif (title === '') throw new Error('no title');\n";
-    [(".gitignore", "title.txt\n"), ("title.txt", "open"), ("backend.ts", &format!("{reading}{definition}"))].into_iter().try_for_each(|(file, text)| write(&trial, file, text))?;
-    Command::new("git").args(["init", "--quiet"]).arg(trial.root.path()).status()?.exit_ok()?;
-    let mut up = Up::start(&mut trial.engine(&["up"])?).await?;
-
-    write(&trial, "title.txt", "")?;
-    let broken = up.reports.until(|session| session.settled && session.failure.is_some()).await?;
-    assert_eq!(page(&broken, SITE).await?, "open", "beside {:?}", broken.failure);
-    write(&trial, "title.txt", "open")?;
-    let repaired = up.reports.until(|session| session.settled && session.failure.is_none()).await?;
-    whole(&repaired)?;
-    assert_eq!(page(&repaired, SITE).await?, "open");
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn sessions_of_two_terminals_take_one_edit_without_a_crash() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "terminals")?;
-    trial.define(&json!({ "apps": [printing("site", "first")] }))?;
-    let mut first = Up::start(&mut trial.engine(&["up"])?).await?;
-    let mut second = Up::start(&mut trial.engine(&["up"])?).await?;
-    trial.define(&json!({ "apps": [printing("site", "second")] }))?;
-    let process = SITE.parse::<Address>()?;
-    let has_crashed = |session: &Session| matches!(session.components.get(&process).map(|component| &component.current), Some(Current::Exited { .. }));
-    let followed = async |up: &mut Up| {
-        let session = up.reports.until(|session| has_crashed(session) || session.settled && session.revision != up.session.revision).await?;
-        whole(&session)?;
-        Ok::<_, Box<dyn Error>>((has_crashed(&session), page(&session, SITE).await?))
-    };
-    let (one, other) = tokio::join!(followed(&mut first), followed(&mut second));
-    assert_eq!([one?, other?], [(false, "second".to_owned()), (false, "second".to_owned())], "a crash, and the page");
+async fn up_started_again_within_the_grace_period_goes_on_with_the_containers_of_the_one_before() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "again")?;
+    trial.define(&json!({ "apps": [printing("site", "open")] }))?;
+    let first = trial.up().await?;
+    whole(&first.session)?;
+    let running = trial.components().await?;
     first.interrupted().await?;
+    let second = trial.up().await?;
+    whole(&second.session)?;
+    assert_eq!(trial.components().await?, running, "containers after `up` ended and started again");
+    assert_eq!(page(&second.session, SITE).await?, "open");
     second.interrupted().await
 }
 
 #[tokio::test]
-async fn an_app_with_a_wrong_build_argument_keeps_serving_and_holds_back_no_edit_beside_it() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "argument")?;
-    let (shop, site) = (compiling(&trial, &[])?, site(&trial, "first")?);
-    let define = |shop: &Value| trial.define(&json!({ "apps": [shop, site, printing("notes", "idle")] }));
-    define(&shop)?;
-    let mut up = Up::start(&mut trial.engine(&["up", "app:shop", "app:site"])?).await?;
+async fn an_address_moves_when_another_program_took_its_port_meanwhile_and_its_callers_follow() -> Result<(), Box<dyn Error>> {
+    const CARTS: &str = "site_carts";
+    let trial = Checkout::new(&local_docker().await?, "taken")?;
+    let site = with(printing("site", "open"), &json!({ "resources": { "carts": { "kv": {} } } }));
+    let calling = json!({ "entry": ["tail", "-f", "/dev/null"], "env": { "SITE_URL": { "output": { "from": SITE, "field": "url" } } }, "keep": { "stop": { "signal": "KILL" } } });
+    let notes = json!({ "id": "app:notes", "source": { "image": { "reference": BUSYBOX } }, "processes": { "web": calling } });
+    trial.define(&json!({ "apps": [site, notes] }))?;
+    let _session = trial.session_process().await?;
+    let ports = async |session: &Session| {
+        let state = trial.state().await?;
+        let server = state.services.instances.values().exactly_one().map_err(|held| format!("{} servers for one store", held.count()))?;
+        let port = recorded_port(server, zirbana_valkey::PORT)?;
+        login(port, CARTS, credential(server, CARTS, Generated::Password)?).await?;
+        let site = serving(session, SITE)?.ports.first().ok_or("the process serves no port")?.host.port();
+        Ok::<_, Box<dyn Error>>([site, port.get()])
+    };
+    let first = trial.up().await?;
+    whole(&first.session)?;
+    let former = ports(&first.session).await?;
+    first.interrupted().await?;
+    trial.closed().await?;
+
+    let taken = until(async || Ok(former.map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())), |taken| taken.iter().all(Option::is_some)).await?;
+    let second = trial.up().await?;
+    whole(&second.session)?;
+    let kept = iter::zip(former, ports(&second.session).await?).filter(|(former, port)| former == port).collect::<Vec<_>>();
+    assert_eq!(kept, [], "ports that a process and a server share with another program: {taken:?}");
+    assert_eq!(page(&second.session, SITE).await?, "open", "at the new port");
+    let caller = serving(&second.session, NOTES)?.container.as_deref().ok_or("the session names no container")?;
+    let asking = ["sh", "-c", r#"wget -q -T 5 -O - "$SITE_URL""#].map(str::to_owned);
+    let asked = trial.docker.output(caller, ExecConfig { cmd: Some(asking.into()), ..ExecConfig::default() }).await?;
+    assert_eq!(String::from_utf8(asked)?, "open", "to a peer that calls the process by its URL");
+    second.interrupted().await
+}
+
+// --- [COMMANDS]
+
+#[tokio::test]
+async fn up_finishes_a_requested_run_whose_caller_is_gone_and_keeps_its_outcome() -> Result<(), Box<dyn Error>> {
+    const EXPORT: &str = "app:shop/process:export";
+    let trial = Checkout::new(&local_docker().await?, "requested")?;
+    let export = json!({ "entry": ["sh", "-c", "mkfifo /gate && echo exported && read _ < /gate; exit 3"], "run": "manual" });
+    trial.define(&json!({ "apps": [with(printing("shop", "open"), &json!({ "processes": { "web": httpd(), "export": export } }))] }))?;
+    let _session = trial.session_process().await?;
+    let up = trial.up().await?;
     whole(&up.session)?;
 
-    let origin = json!({ "output": { "from": NOTES, "field": "publicUrl" } });
-    define(&with(&shop, &json!({ "source": { "dockerfile": { "path": "shop/Dockerfile", "env": { "ORIGIN": origin } } } })))?;
-    let artifacts = "app:shop/artifacts".parse()?;
-    let wrong = up.reports.edited(&up.session).await?;
-    assert_matches!((&wrong.failure, update(&wrong, &artifacts)), (None, Some(Phase::Failed { .. })), "{wrong:?}");
-    write(&trial, "public/index.html", "second")?;
-    let beside = up.reports.edited(&wrong).await?;
-    assert_eq!((page(&beside, SITE).await?.as_str(), page(&beside, SHOP).await?.as_str()), ("second", "first\n"));
-    assert_eq!(serving(&beside, SHOP)?, serving(&up.session, SHOP)?, "the last version of the app with the argument");
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn an_edit_arrives_in_a_folder_that_an_identical_one_replaced() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "replaced")?;
-    trial.define(&json!({ "apps": [printing("site", "open")] }))?;
-    let notes = trial.root.path().join("notes");
-    fs_err::create_dir(&notes)?;
-    write(&trial, "notes/today.txt", "first")?;
-    let mut up = trial.up().await?;
-
-    fs_err::rename(&notes, trial.home.path().join("aside"))?;
-    fs_err::create_dir(&notes)?;
-    write(&trial, "notes/today.txt", "first")?;
-    sleep(Duration::from_secs(1)).await;
-    write(&trial, "notes/today.txt", "second")?;
-    whole(&up.reports.edited(&up.session).await?)?;
-    up.interrupted().await
-}
-
-#[rstest]
-#[case::a_build_that_never_ends("build.sh", "echo second > /shop/index.html", "app:shop/artifacts", |phase: &Phase| matches!(phase, Phase::Preparing))]
-#[case::a_program_that_never_answers("start.sh", "echo second > /shop/index.html; exec httpd -f -p 8080 -h /shop", "app:shop/process:web", |phase: &Phase| matches!(phase, Phase::Failed { .. }))]
-#[tokio::test]
-async fn a_version_that_cannot_serve_leaves_the_earlier_one_and_gives_way_to_the_next_edit(
-    #[case] script: &str,
-    #[case] repaired: &str,
-    #[case] component: Address,
-    #[case] is_stuck: fn(&Phase) -> bool,
-) -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "stuck")?;
-    trial.define(&json!({ "apps": [compiling(&trial, &[])?] }))?;
-    let script = format!("shop/{script}");
-    let mut up = trial.up().await?;
-    whole(&up.session)?;
-
-    write(&trial, &script, HANGS)?;
-    let stuck = up.reports.until(|session| session.revision != up.session.revision && update(session, &component).is_some_and(is_stuck)).await?;
-    assert_eq!((serving(&stuck, SHOP)?, page(&stuck, SHOP).await?.as_str()), (serving(&up.session, SHOP)?, "first\n"));
-    write(&trial, &script, repaired)?;
-    let next = up.reports.edited(&stuck).await?;
-    whole(&next)?;
-    assert_eq!(page(&next, SHOP).await?, "second\n");
-
-    write(&trial, "shop/build.sh", HANGS)?;
-    let artifacts = "app:shop/artifacts".parse()?;
-    up.reports.until(|session| matches!(update(session, &artifacts), Some(Phase::Preparing))).await?;
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn a_release_task_runs_again_for_an_edit_of_its_own_inputs_alone() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "inputs")?;
-    let web = json!({ "entry": ["httpd", "-f", "-p", "8080", "-h", "/runs"], "port": 8080, "mounts": { "/runs": "volume:runs" } });
-    let migrate = json!({ "entry": ["sh", "-c", "echo ran >> /runs/index.html"], "run": "release", "inputs": ["migrations"], "mounts": { "/runs": "volume:runs" } });
-    let shop = json!({ "id": "app:shop", "source": { "image": { "reference": BUSYBOX } }, "processes": { "web": web, "migrate": migrate } });
-    trial.define(&json!({ "apps": [shop], "local": { "volumes": [{ "id": "volume:runs" }] } }))?;
-    fs_err::create_dir(trial.root.path().join("migrations"))?;
-    write(&trial, "migrations/1.sql", "select 1;")?;
-    let mut up = trial.up().await?;
-    assert_eq!(page(&up.session, SHOP).await?, "ran\n");
-
-    write(&trial, "notes.txt", "beside")?;
-    let beside = up.reports.edited(&up.session).await?;
-    assert_eq!(page(&beside, SHOP).await?, "ran\n", "after an edit beside its inputs");
-    write(&trial, "migrations/2.sql", "select 2;")?;
-    let migrated = up.reports.edited(&beside).await?;
-    whole(&migrated)?;
-    assert_eq!(page(&migrated, SHOP).await?, "ran\nran\n");
-    up.interrupted().await
-}
-
-// --- [FAILURES]
-
-#[tokio::test]
-async fn an_app_waits_for_one_that_does_not_build_and_starts_once_it_does() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "waiting")?;
-    let caller = with(&printing("caller", "called"), &json!({ "processes": { "web": with(&httpd(), &json!({ "after": [SHOP] })) } }));
-    trial.define(&json!({ "apps": [compiling(&trial, &[("build.sh", "exit 1")])?, caller, printing("notes", "beside")] }))?;
-    let [artifacts, waiting] = ["app:shop/artifacts".parse()?, "app:caller/process:web".parse()?];
-    let mut up = trial.up().await?;
-    assert_matches!((update(&up.session, &artifacts), update(&up.session, &waiting)), (Some(Phase::Failed { .. }), Some(Phase::Withheld { needs })) if needs.len() == 1, "{:?}", up.session);
-    assert_eq!(page(&up.session, NOTES).await?, "beside");
-
-    write(&trial, "shop/build.sh", "echo repaired > /shop/index.html")?;
-    let repaired = up.reports.edited(&up.session).await?;
-    whole(&repaired)?;
-    assert_eq!((page(&repaired, SHOP).await?.as_str(), page(&repaired, "app:caller/process:web").await?.as_str()), ("repaired\n", "called"));
-    up.interrupted().await
-}
-
-#[tokio::test]
-async fn a_process_that_ends_is_reported_with_its_last_lines_and_serves_again_at_its_address() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "crash")?;
-    let entry = ["sh", "-c", "trap 'echo out of paper; exit 3' TERM; httpd -f -p 8080 -h /srv & wait"];
-    let processes = json!({ "web": { "entry": entry, "port": 8080 }, "migrate": { "entry": ["true"], "run": "release", "inputs": ["migrations"] } });
-    let shop = with(&printing("shop", "open"), &json!({ "processes": processes }));
-    trial.define(&json!({ "apps": [shop] }))?;
-    fs_err::create_dir(trial.root.path().join("migrations"))?;
-    write(&trial, "migrations/1.sql", "select 1;")?;
-    let mut up = trial.up().await?;
-    let (first, process) = (serving(&up.session, SHOP)?, SHOP.parse::<Address>()?);
-    let container = first.container.as_deref().ok_or("the session names no container")?;
-    let has_ended = |session: &Session| matches!(session.components.get(&process).map(|component| &component.current), Some(Current::Exited { output, .. }) if !output.is_empty());
-
-    let crash = ["sh", "-c", "(sleep 0.2; kill 1) > /dev/null 2>&1 &"].map(str::to_owned);
-    trial.docker.output(container, ExecConfig { cmd: Some(crash.into()), ..ExecConfig::default() }).await?;
-    let crashed = up.reports.until(has_ended).await?;
+    let id = Uuid::new_v4();
+    let mut caller = trial.engine(&["workload", "run", EXPORT, "--id", &id.to_string()])?.spawn()?;
+    let exporting = |held: &ContainerSummary| trial.project.owns(held.labels.as_ref()) && Component::read(held.labels.as_ref()).is_some_and(|read| Address::from(&read).to_string() == EXPORT);
+    let started = async || Ok::<_, Box<dyn Error>>(trial.docker.running_containers().await?.into_iter().find(exporting).and_then(|held| held.id));
+    let container = until(started, Option::is_some).await?.ok_or("the requested run never started")?;
+    caller.kill().await?;
+    let finishing = ["sh", "-c", "until test -p /gate; do sleep 0.05; done; echo > /gate"].map(str::to_owned);
+    trial.docker.output(&container, ExecConfig { cmd: Some(finishing.into()), ..ExecConfig::default() }).await?;
+    assert_eq!(until(async || Ok(trial.docker.container(&container).await?), Option::is_none).await?, None, "the container of a run that has ended");
+    let told = succeeded(trial.engine(&["workload", "runs", EXPORT, "--json"])?.output().await?)?;
+    let WorkloadHistory { runs, .. } = zirbana::decoding::read(told.as_bytes())?;
     assert_matches!(
-        crashed.components.get(&process).map(|component| (&component.current, &component.update)),
-        Some((Current::Exited { status: Some(3), output, .. }, None)) if output.last().is_some_and(|line| line == "out of paper"),
-        "{crashed:?}"
+        runs.as_slice(),
+        [WorkloadRun { id: requested, due: None, status: Status::Exited { code: Some(3), output: Some(output), .. }, .. }] if *requested == id && output.trim_end() == "exported",
+        "{runs:?}"
     );
-    let returned = up.reports.until(|session| serving(session, SHOP).is_ok_and(|serving| serving.restarts == 1)).await?;
-    assert_eq!((serving(&returned, SHOP)?.ports.as_slice(), page(&returned, SHOP).await?.as_str()), (first.ports.as_slice(), "open"), "after Docker started it again");
+    up.interrupted().await
+}
 
-    trial.docker.stop(container).await?;
-    let stopped = up.reports.until(has_ended).await?;
-    write(&trial, "migrations/2.sql", "select 2;")?;
-    let edited = up.reports.edited(&stopped).await?;
-    whole(&edited)?;
-    assert_eq!((serving(&edited, SHOP)?.ports.as_slice(), page(&edited, SHOP).await?.as_str()), (first.ports.as_slice(), "open"), "after an edit that found it stopped");
+#[tokio::test]
+async fn a_command_with_nothing_to_start_needs_no_docker_and_names_the_address_its_peer_gets_later() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "peer")?;
+    let caller = with(printing("caller", "idle"), &json!({ "env": { "SITE_URL": { "output": { "from": SITE, "field": "url" } } } }));
+    trial.define(&json!({ "apps": [caller, printing("site", "served")] }))?;
+    let stopped = format!("unix://{}", trial.home.path().join("stopped.sock").display());
+    let mut exec = trial.engine(&["exec", "app:caller", "--", "sh", "-c", r#"echo "$SITE_URL"; cat"#])?.env("DOCKER_HOST", stopped).stdin(Stdio::piped()).spawn()?;
+    let mut printed = BufReader::new(exec.stdout.take().ok_or("`exec` has no output")?).lines();
+    let url = timeout(WITHIN, printed.next_line()).await??.ok_or("`exec` ended before its command ran")?.parse::<Url>()?;
+    let address = (url.host_str().ok_or("the address names no host")?, url.port().ok_or("the address names no port")?);
+    let refused = timeout(WITHIN, TcpStream::connect(address)).await?.err().map(|failure| failure.kind());
+    assert_eq!(refused, Some(ErrorKind::ConnectionRefused), "{url} before anything serves there");
 
-    let current = serving(&edited, SHOP)?.container.as_deref().ok_or("the session names no container")?;
-    trial.docker.remove(current).await?;
-    let replaced = up.reports.until(|session| session.settled && serving(session, SHOP).is_ok_and(|serving| serving.container.as_deref() != Some(current))).await?;
-    assert_eq!((serving(&replaced, SHOP)?.ports.as_slice(), page(&replaced, SHOP).await?.as_str()), (first.ports.as_slice(), "open"), "after someone else removed it");
+    let up = trial.up().await?;
+    whole(&up.session)?;
+    assert_eq!(serving(&up.session, SITE)?.ports.first().map(|published| published.host.port()), url.port(), "{url}");
+    drop(exec.stdin.take());
+    exec.wait().await?.exit_ok()?;
+    up.interrupted().await
+}
+
+#[tokio::test]
+async fn a_command_from_a_folder_of_the_project_works_in_the_seeded_database_of_the_session_and_changes_nothing_that_runs() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "database")?;
+    let notes = json!({
+        "id": "app:notes", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": { "structure": "./schema" } } },
+        "processes": { "seed": { "entry": ["sh", "-c", SEED], "run": { "seed": "db" }, "env": { "DATABASE_URL": { "output": { "from": "app:notes/database:db", "field": "poolUrl" } } } } }
+    });
+    trial.define(&json!({ "apps": [printing("site", "served"), notes] }))?;
+    trial.write("schema/greeting.sql", "create table greeting (word text);")?;
+    let (definition, evaluations) = (fs_err::read_to_string(trial.root.path().join("backend.ts"))?, trial.home.path().join("evaluations"));
+    trial.write("backend.ts", &format!("import {{ appendFileSync }} from 'node:fs';\nappendFileSync({}, '.');\n{definition}", json!(evaluations)))?;
+
+    let up = Up::start(&mut trial.engine(&["up"])?).await?;
+    whole(&up.session)?;
+    assert_eq!(fs_err::read_to_string(evaluations)?, ".", "evaluations of the definition");
+    let (running, state) = (trial.components().await?, trial.state().await?);
+    let server = database_server(&state)?;
+
+    let script = r#"pwd -P && printf '%s\n' "$ZIRBANA_DB_URL" "$ZIRBANA_DB_POOL_URL""#;
+    let printed = succeeded(trial.engine(&["exec", "app:notes", "--", "sh", "-c", script])?.current_dir(trial.root.path().join("schema")).output().await?)?;
+    let [folder, direct, pooled] = printed.lines().collect_array().ok_or_else(|| format!("a working directory and two URLs, not {printed}"))?;
+    assert_eq!(Path::new(folder), fs_err::canonicalize(trial.root.path())?, "an image runs from the definition's directory");
+    let (direct, pooled) = (direct.parse::<PgConnectOptions>()?, pooled.parse::<PgConnectOptions>()?);
+    assert_eq!([direct.get_port(), pooled.get_port()], [recorded_port(server, PORT)?.get(), recorded_port(server, POOLER_PORT)?.get()], "the ports of the server and its pooler");
+    let (mut writer, mut reader) = (PgConnection::connect_with(&direct).await?, PgConnection::connect_with(&pooled).await?);
+    sqlx::query("INSERT INTO greeting VALUES ('nested')").execute(&mut writer).await?;
+    let words = sqlx::query_scalar::<_, String>("SELECT word FROM greeting ORDER BY word").fetch_all(&mut reader).await?;
+    assert_eq!(words, ["indigo", "nested"], "the row of the seed, which ran once in the declared table, and the one the command wrote");
+    let (closed_writer, closed_reader) = tokio::join!(writer.close(), reader.close());
+    closed_writer.and(closed_reader)?;
+    assert_eq!(trial.components().await?, running, "the session after the command");
     up.interrupted().await
 }
 
 // --- [TELEMETRY]
 
 #[tokio::test]
-async fn an_exception_leads_to_its_trace_and_each_printed_line_outlasts_the_session_once() -> Result<(), Box<dyn Error>> {
+async fn what_an_app_raises_and_prints_is_found_during_its_session_and_once_after_it_unless_it_reports_elsewhere() -> Result<(), Box<dyn Error>> {
+    const COLLECTOR: &str = "http://collector.example:4318";
+    const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+    let long = "a".repeat(40_000);
     let trial = Checkout::new(&local_docker().await?, "telemetry")?;
-    let reporting = json!({ "files": { "/srv/index.html": "open", "/srv/report.sh": REPORTING }, "processes": { "web": { "entry": ["sh", "/srv/report.sh"], "port": 8080 } } });
-    let shop = with(&printing("shop", "open"), &reporting);
-    trial.define(&json!({ "apps": [shop] }))?;
-    let mut server = session_on(trial.home.path(), &trial.docker, false).await?;
+    let web = json!({ "entry": ["sh", "/srv/report.sh"], "port": 8080 });
+    let till = json!({ "entry": ["sh", "-c", format!("head -c {} /dev/zero | tr '\\0' a; echo; exec tail -f /dev/null", long.len())], "keep": { "stop": { "signal": "KILL" } } });
+    let shop = with(printing("shop", ""), &json!({ "files": { "/srv/report.sh": REPORTING }, "processes": { "web": web, "till": till } }));
+    let notes = with(printing("notes", "open"), &json!({ "env": { (ENDPOINT): COLLECTOR } }));
+    trial.define(&json!({ "apps": [shop, notes] }))?;
+    let _session = trial.session_process().await?;
     let mut up = trial.up().await?;
+    whole(&up.session)?;
+
     let process = SHOP.parse::<Address>()?;
     let trace = |session: &Session| session.components.get(&process)?.exception.as_ref()?.trace.clone();
     let link = match trace(&up.session) {
@@ -591,35 +321,160 @@ async fn an_exception_leads_to_its_trace_and_each_printed_line_outlasts_the_sess
     let spans = traces.records.into_iter().flat_map(|trace| trace.spans).map(|span| (span.name, span.failed, span.service.name, span.service.process)).collect::<Vec<_>>();
     assert_eq!(spans, [("print".to_owned(), true, Some("shop".to_owned()), Some("web".to_owned()))], "spans at {link}");
 
+    let container = serving(&up.session, NOTES)?.container.as_deref().ok_or("the session names no container")?;
+    let env = trial.docker.container(container).await?.and_then(|held| held.inspection.config?.env).unwrap_or_default();
+    let exporting = env.iter().filter_map(|entry| entry.split_once('=')).filter(|(name, _)| name.starts_with("OTEL_")).collect::<BTreeMap<_, _>>();
+    let names = exporting.keys().copied().collect::<Vec<_>>();
+    assert_eq!((names, exporting.get(ENDPOINT).copied()), (vec![ENDPOINT, "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME"], Some(COLLECTOR)), "an app with a destination of its own: {env:?}");
+
+    let expected = [format!("machine:local/app:shop/process:till {long}"), "machine:local/app:shop/process:web opening".to_owned()];
+    let logs = async || Ok::<_, Box<dyn Error>>(succeeded(trial.engine(&["logs", "app:shop"])?.output().await?)?.lines().sorted().map(str::to_owned).collect::<Vec<_>>());
+    assert_eq!(until(logs, |now| *now == expected).await?, expected, "`logs` during the session");
+
     let revision = up.session.revision.clone();
     up.interrupted().await?;
-    timeout(WITHIN, server.wait()).await??.exit_ok()?;
+    trial.closed().await?;
     let store = TelemetryStore::new(&trial.home.path().join(".zirbana/store/observations.sqlite3"));
     let batches = store.read(&Query::from(BatchFilter { signal: Some(Signal::Logs), ..BatchFilter::default() }), Timestamp::now()).await?.records;
-    let printed = batches.iter().flat_map(|stored| stored.batch.log_records()).map(|(resource, record)| (json!(record.body), ServiceIdentity::read(resource)));
-    let printed = printed.filter(|(_, service)| service.name.as_deref() == Some("shop")).collect::<Vec<_>>();
+    let records = batches.iter().flat_map(|stored| stored.batch.log_records()).map(|(resource, record)| (json!(record.body), ServiceIdentity::read(resource)));
+    let printed = records.filter(|(_, service)| service.name.as_deref() == Some("shop")).collect::<Vec<_>>();
     let checkout = Some(checkout_name(&trial.project));
-    let lines = printed.iter().map(|(line, service)| {
-        let is_placed = service.checkout.as_deref() == checkout && service.session.is_some() && service.process.as_deref() == Some("web") && service.container.is_some();
-        (line.pointer("/stringValue").and_then(Value::as_str), is_placed && service.version == revision && service.deployment == revision)
-    });
-    assert_eq!(lines.collect::<BTreeSet<_>>(), BTreeSet::from([(Some("closing"), true), (Some("opening"), true)]), "{printed:?}");
-    assert_eq!(printed.len(), 2, "{printed:?}");
+    let is_placed = |service: &ServiceIdentity| {
+        let has_origin = service.checkout.as_deref() == checkout && service.session.is_some() && service.container.is_some();
+        has_origin && service.version == revision && service.deployment == revision
+    };
+    let misplaced = printed.iter().filter(|(_, service)| !is_placed(service)).collect::<Vec<_>>();
+    assert!(misplaced.is_empty(), "lines that lack their checkout, session, container or revision: {misplaced:?}");
+    let lines = printed.iter().map(|(body, service)| (body.pointer("/stringValue").and_then(Value::as_str), service.process.as_deref()));
+    let expected = [(long.as_str(), "till"), ("closing", "web"), ("opening", "web")].map(|(line, process)| (Some(line), Some(process)));
+    assert_eq!(lines.sorted().collect::<Vec<_>>(), expected, "each printed line once");
+    Ok(())
+}
+
+// --- [ENDPOINTS]
+
+#[rstest]
+#[case::read("read", &["app:api/process:fill", "app:api/process:migrate"], 0)]
+#[case::reconcile("reconcile", &["app:api/process:fill"], 1)]
+#[tokio::test]
+async fn up_uses_a_database_of_another_team_and_changes_its_schema_only_where_the_definition_says_so(#[case] schema: &str, #[case] left_out: &[&str], #[case] made: i64) -> Result<(), Box<dyn Error>> {
+    const TABLES: &str = "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'";
+    let docker = local_docker().await?;
+    let staging = Checkout::new(&docker, "staging")?;
+    staging.define(&json!({ "apps": [{ "id": "app:ledger", "source": { "node": { "path": "./ledger" } }, "resources": { "db": { "postgres": {} } } }] }))?;
+    staging.converge().await?;
+    let state = staging.state().await?;
+    let held = database_server(&state)?;
+    let (port, password) = (recorded_port(held, PORT)?, credential(held, "ledger_db", Generated::Password)?.expose_secret());
+
+    let trial = Checkout::new(&docker, "bound")?;
+    trial.write("sql/notes.sql", "CREATE TABLE notes (id bigint PRIMARY KEY);")?;
+    let endpoint = json!({ "fields": { "url": format!("postgresql://ledger_db:{password}@127.0.0.1:{port}/ledger_db") }, "owner": "ledger/staging", "schema": schema });
+    let processes =
+        json!({ "web": { "entry": ["httpd", "-f", "-p", "8080"], "port": 8080 }, "migrate": { "run": "release", "entry": ["true"] }, "fill": { "run": { "seed": "db" }, "entry": ["false"] } });
+    trial.define(&json!({
+        "apps": [{ "id": "app:api", "source": { "image": { "reference": BUSYBOX } }, "resources": { "db": { "postgres": { "structure": "./sql" } } }, "processes": processes }],
+        "local": { "overrides": [{ "app": "app:api", "resources": { "db": { "endpoint": endpoint } } }] },
+    }))?;
+    let up = trial.up().await?;
+    whole(&up.session)?;
+    let database = up.session.components.get(&"app:api/database:db".parse()?).cloned().ok_or("the session does not name its database")?;
+    let running = trial.components().await?.into_keys().collect::<Vec<_>>();
+    up.interrupted().await?;
+
+    let Current::External(External { endpoint, login, owner, refused, .. }) = database.current else { return Err(format!("{database:?} for a database elsewhere").into()) };
+    assert_eq!((endpoint, login.as_deref(), owner.to_string().as_str()), (format!("127.0.0.1:{port}/ledger_db"), Some("ledger_db"), "ledger/staging"));
+    let tasks = refused.keys().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(tasks, left_out, "tasks left out");
+    assert_eq!(running, ["app:api/process:web"], "containers, without a server for the database");
+    let tables = postgres(held)?.with_session("ledger_db", async |connection| Ok(sqlx::query_scalar::<_, i64>(TABLES).fetch_one(connection).await?)).await?;
+    assert_eq!(tables, made, "tables in the database of the other team");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_app_with_a_destination_of_its_own_gets_no_exporter_of_the_session() -> Result<(), Box<dyn Error>> {
-    const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
-    let trial = Checkout::new(&local_docker().await?, "exporter")?;
-    let site = with(&printing("site", "open"), &json!({ "env": { (ENDPOINT): "http://collector.example:4318" } }));
-    trial.define(&json!({ "apps": [site] }))?;
+async fn a_checkout_on_a_branch_brings_its_schema_there_and_runs_no_server_of_its_own() -> Result<(), Box<dyn Error>> {
+    const TABLES: &str = "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'";
+    const ADDRESS: &str = r#"echo "$ZIRBANA_DB_URL""#;
+    let docker = local_docker().await?;
+    let shared = Checkout::new(&docker, "shared")?;
+    shared.define(&json!({ "apps": [{ "id": "app:api", "source": { "node": { "path": "./api" } }, "resources": { "db": { "postgres": {} } } }] }))?;
+    shared.converge().await?;
+    let state = shared.state().await?;
+    let held = database_server(&state)?;
+    let (port, password) = (recorded_port(held, PORT)?, credential(held, "api_db", Generated::Password)?.expose_secret());
+
+    let trial = Checkout::new(&docker, "branched")?;
+    trial.write("sql/notes.sql", "CREATE TABLE notes (id bigint PRIMARY KEY);")?;
+    let web = json!({ "entry": ["httpd", "-f", "-p", "8080"], "port": 8080 });
+    trial.define(&json!({ "apps": [{
+        "id": "app:api", "source": { "image": { "reference": BUSYBOX } }, "resources": { "db": { "postgres": { "structure": "./sql" } } }, "processes": { "web": web }
+    }] }))?;
+    let (database, production) = ("app:api/database:db".parse::<Address>()?, literal!(Name, "production"));
+    let now = Timestamp::now();
+    let branch =
+        BranchedDatabase { url: format!("postgresql://api_db:{password}@127.0.0.1:{port}/api_db"), environment: production.clone().into(), expires: Some(now + SignedDuration::from_hours(1)) };
+    let source = CopySource::Branch { name: production.into(), archive: Uuid::nil(), server: "old-sea-7/br-archive-2".to_owned() };
+    let published = PublishedCopy { resources: [(database.clone(), CopiedResource { source, captured: now, cleared: None })].into(), schedules: None, expires: None };
+    let claim = trial.store().open(&literal!(Name, "local"), zirbana_state::Scope::everything(), &holder("copy")).await?;
+    let copying = claim.update(|state| {
+        let (folder, databases) = (trial.root.path().into(), [(database.clone(), branch.clone())].into());
+        state.checkout = Some(checkouts::Checkout { folder, disk: None, docker: None, guest: None, ports: BTreeMap::new(), databases, .. });
+        state.copy = Some(DataCopy::Published(published.clone()));
+        Ok::<_, Box<dyn Error>>(())
+    });
+    copying.await?;
+    claim.release().await?;
+
     let up = trial.up().await?;
-    let container = serving(&up.session, SITE)?.container.as_deref().ok_or("the session names no container")?;
-    let env = trial.docker.container(container).await?.and_then(|held| held.config?.env).unwrap_or_default();
-    let exporting = env.iter().filter_map(|entry| entry.split_once('=')).filter(|(name, _)| name.starts_with("OTEL_")).collect::<Vec<_>>();
-    let names = exporting.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>();
-    assert_eq!(names, BTreeSet::from([ENDPOINT, "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME"]), "{env:?}");
-    assert!(exporting.contains(&(ENDPOINT, "http://collector.example:4318")), "{env:?}");
+    whole(&up.session)?;
+    let current = up.session.components.get(&database).cloned().ok_or("the session does not name its database")?.current;
+    let running = trial.components().await?.into_keys().collect::<Vec<_>>();
+    let printed = succeeded(trial.engine(&["exec", "app:api", "--", "sh", "-c", ADDRESS])?.output().await?)?;
+    up.interrupted().await?;
+    let Current::External(External { endpoint, owner, .. }) = current else { return Err(format!("{current:?} for a database on a branch").into()) };
+    let stated = format!("127.0.0.1:{port}/api_db");
+    assert_eq!((endpoint.as_str(), owner.to_string().ends_with("/production")), (stated.as_str(), true), "database that the session names");
+    assert!(printed.contains(&stated), "address that a command of the app gets: {printed}");
+    assert_eq!(running, ["app:api/process:web"], "containers, without a server for the database");
+    let tables = postgres(held)?.with_session("api_db", async |connection| Ok(sqlx::query_scalar::<_, i64>(TABLES).fetch_one(connection).await?)).await?;
+    assert_eq!(tables, 1, "tables on the branch");
+    Ok(())
+}
+
+#[tokio::test]
+async fn programs_find_the_stated_authority_of_a_server_elsewhere_and_up_names_a_prefix_its_login_may_not_use() -> Result<(), Box<dyn Error>> {
+    const SESSIONS: &str = r#"cat "$ZIRBANA_SESSIONS_AUTHORITY""#;
+    let docker = local_docker().await?;
+    let [staging, trial] = [Checkout::new(&docker, "staging")?, Checkout::new(&docker, "trusted")?];
+    let issued = generate_simple_self_signed(["127.0.0.1".to_owned()])?;
+    let (authority, key) = (issued.cert.pem(), SecretString::from(issued.signing_key.serialize_pem()));
+    let [root, password] = ["root", "password"].map(SecretString::from);
+    let administrator = Login { user: ADMINISTRATOR, password: &root };
+    let engine = Engine::Valkey;
+    let config = ServerConfig { engine, storage: Storage::Memory, administrator, certificate: Some(Certificate { chain: &authority, key: &key }), .. };
+    let spec = config.container(&staging.project, "keys", zirbana_docker_tests::image(&engine.to_string())?.parse()?, None)?;
+    let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
+    let server = Container { docker: &docker, namespace: &NAMESPACE, name: &id, engine };
+    let scope = Scope::Namespace { name: "shop", access: Access::Write };
+    server.issue(administrator, Login { user: "shop", password: &password }, scope, WITHIN).await.map_err(|failures| format!("{failures:?}"))?;
+    let port = docker.container(&id).await?.and_then(|container| container.endpoint(TLS_PORT, |_| true)).ok_or("Docker published no port for TLS")?.port();
+
+    let fields = json!({ "url": format!("rediss://shop:password@127.0.0.1:{port}"), "authority": authority });
+    let bound = |fields: Value| json!({ "endpoint": { "owner": "shop/staging", "fields": fields } });
+    let web = json!({ "entry": ["sh", "-c", format!("{SESSIONS} > /tmp/index.html && exec httpd -f -p 8080 -h /tmp")], "port": 8080, "keep": { "stop": { "signal": "KILL" } } });
+    trial.define(&json!({
+        "apps": [{ "id": "app:api", "source": { "image": { "reference": BUSYBOX } }, "resources": { "sessions": { "cache": {} }, "carts": { "kv": {} } }, "processes": { "web": web } }],
+        "local": { "overrides": [{ "app": "app:api", "resources": { "sessions": bound(fields.clone()), "carts": bound(with(fields, &json!({ "prefix": key_prefix("shop") }))) } }] },
+    }))?;
+    let up = trial.up().await?;
+    whole(&up.session)?;
+    let printed = succeeded(trial.engine(&["exec", "app:api", "--", "sh", "-c", SESSIONS])?.output().await?)?;
+    assert_eq!((page(&up.session, "app:api/process:web").await?, printed), (authority.clone(), authority), "certificates that a container and a command read");
+    let denied = ["app:api/cache:sessions", "app:api/kv:carts"].try_map(|request| match up.session.components.get(&request.parse()?).map(|component| &component.current) {
+        Some(Current::External(External { denied_prefix, .. })) => Ok::<_, Box<dyn Error>>(denied_prefix.clone()),
+        current => Err(format!("{request} is {current:?}").into()),
+    })?;
+    assert_eq!(denied, [Some(String::new()), None], "every key, and the prefix the login has");
     up.interrupted().await
 }

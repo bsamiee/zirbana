@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Read GitHub revisions, check out commits with submodules and Git LFS, report deployments, and run and write GitHub Actions workflows"
+description = "Check out commits of any Git host with submodules and Git LFS, read GitHub revisions, report deployments, and run and write GitHub Actions workflows"
 keywords = ["github", "actions", "checkout", "deployment", "oidc"]
 categories = ["api-bindings", "development-tools"]
 
@@ -20,13 +20,14 @@ path = "../../../tests/crates/infrastructure/code-hosts/main.rs"
 
 [dependencies]
 backon.workspace = true
-base64.workspace = true
-derive_more = { workspace = true, features = ["display", "from"] }
+derive_more = { workspace = true, features = ["display", "into_iterator"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 gix.workspace = true
 http.workspace = true
+itertools.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
 parse-net.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -35,12 +36,13 @@ serde_path_to_error.workspace = true
 serde_with.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "process", "time"] }
+tokio = { workspace = true, features = ["io-util", "process"] }
 url = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 rstest.workspace = true
 temp-env.workspace = true
 tokio = { workspace = true, features = ["rt"] }

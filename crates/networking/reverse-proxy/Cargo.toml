@@ -20,39 +20,52 @@ path = "../../../tests/crates/networking/reverse-proxy/main.rs"
 required-features = ["docker", "opentelemetry"]
 
 [features]
-docker = ["dep:bollard", "dep:zirbana-docker"]
-opentelemetry = ["dep:opentelemetry-proto", "dep:zirbana-telemetry", "tokio/rt"]
+docker = ["dep:bollard", "dep:zirbana-docker", "dep:zirbana-service-manager"]
+opentelemetry = ["dep:heck", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:tonic", "dep:zirbana-telemetry", "tokio/rt"]
 
 [dependencies]
 async-trait.workspace = true
 backon.workspace = true
+base64 = { workspace = true, features = ["std"] }
 bollard = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["alloc"] }
+heck = { workspace = true, optional = true }
 hex.workspace = true
 http.workspace = true
+ipnet.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
+opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
-rustls-pki-types.workspace = true
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tonic = { workspace = true, optional = true }
 tracing.workspace = true
 url.workspace = true
+zirbana-certificates.workspace = true
 zirbana-docker = { workspace = true, optional = true }
+zirbana-service-manager = { workspace = true, features = ["grpc"], optional = true }
 zirbana-telemetry = { workspace = true, features = ["prometheus"], optional = true }
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http2", "tokio"] }
+http-body-util.workspace = true
 rcgen.workspace = true
 rstest.workspace = true
+rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["rt"] }
+tonic = { workspace = true, features = ["router", "server"] }
+tonic-health.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 

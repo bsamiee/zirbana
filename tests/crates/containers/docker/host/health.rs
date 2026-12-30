@@ -1,15 +1,16 @@
-use core::{assert_matches, slice, time::Duration};
+use core::{assert_matches, time::Duration};
+use std::collections::{BTreeMap, BTreeSet};
 
+use bollard::models::{RestartPolicy, RestartPolicyNameEnum};
 use nonempty_collections::nev;
-use rstest::rstest;
-use serde_json::json;
-use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::instant;
-use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Plan, Run, Step};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use zirbana_docker::containers::health::{Check, Probe, Readiness};
+use zirbana_docker::containers::{Container, Exit};
+use zirbana_docker::projects::plan::{Plan, Policy};
 use zirbana_docker::{ContainerSpec, DockerError, NotReady, Project};
 
-use super::{BOUND, ENDING, Outcome, PORT, check, echoing, engine, planned, project, refusal, shell, shown, with_settings};
+use super::{BOUND, ENDING, Outcome, PORT, check, echoing, engine, project, refusal, shell, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -18,39 +19,81 @@ fn answering(status: &str) -> String {
     format!("exec nc -lk -p {PORT} -e sh -c 'while read -r line && [ ${{#line}} -gt 1 ]; do :; done; printf \"{answer}\"'")
 }
 
-fn health_page() -> Check { Check::Http { port: PORT, path: "/health".to_owned() } }
-
-fn listening_after_a_restart() -> String { format!("mkdir /tmp/ran && exit 37; exec nc -lk -p {PORT} -e cat") }
-
-fn restarting(project: &Project, script: &str, probe: Probe) -> Outcome<ContainerSpec> {
-    let always = json!({ "Entrypoint": ["sh", "-c", script], "HostConfig": { "RestartPolicy": { "Name": "always" } } });
-    with_settings(ContainerSpec { probe, ..echoing(project, "web") }, always)
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::nothing_listens_on_the_port_it_states(Probe { port: Some(PORT), .. }, "exec sleep 600", Some(1))]
-#[case::its_second_run_listens_there(Probe { port: Some(PORT), .. }, listening_after_a_restart(), None)]
-#[case::it_answers(Probe { check: Some(health_page()), .. }, answering("200 OK"), None)]
-#[case::it_answers_not_found(Probe { check: Some(health_page()), .. }, answering("404 Not Found"), Some(22))]
-#[case::it_accepts_and_never_answers(Probe { check: Some(health_page()), .. }, format!("exec nc -lk -p {PORT} -e sleep 600"), Some(28))]
-#[case::each_run_ends_before_it_is_dialed(Probe { check: Some(Check::Tcp(PORT)), .. }, "exit 37", Some(37))]
-#[case::each_run_ends_before_it_is_asked(Probe { check: Some(Check::Command(nev!["true".to_owned()])), .. }, "exit 37", Some(37))]
 #[tokio::test]
-async fn a_container_runs_on_once_its_probe_passes_and_is_stopped_when_it_never_does(#[case] probe: Probe, #[case] script: String, #[case] failed: Option<u32>) -> Outcome<()> {
+async fn containers_run_on_once_their_probes_pass_and_stop_when_they_never_do() -> Outcome<()> {
+    const SILENT: &str = "exec sleep 600";
+    const ENDED: &str = "echo no such setting >&2; exit 37";
     let (engine, project) = (engine()?, project("health")?);
-    let within = failed.map_or(ENDING, |_| Duration::from_secs(6));
-    let spec = restarting(&project, &script, Probe { within, ..probe })?;
-    let status = match engine.converge(&spec).await {
-        Ok(_) => None,
-        refused => match refusal(refused)? {
-            DockerError::NotReady { reason: NotReady::Failed { status, .. }, .. } => Some(status),
-            other => return Err(other.into()),
-        },
+    let asked = |check| Probe { check: Some(check), .. };
+    let page = || asked(Check::Http { port: PORT, path: "/health".to_owned() });
+    let healthy = json!({ "Test": ["CMD-SHELL", "true"] });
+    let trials = [
+        ("silent", Probe { port: Some(PORT), .. }, SILENT.to_owned(), Value::Null, Some(1)),
+        ("silent-with-a-health-check", Probe { port: Some(PORT), .. }, SILENT.to_owned(), healthy, None),
+        ("listening-in-its-second-run", Probe { port: Some(PORT), .. }, format!("mkdir /tmp/ran && exit 37; exec nc -lk -p {PORT} -e cat"), Value::Null, None),
+        ("answering", page(), answering("200 OK"), Value::Null, None),
+        ("answering-not-found", page(), answering("404 Not Found"), Value::Null, Some(22)),
+        ("accepting-without-an-answer", page(), format!("exec nc -lk -p {PORT} -e sleep 600"), Value::Null, Some(28)),
+        ("ended-before-it-is-dialed", asked(Check::Tcp(PORT)), ENDED.to_owned(), Value::Null, Some(37)),
+        ("ended-before-it-is-asked", asked(Check::Command(nev!["true".to_owned()])), ENDED.to_owned(), Value::Null, Some(37)),
+    ];
+    let mut specs = Vec::new();
+    for (name, probe, script, health, failed) in &trials {
+        let probe = Probe { within: failed.map_or(ENDING, |_| Duration::from_secs(6)), ..probe.clone() };
+        let body = json!({ "Entrypoint": ["sh", "-c", script], "Healthcheck": health, "HostConfig": { "RestartPolicy": { "Name": "always" } } });
+        specs.push(with_settings(ContainerSpec { probe, ..echoing(&project, name) }, body)?);
+    }
+    let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
+    let refused = engine.apply_plan(Plan::new(&specs, &[], &observed, &Policy::default())?, BOUND).await.err().map_or_default(Vec::from);
+    let refused = refused.into_iter().map(|failure| match failure {
+        DockerError::NotReady { name, reason: NotReady::Failed { status, .. } } => Ok((name, status)),
+        DockerError::NotReady { name, reason: NotReady::Exited { exit: Some(Exit { status, .. }), output: Some(output) } } if output.contains("no such setting") => Ok((name, status)),
+        other => Err(other),
+    });
+    let left = engine.observe_project(&project, BOUND).await.map_err(shown)?.containers;
+    let running = left.iter().filter(|held| held.is_running()).map(|held| held.name.as_str()).map(str::to_owned).collect::<BTreeSet<_>>();
+    let failed = trials.iter().filter_map(|(name, .., failed)| Some((project.container_name(name), (*failed)?))).collect::<BTreeMap<_, _>>();
+    let passed = specs.into_iter().map(|spec| spec.name).filter(|name| !failed.contains_key(name)).collect();
+    assert_eq!((refused.collect::<Result<BTreeMap<_, _>, _>>()?, running), (failed, passed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_program_that_nothing_checks_replaces_the_one_before_it_only_once_it_has_lasted() -> Outcome<()> {
+    const MIN_READY: Duration = Duration::from_secs(3);
+    let (engine, project) = (engine()?, project("health")?);
+    let version = |script: &str| {
+        let probe = Probe { min_ready: MIN_READY, within: ENDING, .. };
+        with_settings(ContainerSpec { probe, ..echoing(&project, "worker") }, json!({ "Entrypoint": ["sh", "-c", script] }))
     };
-    let running = engine.container(&spec.name).await?.ok_or("the container is gone")?.state.and_then(|state| state.running);
-    assert_eq!((status, running), (failed, Some(failed.is_none())));
+    let begun = Instant::now();
+    let first = engine.converge(&version("exec sleep 600")?).await.map_err(shown)?;
+    assert!(begun.elapsed() >= MIN_READY, "the first version counts after {:?}", begun.elapsed());
+    let refused = engine.converge(&version("sleep 1; exit 37")?).await;
+    assert_matches!(refusal(refused)?, DockerError::NotReady { reason: NotReady::Exited { exit: Some(Exit { status: 37, .. }), .. }, .. });
+    let left = engine.container(&project.container_name("worker")).await?.ok_or("no version is left")?;
+    assert_eq!((left.id.as_str(), left.is_running()), (first.as_str(), true), "the former version works on");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_without_patience_asks_once_and_the_next_one_goes_on_with_the_same_program() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("health")?);
+    let serve = format!("until test -e /tmp/open; do sleep 0.1; done; exec nc -lk -p {PORT} -e cat");
+    let probe = Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. };
+    let spec = with_settings(ContainerSpec { probe, ..echoing(&project, "web") }, json!({ "Entrypoint": ["sh", "-c", serve] }))?;
+    let id = engine.create(&spec).await?;
+    let restart = RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() };
+    let policy = async || Outcome::Ok(engine.container(&id).await?.and_then(|web| web.inspection.host_config?.restart_policy?.name));
+
+    let asked = engine.start_again(&project, &id, Some(&restart), Duration::ZERO).await?;
+    assert_matches!(asked.refusal, Some(NotReady::Failed { status: 1, .. }));
+    assert_ne!(policy().await?, restart.name, "a program that is not ready yet");
+    engine.output(&id, shell("touch /tmp/open")).await?;
+    let ready = engine.start_again(&project, &id, Some(&restart), ENDING).await?;
+    assert_eq!((ready.container.started, ready.refusal, policy().await?), (asked.container.started, None, restart.name));
     Ok(())
 }
 
@@ -63,38 +106,39 @@ async fn readiness_requires_a_fresh_health_check() -> Outcome<()> {
     let id = engine.converge(&spec).await.map_err(shown)?;
     engine.wait_ready(&spec, &id).await?;
     engine.output(&id, shell("touch /tmp/broken")).await?;
+    let web = engine.container(&id).await?.ok_or("the container is gone")?;
+    assert_matches!(engine.readiness(&project, &web).await?.refusal, Some(NotReady::Failed { status: 1, .. }), "a check that Docker recorded within its interval");
     let refused = engine.wait_ready(&ContainerSpec { probe: checked(Duration::from_secs(3)), ..spec }, &id).await;
     assert_matches!(refused, Err(DockerError::NotReady { reason: NotReady::Failed { status: 1, .. }, .. }));
     Ok(())
 }
 
 #[tokio::test]
-async fn an_engine_health_check_takes_precedence_over_the_port_probe() -> Outcome<()> {
+async fn readiness_follows_the_program_from_its_first_answer_over_its_loss_to_its_next_start() -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
-    let silent = ContainerSpec { probe: Probe { port: Some(PORT.saturating_add(1)), within: ENDING, .. }, ..echoing(&project, "web") };
-    let spec = with_settings(silent, json!({ "Healthcheck": { "Test": ["CMD-SHELL", "true"] } }))?;
-    engine.converge(&spec).await.map_err(shown)?;
-    assert_matches!(planned(&engine, &spec).await?, Change::Keep { run: None, .. });
-    Ok(())
-}
-
-#[tokio::test]
-async fn recorded_readiness_expires_on_restart() -> Outcome<()> {
-    let (engine, project) = (engine()?, project("health")?);
-    let spec = restarting(&project, &listening_after_a_restart(), Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. })?;
+    let serve = format!("nc -lk -p {PORT} -e cat & echo $! >/tmp/server; while :; do sleep 1 & wait $!; done");
+    let probe = Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. };
+    let spec = with_settings(ContainerSpec { probe, ..echoing(&project, "web") }, json!({ "Entrypoint": ["sh", "-c", serve] }))?;
     let id = engine.converge(&spec).await.map_err(shown)?;
-    let during_startup = async || {
-        let next = |snapshot: &Observation| Plan::new(&project, slice::from_ref(&spec), &[], snapshot);
-        let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
-        let [held] = observed.containers.as_array().ok_or("expected one web container")?;
-        let started = instant(&spec.name, held.state.as_ref().and_then(|state| state.started_at.as_deref()))?.ok_or("missing container start time")?;
-        let starting = Observation { time: started.checked_add(spec.probe.within)?, ready: [id.clone()].into(), ..observed };
-        assert_matches!(next(&starting)?.steps.as_slice(), [Step { change: Change::Keep { run: Some(Run::Probe), .. }, .. }]);
-        let settled = Observation { time: starting.time.checked_add(Duration::from_nanos(1))?, ..starting };
-        assert_matches!(next(&settled)?.steps.as_slice(), [Step { change: Change::Keep { run: None, .. }, .. }]);
-        Outcome::Ok(())
+    let look = async || {
+        let web = engine.container(&id).await?.ok_or("the container is gone")?;
+        Outcome::Ok((engine.readiness(&project, &web).await?, web))
     };
-    during_startup().await?;
-    engine.restart(&id).await?;
-    during_startup().await
+
+    let (ready, first) = look().await?;
+    assert_eq!(ready, Readiness { started: first.started, refusal: None });
+    engine.output(&id, shell("kill $(cat /tmp/server)")).await?;
+    let (silent, Container { started, .. }) = look().await?;
+    assert_eq!(started, first.started, "the program that no longer listens");
+    assert_matches!(silent.refusal, Some(NotReady::Failed { status: 1, .. }));
+    engine.stop(&id).await?;
+    let (stopped, _) = look().await?;
+    assert_matches!(stopped.refusal, Some(NotReady::Exited { exit: Some(_), .. }));
+
+    engine.start_again(&project, &id, None, ENDING).await?;
+    let (ready, second) = look().await?;
+    assert_eq!(ready, Readiness { started: second.started, refusal: None });
+    assert!(second.started > first.started, "{:?} after {:?}", second.started, first.started);
+    assert_eq!(engine.project_containers(&Project::helper(project.namespace.clone())).await?, [], "helpers of the probes");
+    Ok(())
 }

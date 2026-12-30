@@ -6,5 +6,5 @@
     "lib": ["esnext"]
   },
   "include": ["crates/containers/build/host/fixtures", "crates/definition", "host/fixtures", "sdks"],
-  "exclude": ["crates/definition/configuration/queries"]
+  "exclude": ["crates/definition/configuration/clients", "crates/definition/configuration/queries"]
 }

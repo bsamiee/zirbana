@@ -10,16 +10,16 @@ use itertools::{Itertools, iproduct};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use zirbana_machine::{Machine, MachineError, commands::shell, files::Entry};
+use zirbana_machine::{MachineError, commands::shell, files::Entry};
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::errors::ServiceError;
-use crate::manager::{Control, ServiceManager, Supervisor};
-use crate::plan::Difference;
+use crate::manager::ServiceManager;
 use crate::schedule::Recurrence;
-use crate::service::{Activation, Service, ServiceId};
+use crate::service::{Activation, FileKind, Service, ServiceId, Trigger};
 use crate::status::{ProcessState, ServiceStatus};
 use crate::supervision::{Field, Reload, Restart, Scope, ServiceReload};
+use crate::supervisor::{Control, Supervisor};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,7 +64,7 @@ impl<'manager> Domain<'manager> {
         let ask = async |domain: &str| {
             let target = iter::once(domain).chain(job).join("/");
             let words = iter::once("launchctl").chain(command.iter().copied()).chain([target.as_str()]).map(OsStr::new).chain(file.map(Path::as_os_str));
-            self.manager.machine.exec(words, &[], self.scope.into()).await
+            self.manager.machine.with_privilege(self.scope.into()).exec(words).await
         };
         match (ask(&self.name).await, &self.background) {
             (Err(first), Some(background)) if is_absent(&first) => ask(background).await.map_err(|second| if is_absent(&second) { first } else { second }),
@@ -73,7 +73,7 @@ impl<'manager> Domain<'manager> {
     }
 
     async fn jobs(&self) -> Result<BTreeMap<String, ProcessState>, MachineError> {
-        let printed = self.manager.machine.exec(["launchctl", "list"], &[], self.scope.into()).await?;
+        let printed = self.manager.machine.with_privilege(self.scope.into()).exec(["launchctl", "list"]).await?;
         let table = String::from_utf8_lossy(&printed);
         let job = |line: &str| {
             let [pid, status, label] = line.split('\t').next_chunk().ok()?;
@@ -100,7 +100,7 @@ impl<'manager> Domain<'manager> {
     async fn installed(&self, name: &str) -> Result<(PathBuf, Job), ServiceError> {
         let id = ServiceId::new(name.to_owned(), self.scope);
         let paths = [Activation::Automatic, Activation::OnRequest].map(|start| self.manager.unit_path(&id, start));
-        let lists = self.manager.machine.read_all(paths.iter().map(PathBuf::as_path), self.scope.into()).await?;
+        let lists = self.manager.machine.with_privilege(self.scope.into()).contents::<Vec<u8>>(paths.iter().map(PathBuf::as_path)).await?;
         let (path, bytes) = lists.into_iter().next().ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{id} has no property list")))?;
         Ok((path, plist::from_bytes(&bytes).map_err(io::Error::other)?))
     }
@@ -115,11 +115,13 @@ impl<'manager> Domain<'manager> {
 
 #[async_trait]
 impl Supervisor for Domain<'_> {
-    async fn services(&self, prefix: &str, installed: BTreeSet<String>) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
-        let (jobs, disabled) = match self.scope {
-            Scope::System if installed.is_empty() && !(matches!(self.manager.machine, Machine::Local) && rustix::process::geteuid().is_root()) => return Ok(BTreeMap::new()),
-            Scope::User | Scope::System => self.observed().await?,
-        };
+    async fn services(&self, prefix: &str) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
+        let needs_no_sudo = self.scope == Scope::User || self.manager.machine.client().is_none() && rustix::process::geteuid().is_root();
+        let is_readable = needs_no_sudo || self.manager.read_units(self.scope, prefix).await?.keys().any(|path| FileKind::of(path) == Some(FileKind::Plist));
+        if !is_readable {
+            return Ok(BTreeMap::new());
+        }
+        let (jobs, disabled) = self.observed().await?;
         let status = |(name, process)| {
             let enabled = disabled.contains(&name).then_some(false);
             (name, ServiceStatus { process, enabled, ..ServiceStatus::default() })
@@ -152,8 +154,8 @@ exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
         let login = user_name.as_deref().into_iter().flat_map(|user| ["sudo", "-n", "-H", "-u", user, "--"]);
         let command = login.chain([PERL, "-e", RELOAD, working_directory.as_deref().unwrap_or("/")]).chain(words.iter().map(String::as_str));
         let variables = environment_variables.iter().map(|(variable, value)| format!("{variable}={value}\0")).chain([format!("MAINPID={pid}\0")]).collect::<String>();
-        let (machine, operation) = (&self.manager.machine, format!("reload of `{name}`"));
-        let reloading = timeout(within, machine.exec(command, variables.as_bytes(), self.scope.into()));
+        let (machine, operation) = (self.manager.machine.with_privilege(self.scope.into()), format!("reload of `{name}`"));
+        let reloading = timeout(within, async { machine.open(command).await?.success(variables.as_bytes()).await });
         match reloading.await.map_err(|_| MachineError::Timeout { host: machine.host().into_owned(), operation })? {
             Err(MachineError::Command { host, source }) => Err(MachineError::Command { host, source: CommandError { command: line(words.iter()), ..source } }.into()),
             answer => Ok(answer.map(drop)?),
@@ -176,19 +178,24 @@ exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
         let (path, Job { user_name, .. }) = self.installed(name).await?;
         let log = self.manager.log_path(&ServiceId::new(name.to_owned(), self.scope));
         let words = [self.manager.folders(self.scope).logs.as_os_str(), log.as_os_str(), OsStr::new(user_name.as_deref().unwrap_or_default())];
-        self.manager.machine.exec(shell(LOG, words), &[], self.scope.into()).await?;
+        self.manager.machine.with_privilege(self.scope.into()).exec(shell(LOG).args(words)).await?;
         self.unload(name).await?;
         Ok(self.launchctl(&["bootstrap"], None, Some(&path)).await.map(drop)?)
     }
 
-    async fn stop(&self, name: &str) -> Result<(), ServiceError> { self.unload(name).await }
+    async fn stop(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
+        let status = self.status(name).await?;
+        self.unload(name).await?;
+        Ok(ServiceStatus { process: Some(status.process).filter(|process| matches!(process, ProcessState::Ended(_))).unwrap_or_default(), ..status })
+    }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
         let command: &[&str] = match action {
             Control::Resume => return self.start(name).await,
             Control::Stop => return self.unload(name).await,
             Control::Start => &["kickstart"],
-            Control::Restart => &["kickstart", "-k"],
+            Control::TryRestart if !matches!(self.status(name).await?.process, ProcessState::Running { .. }) => return Ok(()),
+            Control::Restart | Control::TryRestart => &["kickstart", "-k"],
             Control::Enable => &["enable"],
             Control::Disable => &["disable"],
             Control::Freeze => &["kill", "SIGSTOP"],
@@ -241,21 +248,21 @@ kill $signal, $$ if $signal;
 exit ($status >> 8);
 ";
     const DATED: &str = r"
-my ($stated, $moved, $job) = (splice(@ARGV, 0, 2), $ENV{XPC_SERVICE_NAME});
+my ($declared, $moved, $job) = (splice(@ARGV, 0, 2), $ENV{XPC_SERVICE_NAME});
 unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job || /bin/launchctl blame user/$</$job; } 2>/dev/null` =~ /^(?!xpc event)\S/) {
     my ($slept, $woke) = `/usr/sbin/sysctl kern.sleeptime kern.waketime` =~ /\bsec = (\d+)/g;
     for (my $at = int(time / 60) * 60; ; $at -= 60) {
         my ($minute, $hour, $day, $month, $weekday) = (localtime $at)[1 .. 4, 6];
         $_ = join ' ', $month + 1, $day, $weekday, $hour, $minute;
-        last if /^(?:$stated)$/;
+        last if /^(?:$declared)$/;
         exit if $at < $slept || $at >= $woke && /^(?:$moved)$/;
     }
 }
 ";
-    let Service { id, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
-    let unsupported = |field, found| manager.unsupported(&id.name, field, found);
+    let Service { id, user, limits, logs, start, trigger, background, stop, .. } = service;
+    let (schedule, unsupported) = (trigger.schedule(), |field, value| manager.unsupported(&id.name, field, value));
     let (command, folder) = manager.execution(service)?;
-    let intervals = schedule.as_ref().map(|schedule| schedule.timing.entries(&id.name, calendar_intervals)).transpose().map_err(|rules| unsupported(Field::Schedule, rules))?;
+    let intervals = schedule.map(|schedule| schedule.timing.entries(&id.name, calendar_intervals)).transpose().map_err(|rules| unsupported(Field::Schedule, rules))?;
     let entries = intervals.as_ref().map_or(0, BTreeSet::len);
     (entries <= ENTRIES).ok_or_else(|| unsupported(Field::Schedule, format!("{entries} calendar entries, more than {ENTRIES}")))?;
     let rollovers = intervals.iter().flatten().filter_map(|interval| match *interval {
@@ -264,7 +271,7 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     });
     let expression = |dates: BTreeSet<[Option<u16>; 5]>| dates.into_iter().map(|date| date.map(|unit| unit.map_or_else(|| r"\d+".to_owned(), |value| value.to_string())).join(" ")).join("|");
     let [declared, moved] = [intervals.clone().unwrap_or_default(), rollovers.collect()].map(expression);
-    let limit = iter::chain(schedule.as_ref().map(|schedule| schedule.within), service.runtime_limit).min();
+    let limit = iter::chain(schedule.map(|schedule| schedule.within), service.runtime_limit).min();
     let limit = limit.map(|within| within.max(Duration::from_micros(1)).as_secs_f64().to_string());
     let limited = limit.as_deref().map(|seconds| match moved.as_str() {
         "" => vec![PERL, "-e", LIMIT, seconds],
@@ -280,10 +287,11 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
         "EnvironmentVariables": manager.variables(service),
         "ExitTimeOut": stop.within.as_secs().saturating_add(u64::from(stop.within.subsec_nanos() > 0)).max(1),
         "HardResourceLimits": files,
-        "KeepAlive": match restart {
-            Restart::Never => None,
-            Restart::OnFailure => Some(json!(iter::chain([("SuccessfulExit", false)], schedule.as_ref().map(|_| ("AfterInitialDemand", true))).collect::<BTreeMap<_, _>>())),
-            Restart::Always => Some(json!(true)),
+        "KeepAlive": match trigger {
+            Trigger::Continuous { restart: Restart::Always, .. } => Some(json!(true)),
+            Trigger::Continuous { restart: Restart::OnFailure, .. } => Some(json!({ "SuccessfulExit": false })),
+            Trigger::Schedule { retries: true, .. } => Some(json!({ "SuccessfulExit": false, "AfterInitialDemand": true })),
+            Trigger::Continuous { restart: Restart::Never, .. } | Trigger::Schedule { retries: false, .. } => None,
         },
         "Label": id.name,
         "LimitLoadToSessionType": match id.scope {
@@ -329,12 +337,11 @@ fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hour
 
 // --- [DECODING]
 
-pub(crate) fn decode_settings(bytes: &[u8]) -> io::Result<Vec<(Difference, [String; 1])>> {
+pub(crate) fn decode(list: &[u8]) -> io::Result<(BTreeMap<String, String>, BTreeMap<String, Value>)> {
     let invalid = |source| io::Error::new(ErrorKind::InvalidData, source);
-    let Job { environment_variables, .. } = plist::from_bytes(bytes).map_err(invalid)?;
-    let keys = plist::from_bytes::<BTreeMap<String, Value>>(bytes).map_err(invalid)?.into_iter().filter(|(key, _)| key != "EnvironmentVariables");
-    let variables = environment_variables.into_iter().map(|(name, value)| (Difference::Variable(name), [value]));
-    Ok(variables.chain(keys.map(|(key, value)| (Difference::Setting(key), [value.to_string()]))).collect())
+    let Job { environment_variables, .. } = plist::from_bytes(list).map_err(invalid)?;
+    let keys = plist::from_bytes::<BTreeMap<String, Value>>(list).map_err(invalid)?;
+    Ok((environment_variables, keys.into_iter().filter(|(key, _)| key != "EnvironmentVariables").collect()))
 }
 
 pub(crate) fn command_words(bytes: &[u8]) -> Option<BTreeSet<String>> {

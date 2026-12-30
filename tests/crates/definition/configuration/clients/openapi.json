@@ -1,0 +1,110 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Orders", "version": "1" },
+  "paths": {
+    "/orders": {
+      "post": {
+        "operationId": "createOrder",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } },
+        "responses": {
+          "201": { "description": "Stored", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } },
+          "202": { "description": "Queued", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Job" } } } }
+        }
+      }
+    },
+    "/orders/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+      "get": {
+        "operationId": "getOrder",
+        "description": "Reads one order.",
+        "parameters": [
+          { "name": "tag", "in": "query", "description": "Labels it has to have", "schema": { "type": "array", "items": { "type": "string" } } },
+          { "name": "X-Trace", "in": "header", "schema": { "type": "integer" } },
+          { "name": "session", "in": "cookie", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Order", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } },
+          "404": { "description": "No such order", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      },
+      "delete": {
+        "operationId": "cancelOrder",
+        "deprecated": true,
+        "responses": { "204": { "description": "Cancelled" }, "default": { "description": "Refused", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } } }
+      }
+    },
+    "/orders/{id}/photos": {
+      "post": {
+        "operationId": "addPhotos",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["files"],
+                "properties": { "files": { "type": "array", "items": { "type": "string", "format": "binary" } }, "caption": { "type": "string" }, "size": { "type": "object", "properties": { "width": { "type": "integer" } } } }
+              },
+              "encoding": { "files": { "contentType": "image/png" } }
+            }
+          }
+        },
+        "responses": { "200": { "description": "What arrived", "content": { "text/plain": { "schema": { "type": "string" } } } } }
+      }
+    },
+    "/events": {
+      "get": {
+        "operationId": "watchOrders",
+        "responses": {
+          "200": {
+            "description": "Changes",
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "type": "object",
+                  "required": ["event", "data"],
+                  "properties": { "event": { "type": "string" }, "data": { "type": "string" } },
+                  "oneOf": [
+                    { "properties": { "event": { "const": "changed" }, "data": { "contentMediaType": "application/json", "contentSchema": { "$ref": "#/components/schemas/Order" } } } },
+                    { "properties": { "event": { "const": "closed" } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lines": {
+      "get": {
+        "operationId": "exportOrders",
+        "parameters": [{ "name": "cut", "in": "query", "schema": { "type": "boolean" } }],
+        "responses": { "200": { "description": "Orders", "content": { "application/jsonl": { "itemSchema": { "$ref": "#/components/schemas/Order" } } } } }
+      }
+    },
+    "/search": {
+      "get": {
+        "operationId": "findOrders",
+        "parameters": [{ "name": "filter", "in": "query", "style": "deepObject", "schema": { "type": "object", "properties": { "state": { "type": "string" } } } }],
+        "responses": { "200": { "description": "Orders", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Order" } } } } } }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Order": {
+        "type": "object",
+        "required": ["id", "state"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "readOnly": true },
+          "state": { "enum": ["open", "paid"] },
+          "total": { "type": "integer", "format": "int64" },
+          "note": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+        }
+      },
+      "Job": { "type": "object", "required": ["job"], "properties": { "job": { "type": "string" } } },
+      "Problem": { "type": "object", "required": ["title"], "properties": { "title": { "type": "string" } } }
+    }
+  }
+}

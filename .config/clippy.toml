@@ -6,7 +6,7 @@ avoid-breaking-exported-api = false
 
 # --- [DOCUMENTATION]
 
-doc-valid-idents = ["..", "BigQuery", "DigitalOcean", "NetBird", "OpenBao", "PagerDuty"]
+doc-valid-idents = ["..", "BigQuery", "BuildKit", "DigitalOcean", "NetBird", "OpenAPI", "OpenBao", "PagerDuty", "RustFS", "WebSockets", "WireGuard", "ZeroSSL"]
 
 # --- [EXPRESSIONS]
 
@@ -28,6 +28,10 @@ enum-variant-name-threshold    = 2
 pub-underscore-fields-behavior = "AllPubFields"
 struct-field-name-threshold    = 2
 upper-case-acronyms-aggressive = true
+
+# --- [TESTS]
+
+allow-indexing-slicing-in-tests = true
 
 # --- [AWAIT_HOLDING_INVALID_TYPES] ------------------------------------------------------
 

@@ -1,295 +1,250 @@
-use core::{fmt, num::NonZero};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::error::Report;
 
-use itertools::{Either, process_results};
+use backon::{ExponentialBuilder, Retryable};
+use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use oci_spec::image::Digest;
-use schemars::JsonSchema;
-use secrecy::{ExposeSecret, SecretString};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use tokio::time::sleep;
 use uuid::Uuid;
-use zirbana::app::App;
-use zirbana::decoding::read;
+use zirbana::environment::Environment;
+use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::{Rename, Renames};
-use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, Segment};
-use zirbana::schedule::Schedule;
-use zirbana_docker::{ContainerSpec, containers::Provenance};
-use zirbana_provisioning::outputs::Outputs;
-use zirbana_service_manager::{Activation, Service, ServiceId, ServiceManager};
+use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
+use zirbana_docker::Project;
+use zirbana_machine::Machine;
+use zirbana_provisioning::record::Record;
+use zirbana_service_manager::{ServiceId, supervision::Scope};
 use zirbana_state::StateFailure;
 
+use self::dispatch::{Dispatcher, POLL, service_name};
+use self::execution::Hosts;
+use self::journal::Journal;
 use crate::DeploymentError;
+use crate::continuity::replacement;
 use crate::errors::refused;
-use crate::rotation::Generation;
-use crate::state::Snapshot;
+use crate::host::Run;
+use crate::host::paths::EngineHome;
+use crate::machines::daemons::manager;
+use crate::operator::Operator;
+use crate::state::invocations::{Ledger, Skip, Status, Stop, Timeline, WorkloadRun};
+use crate::state::work::registration::{Executable, Registration};
+use crate::state::work::{Infrastructure, Secrets, Settled};
+use crate::state::{ClaimStore, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod command;
+mod dispatch;
 mod execution;
 mod journal;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const APP_WORKLOADS: &str = "workloads";
-const OUTPUT_BYTES: NonZero<usize> = NonZero::new(32 * 1024).unwrap();
-const OUTPUT_LINES: usize = 1_000;
-const WORKLOAD: &str = "workload";
+mod timeline;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [INVOCATIONS]
+// --- [WITHDRAWALS]
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkloadRun {
-    pub id: Uuid,
-    pub workload: Address,
-    pub machine: Option<Name>,
-    #[schemars(with = "String")]
-    pub requested: Timestamp,
-    #[schemars(with = "Option<String>")]
-    pub due: Option<Timestamp>,
-    pub status: Status,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Status {
-    Queued,
-    Starting {
-        #[schemars(with = "String")]
-        sent: Timestamp,
-    },
-    Running {
-        #[schemars(with = "String")]
-        began: Timestamp,
-        stopping: bool,
-    },
-    Exited {
-        #[schemars(with = "String")]
-        ended: Timestamp,
-        code: Option<u32>,
-        signal: Option<i32>,
-        timed_out: bool,
-        output: Option<String>,
-        reason: Option<String>,
-    },
-    Skipped {
-        reason: Skip,
-    },
-    Unknown {
-        reason: String,
-        output: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-#[serde(rename_all = "camelCase")]
-pub enum Skip {
-    Missed,
-    Overlap,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Withdrawal {
     Removed,
-    #[display("data recovery")]
     Recovery,
 }
 
-impl WorkloadRun {
-    const fn pending(&self) -> bool { matches!(self.status, Status::Queued | Status::Starting { .. } | Status::Running { .. }) }
-}
-
-impl Rename for WorkloadRun {
-    fn renamed(self, renames: &Renames) -> Self { Self { workload: self.workload.renamed(renames), machine: self.machine.map(|name| renames.name::<{ Kind::Machine }>(name)), ..self } }
-}
-
-impl fmt::Display for WorkloadRun {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} {} at {}", self.workload, self.id, self.due.unwrap_or(self.requested))?;
-        self.machine.iter().try_for_each(|machine| write!(out, " on {machine}"))?;
-        let captured =
-            |writer: &mut fmt::Formatter<'_>, output: Option<&str>| output.filter(|text| !text.is_empty()).map_or(Ok(()), |text| writeln!(writer, "{}", text.strip_suffix('\n').unwrap_or(text)));
-        match &self.status {
-            Status::Queued => writeln!(out, " · queued"),
-            Status::Starting { sent } => writeln!(out, " · awaiting confirmation of start at {sent}"),
-            Status::Running { began, stopping: false } => writeln!(out, " · running since {began}"),
-            Status::Running { stopping: true, .. } => writeln!(out, " · stopping after its time limit"),
-            Status::Skipped { reason } => writeln!(out, " · skipped ({reason})"),
-            Status::Unknown { reason, output } => {
-                writeln!(out, " · outcome unknown ({reason})")?;
-                captured(out, output.as_deref())
-            }
-            Status::Exited { ended, code, signal, timed_out, output, reason } => {
-                write!(out, " · ended at {ended}")?;
-                code.iter().try_for_each(|code| write!(out, " · exit {code}"))?;
-                signal.iter().try_for_each(|signal| write!(out, " · signal {signal}"))?;
-                timed_out.then(|| write!(out, " · timed out")).transpose()?;
-                reason.iter().try_for_each(|reason| write!(out, " · {reason}"))?;
-                writeln!(out)?;
-                captured(out, output.as_deref())
-            }
+impl From<Withdrawal> for Skip {
+    fn from(withdrawal: Withdrawal) -> Self {
+        match withdrawal {
+            Withdrawal::Removed => Self::Removed,
+            Withdrawal::Recovery => Self::Recovery,
         }
     }
 }
 
-// --- [REGISTRATIONS]
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Registration {
-    registered: Timestamp,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    credentials: Arc<BTreeSet<Generation>>,
-    machine: Option<Name>,
-    schedule: Option<Schedule>,
-    timeout: Option<Duration>,
-    executable: Executable,
-}
-
-impl Registration {
-    pub(crate) fn container(machine: Option<Name>, schedule: Option<Schedule>, timeout: Option<Duration>, spec: ContainerSpec) -> Self {
-        let executable = Executable::Container(Arc::new(ContainerSpec { provenance: Provenance { .. }, ..spec }));
-        Self { registered: Timestamp::now(), credentials: Arc::default(), machine, schedule, timeout, executable }
-    }
-
-    pub(crate) fn daemon(services: &ServiceManager, machine: Option<Name>, schedule: Schedule, timeout: Option<Duration>, service: &Service) -> Result<Self, DeploymentError> {
-        let working_directory = service.working_directory.clone().unwrap_or_else(|| services.folders(service.id.scope).working.clone());
-        let program = services.program_path(service)?;
-        let configured = Service { program, working_directory: Some(working_directory), upload: None, files: BTreeMap::new(), ..service.clone() };
-        let executable = Executable::Daemon(Box::new(Daemon { service: configured, uploaded: service.upload.is_some(), digest: None }));
-        Ok(Self { registered: Timestamp::now(), credentials: Arc::default(), machine, schedule: Some(schedule), timeout, executable })
-    }
-
-    fn revision(&self) -> Option<&Digest> {
-        match &self.executable {
-            Executable::Container(spec) => spec.revision.as_ref().map(|revision| &revision.digest),
-            Executable::Daemon(_) => None,
+impl From<Withdrawal> for Stop {
+    fn from(withdrawal: Withdrawal) -> Self {
+        match withdrawal {
+            Withdrawal::Removed => Self::Removed,
+            Withdrawal::Recovery => Self::Recovery,
         }
-    }
-
-    fn activate(self, previous: Option<&Self>, now: Timestamp) -> Self {
-        let current = self.schedule.as_ref().map(|rule| &rule.cron);
-        let continuing = previous.filter(|held| held.schedule.as_ref().map(|rule| &rule.cron) == current);
-        Self { registered: continuing.map_or(now, |held| held.registered), ..self }
-    }
-
-    pub(crate) fn outputs(self, previous: Option<&Outputs>) -> Result<Outputs, DeploymentError> {
-        let held = decoded(previous, WORKLOAD)?;
-        let now = self.registered;
-        let registration = self.activate(held.as_ref(), now);
-        Ok(Outputs::default().with_secret(WORKLOAD, encoded(&registration)?))
-    }
-}
-
-impl Rename for Registration {
-    fn renamed(self, renames: &Renames) -> Self { Self { machine: self.machine.map(|name| renames.name::<{ Kind::Machine }>(name)), ..self } }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-enum Executable {
-    Container(#[serde(serialize_with = "ContainerSpec::serialize", deserialize_with = "container")] Arc<ContainerSpec>),
-    Daemon(Box<Daemon>),
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Daemon {
-    #[serde(with = "Service")]
-    service: Service,
-    uploaded: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    digest: Option<[u8; 32]>,
-}
-
-impl Daemon {
-    fn run(&self, name: String, timeout: Option<Duration>) -> Service {
-        let id = ServiceId::new(name, self.service.id.scope);
-        Service { id, start: Activation::OnRequest, runtime_limit: timeout.map(Into::into), retain_exit: true, ..self.service.clone() }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn recorded(state: &Snapshot, address: &Address) -> bool { state.record(address).and_then(|held| held.outputs()).is_some_and(|outputs| outputs.secrets.contains_key(WORKLOAD)) }
+// --- [REGISTRATIONS]
 
-pub(crate) fn app_workloads(app: &App, state: &Snapshot, outputs: Outputs) -> Result<Outputs, DeploymentError> {
-    let mut deferred = app.processes().filter(|(_, process)| process.run.is_deferred()).peekable();
-    let Some(_) = deferred.peek() else { return Ok(outputs) };
-    let owner = Address::from(&app.id);
-    let release = state.record(&owner.child(Segment::Release)).and_then(|record| record.outputs());
-    let previous = decoded::<BTreeMap<Name, Registration>>(release, APP_WORKLOADS)?.unwrap_or_default();
-    let now = Timestamp::now();
-    let configurations = deferred
-        .map(|(name, _)| {
-            let address = owner.child(Segment::Process(name.clone()));
-            let held = state.record(&address).and_then(|record| record.outputs());
-            let stated = decoded::<Registration>(held, WORKLOAD)?.ok_or_else(|| refused(&address, "has no recorded workload for this release"))?;
-            Ok((name, stated.activate(previous.get(name), now)))
+pub(crate) fn recorded(state: &Snapshot, address: &Address) -> bool { state.record(address).and_then(registration).is_some() }
+
+fn registration(record: &Record<Infrastructure>) -> Option<&Registration> { record.settled()?.secrets.registration() }
+
+fn registrations(state: &Snapshot, named: Option<&Environment>) -> BTreeMap<Address, Registration> {
+    let earliest = state.schedules_from().unwrap_or(Timestamp::MIN);
+    let registered = state.records.iter().filter_map(|(address, record)| Some((address, record.current.as_ref()?))).flat_map(|(address, request)| {
+        let secrets = request.settled().map(|settled| &settled.secrets);
+        let registrations = match (address.segments(), named) {
+            ([Segment::App(_), Segment::Release], Some(_)) => secrets.into_iter().flat_map(Secrets::registrations).map(|(workload, registration)| (workload.clone(), registration)).collect::<Vec<_>>(),
+            ([Segment::App(_), Segment::Process(_)], None) | ([Segment::Container(_) | Segment::Daemon(_)], _) =>
+                secrets.and_then(Secrets::registration).map(|registration| (address.clone(), registration)).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        registrations.into_iter().map(move |(workload, registration)| {
+            let credentials = request.work.credentials().cloned().unwrap_or_default();
+            (workload, Registration { registered: registration.registered.max(earliest), credentials, ..registration.clone() })
         })
-        .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-    Ok(outputs.with_secret(APP_WORKLOADS, encoded(&configurations)?))
+    });
+    registered.collect()
 }
 
-fn decoded<T: DeserializeOwned>(outputs: Option<&Outputs>, key: &str) -> Result<Option<T>, DeploymentError> {
-    Ok(outputs.and_then(|outputs| outputs.secrets.get(key)).map(|secret| read(secret.expose_secret().as_bytes())).transpose()?)
-}
+// --- [REQUESTS]
 
-fn container<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<ContainerSpec>, D::Error> { ContainerSpec::deserialize(deserializer).map(Arc::new) }
-
-fn encoded(configuration: &impl Serialize) -> Result<SecretString, serde_json::Error> {
-    let mut value = serde_json::to_value(configuration)?;
-    value.sort_all_objects();
-    Ok(serde_json::to_string(&value)?.into())
-}
-
-pub(crate) fn rename_registrations(address: &Address, outputs: &mut Outputs, renames: &Renames) -> Result<(), StateFailure> {
-    match address.segments() {
-        _ if !renames.affects(&[Kind::Machine]) => Ok(()),
-        [Segment::App(_), Segment::Release] => rewrite::<BTreeMap<Name, Registration>>(address, outputs, APP_WORKLOADS, renames),
-        [Segment::App(_), Segment::Process(_)] | [Segment::Container(_) | Segment::Daemon(_)] => rewrite::<Registration>(address, outputs, WORKLOAD, renames),
-        _ => Ok(()),
+async fn is_dispatched(operator: &Operator<'_>) -> Result<bool, DeploymentError> {
+    match operator.environment {
+        Some(_) => Ok(operator.document.state.is_some() && crate::state::controllers::installed(&operator.store().await?.environment(&operator.name())).await?),
+        None => {
+            let service = manager(Machine::LOCAL, &operator.host.home).status(&ServiceId::new(service_name(&operator.project), Scope::User)).await;
+            Ok(service.is_ok_and(|status| status.is_some_and(|status| status.is_active())))
+        }
     }
 }
 
-fn rewrite<T: Rename + Serialize + DeserializeOwned>(address: &Address, outputs: &mut Outputs, key: &str, renames: &Renames) -> Result<(), StateFailure> {
-    let Some(stored) = outputs.secrets.get_mut(key) else { return Ok(()) };
-    let unread = |source| StateFailure::Unread { at: format!("`{key}` of `{address}`"), source: Box::new(source) };
-    let held = read::<T>(stored.expose_secret().as_bytes()).map_err(unread)?;
-    *stored = encoded(&held.renamed(renames))?;
-    Ok(())
+pub(crate) async fn start(run: &Run, operator: &Operator<'_>, workload: &Address, id: Uuid) -> Result<WorkloadRun, DeploymentError> {
+    matches!(workload.segments(), [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]).ok_or_else(|| refused(workload, "cannot run on request"))?;
+    let (store, environment, state) = (run.bounded(async || operator.store().await).await?, operator.name(), Snapshot::default());
+    let ledger = Ledger::of(&store.environment(&environment));
+    let dispatcher = Dispatcher::new(run, operator, (store, &environment), &ledger, &state);
+    let recorded = async || run.bounded(async || journal::find(&ledger, workload, id).await.map_err(DeploymentError::from)).await.ok().flatten();
+    let contention = ExponentialBuilder::default().with_max_delay(POLL).without_max_times().with_jitter();
+    let is_contended = |error: &DeploymentError| matches!(error, DeploymentError::Store(StateFailure::Held { .. }));
+    let requested = run.bounded(async || (|| dispatcher.request(run, workload, id)).retry(contention).when(is_contended).await).await;
+    let queued = match requested {
+        Ok(ended) if !ended.status.is_pending() => return Ok(ended),
+        Ok(queued) => queued,
+        Err(error) => return recorded().await.ok_or_else(|| error.during(format!("request {workload} with ID {id}. Retry using --id {id}"))),
+    };
+    let followed = run.bounded(async || {
+        let is_dispatched = is_dispatched(operator).await?;
+        loop {
+            match dispatcher.follow(run, workload, id).await? {
+                Some(pending) if pending.status.is_pending() && !is_dispatched => sleep(POLL).await,
+                followed => break Ok::<_, DeploymentError>(followed),
+            }
+        }
+    });
+    match followed.await {
+        Ok(followed) => Ok(followed.unwrap_or(queued)),
+        Err(error) => {
+            let ended = recorded().await.filter(|run| !run.status.is_pending());
+            ended.ok_or_else(|| error.during(format!("follow {workload}. Its run {id} goes on, and the same command with --id {id} follows it again")))
+        }
+    }
 }
 
-fn registrations(state: &Snapshot, named: bool) -> Result<BTreeMap<Address, Registration>, DeploymentError> {
-    let sources = state.records.iter().filter_map(|(address, held)| {
-        let (owner, key) = match address.segments() {
-            [Segment::App(owner), Segment::Release] if named => (Some(owner), APP_WORKLOADS),
-            [Segment::Container(_) | Segment::Daemon(_)] => (None, WORKLOAD),
-            [Segment::App(_), Segment::Process(_)] if !named => (None, WORKLOAD),
-            _ => return None,
-        };
-        let stored = held.outputs()?.secrets.get(key)?;
-        Some((address, owner, stored.expose_secret().as_bytes(), &held.current.as_ref()?.work))
+pub(crate) async fn wait_until_ended(run: &Run, operator: &Operator<'_>, workload: &Address, id: Uuid) -> Result<(), DeploymentError> {
+    let (store, environment, state) = (operator.store().await?, operator.name(), Snapshot::default());
+    let ledger = Ledger::of(&store.environment(&environment));
+    let (dispatcher, is_dispatched) = (Dispatcher::new(run, operator, (store, &environment), &ledger, &state), is_dispatched(operator).await?);
+    loop {
+        if !is_dispatched {
+            dispatcher.follow(run, workload, id).await?;
+        }
+        if journal::find(&ledger, workload, id).await?.is_none_or(|recorded| !recorded.status.is_pending()) {
+            return Ok(());
+        }
+        sleep(POLL).await;
+    }
+}
+
+pub(crate) async fn history(run: &Run, operator: &Operator<'_>, workload: &Address, limit: NonZero<usize>) -> Result<Vec<WorkloadRun>, DeploymentError> {
+    let reading = run.bounded(async || {
+        let state = operator.state().await?;
+        let runs = journal::history(&Ledger::of(&operator.store().await?.environment(&operator.name())), &state.journal, workload, limit).await?;
+        Ok::<_, DeploymentError>((state, runs))
     });
-    let earliest = state.schedules_from().unwrap_or(Timestamp::MIN);
-    let batches = sources.map(|(address, owner, bytes, work)| {
-        let credentials = Arc::new(Generation::of(work)?);
-        let activated = move |held: Registration, credentials| Registration { registered: held.registered.max(earliest), credentials, ..held };
-        Ok(match owner {
-            Some(owner) => {
-                let processes = read::<BTreeMap<Name, Registration>>(bytes)?;
-                let app = Address::from(Segment::App(owner.clone()));
-                Either::Left(processes.into_iter().map(move |(name, process)| (app.child(Segment::Process(name)), activated(process, Arc::clone(&credentials)))))
+    let (state, runs) = reading.await?;
+    let hosts = Hosts::new(operator, &state);
+    let observed = stream::iter(runs).map(async |(recorded, invocation)| {
+        let Some(invocation) = invocation.filter(|invocation| invocation.container.is_some()) else { return Ok(recorded) };
+        match run.bounded(async || hosts.execution(&invocation).outcome().await).await {
+            Ok(outcome) => Ok(outcome.map_or(recorded.clone(), |status| WorkloadRun { status, ..recorded })),
+            Err(error @ DeploymentError::Ended { .. }) => Err(error),
+            Err(error) => {
+                tracing::warn!(%workload, run = %recorded.id, error = %Report::new(error), "could not read the host outcome, showing the journal entry");
+                Ok(recorded)
             }
-            None => Either::Right(core::iter::once((address.clone(), activated(read(bytes)?, credentials)))),
-        })
+        }
     });
-    process_results(batches, |batches| batches.flatten().collect())
+    observed.buffered(run.parallel.get()).try_collect().await
+}
+
+// --- [WITHDRAWAL]
+
+pub(crate) async fn pause(run: &Run, operator: &Operator<'_>, state: &Snapshot, owners: &BTreeSet<Address>) -> Result<(), DeploymentError> {
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let is_affected = |workload: &Address| replacement::writer(workload).is_some_and(|owner| owners.contains(&owner));
+    withdraw(run, operator, state, (journal::scope(owners), Withdrawal::Recovery), is_affected, async || Ok(())).await
+}
+
+pub(crate) async fn retire<T>(
+    run: &Run,
+    operator: &Operator<'_>,
+    state: &Snapshot,
+    keeps: impl Fn(&Address) -> bool,
+    removing: impl AsyncFnOnce() -> Result<T, DeploymentError>,
+) -> Result<T, DeploymentError> {
+    withdraw(run, operator, state, (zirbana_state::Scope::everything(), Withdrawal::Removed), |workload| !keeps(workload), removing).await
+}
+
+async fn withdraw<T>(
+    run: &Run,
+    operator: &Operator<'_>,
+    state: &Snapshot,
+    (scope, withdrawal): (zirbana_state::Scope, Withdrawal),
+    is_affected: impl Fn(&Address) -> bool,
+    work: impl AsyncFnOnce() -> Result<T, DeploymentError>,
+) -> Result<T, DeploymentError> {
+    let (store, environment) = (operator.store().await?, operator.name());
+    let ledger = Ledger::of(&store.environment(&environment));
+    if !ledger.is_initialized().await? {
+        return work().await;
+    }
+    let journal = Journal::open(&ledger, scope, &operator.host.claimant(format_args!("stop workloads for {}", Stop::from(withdrawal))), None).await?;
+    let working = async {
+        let workloads = journal.workloads().into_iter().filter(|runs| is_affected(&runs.workload)).collect::<Vec<_>>();
+        let dispatcher = Dispatcher::new(run, operator, (store, &environment), &ledger, state);
+        run.bounded(async || dispatcher.drain(run, &workloads, withdrawal).await).await?;
+        journal.admit().await?;
+        work().await
+    };
+    let worked = working.await;
+    journal.close(worked).await
+}
+
+// --- [QUESTIONS]
+
+pub(crate) async fn running(store: &ClaimStore, environment: &Name) -> Result<BTreeSet<Id<{ Kind::Machine }>>, StateFailure> {
+    pending(store, environment, |run, _| run.target.clone().filter(|_| run.status != Status::Queued)?.try_as_machine()).await
+}
+
+pub(crate) async fn running_daemons(store: &ClaimStore, environment: &Name) -> Result<BTreeSet<ServiceId>, StateFailure> {
+    let timelines = journal::timelines(&Ledger::of(&store.environment(environment)), &[]).await?;
+    let daemons = timelines.values().flat_map(Timeline::pending).filter_map(|invocation| match &invocation.registration.executable {
+        Executable::Daemon(daemon) => Some(ServiceId::new(invocation.name(), daemon.service.id.scope)),
+        Executable::Container(_) => None,
+    });
+    Ok(daemons.collect())
+}
+
+pub(crate) async fn revisions(home: EngineHome<'_>, project: &Project) -> Result<Vec<Digest>, DeploymentError> {
+    let (store, environment) = (ClaimStore::checkout(home, &project.name), literal!(Name, LOCAL));
+    let registered = registrations(&store.read(&environment).await?, None);
+    let timelines = journal::timelines(&Ledger::of(&store.environment(&environment)), &[]).await?;
+    let queued = timelines.values().flat_map(Timeline::pending).map(|invocation| &invocation.registration);
+    Ok(registered.values().chain(queued).filter_map(Registration::revision).cloned().collect())
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use command::Command;
-pub(crate) use execution::{Local, drive_local, history, pause, retire, running_daemons, start, tick, wait_until_ended};
-pub(crate) use journal::{identities, pending, rename, reset, revisions, running, share, transfer};
+pub(crate) use self::dispatch::{Local, drive_local, tick};
+pub(crate) use self::execution::Command;
+pub(crate) use self::journal::pending;

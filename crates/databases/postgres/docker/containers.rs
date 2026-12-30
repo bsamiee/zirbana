@@ -7,21 +7,19 @@ use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::files::{FileOwner, Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{
-    ContainerSpec, DockerError,
-    containers::{exec::Limits, labels},
-};
+use zirbana_docker::{ContainerSpec, DockerError, containers::exec::Limits};
 
-use super::{Configuration, Container};
+use super::{Configuration, Container, standbys, tls, tls::ServerTls};
 use crate::installation::{ADMINISTRATOR, POOLER, POOLER_PORT, PORT};
-use crate::pgbouncer::PoolerLimits;
-use crate::{configuration, errors::PostgresError};
+use crate::{configuration, errors::PostgresError, pgbouncer::PoolerLimits};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const CONFIG: &str = "/etc/postgresql.conf";
 
-pub(super) const DATA: &str = "/var/lib/postgresql/19/docker";
+pub(super) const VOLUME: &str = "/var/lib/postgresql";
+
+pub(super) const DATA_DIRECTORY: &str = "/var/lib/postgresql/19/docker";
 
 pub(super) const LIMITS: &str = "/etc/pgbouncer/limits.ini";
 
@@ -34,6 +32,8 @@ pub(super) const PASSWORD_FILE: &str = "/etc/postgres-password";
 pub(super) const ADMINISTRATOR_FILE: &str = "/etc/postgres-administrator";
 
 pub(super) const READY: Duration = Duration::from_mins(1);
+
+pub(super) const STOPPING: Duration = Duration::from_mins(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,7 +62,7 @@ impl Storage {
     }
 
     pub(super) fn mount(self, volume: Option<String>) -> Option<Vec<Mount>> {
-        let mount = |typ, source| vec![Mount { target: Some("/var/lib/postgresql".to_owned()), typ: Some(typ), source, ..Mount::default() }];
+        let mount = |typ, source| vec![Mount { target: Some(VOLUME.to_owned()), typ: Some(typ), source, ..Mount::default() }];
         match self {
             Self::Durable => volume.map(|volume| mount(MountType::VOLUME, Some(volume))),
             Self::Unsynced => None,
@@ -83,25 +83,28 @@ impl Storage {
 
 pub(super) fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), owner: FileOwner::Ids(999, 999), bytes: contents.into().into(), .. } }
 
-pub(super) fn settings(parameters: &BTreeMap<String, String>) -> Vec<u8> { configuration::render(&format!("{DATA}/postgresql.conf"), parameters) }
+pub(super) fn settings(data_directory: &str, parameters: &BTreeMap<String, String>) -> Vec<u8> {
+    configuration::render(&[&format!("{data_directory}/postgresql.conf"), standbys::SETTINGS, tls::SETTINGS], parameters)
+}
 
 #[must_use]
-pub fn readiness(port: NonZero<u16>) -> NEVec<String> { nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}"), "--quiet".to_owned()] }
+pub fn readiness(port: NonZero<u16>, user: &str) -> NEVec<String> {
+    nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}"), format!("--username={user}"), "--quiet".to_owned()]
+}
 
-pub(super) fn server(parameters: &BTreeMap<String, String>, overrides: &[(&str, &str)]) -> (Vec<String>, [Upload; 2]) {
-    const HBA: &str = "/etc/pg_hba.conf";
-    let settled = [("listen_addresses", "*"), ("config_file", CONFIG), ("hba_file", HBA)];
+pub(super) fn server(data_directory: &str, parameters: &BTreeMap<String, String>, tls: Option<&ServerTls>, overrides: &[(&str, &str)]) -> (Vec<String>, [Upload; 4]) {
+    let settled = [("listen_addresses", "*"), ("config_file", CONFIG), ("hba_file", tls::RULES)];
     let options = settled.iter().chain(overrides).flat_map(|(setting, value)| ["-c".to_owned(), format!("{setting}={value}")]);
     let command = iter::once("postgres".to_owned()).chain(options).collect();
-    let file = Upload { on_change: UploadChange::Keep, ..upload(CONFIG, settings(parameters)) };
-    (command, [file, upload(HBA, format!("include {DATA}/pg_hba.conf\nhost all all all scram-sha-256\n"))])
+    let [encryption, certificate, rules] = tls::server(tls, data_directory);
+    (command, [Upload { on_change: UploadChange::Keep, ..upload(CONFIG, settings(data_directory, parameters)) }, encryption, certificate, rules])
 }
 
 impl Container<'_> {
     pub async fn administrator(&self) -> Result<Option<(String, SecretString)>, DockerError> {
         let pooler = self.pooler_name();
         let read = async |unit: &str, path: &str| self.docker.read_file(&self.project.namespace, unit, path, Limits { .. }).await;
-        if self.docker.container(&pooler).await?.is_some_and(|held| self.project.owns(labels(&held)))
+        if self.docker.container(&pooler).await?.is_some_and(|held| self.project.owns(held.labels()))
             && let Some(file) = read(&pooler, USERS).await?
         {
             let entry = str::from_utf8(&file).ok().and_then(|text| text.lines().next());
@@ -120,31 +123,34 @@ impl Container<'_> {
         (server_port, pooler_port): (NonZero<u16>, Option<NonZero<u16>>),
         owner: &str,
     ) -> Result<NEVec<ContainerSpec>, PostgresError> {
-        let Self { project, name, .. } = *self;
+        let Self { project, name, data_directory, .. } = *self;
         let spec = |alias: &str, ports: (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
-            let HostConfig { auto_remove, restart_policy, .. } = configuration.storage.lifetime();
-            let host = HostConfig { auto_remove, restart_policy, init: Some(true), ..body.host_config.unwrap_or_default() };
+            let (HostConfig { auto_remove, restart_policy, .. }, host) = (configuration.storage.lifetime(), body.host_config.unwrap_or_default());
+            let host = HostConfig { auto_remove, restart_policy: host.restart_policy.clone().or(restart_policy), init: Some(true), ..host };
             let service = ContainerSpec::service(project, alias, configuration.image.clone(), &[ports], ContainerCreateBody { host_config: Some(host), ..body });
-            ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY, .. }, uploads, ..service }
+            ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0, ADMINISTRATOR))), within: READY, .. }, uploads, ..service }
         };
-        let (command, uploads) = server(&configuration.parameters()?, &[]);
-        let environment = iter::once(format!("POSTGRES_PASSWORD_FILE={PASSWORD_FILE}")).chain(configuration.storage.initialization().map(str::to_owned));
-        let uploads = uploads.into_iter().chain(super::administration::bootstrap(administrator, former, owner)).collect();
+        let (command, uploads) = server(data_directory, &configuration.parameters()?, configuration.tls.as_ref(), &[]);
+        let environment = [format!("PGDATA={data_directory}"), format!("POSTGRES_PASSWORD_FILE={PASSWORD_FILE}")].into_iter().chain(configuration.storage.initialization().map(str::to_owned));
+        let archiving = configuration.archiving.as_ref().map(|archiving| archiving.uploads(data_directory)).transpose()?;
+        let uploads = uploads.into_iter().chain(super::administration::bootstrap(administrator, former, owner)).chain(archiving.into_iter().flatten()).collect();
         let host = HostConfig {
             mounts: configuration.storage.mount(Some(self.primary_name())),
+            restart_policy: configuration.membership.as_ref().map(|_| RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }),
             shm_size: i64::try_from(configuration.rounded_memory_bytes().unwrap_or(1 << 30)).ok(),
             ..HostConfig::default()
         };
         let primary = spec(name, (PORT, Some(server_port)), uploads, ContainerCreateBody {
             cmd: Some(command),
             env: Some(environment.collect()),
-            stop_timeout: Some(600),
+            stop_timeout: i64::try_from(STOPPING.as_secs()).ok(),
             host_config: Some(host),
             ..ContainerCreateBody::default()
         });
+        let primary = ContainerSpec { started: configuration.membership.is_none(), ..primary };
         let descriptors = i64::try_from(Container::OPEN_FILES).ok();
         let limits = PoolerLimits { clients: Container::OPEN_FILES / 2, ..PoolerLimits::default() };
-        let files = self.pooler_files(administrator, former).into_iter().chain([upload(LIMITS, limits.to_string())]).collect();
+        let files = self.pooler_files(administrator, former).into_iter().chain([upload(LIMITS, limits.to_string())]).chain(tls::pooler(configuration.tls.as_ref(), ["all"])).collect();
         let pooler = spec(&format!("{name}-{POOLER}"), (POOLER_PORT, pooler_port), files, ContainerCreateBody {
             cmd: Some(["pgbouncer", INI].map(str::to_owned).into()),
             user: Some("postgres".to_owned()),
@@ -165,7 +171,7 @@ impl Container<'_> {
 
 [pgbouncer]
 listen_addr = *
-auth_type = scram-sha-256
+%include {}
 auth_file = {USERS}
 auth_dbname = {ADMINISTRATOR}
 admin_users = {admins}
@@ -173,10 +179,15 @@ pool_mode = transaction
 ignore_startup_parameters = extra_float_digits
 track_extra_parameters = statement_timeout, lock_timeout, transaction_timeout, idle_in_transaction_session_timeout, jit
 server_login_retry = 1
+tcp_keepidle = 5
+tcp_keepintvl = 2
+tcp_keepcnt = 3
+tcp_user_timeout = 10000
 dns_max_ttl = 1
 dns_nxdomain_ttl = 1
 %include {LIMITS}
-"
+",
+            tls::POOLER_SETTINGS
         );
         let quoted = |text: &str| text.replace('"', "\"\"");
         let users = iter::once(active).chain(previous).format_with("", |(name, secret), write| write(&format_args!("\"{}\" \"{}\"\n", quoted(name), quoted(secret.expose_secret())))).to_string();

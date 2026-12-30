@@ -14,14 +14,13 @@ use core::time::Duration;
 use std::env;
 use std::error::Error;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::report_ready;
-use zirbana_leases::{Broker, Lease};
+use zirbana_leases::server::{Broker, Unreleased};
 
 struct Folders {
     root: PathBuf,
@@ -35,7 +34,7 @@ impl Broker for Folders {
     type Status = ();
     type Error = io::Error;
 
-    async fn acquire(&self, name: String, _departed: impl Future<Output = ()>) -> io::Result<(PathBuf, PathBuf)> {
+    async fn acquire(&self, name: String, _: CancellationToken) -> io::Result<(PathBuf, PathBuf)> {
         let folder = self.root.join(name);
         tokio::fs::create_dir(&folder).await?;
         Ok((folder.clone(), folder))
@@ -43,7 +42,9 @@ impl Broker for Folders {
 
     async fn perform(&self, _: &mut PathBuf, (): ()) -> io::Result<()> { Ok(()) }
 
-    async fn release(&self, folder: &mut PathBuf) -> io::Result<()> { tokio::fs::remove_dir_all(folder).await }
+    async fn release(&self, folder: PathBuf) -> Result<(), Unreleased<PathBuf, io::Error>> {
+        tokio::fs::remove_dir_all(&folder).await.map_err(|error| Unreleased { left: Some(folder), error })
+    }
 
     fn status(&self) {}
 }
@@ -51,37 +52,44 @@ impl Broker for Folders {
 fn endpoint(folder: &Path) -> Endpoint { Endpoint { socket: folder.join("leases.sock") } }
 
 async fn work(folder: &Path) -> Result<(), Box<dyn Error>> {
-    let start = async |report: OwnedFd| {
+    let server = async || {
         let mut server = Command::new(env::current_exe()?);
-        server.arg("serve").arg(folder).process_group(0).stdin(Stdio::null()).stdout(report).stderr(Stdio::null()).spawn()
+        server.arg("serve").arg(folder).process_group(0).stdin(Stdio::null()).stderr(Stdio::null());
+        Ok(server)
     };
-    let mut client = endpoint(folder).connect_or_start(Duration::from_secs(10), start).await?;
-    let Lease { handle, values: scratch } = client.acquire::<PathBuf>(&"scratch").await?;
+    let client = endpoint(folder).connect_or_start(Duration::from_secs(10), server).await?;
+    let (lease, scratch) = client.lease::<PathBuf>(&"scratch").await?;
     tokio::fs::write(scratch.join("notes"), "gone with this process").await?;
-    client.release(handle).await?;
+    lease.release().await?;
     Ok(())
 }
 
 async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
-    let listener = endpoint(folder).claim()?.bind()?;
-    report_ready(io::stdout(), Ok(()))?;
-    listener.serve(&Folders { root: folder.to_owned() }, Duration::from_mins(1), pending()).await;
-    Ok(())
+    let listener = endpoint(folder).claim()?.bind(io::stdout())?;
+    let folders = Folders { root: folder.to_owned() };
+    let stopped = listener.serve(&folders, Duration::from_mins(1), pending()).await;
+    stopped.drain().await.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
 }
 ```
 
-- One `Client` takes any number of leases. Dropping it ends them all
-- When a caller leaves before `acquire` answers, the server lets it finish and then releases the resource. To end long work early, wait for `departed` beside it
-- A failed `release` is answered, and the resource stays. The server tries again when the connection closes
+- `Client::lease` turns a connection into one lease, and `Held::release` or a drop ends both. `Held::closed` returns once the server is gone
+- `Client::acquire` takes any number of leases over one connection, each with a `Handle`. Dropping the client ends them all
+- To stop waiting for `acquire`, drop its future. When the lease arrives later, the next call or `closed` gives it back
+- `connect_or_start` starts the command with its standard output as the pipe on which the server reports
+- `Claim::bind` writes to that pipe that callers can connect, and `server::report_failure` why the server ends before that
+- Servers that something else starts take `io::sink()` for the report, or a pipe on which `server::wait_ready` waits
+- When a caller leaves before `acquire` answers, the server lets it finish and then releases the resource
+- To end long work early, watch the token that `acquire` gets
+- Failed releases are answered. What `release` returns in `Unreleased::left` stays leased, and the server tries again when the connection closes
 - `Action` is what a holder can ask of a resource it has, such as a restart
 - Calls for one lease run in the order they came. After its release, each further one is refused
 - Give the server a process group of its own, as here, or Ctrl+C ends it together with its callers
 
-Choose one `Endpoint` per set of resources. Its lock files stand beside the socket: `<socket>.start.lock` for callers on their way and whoever starts a server, `<socket>.server.lock` for the server as long as it lives. For Docker, derive the socket from the user home, program version, daemon ID and selected Docker socket. Pass that Docker socket to the child and confirm that it reaches the expected daemon. Use the same identity for resource labels, the reaper and `try_reclaim`. Keep both locks returned by `try_reclaim` until removal finishes.
+Choose one `Endpoint` per set of resources. Its lock files stand beside the socket: `<socket>.start.lock` for callers on their way and whoever starts a server, `<socket>.server.lock` for the server as long as it lives. For Docker, derive the socket from the user home, program version, daemon ID and selected Docker socket. Pass that Docker socket to the child and confirm that it reaches the expected daemon. Use the same identity for resource labels, the reaper and `try_reclaim`. Keep the `Reclaimed` of `try_reclaim` until removal finishes, as nobody can start a server before.
 
 ## [02]-[SHARED_RESOURCES]
 
-A `Pool` in the server keeps what several leases need at once, such as one database server for many databases. `join` opens the resource for its first member and returns the same value to each later one. Keep the `Member` in the `Resource` of a lease.
+Use a `Pool` in the server for what leases need at the same time, such as one database server for many databases. `join` opens the resource for its first member and returns the same value to each later one. Keep the `Member` in the `Resource` of a lease.
 
 | [INDEX] | [MOMENT]                         | [POOL]                                                                               |
 | :-----: | :------------------------------- | :----------------------------------------------------------------------------------- |
@@ -95,15 +103,15 @@ A `Pool` in the server keeps what several leases need at once, such as one datab
 |  [08]   | `recycle` answers `None`         | Closes the resource and opens another for whoever joins                              |
 |  [09]   | `recycle` fails                  | Refuses the join and leaves the resource with its members                            |
 
-Your implementation of `Shared` closes a resource by its key alone, so derive names from the key and accept that part of it is absent. `recycle` runs before each join of an open resource. Return `None` only when you know that it is lost, as its members lose it then. Await `expire` beside `serve`, as it does the closing. Answer `is_settled` of your `Broker` with that of the pool, so the server outlasts the grace period. A close that keeps failing does not keep the server alive. After `serve` returns, `drain` tries what is left once more and returns the failures.
+Your implementation of `Shared` closes a resource by its key alone, so derive names from the key and accept that part of it is absent. `recycle` runs before each join of an open resource. Return `None` only when you know that it is lost, as its members lose it then. Name each pool in `Broker::pools`, which is empty by default. `serve` closes what their grace periods end and stays until all of them are settled. A close that keeps failing does not keep the server alive. `drain` of the `Stopped` that `serve` returns tries what is left once more, pool by pool in your order, and returns the failures. Until you drop it, no other server of the endpoint starts.
 
 ## [03]-[WHAT_CAN_STAY_BEHIND]
 
-A killed server forgets its leases and removes nothing. `Client::closed` returns to each holder then, and the next caller starts a new server. Between `Endpoint::claim` and `report_ready`, remove what a killed server left. No other server of the endpoint runs then, and no caller has a lease. When resources must not wait for a next caller, give them a second owner that outlives the server.
+Killed servers forget their leases and remove nothing. `closed` returns to each holder then, and the next caller starts a new server. Between `Endpoint::claim` and `Claim::bind`, remove what a killed server left. No other server of the endpoint runs then, and no caller has a lease. When resources must not wait for a next caller, give them a second owner that outlives the server.
 
 ## [04]-[PROTOCOL]
 
-Clients in other languages exchange JSON-RPC 2.0, one message per line. `server::answer` serves one connection of any kind, for instance the standard streams of a process.
+Clients in other languages exchange JSON-RPC 2.0, one message per line. `server::answer` serves one connection of any kind, for instance the standard streams of a process. It leaves the pools of the broker to you: run `Drain::expire` of each beside it, and `Drain::drain` at the end.
 
 | [INDEX] | [METHOD]  | [PARAMETERS]       | [RESULT]           |
 | :-----: | :-------- | :----------------- | :----------------- |
@@ -112,4 +120,6 @@ Clients in other languages exchange JSON-RPC 2.0, one message per line. `server:
 |  [03]   | `release` | `handle`           | `null`             |
 |  [04]   | `status`  | None               | Your `Status`      |
 
-The code -32602 reports invalid parameters, with the path of the field as `data`. An unknown handle has the path `handle`. Failures of your functions have the code -32603.
+Code -32602 reports invalid parameters, with the path of the field as `data`. An unknown handle has the path `handle`. Failures of your functions have the code -32603. To say more, implement `Broker::refusal` with `Refusal::new`, which sends any value that serializes as `data` under the code -32000. Handles are numbers that no other connection of the server has.
+
+`LeaseError::kind` and `Refusal::kind` say what a failure asks of the caller, in the words of `std::io::ErrorKind`. `Refusal::data` reads what your broker sent as the type you name.

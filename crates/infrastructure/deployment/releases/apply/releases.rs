@@ -1,172 +1,132 @@
-use core::net::IpAddr;
-use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
+use bollard::models::RestartPolicyNameEnum;
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use futures::stream;
+use futures::{StreamExt, TryStreamExt};
+use itertools::{Either, Itertools, iproduct};
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
-use serde_json::Value;
-use tokio::sync::{Mutex, OnceCell};
+use secrecy::SecretSlice;
+use tokio::sync::OnceCell;
 use tokio::time::sleep;
+use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::Process;
-use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
-use zirbana::names::{Domain, Name};
-use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::replacement::Handover;
-use zirbana_docker::{Docker, DockerError};
+use zirbana::errors::grouped;
+use zirbana::names::{Hostname, Name};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference, Segment};
+use zirbana_docker::containers::Container;
+use zirbana_docker::projects::{Observation, plan::Policy, replacement::Handover};
+use zirbana_docker::{Docker, DockerError, NotReady};
+use zirbana_placement::candidates::Assignment;
+use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Run;
-use zirbana_provisioning::execution::Step;
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::execution::{Execution, Step, Unfinished};
+use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::procedure::Withdrawal;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_registry::platforms;
-use zirbana_state::StateFailure;
-use zirbana_state::records::Fingerprint;
+use zirbana_registry::{PinnedImage, platforms};
+use zirbana_rollouts::autoscaling::{Cause, Desired};
+use zirbana_rollouts::rollout::Strategy;
+use zirbana_state::records::Revision;
 
 use super::Deploying;
-use super::hosts::{self, Connected, Host};
-use crate::DeploymentError;
-use crate::accounts::suppliers::Identities;
-use crate::application::configuration::{self, Configuration};
-use crate::application::container::{Mode, Workload, process_name};
+use super::hosts::{self, Host};
+use crate::application::artifacts::Artifact;
+use crate::application::builders::MachineEngine;
+use crate::application::configuration::{self, Configuration, Connected};
+use crate::application::container::DockerRuntime;
 use crate::application::image::{Engine, Runnable};
-use crate::application::process::Launch;
-use crate::application::task::{Purpose, Task, TaskRun, data_identity, data_shares};
-use crate::application::{AppHost, Runtime, launching};
-use crate::errors::refused;
-use crate::network::ingress::{self, Candidate, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
-use crate::plan::graph::Assignment;
-use crate::state::record::{Replica, stamp};
-use crate::state::release::{Contents, Running};
-use crate::state::{Claim, Snapshot};
+use crate::application::launching;
+use crate::application::pods;
+use crate::application::runtime::{Attempts, Platform, Runtime, Supply, Version};
+use crate::application::task::{Task, data_identity, data_shares};
+use crate::errors::{both, refused};
+use crate::host::progress::{Phase, Progress};
+use crate::network::ingress::{self, Entrances, Gateway, Settings, dns};
+use crate::plan::Review;
+use crate::plan::graph::Readiness;
+use crate::plan::platform;
+use crate::releases::candidates;
+use crate::releases::rollouts::{Attendance, Takeover, hand_over};
+use crate::state::Snapshot;
+use crate::state::availability::Vacancy;
+use crate::state::release::{BuildInputs, Contents, RefusedStart, ReleaseVersion, RolloutStage, Running, WaitingVersion};
+use crate::state::replicas::{Placed, Replicas};
+use crate::state::volumes::stamp;
+use crate::state::work::routes::{self, WithdrawalCause};
+use crate::state::work::workloads::{self, Attempt, Commands, Containers, Purpose, TaskRun};
+use crate::state::work::{Infrastructure, Receipt, Resource, Work};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, thiserror::Error)]
+#[error("app `{app}` was not released, as {} did not finish", needs.iter().format(", "))]
+struct Unreleased {
+    app: Name,
+    needs: BTreeSet<Address>,
+}
+
 pub(super) struct AppRelease<'run> {
-    pub app: Option<&'run App>,
+    pub declared: Option<(&'run App, &'run Contents)>,
     pub address: Address,
-    pub launched: Mutex<Vec<(Name, Launch)>>,
-    pub(super) machines: BTreeSet<Name>,
-    begun: &'run Snapshot,
+    places: BTreeSet<ComputeTarget>,
+    parts: BTreeMap<Address, Request<Infrastructure>>,
+    is_awaited: bool,
     name: Name,
-    action: Action,
-    work: Value,
-    is_protected: bool,
-    identity: Option<Fingerprint>,
-    hosts: BTreeSet<&'run Domain>,
     standing: Running,
-    running: Mutex<Running>,
-    runnable: OnceCell<BTreeMap<Name, Runnable>>,
+    runnable: OnceCell<BTreeMap<ComputeTarget, Runnable>>,
 }
 
 impl<'run> AppRelease<'run> {
     pub(super) fn new(
-        name: &Name,
-        app: Option<&'run App>,
-        contents: Option<&Contents>,
-        assignment: &'run Assignment<'run>,
-        protected: &BTreeSet<Address>,
-        begun: &'run Snapshot,
-    ) -> Result<Self, DeploymentError> {
-        let id = Address::from(Segment::App(name.clone()));
-        let address = id.child(Segment::Release);
-        let record = begun.record(&address);
-        let work = contents.map(serde_json::to_value).transpose()?.unwrap_or_default();
-        let read = |request: Option<&_>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten());
-        let standing = read(record.and_then(|record| record.current.as_ref()))?;
-        let running = read(record.and_then(Record::open).filter(|open| open.work == work))?;
-        let action = match (contents, &standing) {
-            (None, _) => Action::Remove,
-            (Some(_), None) => Action::Create,
-            (Some(_), Some(_)) => Action::Update,
-        };
-        let standing = standing.unwrap_or_default();
-        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>();
-        let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
-        Ok(Self {
-            app,
-            address,
-            launched: Mutex::default(),
-            machines: on,
-            begun,
-            name: name.clone(),
-            action,
-            work,
-            is_protected: app.is_some() && protected.contains(&id),
-            identity: contents.map(|contents| contents.identity),
-            hosts: routed(&assignment.placement).remove(&id).into_iter().flatten().map(|route| &route.address.fqdn).collect(),
-            standing,
-            running,
-            runnable: OnceCell::new(),
-        })
+        name: Name,
+        declared: Option<(&'run App, &'run Contents)>,
+        placement: &Placement,
+        prepares: impl Fn(&Id<{ Kind::Machine }>) -> bool,
+        state: &Snapshot,
+        (graph, release): (&Graph<Infrastructure>, Option<Uuid>),
+    ) -> Self {
+        let address = Address::from(Segment::App(name.clone())).child(Segment::Release);
+        let runs = placement.processes.iter().filter(|run| *run.process.app.name() == name);
+        let machines = runs.clone().flat_map(|run| run.on.hosts()).filter(|on| prepares(on)).map(|on| on.clone().into());
+        let clusters = runs.filter_map(|run| if let Assignment::Cluster { cluster, .. } = &run.on { Some(cluster.clone().into()) } else { None });
+        let places = machines.chain(clusters).collect();
+        let own = graph.iter().filter(|change| change.part_of.as_ref() == Some(&address)).map(|change| &change.address).chain([&address]).collect::<BTreeSet<_>>();
+        let others = graph.changes().filter(|change| change.address.root() != address.root());
+        let is_awaited = others.flat_map(Change::needs).any(|need| own.contains(need));
+        let parts = graph.iter().filter(|change| change.part_of.as_ref() == Some(&address) && change.action.is_change());
+        let parts = parts.map(|change| (change.address.clone(), requested(change, release))).collect();
+        let standing = state.outputs::<Contents>(&address).cloned().unwrap_or_default();
+        Self { declared, address, places, parts, is_awaited, name, standing, runnable: OnceCell::new() }
     }
 
-    fn declared(&self) -> Result<&'run App, DeploymentError> { self.app.ok_or_else(|| refused(&self.address, "belongs to an app that is no longer declared")) }
+    fn app(&self) -> Result<&'run App, DeploymentError> { self.declared.map(|(app, _)| app).ok_or_else(|| refused(&self.address, "belongs to an app that is no longer declared")) }
 
-    fn is_free(&self, state: &Snapshot) -> bool { state.record(&self.address).and_then(Record::open).is_none_or(|open| open.work == self.work) }
+    fn owner(&self) -> Address { Segment::App(self.name.clone()).into() }
 
-    fn retires(&self, launched: &[(Name, Launch)]) -> bool {
-        let mut serving = self.standing.routes.iter().flat_map(|held| held.backends.values().flatten());
-        serving.any(|id| launched.iter().all(|(_, launch)| launch.id.as_ref() != Some(id)))
+    // --- [IMAGES]
+
+    fn images(&self) -> BTreeMap<ComputeTarget, Digest> { self.runnable.get().into_iter().flatten().map(|(on, image)| (on.clone(), image.reference.digest.clone())).collect() }
+
+    fn inputs(&self) -> Option<BuildInputs> { self.runnable.get()?.values().find_map(|image| image.inputs.clone()) }
+
+    pub(super) fn image(&self, on: &Name) -> Option<&Digest> {
+        let mut images = self.runnable.get()?.iter();
+        images.find(|(target, _)| target.try_as_machine_ref().is_some_and(|machine| machine.name() == on)).map(|(_, image)| &image.reference.digest)
     }
 
-    pub(super) fn images(&self) -> BTreeMap<Name, Digest> { self.runnable.get().into_iter().flatten().map(|(machine, image)| (machine.clone(), image.reference.digest.clone())).collect() }
-
-    fn runnable(&self, on: &Name) -> Result<&Runnable, DeploymentError> {
-        self.runnable.get().and_then(|held| held.get(on)).ok_or_else(|| refused(&self.address, format!("has no image on machine {on}")))
-    }
-
-    pub(super) fn concerns(&self, address: &Address) -> bool {
-        match address.segments() {
-            [Segment::App(app), ..] => *app == self.name,
-            [Segment::Route(host)] => self.hosts.contains(host),
-            _ => false,
-        }
-    }
-
-    async fn advance(&self, claim: &Claim, change: impl FnOnce(&mut Running)) -> Result<(), DeploymentError> {
-        let mut running = self.running.lock().await;
-        let mut next = running.clone();
-        change(&mut next);
-        if next != *running {
-            let receipt = serde_json::to_value(&next)?;
-            claim.record(&self.address, |held| held.intend(&self.address, self.action, self.work.clone(), receipt, claim.begun())).await??;
-            *running = next;
-        }
-        Ok(())
-    }
-
-    async fn published(&self) -> Published {
-        let (standing, running) = (self.standing.routes.clone(), self.running.lock().await.routes.clone());
-        let open = running.filter(|held| standing.as_ref() != Some(held));
-        Published { standing, open }
-    }
-
-    async fn complete(&self, claim: &Claim, containers: BTreeMap<Replica, String>) -> Result<Outputs, DeploymentError> {
-        let running = self.running.lock().await;
-        let receipt = serde_json::to_value(&*running)?;
-        let released =
-            Running { images: self.images(), containers, routes: running.routes.clone().map(Publication::settled).filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name) };
-        let outputs = crate::application::workloads::app_workloads(self.declared()?, &claim.state(), released.outputs()?)?;
-        let settling = claim.record(&self.address, |held| {
-            let is_same = |standing: &Request<Address>| standing.work == self.work && standing.outputs() == Some(&outputs);
-            let is_recorded = held.open().is_none() && held.current.as_ref().is_some_and(is_same);
-            if !is_recorded {
-                held.intend(&self.address, self.action, self.work.clone(), receipt, claim.begun())?;
-                held.complete(outputs.clone());
-            }
-            held.protect(self.is_protected);
-            Ok::<_, DeploymentError>(())
-        });
-        settling.await??;
-        Ok(outputs)
+    pub(super) fn runnable(&self, on: &ComputeTarget) -> Result<&Runnable, DeploymentError> {
+        self.runnable.get().and_then(|images| images.get(on)).ok_or_else(|| refused(&self.address, format!("has no image on {on}")))
     }
 }
 
@@ -175,392 +135,586 @@ impl<'run> AppRelease<'run> {
 impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| refused(&Segment::App(name.clone()).into(), "has no part in this release")) }
 
-    fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
-        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, environment: Some(self.named), bound: self.bound, claim: self.claim }
+    fn runs(&self, release: &AppRelease<'run>) -> impl Iterator<Item = &'run Run> { self.deployment.assignment.placement.processes.iter().filter(|run| *run.process.app.name() == release.name) }
+
+    fn parts(&self, release: &AppRelease<'run>) -> BTreeSet<Address> {
+        let processes = self.runs(release).filter(|run| !run.trigger.is_task() || run.trigger.is_deferred()).map(|run| Address::from(&run.process));
+        let owner = release.owner();
+        processes.chain(self.routes.contains_key(&owner).then(|| owner.child(Segment::Ingress))).collect()
+    }
+
+    pub(super) fn docker_runtime<'host>(&'host self, on: &'host Id<{ Kind::Machine }>, runtime: &'host hosts::Runtime, docker: &Docker) -> DockerRuntime<'host> {
+        DockerRuntime {
+            docker: docker.clone(),
+            daemon: &runtime.daemon,
+            project: &self.operator.project,
+            observed: &runtime.observed,
+            policy: &runtime.policy,
+            claim: self.claim,
+            environment: Some(self.named),
+            machine: Some(on),
+            devices: Some(&runtime.devices),
+            addresses: BTreeSet::new(),
+            declared: BTreeSet::new(),
+            restart: RestartPolicyNameEnum::UNLESS_STOPPED,
+            bound: self.bound,
+        }
     }
 
     // --- [ARTIFACTS]
 
+    fn engine_of(&self, machine: &Name) -> MachineEngine {
+        match self.hosts.get(machine).and_then(|host| host.runtime.get()) {
+            Some(runtime) => MachineEngine::Answering(runtime.docker.clone()),
+            None => MachineEngine::Awaited(platform(self.inventory, machine)),
+        }
+    }
+
     pub(super) async fn acquire(&self, name: &Name) -> Result<(), DeploymentError> {
-        let held = self.app(name)?;
-        let app = held.declared()?;
-        held.is_free(&self.claim.state()).ok_or_else(|| refused(&held.address, "has the routes of an unfinished release. Its ingress machine could not restore the earlier ones"))?;
-        let engines = held.machines.iter().map(|on| {
-            let host = self.host(on)?;
+        let release = self.app(name)?;
+        let app = release.app()?;
+        let engines = release.places.iter().filter_map(ComputeTarget::try_as_machine_ref).map(|on| {
+            let host = self.host(on.name())?;
             let runtime = host.ready()?;
-            Ok(Engine { machine: &host.machine.id, docker: &runtime.docker, platform: &runtime.daemon.platform, builds: &runtime.builds })
+            Ok(Engine { machine: &host.machine.id, docker: &runtime.docker, platform: &runtime.daemon.platform })
         });
         let engines = engines.collect::<Result<Vec<_>, DeploymentError>>()?;
         let declared = match &app.source {
-            Source::Image(source) => Some(self.deployment.artifacts.images.get(&source.reference.reference).ok_or_else(|| DockerError::Missing { subject: source.reference.to_string() })?),
+            Source::Image(source) => {
+                let reference = &source.reference.reference;
+                let standing = self.review.machine().and_then(|_| release.standing.images.values().next()).map(|digest| PinnedImage::new(reference, digest.clone()));
+                let recorded = standing.or_else(|| self.released_image(&release.owner(), reference));
+                Some(recorded.or_else(|| self.deployment.artifacts.images.get(reference).cloned()).ok_or_else(|| DockerError::Missing { subject: source.reference.to_string() })?)
+            }
             Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => None,
         };
         let is_shared = declared.is_some() || self.deployment.artifacts.builds.repository.is_some();
-        let groups = engines.into_iter().into_group_map_by(|engine| match self.deployment.artifacts.builds.restored.get(name) {
+        let artifact = self.deployment.artifacts.builds.artifacts.get(name);
+        let is_built = matches!(artifact, Some(Artifact::Build { .. } | Artifact::Open { .. }));
+        OptionFuture::from(is_built.then(|| self.deployment.artifacts.builds.builders.reach_registries(self.run, &self.operator.project))).await.unwrap_or(Ok(()))?;
+        let groups = engines.into_iter().into_group_map_by(|engine| match artifact.and_then(|artifact| artifact.supply(engine.machine.name())) {
             Some(_) => Some(engine.machine.to_string()),
             None => (!is_shared).then(|| platforms::display(engine.platform).to_string()),
         });
         let acquired = join_all(groups.into_values().filter_map(NEVec::try_from_vec).map(async |group| {
-            let image = match declared {
-                Some(image) => image.clone(),
-                None => Box::pin(self.deployment.artifacts.builds.image(app, &group)).await?,
+            let (image, inputs) = match &declared {
+                Some(image) => (image.clone(), None),
+                None => Box::pin(self.deployment.artifacts.builds.image(app, &group, |machine: &Name| self.engine_of(machine))).await?,
             };
             let acquiring = stream::iter(&group).map(async |engine| {
-                let on = engine.machine.name();
-                let acquired = engine.docker.acquire(&image, Some(engine.platform)).await;
-                let acquired = acquired.map_err(|error| DeploymentError::from(error).at(Segment::Machine(on.clone())))?;
-                Ok::<_, DeploymentError>((on.clone(), Runnable::new(image.clone(), acquired)))
+                let on = engine.machine;
+                let acquired = self.deployment.artifacts.builds.acquire(app, &image, *engine).await;
+                let acquired = acquired.map_err(|error| DeploymentError::from(error).at(Address::from(on)))?;
+                Ok::<_, DeploymentError>((ComputeTarget::from(on.clone()), Runnable { inputs: inputs.clone(), ..Runnable::new(image.clone(), acquired) }))
             });
             Ok::<_, DeploymentError>(acquiring.buffered(self.bound.get()).collect::<Vec<_>>().await)
         }));
         let acquired = Box::pin(acquired).await.into_iter().flat_map(|group| group.unwrap_or_else(|error| vec![Err(error)]));
         let (runnable, failed): (BTreeMap<_, _>, Vec<_>) = acquired.partition_result();
-        DeploymentError::all(failed).map(|()| drop(held.runnable.set(runnable)))
+        DeploymentError::all(failed)?;
+        let published = Box::pin(self.cluster_images(release, (app, declared.as_ref()))).await?;
+        drop(release.runnable.set(runnable.into_iter().chain(published).collect()));
+        OptionFuture::from(self.review.machine().map(|_| self.record_images(release))).await.unwrap_or(Ok(()))
+    }
+
+    async fn cluster_images(&self, release: &AppRelease<'run>, (app, declared): (&'run App, Option<&PinnedImage>)) -> Result<Vec<(ComputeTarget, Runnable)>, DeploymentError> {
+        let (builds, planner) = (&self.deployment.artifacts.builds, &self.deployment.assignment.planner);
+        let former = planner.restored.or_else(|| Some(&planner.intended?.releases)).and_then(|releases| releases.get(&release.name));
+        let publishing = release.places.iter().filter_map(ComputeTarget::try_as_cluster_ref).map(async |cluster| {
+            let on = ComputeTarget::from(cluster.clone());
+            let published = match (declared, former) {
+                (Some(image), _) => pods::published(&builds.registry, &image.reference).await?,
+                (None, Some(former)) => {
+                    let version = ReleaseVersion { release: self.release.revision.id, contents: &former.contents, images: &former.running.images, inputs: former.running.inputs.as_ref() };
+                    let acquired =
+                        pods::acquired(&builds.registry, &version, &on).await?.ok_or_else(|| refused(&release.address, format!("keeps no image in a registry that {cluster} could take it from")))?;
+                    Runnable { inputs: former.running.inputs.clone(), ..acquired }
+                }
+                (None, None) => {
+                    let (image, inputs) = Box::pin(self.built(release, app, cluster)).await?;
+                    Runnable { inputs, ..pods::published(&builds.registry, &image.reference).await? }
+                }
+            };
+            Ok::<_, DeploymentError>((on, published))
+        });
+        let published = DeploymentError::collected(join_all(publishing).await)?;
+        let unmounted = published.iter().cartesian_product(app.processes().collect_vec()).find_map(|((on, image), (name, process))| {
+            let mut paths = image.config.volumes.iter().flatten().filter(|path| !process.mounts.keys().any(|mount| mount.as_ref() == path.as_str()));
+            Some((name, on, paths.next()?))
+        });
+        let refuse = |(name, on, path): (&Name, &ComputeTarget, &String)| {
+            let process = Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() });
+            refused(&process, format!("keeps data at `{path}`, as its image declares, and in {on} that is gone with each copy. Mount a volume there"))
+        };
+        unmounted.map(refuse).map_or(Ok(()), Err)?;
+        Ok(published)
+    }
+
+    async fn built(&self, release: &AppRelease<'run>, app: &App, cluster: &Id<{ Kind::Cluster }>) -> Result<(PinnedImage, Option<BuildInputs>), DeploymentError> {
+        let builds = &self.deployment.artifacts.builds;
+        builds.repository.ok_or_else(|| refused(&release.address, format!("is built from source, and {cluster} takes its image from a registry. State `registry` in the environment")))?;
+        let ready = self.hosts.values().find_map(|host| Some((&host.machine.id, host.runtime.get()?)));
+        let (machine, runtime) = ready.ok_or_else(|| refused(&release.address, "is built from source, which takes a machine of this environment that answers"))?;
+        let platforms = self.connections.platforms(cluster, &self.claim.state()).await?;
+        let platforms = NEVec::try_from_vec(platforms).unwrap_or_else(|| NEVec::new(runtime.daemon.platform.clone()));
+        let engines = platforms.nonempty_iter().map(|platform| Engine { machine, docker: &runtime.docker, platform }).collect::<NEVec<_>>();
+        Box::pin(builds.image(app, &engines, |machine: &Name| self.engine_of(machine))).await
+    }
+
+    async fn record_images(&self, release: &AppRelease<'run>) -> Result<(), DeploymentError> {
+        let (images, identity) = (release.images(), release.declared.map(|(_, contents)| contents.identity));
+        let is_recorded = images.iter().all(|(on, digest)| release.standing.images.get(on) == Some(digest));
+        let recording = identity.filter(|_| !is_recorded).map(|identity| candidates::record(&self.operator, self.claim, &release.address, identity, &images));
+        OptionFuture::from(recording).await.unwrap_or(Ok(()))
+    }
+
+    pub(super) fn waiting_releases(&self) -> BTreeMap<Address, WaitingVersion> {
+        let waiting = self.apps.values().filter(|release| self.missing.contains_key(&release.owner()) && release.runnable.get().is_some());
+        let waiting = waiting.filter_map(|release| {
+            let (owner, (_, contents)) = (release.owner(), release.declared?);
+            let stage = RolloutStage { parts: BTreeMap::new(), placed: BTreeMap::new(), former: BTreeMap::new(), ..self.stage(release) };
+            let (work, receipt) = (Work::from(contents.clone()), Receipt::from(stage));
+            let known = self.state.waiting.get(&owner).map(|former| &former.request).filter(|former| former.work == work && former.receipt.as_ref() == Some(&receipt));
+            let request = known.cloned().unwrap_or_else(|| Request {
+                id: Uuid::new_v4(),
+                at: Timestamp::now(),
+                release: Some(self.release.revision.id),
+                action: Action::Update,
+                work,
+                basis: self.state.record(&release.address).and_then(Record::basis),
+                receipt: Some(receipt),
+                ..
+            });
+            let placed = self.runs(release).map(|run| (Address::from(&run.process), run.on.targets().map(|(on, copies)| (on, copies.get())).collect()));
+            Some((owner.clone(), WaitingVersion { request, placed: placed.collect(), imports: self.grants.imported(&owner), refused: None }))
+        });
+        waiting.collect()
     }
 
     // --- [PROCESSES]
 
-    async fn configured(&self, held: &AppRelease<'run>, host: &Host<'_>, (name, process): (&Name, &Process)) -> Result<Configuration, DeploymentError> {
-        let id = &host.machine.id;
-        let (app, connectivity, state, values) = (held.declared()?, self.connectivity()?, self.claim.state(), self.values());
-        let hosted = self.hosted();
-        let target = (id, &host.ready()?.docker, &self.operator.project);
-        let program = values.process(app, (name, process));
-        let used = app.resources.keys().map(|key| (app, key)).chain(program.connections());
-        let connections = connectivity.values(target, (values.view(), &self.placement), (&state.services, &hosted), used, None).await?;
-        let imports = self.imports(host, &(&app.id).into(), &connections).await?;
-        let provided = connections.app(app)?.into_iter().chain(imports.variables(values.view(), app)).collect();
-        let configuration = configuration::deployed(values, app, (name, process), provided, &Connected { deploying: self, connections: &connections, imports: &imports })?;
-        Ok(configuration.joining(imports.networks))
+    fn process(&self, app: &App, name: &Name) -> Result<Process, DeploymentError> {
+        let process = app.process(name).ok_or_else(|| DeploymentError::Unplanned { name: name.clone() })?;
+        Ok(self.named.sized(&ProcessReference { app: app.id.clone(), process: name.clone() }, process))
     }
 
-    pub(super) async fn run_process(&self, reference: &ProcessReference, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let run = self.placement.processes.iter().find(|run| run.process == *reference).ok_or_else(|| refused(&reference.into(), "is no longer declared"))?;
-        let held = self.app(reference.app.name())?;
-        match &run.trigger {
-            Trigger::Continuous => {
-                let launching = run.on.iter().map(async |(on, copies)| Box::pin(self.launch(held, run, on, *copies, step)).await.map_err(|error| error.at(Segment::Machine(on.name().clone()))));
-                DeploymentError::all(join_all(launching).await.into_iter().filter_map(Result::err)).map(|()| Outputs::default())
-            }
-            Trigger::Release | Trigger::Seed(_) => Box::pin(self.run_task(held, &reference.process, run.on.keys().next().0, step)).await,
-            Trigger::Schedule(_) | Trigger::Manual => self.register_process(held, reference, run.on.keys().next().0).await,
+    async fn configured(&self, app: &App, on: &ComputeTarget, (name, process): (&Name, &Process)) -> Result<Configuration, DeploymentError> {
+        let values = self.values();
+        let program = values.process(app, (name, process));
+        let used = app.resources.keys().map(|key| (app, key)).chain(program.connections());
+        let read = |connected: &Connected<'_>| configuration::released(values, app, (name, process), self.release.revision.id, connected);
+        match on {
+            ComputeTarget::Machine(machine) => self.supplied(self.host(machine.name())?, program.owner(), used, None, read).await,
+            ComputeTarget::Cluster(cluster) => self.supplied_pods(cluster, program.owner(), used, read).await,
         }
     }
 
-    async fn register_process(&self, held: &AppRelease<'run>, reference: &ProcessReference, on: &Id<{ Kind::Machine }>) -> Result<Outputs, DeploymentError> {
-        let (host, app) = (self.host(on.name())?, held.declared()?);
-        let (runtime, image) = (host.ready()?, held.runnable(on.name())?);
-        let (name, process) = app.processes().find(|(name, _)| **name == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
-        let process = self.named.sized(reference, process);
-        let configuration = self.configured(held, host, (name, &process)).await?;
-        let mode = Mode::Task(runtime.devices.get(&(reference.clone(), NonZero::<usize>::MIN)));
-        Workload { app, name, process: &process, mode, image, configuration: &configuration }.deferred(self.apps_on(runtime, &runtime.docker), Some(on.name().clone()))
+    async fn register(&self, release: &AppRelease<'run>, Run { process: reference, on, .. }: &Run) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let on = on.hosts().next().ok_or_else(|| refused(&reference.into(), "has no machine to run on"))?;
+        let (app, name) = (release.app()?, &reference.process);
+        let host = self.host(on.name())?;
+        let (runtime, image, process) = (host.ready()?, release.runnable(&on.clone().into())?, self.process(app, name)?);
+        let configuration = self.configured(app, &on.clone().into(), (name, &process)).await?;
+        self.docker_runtime(on, runtime, &runtime.docker).deferred(&Version { app, name, process: &process, image, configuration: &configuration, published: None, routes: &[] })
     }
 
-    async fn launch(
-        &self,
-        held: &AppRelease<'run>,
-        Run { process: reference, published, mounts: named, .. }: &Run,
-        on: &Id<{ Kind::Machine }>,
-        copies: NonZero<usize>,
-        step: &Step<'_, Address, DeploymentError>,
-    ) -> Result<(), DeploymentError> {
-        let (host, app) = (self.host(on.name())?, held.declared()?);
-        let (runtime, image) = (host.ready()?, held.runnable(on.name())?);
-        let routes = self.placement.routes_to(&reference.into()).collect::<Vec<_>>();
-        let origin = (!routes.is_empty()).then(|| self.paths(|paths| origin(paths, on))).transpose()?.flatten();
-        let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
-        let paths = image.volumes.iter().filter(|path| named.keys().all(|mount| mount.as_ref() != path.as_str()));
-        let drawing = paths.clone().next().is_some().then(|| {
-            self.claim.update(|next| {
-                let mounted = replicas.iter().map(|&number| {
-                    let replica = Replica { owner: reference.into(), machine: Some(on.name().clone()), number };
-                    (number, next.volumes.mount(&self.operator.project, &replica, paths.clone().cloned()))
-                });
-                Ok::<_, DeploymentError>(mounted.collect::<BTreeMap<_, _>>())
-            })
-        });
-        let mounts = OptionFuture::from(drawing).await.transpose()?.unwrap_or_default();
-        let running = Runtime { machine: on.name(), published: *published, routes: &routes, origin, devices: &runtime.devices, release: self.release.revision, mounts: &mounts };
-        let mode = Mode::Release(&running);
-        let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
-        let process = self.named.sized(reference, process);
-        let configuration = self.configured(held, host, (name, &process)).await?;
-        let workload = Workload { app, name, process: &process, mode, image, configuration: &configuration };
-        let desired = self.wanted().map(|(.., unit)| unit).collect();
-        step.admit().await?;
-        let (started, failed) = self.apps_on(runtime, &runtime.docker).launch(&workload, &replicas, &desired).await?;
-        let placed = started.iter().filter_map(|launch| replica(on.name(), launch)).collect::<BTreeMap<_, _>>();
-        let advancing = held.advance(self.claim, |next| {
-            if placed.iter().any(|(replica, id)| next.containers.get(replica) != Some(id)) {
-                next.containers.extend(placed);
-                next.images = held.images();
-            }
-        });
-        held.launched.lock().await.extend(started.into_iter().map(|launch| (on.name().clone(), launch)));
-        advancing.await?;
-        stamp(self.claim, &runtime.docker, Some(on.name())).await?;
-        DeploymentError::all(failed)
-    }
-
-    async fn run_task(&self, held: &AppRelease<'run>, name: &Name, on: &Id<{ Kind::Machine }>, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let (host, app) = (self.host(on.name())?, held.declared()?);
-        let runtime = host.ready()?;
-        let (name, process) = app.processes().find(|(declared, _)| *declared == name).ok_or_else(|| DeploymentError::Unplanned { name: name.clone() })?;
+    pub(super) async fn run_task(&self, reference: &ProcessReference, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = &step.change.address;
-        let engine = |run: &TaskRun| match &run.machine {
-            Some(earlier) if earlier != on => self
-                .host(earlier.name())
-                .and_then(Host::ready)
-                .map(|earlier| &earlier.docker)
-                .map_err(|_| refused(address, format!("was started on {earlier}, which this run did not reach. Bring that machine back, or look at what the task did and settle its request"))),
-            _ => Ok(&runtime.docker),
+        let run = self.placement.processes.iter().find(|run| run.process == *reference).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let (release, name) = (self.app(reference.app.name())?, &reference.process);
+        let machine = || run.on.hosts().next().map(|on| on.clone().into());
+        let on = run.on.targets().next().map(|(on, _)| on).or_else(machine).ok_or_else(|| refused(address, "has no machine and no cluster to run on"))?;
+        let (app, state) = (release.app()?, self.claim.state());
+        let process = self.process(app, name)?;
+        let runs_in = match &on {
+            ComputeTarget::Machine(machine) => {
+                let runtime = self.host(machine.name())?.ready()?;
+                Runtime::Machine(self.docker_runtime(machine, runtime, &runtime.docker))
+            }
+            ComputeTarget::Cluster(_) => Platform::runtime(self, &on, self.claim).await?,
         };
-        let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
-        let process = self.named.sized(&reference, process);
-        let device = runtime.devices.get(&(reference, NonZero::<usize>::MIN)).cloned();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device, last: self.claim.state().last_runs.get(address).cloned() };
-        let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host, (name, &process)).await?)) };
+        let started = match step.receipt().and_then(workloads::Process::receipt) {
+            Some(Attempt::Started(TaskRun { target, .. })) => target.clone(),
+            Some(Attempt::Due(_) | Attempt::Retired(_)) | None => None,
+        };
+        let clusters = [Some(&on), started.as_ref()].into_iter().flatten().filter_map(ComputeTarget::try_as_cluster_ref).collect::<BTreeSet<_>>();
+        let opening = clusters.into_iter().map(async |cluster| Ok::<_, DeploymentError>((cluster.clone(), self.connections.namespace_on(cluster, &state, Some(self.claim)).await?)));
+        let namespaces = DeploymentError::collected(join_all(opening).await)?.into_iter().collect::<BTreeMap<_, _>>();
+        let unreached = |place: &ComputeTarget| refused(address, format!("was started on {place}, which this run did not reach. Bring it back, or look at what the task did and settle its request"));
+        let attempts = |run: &TaskRun| {
+            let place = run.target.as_ref().unwrap_or(&on);
+            match place {
+                ComputeTarget::Machine(machine) => self.host(machine.name()).and_then(Host::ready).map(|earlier| Attempts::Machine(&earlier.docker)).map_err(|_| unreached(place)),
+                ComputeTarget::Cluster(cluster) => namespaces.get(cluster).map(Attempts::Cluster).ok_or_else(|| unreached(place)),
+            }
+        };
+        let task = Task { runtime: runs_in, app, name, process: &process, last: state.last_runs.get(address).cloned() };
+        let prepare = async { Ok((release.runnable(&on)?, self.configured(app, &on, (name, &process)).await?)) };
         let purpose = async {
-            let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplanned { name: held.name.clone() })?, self.claim.state());
+            let (_, contents) = release.declared.ok_or_else(|| DeploymentError::Unplanned { name: release.name.clone() })?;
             let shares = data_shares(&self.placement.dependencies, &self.placement.resources.instances, address);
+            let state = self.claim.with_current_writers().await?;
             let data = data_identity(&state, &self.operator.project, shares, |instance| {
-                let serving = instance.placed.machine().map(|server| self.host(server.name())?.ready()).transpose()?;
+                let serving = state.writer_of(instance).map(|server| self.host(server.name())?.ready()).transpose()?;
                 Ok(serving.map(|serving| &serving.docker))
             });
-            Ok(Purpose::Release { contents, data: data.await? })
+            Ok(Purpose::Release { contents: contents.identity, data: data.await? })
         };
-        Box::pin(task.run(engine, purpose, prepare, step)).await
-    }
-
-    pub(super) fn wanted(&self) -> impl Iterator<Item = (&'run ProcessReference, &'run Id<{ Kind::Machine }>, String)> {
-        let continuous = self.placement.processes.iter().filter(|run| !run.trigger.is_task());
-        let copies = continuous.flat_map(|run| run.on.iter().flat_map(move |(on, copies)| (1..=copies.get()).map(move |replica| (&run.process, on, NonZero::new(replica)))));
-        copies.map(|(process, on, replica)| (process, on, process_name(&self.operator.project, process.app.name(), &process.process, replica)))
+        Box::pin(task.run(attempts, purpose, prepare, step)).await
     }
 
     // --- [TRAFFIC]
 
     pub(super) async fn open_gateway(&self, name: &Name) -> Result<(), DeploymentError> {
         let host = self.host(name)?;
-        let has_moved = publications(&self.claim.state())?.iter().all(|(_, held)| held.gateway != host.machine.id);
-        let left = self.leaving()?.into_iter().filter(|_| has_moved && !self.named.preview).filter_map(|earlier| self.host(&earlier).ok()?.runtime.get());
-        let accounts = stream::iter(left).then(async |former| ingress::account(&former.docker, &self.operator.project).await).try_filter_map(async |held| Ok::<_, DeploymentError>(held));
-        let account = pin!(accounts).try_next().await?;
-        drop(self.ingress.set(Box::pin(self.entered(host, &host.ready()?.settled, account.as_deref())).await?));
+        let runtime = host.ready()?;
+        let is_new = self.state.entrance(&host.machine.id).is_none() && !self.named.preview;
+        let left = self.leaving().into_iter().filter(|_| is_new).filter_map(|earlier| self.host(&earlier).ok()?.runtime.get());
+        let accounts = stream::iter(left).then(async |former| ingress::account(&former.docker, &self.operator.project).await).try_filter_map(async |account| Ok::<_, DeploymentError>(account));
+        let account = pin!(accounts).try_next().await?.or_else(|| self.claim.state().ordered_at(&host.machine.id));
+        let entered = Box::pin(self.enter(host, (&runtime.observed, &runtime.policy), account.as_ref())).await;
+        let state = self.claim.current().await?;
+        match entered {
+            Err(error) if state.may_return(&host.machine.id) && state.serving().next().is_some() => {
+                tracing::warn!(machine = %host.machine.id, error = %Report::new(error), "its entrance stays out of service, and the others go on");
+                Ok(())
+            }
+            entered => entered,
+        }
+    }
+
+    async fn enter(&self, host: &Host<'run>, observed: (&Observation, &Policy), account: Option<&SecretSlice<u8>>) -> Result<(), DeploymentError> {
+        let gateway = Gateway::new(&host.ready()?.docker, &self.operator.project, &host.machine.id);
+        let settings = Settings::new(self.named, &self.placement.routes, self.exposure(host).await?, &self.operator.accounts)?;
+        let opening = async || {
+            let machine = Address::from(&host.machine.id);
+            Entrances::claimed(&self.connections, self.claim, [&machine], async |entrances| Box::pin(entrances.open(&gateway, observed, settings, account)).await).await
+        };
+        let is_relieved = crate::releases::delivery::preview::gateway(&self.operator, self.run.interrupted(), opening).await?;
+        let state = self.claim.current().await?;
+        let completed = Box::pin(ingress::complete(self.run, &self.operator, None, &self.connectivity_with(&state, |_| None), |_| true)).await;
+        completed.unwrap_or_else(|error| tracing::warn!(machine = %host.machine.id, error = %Report::new(error), "an entrance does not carry every route yet"));
+        let leading = is_relieved.then(|| Box::pin(ingress::readmit(self.run, &self.operator, self.claim, host.machine)));
+        match OptionFuture::from(leading).await.transpose()? {
+            None | Some(Vacancy::Ready) => (),
+            Some(Vacancy::Waiting { reason }) => tracing::warn!(machine = %host.machine.id, reason, "visitors are not led to its entrance everywhere yet"),
+        }
         Ok(())
     }
 
-    async fn entered<'seen>(&self, host: &'seen Host<'run>, observed: &'seen Observation, account: Option<&[u8]>) -> Result<Ingress<'seen>, DeploymentError> {
-        let gateway = Gateway::new(&host.ready()?.docker, &self.operator.project, &host.machine.id);
-        let exposure = self.exposure(host).await?;
-        crate::releases::delivery::preview::gateway(&self.operator, self.run.interrupted(), async || {
-            Ingress::open(gateway, self.claim, observed, (self.named, &self.placement), exposure, account, self.bound).await
-        })
-        .await
-    }
-
-    pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let host = self.host(name)?;
-        if self.leaving()?.contains(name) {
-            outlast(step, self.expiry(&self.claim.state(), |_| true)?).await?;
-            let close = async || ingress::close(&host.ready()?.docker, &self.operator.project, &host.machine.id, &self.claim.state(), self.bound).await;
+    pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let (host, state) = (self.host(name)?, self.claim.current().await?);
+        if self.leaving().contains(name) {
+            outlast(step, dns::expiry(&state, |_| true)).await?;
+            let (docker, id, machine) = (&host.ready()?.docker, &host.machine.id, Address::from(&host.machine.id));
+            let leave = async || Entrances::claimed(&self.connections, self.claim, [&machine], async |entrances| entrances.leave(id, WithdrawalCause::Undeclared).await).await;
+            while let Some(Vacancy::Waiting { reason }) = step.bounded(Box::pin(leave())).await??.map(Vacancy::from) {
+                step.pause(ingress::PROBE_INTERVAL, &reason).await?;
+            }
+            let close = async || Entrances::new(&self.connections, self.claim).close(docker, id).await;
             return crate::releases::delivery::preview::gateway(&self.operator, self.run.interrupted(), close).await.map(|()| Outputs::default());
         }
-        let former = dns::former(&self.placement, &self.claim.state())?;
-        outlast(step, dns::expiry(&self.claim.state(), |address| matches!(address.segments(), [Segment::Route(named)] if former.contains(named)))?).await?;
-        step.bounded(Box::pin(self.leave_entrances(host, &former))).await?.map(|()| Outputs::default())
+        let former = dns::former(self.placement.routes.iter(), &state);
+        outlast(step, dns::expiry(&state, |hostname| former.contains(hostname))).await?;
+        step.bounded(Box::pin(self.leave_entries(host, &former))).await?.map(|()| Outputs::default())
     }
 
-    async fn leave_entrances(&self, host: &Host<'run>, former: &BTreeSet<&Domain>) -> Result<(), DeploymentError> {
+    async fn leave_entries(&self, host: &Host<'run>, former: &BTreeSet<&Hostname>) -> Result<(), DeploymentError> {
         let (docker, project) = (&host.ready()?.docker, &self.operator.project);
-        Box::pin(dns::leave(project, &self.operator.accounts, self.claim, former)).await?;
-        let observed = launching(docker.observe_project(project, self.bound).await?, BTreeSet::new());
-        let entrance = Box::pin(self.entered(host, &observed, None)).await?;
-        let runs = |owner: &Address| self.state.record(&owner.child(Segment::Release)).is_some_and(|record| record.current.is_some());
-        let publishing = routed(&self.placement)
-            .into_keys()
-            .filter(|owner| self.waits_for(owner).is_none() && (!self.lacks_imports(owner) || runs(owner)))
-            .map(async |owner| Box::pin(self.publish_again(&entrance, &owner)).await);
-        DeploymentError::all(join_all(publishing).await.into_iter().filter_map(Result::err))
-    }
-
-    async fn publish_again<'seen>(&self, entrance: &Ingress<'seen>, owner: &Address) -> Result<(), DeploymentError>
-    where 'run: 'seen {
-        if let [Segment::App(name)] = owner.segments() {
-            let standing = self.app(name)?.running.lock().await.routes.clone();
-            return Box::pin(self.publish_app(entrance, name, Published { standing, open: None })).await;
-        }
-        let address = owner.child(Segment::Ingress);
-        let held = Published { standing: self.claim.state().output(&address, ROUTES)?, open: None };
-        let record = async |publication: &Publication| {
-            let routes = serde_json::to_value(publication.clone().settled())?;
-            let recording = self.claim.record(&address, |known| known.outputs_mut().map(|outputs| outputs.values.insert(ROUTES.to_owned(), routes)));
-            Ok::<_, DeploymentError>(recording.await.map(drop)?)
+        Box::pin(Entrances::new(&self.connections, self.claim).settle_moves(former)).await?;
+        let observed = docker.observe_project(project, self.bound).await?;
+        Box::pin(self.enter(host, (&observed, &launching(&observed, BTreeSet::new())), None)).await?;
+        let is_published = |owner: &Address| match self.readiness(owner) {
+            Readiness::Ready => true,
+            Readiness::AwaitingImports(_) | Readiness::AwaitingVersion(_) | Readiness::Refused(_) => self.state.work(&owner.child(Segment::Release)).is_some(),
+            Readiness::AwaitingRestore(_) | Readiness::Excluded => false,
         };
-        Box::pin(self.publish(entrance, owner, &[], held, record)).await.map(drop)
-    }
-
-    fn entrance(&self) -> Result<&Ingress<'run>, DeploymentError> {
-        self.ingress.get().ok_or_else(|| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: "the ingress proxy is not running".to_owned() })
-    }
-
-    pub(super) async fn connect_tunnel(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
-        let tunnel = address.parent().unwrap_or_else(|| address.clone());
-        let held = Identities::of(self.state, step).held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
-        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, step.remaining()?).await
-    }
-
-    pub(super) async fn route_app(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
-        let (entrance, published) = (self.entrance()?, self.app(name)?.published().await);
-        step.admit().await?;
-        Box::pin(self.publish_app(entrance, name, published)).await
-    }
-
-    async fn publish_app<'seen>(&self, entrance: &Ingress<'seen>, name: &Name, published: Published) -> Result<(), DeploymentError>
-    where 'run: 'seen {
-        let held = self.app(name)?;
-        let launched = held.launched.lock().await.clone();
-        let record = async |publication: &Publication| held.advance(self.claim, |running| running.routes = Some(publication.clone())).await;
-        self.publish(entrance, &Segment::App(name.clone()).into(), &launched, published, record).await.map(drop)
-    }
-
-    pub(super) async fn publish_container(&self, owner: &Address, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let standing = step.current().map_or(Ok(None), |outputs| outputs.read(ROUTES))?;
-        let held = Published { standing, open: step.receipt()? };
-        let publication = self.publish(self.entrance()?, owner, &[], held, async |publication: &Publication| Ok(step.submit(publication).await?)).await?;
-        Ok(Outputs::default().with(ROUTES, &publication.settled())?)
-    }
-
-    pub(super) async fn withdraw_container(&self, owner: &Address) -> Result<(), DeploymentError> {
-        let serving = self.state.output::<Publication>(&owner.child(Segment::Ingress), ROUTES)?;
-        let withdraw = serving.filter(|held| !held.is_empty()).map(async |held| {
-            let docker = &self.host(held.gateway.name())?.ready()?.docker;
-            held.withdraw(docker, &self.operator.project).await
+        let workloads = self.routes.keys().filter(|owner| is_published(owner)).flat_map(|owner| self.published(owner)).collect::<BTreeSet<_>>();
+        let publishing = Entrances::claimed(&self.connections, self.claim, &workloads, async |entrances| {
+            let state = entrances.state();
+            let versions = workloads.iter().filter_map(|workload| Some((workload.clone(), state.publication(workload)?.split.clone())));
+            self.publish(entrances, &versions.collect()).await?;
+            entrances.settle(&workloads).await
         });
-        OptionFuture::from(withdraw).await.transpose().map(drop)
+        Box::pin(publishing).await
+    }
+
+    pub(super) async fn connect_tunnel(&self, address: &Address, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+        let tunnel = address.parent().unwrap_or_else(|| address.clone());
+        Box::pin(Entrances::claimed(&self.connections, self.claim, [&tunnel], async |entrances| entrances.connect(&tunnel, step).await)).await
+    }
+
+    pub(super) async fn withdraw_certificate(&self, subject: &Hostname) -> Result<(), DeploymentError> {
+        let entrances = self.claim.current().await?.serving().map(|(machine, _)| Address::from(&machine)).collect::<BTreeSet<_>>();
+        Entrances::claimed(&self.connections, self.claim, &entrances, async |entrances| entrances.withdraw_certificate(subject).await).await
+    }
+
+    pub(super) async fn announce(&self, host: &Hostname, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        Box::pin(Entrances::new(&self.connections, self.claim).announce(host, step)).await
+    }
+
+    // --- [ROUTES]
+
+    fn published(&self, owner: &Address) -> BTreeSet<Address> {
+        let routed = self.routes.get(owner).into_iter().flatten().filter_map(|routed| routed.route.target.declared().cloned());
+        routed.chain(self.state.published().map(|(workload, _)| workload).filter(|workload| owner.contains(workload))).collect()
+    }
+
+    async fn route(&self, owner: &Address, copies: &BTreeMap<Address, BTreeMap<String, ComputeTarget>>) -> Result<(), DeploymentError> {
+        let before = self.claim.state();
+        let (routed, left): (BTreeSet<_>, BTreeSet<_>) = self.published(owner).into_iter().partition(|workload| self.placement.is_routed(workload));
+        if routed.is_empty() && left.is_empty() {
+            return Ok(());
+        }
+        let routing = Entrances::claimed(&self.connections, self.claim, routed.iter().chain(&left), async |entrances| {
+            let state = entrances.state();
+            let versions = routed.iter().map(|workload| {
+                let backends = copies.get(workload).cloned().ok_or_else(|| refused(workload, "has no ready copy to answer for its routes"))?;
+                let known = state.publication(workload).into_iter().flat_map(|publication| &publication.split).find(|(_, version)| version.backends == backends);
+                let revision = known.map_or(self.release.revision, |(revision, _)| *revision);
+                let routes = ingress::answerable(self.named, &state, self.placement.routes_to(workload));
+                Ok((workload.clone(), BTreeMap::from([(revision, routes::Version { weight: NonZero::<u32>::MIN, backends, routes })])))
+            });
+            self.publish(entrances, &versions.collect::<Result<_, DeploymentError>>()?).await?;
+            Ok(entrances.withdraw(&left).await?)
+        });
+        Box::pin(routing).await?;
+        Box::pin(hand_over(self.run, &self.operator, self, (self.claim, &before), owner)).await;
+        Ok(())
+    }
+
+    async fn publish(&self, entrances: &Entrances<'_>, versions: &BTreeMap<Address, BTreeMap<Revision, routes::Version>>) -> Result<(), DeploymentError> {
+        let state = entrances.state();
+        Box::pin(entrances.publish_recorded(versions, &self.connectivity_with(&state, |_| None))).await
+    }
+
+    async fn renewed(&self, engines: &[&Docker], containers: &BTreeSet<&str>) -> Result<BTreeMap<String, String>, DeploymentError> {
+        let asking = iproduct!(engines, containers).map(async |(docker, id)| Ok(docker.renewed(&self.operator.project, id).await?.map(|current| ((*id).to_owned(), current.id))));
+        join_all(asking).await.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn return_routes(
+        &self,
+        workloads: &BTreeSet<Address>,
+        (engines, containers): (&[&Docker], &BTreeSet<&str>),
+        returning: impl AsyncFnOnce() -> Result<(), DeploymentError>,
+    ) -> Result<(), DeploymentError> {
+        if workloads.is_empty() {
+            return returning().await;
+        }
+        let earlier = self.renewed(engines, containers).await?;
+        let containers = containers.iter().copied().chain(earlier.values().map(String::as_str)).collect::<BTreeSet<_>>();
+        let standing = workloads.iter().filter_map(|workload| {
+            let publication = self.state.publication(workload)?;
+            let stands = |split: &&BTreeMap<_, routes::Version>| split.values().flat_map(|version| version.backends.keys()).all(|identity| containers.contains(identity.as_str()));
+            Some((workload.clone(), iter::once(&publication.split).chain(&publication.former).find(stands)?.clone()))
+        });
+        let standing = standing.collect::<BTreeMap<_, _>>();
+        let restoring = Entrances::claimed(&self.connections, self.claim, workloads, async |entrances| {
+            let state = entrances.state();
+            let is_moved = |workload: &&Address| state.publication(workload).is_some_and(|publication| publication.is_switching() || standing.get(*workload) != Some(&publication.split));
+            let moved = workloads.iter().filter(is_moved).cloned().collect();
+            Box::pin(entrances.restore(&moved)).await?;
+            returning().await?;
+            let renewed = self.renewed(engines, &containers).await?;
+            let current = |(identity, place): (&String, &ComputeTarget)| (renewed.get(identity).unwrap_or(identity).clone(), place.clone());
+            let returned = standing.iter().map(|(workload, split)| {
+                let versions = split.iter().map(|(revision, version)| (*revision, routes::Version { backends: version.backends.iter().map(current).collect(), ..version.clone() }));
+                (workload.clone(), versions.collect::<BTreeMap<_, _>>())
+            });
+            self.publish(entrances, &returned.collect()).await
+        });
+        Box::pin(restoring).await
+    }
+
+    pub(super) async fn settle_routes(&self, workloads: &BTreeSet<Address>) -> Result<(), DeploymentError> {
+        if workloads.is_empty() { Ok(()) } else { Entrances::claimed(&self.connections, self.claim, workloads, async |entrances| entrances.settle(workloads).await).await }
+    }
+
+    // --- [CONTAINERS]
+
+    pub(super) async fn publish_container(&self, owner: &Address, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        step.admit().await?;
+        let container = self.placement.resources.containers.iter().find(|container| Address::from(&container.id) == *owner);
+        let locating = container.map(async |container| {
+            let running = self.host(container.on.name())?.ready()?.docker.container(&self.operator.project.container_name(container.id.name())).await?;
+            Ok::<_, DeploymentError>(running.map(|running| (owner.clone(), BTreeMap::from([(running.id, container.on.clone().into())]))))
+        });
+        let copies = OptionFuture::from(locating).await.transpose()?.flatten().into_iter().collect();
+        step.bounded(self.route(owner, &copies)).await??;
+        if self.review.machine().is_some() {
+            self.settle_routes(&self.published(owner)).await?;
+        }
+        Ok(Outputs::default())
+    }
+
+    pub(super) async fn withdraw_container(&self, owner: &Address, docker: &Docker, leaving: &[Container]) -> Result<(), DeploymentError> {
+        if self.state.publication(owner).is_none() {
+            return Ok(());
+        }
+        let vacating = Entrances::claimed(&self.connections, self.claim, [owner], async |entrances| {
+            let vacant = entrances.state().publication(owner).map(|publication| (owner.clone(), publication.without_backends(|_| true)));
+            self.publish(entrances, &vacant.into_iter().collect()).await
+        });
+        vacating.await?;
+        join_all(leaving.iter().map(|container| docker.drain_as_recorded(&self.operator.project, container))).await;
+        Ok(())
     }
 
     pub(super) async fn restore_container(&self, owner: &Address) -> Result<(), DeploymentError> {
         let project = &self.operator.project;
         let placed = self.placement.resources.containers.iter().find(|container| Address::from(&container.id) == *owner);
         let target = placed.and_then(|container| Some((container, self.host(container.on.name()).ok()?.runtime.get()?)));
-        let undo = target.map(async |(container, host)| {
-            let docker = &host.recovery;
-            let installed = docker.container(&project.container_name(container.id.name())).await?.and_then(|held| held.id);
-            let state = self.claim.state();
-            let record = state.record(&owner.child(Segment::Ingress)).and_then(|record| record.latest.as_ref());
-            let receipt = record.filter(|request| request.outcome.is_none() || request.release == Some(self.release.revision.id)).and_then(|request| request.receipt.as_ref());
-            let published = receipt.map(serde_path_to_error::deserialize::<_, Publication>).transpose()?;
-            let restore = published.as_ref().map(async |publication| publication.restore(&self.host(publication.gateway.name())?.ready()?.recovery, project).await);
-            OptionFuture::from(restore).await.transpose()?;
-            let rollback = installed.map(async |id| {
-                if !docker.predecessors(project, &id).await?.is_empty() {
-                    docker.settle(project, &id, Handover::RollBack).await?;
-                }
-                Ok::<_, DeploymentError>(())
-            });
-            let rolled_back = OptionFuture::from(rollback).await.transpose().map(drop);
-            let standing = self.state.output::<Publication>(&owner.child(Segment::Ingress), ROUTES)?;
-            let restored = |held: &Publication| published.as_ref().is_some_and(|prior| prior.gateway == held.gateway && prior.switch.file == held.switch.file);
-            let resume = standing.filter(|held| !held.is_empty() && !restored(held)).map(async |held| held.resume(&self.host(held.gateway.name())?.ready()?.recovery, project).await);
-            let resumed = OptionFuture::from(resume).await.transpose().map(drop);
-            DeploymentError::cleaned(rolled_back, resumed)
-        });
-        OptionFuture::from(undo).await.transpose().map(drop)
-    }
-
-    async fn publish<'seen>(
-        &self,
-        entrance: &Ingress<'seen>,
-        owner: &Address,
-        launched: &[(Name, Launch)],
-        held: Published,
-        record: impl AsyncFnMut(&Publication) -> Result<(), DeploymentError>,
-    ) -> Result<Publication, DeploymentError>
-    where
-        'run: 'seen,
-    {
-        let engine = |name: &Name| -> Result<(&'seen Docker, Option<IpAddr>), DeploymentError> {
-            let host = self.host(name)?;
-            Ok((&host.ready()?.docker, self.paths(|paths| origin(paths, &host.machine.id))?))
+        let Some((container, host)) = target else { return Ok(()) };
+        let former =
+            self.state.outputs::<workloads::Container>(owner).into_iter().flat_map(|Containers(places)| places.values()).flat_map(BTreeMap::values).map(String::as_str).collect::<BTreeSet<_>>();
+        let roll_back = async || {
+            let installed = host.recovery.container(&project.container_name(container.id.name())).await?.map(|installed| installed.id);
+            Ok(OptionFuture::from(installed.map(async |id| host.recovery.settle(project, &id, Handover::RollBack).await)).await.unwrap_or(Ok(()))?)
         };
-        let candidates = launched.iter().filter_map(|(machine, launch)| {
-            let (workload, container) = (Address::from(&launch.reference), launch.id.clone()?);
-            Some(Candidate { workload, machine: machine.clone(), container, port: launch.port? })
-        });
-        let routes = routed(&self.deployment.assignment.placement).remove(owner).unwrap_or_default();
-        let file = ingress::file(self.named, owner, &publications(&self.claim.state())?);
-        entrance.publish((&file, self.release.revision), &routes, engine, candidates, held, record).await
-    }
-
-    pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        Box::pin(self.entrance()?.announce(host, &self.operator.accounts, step, self.state)).await
+        self.return_routes(&self.published(owner), (&[&host.recovery], &former), roll_back).await
     }
 
     // --- [COMMITS]
 
-    pub(super) async fn release_app(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let held = self.app(name)?;
-        let needs = step.incomplete().into_iter().cloned().collect::<BTreeSet<_>>();
-        if needs.is_empty() && held.retires(&held.launched.lock().await) {
-            outlast(step, self.expiry(&self.claim.state(), |address| held.concerns(address))?).await?;
+    pub(super) async fn release_app(&self, name: &Name, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let app = Id::<{ Kind::App }>::try_from(name.clone())?;
+        let takeover = Takeover { run: self.run, operator: &self.operator, platform: self, claim: self.claim, app: &app };
+        if step.request.withdrawal == Some(Withdrawal::Superseded) {
+            return Box::pin(takeover.resume(step)).await;
         }
-        self.settle_app(held, needs, |runtime| &runtime.docker).await
-    }
-
-    pub(super) async fn settle_app(&self, held: &AppRelease<'run>, needs: BTreeSet<Address>, client: fn(&hosts::Runtime) -> &Docker) -> Result<Outputs, DeploymentError> {
-        let Some(app) = held.app else { return self.finish_app(&BTreeSet::from([held.name.clone()]), &[], client).await.map(|()| Outputs::default()) };
-        if !needs.is_empty() {
-            return self.restore_app(held, app, needs, client).await;
-        }
-        let launched = held.launched.lock().await;
-        let outputs = held.complete(self.claim, launched.iter().filter_map(|(machine, launch)| replica(machine, launch)).collect()).await?;
-        self.finish_app(&app.names().cloned().collect(), &launched, client).await.map(|()| outputs)
-    }
-
-    async fn finish_app(&self, names: &BTreeSet<Name>, launched: &[(Name, Launch)], client: fn(&hosts::Runtime) -> &Docker) -> Result<(), DeploymentError> {
-        let finishing = self
-            .hosts
-            .iter()
-            .filter_map(|(&on, host)| Some((on, host.runtime.get()?)))
-            .map(async |(on, runtime)| self.apps_on(runtime, client(runtime)).finish(names, &here(launched, on)).await.map_err(|error| error.at(Segment::Machine(on.clone()))));
-        DeploymentError::all(join_all(finishing).await.into_iter().filter_map(Result::err))
-    }
-
-    async fn restore_app(&self, held: &AppRelease<'run>, app: &App, needs: BTreeSet<Address>, client: fn(&hosts::Runtime) -> &Docker) -> Result<Outputs, DeploymentError> {
-        if !held.is_free(&self.claim.state()) {
-            return Err(DeploymentError::Unreleased { app: held.name.clone(), needs });
-        }
-        if let Some(open) = held.published().await.open {
-            open.restore(client(self.host(open.gateway.name())?.ready()?), &self.operator.project).await?;
-        }
-        let is_serving = self.running_apps().contains_key(app.id.name());
-        let wanted = self.wanted().filter(|(process, ..)| process.app == app.id).collect::<Vec<_>>();
-        let restoring = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
-            let units = wanted.iter().filter(|(_, machine, _)| machine.name() == on).map(|(.., unit)| unit.as_str()).collect::<BTreeSet<_>>();
-            self.apps_on(runtime, client(runtime)).withdraw(&units, is_serving).await.map_err(|error| error.at(Segment::Machine(on.clone())))
+        let release = self.app(name)?;
+        let refused = self.parts(release).into_iter().filter_map(|part| {
+            let (class, reason) = self.deployment.refusals.of(&part)?;
+            Some((part.clone(), DeploymentError::reported(class, reason)))
         });
-        DeploymentError::all(join_all(restoring).await.into_iter().filter_map(Result::err))?;
-        let processes = wanted.into_iter().map(|(process, ..)| Address::from(process)).collect::<BTreeSet<_>>();
-        let before = processes.iter().filter_map(|process| Some((process.clone(), held.begun.record(process)?.clone())));
-        let undone = self.claim.update(|draft| {
-            draft.records.retain(|address, _| !processes.contains(address));
-            draft.records.extend(before);
-            draft.records.get_mut(&held.address).into_iter().for_each(|record| record.reject(format!("{} did not finish", needs.iter().format(", "))));
-            Ok::<_, StateFailure>(())
+        let refused = refused.collect::<Vec<_>>();
+        if !refused.is_empty() {
+            return Err(unreleased(step, release, refused));
+        }
+        step.admit().await?;
+        let deferred = self.runs(release).filter(|run| run.trigger.is_deferred()).map(async |run| (Address::from(&run.process), self.register(release, run).await));
+        let (registered, unregistered): (Vec<_>, Vec<_>) = join_all(deferred).await.into_iter().partition_map(|(process, registered)| match registered {
+            Ok(outputs) => Either::Left((process, outputs)),
+            Err(error) => Either::Right((process, error)),
         });
-        undone.await?;
-        Err(DeploymentError::Unreleased { app: held.name.clone(), needs })
+        if !unregistered.is_empty() {
+            return Err(unreleased(step, release, unregistered));
+        }
+        let registrations = registered.into_iter().filter_map(|(process, outputs)| Some((process, outputs.secrets.registration()?.clone()))).collect();
+        step.keep_secrets(Contents::into_secrets(Commands { registrations })).await?;
+        self.reserve(release).await?;
+        let (first, resumed) = (self.stage(release), step.receipt().is_some());
+        let stage = match step.receipt().and_then(Contents::receipt).cloned() {
+            Some(open) => {
+                let renewed = open.renewed(first);
+                step.submit(renewed.clone()).await?;
+                renewed
+            }
+            None => first,
+        };
+        let starting = stage.parts.iter().filter(|(part, request)| part.kind() == Kind::Process && request.action != Action::Remove);
+        starting.for_each(|(part, request)| self.run.progressed(Progress::Change { address: part.clone(), phase: Phase::Started { request: request.id, resumed } }));
+        let attendance = match (stage.strategy.is_gradual(), release.is_awaited) {
+            (false, _) => Attendance::Throughout,
+            (true, true) => Attendance::UntilServing,
+            (true, false) => Attendance::UntilWaiting,
+        };
+        let released = Box::pin(takeover.proceed(stage, step, attendance)).await;
+        let machines = release.places.iter().filter_map(|on| Some((on.try_as_machine_ref()?.name(), self.host(on.try_as_machine_ref()?.name()).ok()?.runtime.get()?)));
+        let stamped = join_all(machines.map(async |(on, runtime)| stamp(self.claim, &runtime.docker, Some(on)).await)).await;
+        let (outputs, ()) = both(released, DeploymentError::all(stamped.into_iter().filter_map(Result::err)))?;
+        if release.declared.is_none() {
+            self.route(&release.owner(), &BTreeMap::new()).await?;
+        }
+        Ok(outputs)
+    }
+
+    fn stage(&self, release: &AppRelease<'run>) -> RolloutStage {
+        let (state, now) = (self.claim.state(), Timestamp::now());
+        let declared = release.declared.and_then(|(_, contents)| contents.strategy()).cloned().unwrap_or_default();
+        let is_stepwise = !self.named.preview && self.review.restates() && !matches!(self.review, Review::Repair(_)) && self.release.restores.is_none();
+        let strategy = if is_stepwise { declared } else { Strategy { surge: declared.surge, ..Strategy::default() } };
+        let placed = self.runs(release).filter(|run| !run.trigger.is_task()).map(|run| {
+            let process = Address::from(&run.process);
+            let copies = self.placement.unmet.get(&process).map_or_else(|| run.on.copies(), |unmet| unmet.desired);
+            let recorded = state.replicas.get(&process).map(|replicas| replicas.desired).filter(|desired| desired.copies == copies);
+            let desired = recorded.unwrap_or(Desired { copies, since: now, cause: Cause::Declared });
+            (process, Placed { desired, places: run.on.targets().map(|(on, copies)| (on, copies.get())).collect() })
+        });
+        let owner = release.owner();
+        let left = state.replicas.keys().filter(|process| release.declared.is_none() && owner.contains(process));
+        let left = left.map(|process| (process.clone(), Placed { desired: Desired { copies: 0, since: now, cause: Cause::Declared }, places: BTreeMap::new() }));
+        let placed = placed.chain(left).collect::<BTreeMap<_, _>>();
+        let is_standing = |on: &ComputeTarget| match on {
+            ComputeTarget::Machine(id) => self.named.machines.iter().any(|machine| machine.id == *id && state.availability(machine).accepts_work()),
+            ComputeTarget::Cluster(id) => self.named.clusters.iter().any(|cluster| cluster.id == *id),
+        };
+        let former = placed.iter().filter_map(|(process, next)| {
+            let Replicas { desired, places, .. } = state.replicas.get(process).filter(|replicas| !replicas.places.is_empty() && !next.places.is_empty())?;
+            let is_clustered = places.keys().chain(next.places.keys()).any(|on| matches!(on, ComputeTarget::Cluster(_)));
+            let is_moved = is_clustered && places.keys().all(|on| !next.places.contains_key(on) && is_standing(on));
+            is_moved.then(|| (process.clone(), Placed { desired: *desired, places: places.clone() }))
+        });
+        let former = former.collect();
+        RolloutStage { rollout: None, strategy, images: release.images(), inputs: release.inputs(), parts: release.parts.clone(), placed, former, .. }
+    }
+
+    async fn reserve(&self, release: &AppRelease<'run>) -> Result<(), DeploymentError> {
+        let Some((_, contents)) = release.declared else { return Ok(()) };
+        let (state, images) = (self.claim.state(), release.images());
+        let version = ReleaseVersion { release: self.release.revision.id, contents, images: &images, inputs: None };
+        let stores = |on: &ComputeTarget| release.runnable(on).is_ok_and(|image| image.config.volumes.iter().flatten().next().is_some());
+        let runs = self.runs(release).filter(|run| !run.trigger.is_task()).flat_map(|run| run.on.targets().map(move |(on, copies)| (run, on, copies.get())));
+        let reserving = runs.filter(|(_, on, _)| stores(on)).map(async |(run, on, copies)| {
+            let runtime = Platform::runtime(self, &on, self.claim).await?;
+            let present = state.replicas.get(&Address::from(&run.process)).into_iter().flat_map(Replicas::present).filter(|member| member.on == on).map(|member| member.copies.count()).sum::<usize>();
+            Platform::supply(self, &state, (&run.process, &version, &on), async |Supply { version, .. }| runtime.reserve(&version, present + copies).await).await
+        });
+        DeploymentError::all(join_all(reserving).await.into_iter().filter_map(Result::err))
     }
 }
 
-pub(super) async fn outlast(step: &mut Step<'_, Address, DeploymentError>, remaining: Option<Duration>) -> Result<(), DeploymentError> {
+fn requested(change: &Change<Infrastructure>, release: Option<Uuid>) -> Request<Infrastructure> {
+    Request {
+        id: Uuid::new_v4(),
+        at: Timestamp::now(),
+        release,
+        action: change.action,
+        work: change.work.clone(),
+        dependencies: change.needs().into_iter().cloned().collect(),
+        references: change.references.clone(),
+        scope: change.scope.clone(),
+        protected: change.protected,
+        basis: change.basis,
+        receipt: None,
+        ..
+    }
+}
+
+fn unreleased(step: &Step<'_, Infrastructure, DeploymentError>, release: &AppRelease<'_>, failures: Vec<(Address, DeploymentError)>) -> DeploymentError {
+    let class = failures.iter().map(|(_, error)| error.class()).max().unwrap_or(FailureClass::Unavailable);
+    let failures = grouped::<_, _, Vec<_>>(failures.into_iter().map(|(part, error)| (part, [error])));
+    let parts = failures.into_iter().map(|(part, errors)| {
+        step.settle_part(&part, DeploymentError::all(errors).map(|()| Outputs::default()));
+        part
+    });
+    DeploymentError::foreign(class, Unreleased { app: release.name.clone(), needs: parts.collect() })
+}
+
+pub(super) fn refused_starts(execution: &Execution<Infrastructure, DeploymentError>) -> BTreeMap<Address, RefusedStart> {
+    let is_not_ready = |error: &DockerError| matches!(error, DockerError::NotReady { reason, .. } if *reason != NotReady::Abandoned);
+    let is_refusal =
+        |error: &DeploymentError| error.leaves(None).any(|(_, leaf)| leaf.find::<Unreleased>().is_none() && (!leaf.class().is_transient() || leaf.find::<DockerError>().is_some_and(is_not_ready)));
+    let refused = execution.unfinished.iter().filter_map(|(address, unfinished)| match (address.segments(), unfinished) {
+        ([app @ Segment::App(_), Segment::Artifacts | Segment::Ingress | Segment::Process(_) | Segment::Release], Unfinished::Failed(error)) if is_refusal(error) =>
+            Some((Address::from(app.clone()), [(address.clone(), Report::new(error).to_string())])),
+        _ => None,
+    });
+    let at = Timestamp::now();
+    grouped(refused).into_iter().map(|(app, reasons)| (app, RefusedStart { at, reasons })).collect()
+}
+
+async fn outlast(step: &mut Step<'_, Infrastructure, DeploymentError>, remaining: Option<Duration>) -> Result<(), DeploymentError> {
     Ok(OptionFuture::from(remaining.map(|left| step.idle(sleep(left)))).await.transpose().map(drop)?)
-}
-
-fn here<'run>(launched: &'run [(Name, Launch)], on: &Name) -> Vec<&'run Launch> { launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect() }
-
-fn replica(machine: &Name, Launch { reference, replica, id, .. }: &Launch) -> Option<(Replica, String)> {
-    Some((Replica { owner: reference.into(), machine: Some(machine.clone()), number: *replica }, id.clone()?))
 }

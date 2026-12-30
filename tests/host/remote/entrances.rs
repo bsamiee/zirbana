@@ -1,446 +1,854 @@
 use core::assert_matches;
-use core::error::Error;
-use core::net::SocketAddr;
+use core::future::pending;
+use core::net::Ipv4Addr;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
-use std::process::{Output, Stdio};
-use std::sync::Arc;
+use std::process::Output;
 
 use bollard::models::ExecConfig;
 use bollard::query_parameters::EventsOptions;
-use futures::TryStreamExt;
-use futures::future::join;
+use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use rstest::rstest;
 use rustix::process::Signal;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
-use tokio::time::{interval, sleep, timeout};
-use zirbana::daemon::LIVENESS;
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, Command};
+use tokio::runtime::Runtime;
+use tokio::time::{sleep, timeout};
+use zirbana::daemon::HostDuty;
+use zirbana::decoding::read;
 use zirbana::literal;
-use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts::cloudflare::Client;
+use zirbana::reference::{Address, Segment};
+use zirbana::route::Ingress;
 use zirbana_accounts_tests::{Outcome, Shelf};
-use zirbana_deployment::changes::comparison::{Field, Reading};
+use zirbana_deployment::host::progress::{Phase, Progress, RunEvent};
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_deployment::plan::drift;
-use zirbana_docker::{Label, Project, networks};
-use zirbana_faults::{Fault, Line};
+use zirbana_deployment::state::work;
+use zirbana_docker_tests::{Network, Outage};
+use zirbana_faults::{Fault, Pause};
+use zirbana_provisioning::graph::Interruption;
 use zirbana_service_manager::supervision::Stop;
-use zirbana_state::{Holder, Scope, StateFailure};
+use zirbana_state::{Scope, StateFailure};
+use zirbana_state_tests::holder;
 
-use super::reach::{interruptions, supplied, texts};
-use crate::support::machine::{Machine, WITHIN, answering, app, internet, with};
-use crate::support::names::{Names, is_proxied, text};
-use crate::support::{BUSYBOX, Report, signal_worker, unique};
+use crate::support::checkout::with;
+use crate::support::deployment::{APPLY, Deployment, Plan, WITHIN, answering, app, eventually, internet, undisturbed};
+use crate::support::machines::{Machine, private_url, starts_a_container, writes_the_routes};
+use crate::support::names::{AUTHORITY, Names, TTL, Visitors, connecting, is_proxied, text};
+use crate::support::suppliers::Incus;
+use crate::support::{BUSYBOX, Report, signal_worker};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const TUNNELS: &str = "/client/v4/accounts/023e105f4ecef8ad9ca31a8372d0c353/cfd_tunnel";
-const HOST: &str = "example.test";
+pub(super) const HOST: &str = "example.test";
+const BESIDE: &str = "beside.example.test";
 const ROUTE: &str = "route:example.test";
+pub(super) const SERVE: &str = "app:web/process:serve";
+const COPY: &str = "app:web/process:serve/replica:1";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Entrances<'run> {
-    names: &'run Names,
-    machine: &'run Machine,
+pub(super) struct Site<'case, const MACHINES: usize> {
+    shop: &'case Deployment<MACHINES>,
+    pub(super) names: &'case Names,
 }
 
-impl Entrances<'_> {
-    async fn leads_to_a_tunnel(&self) -> bool { self.names.records().await.iter().any(|record| text(record, "name") == HOST && is_proxied(record)) }
+impl<const MACHINES: usize> Site<'_, MACHINES> {
+    fn engine(&self, arguments: &[&str]) -> Outcome<Command> { self.names.entered(self.shop.engine(arguments).envs(internet())) }
 
-    async fn tunnelled(&self) -> Option<String> {
-        let tunnel = self.names.held(TUNNELS).await.pointer("/0/id")?.as_str()?.to_owned();
-        let held = self.names.held(&format!("{TUNNELS}/{tunnel}/configurations")).await;
-        let rule = held.pointer("/config/ingress")?.as_array()?.iter().find(|rule| text(rule, "hostname") == HOST)?;
-        rule.get("service")?.as_str().map(str::to_owned)
+    async fn output(&self, arguments: &[&str]) -> Outcome<Output> { Ok(timeout(WITHIN, self.engine(arguments)?.output()).await??) }
+
+    async fn apply(&self) -> Outcome<Report> { self.shop.applied(&mut self.engine(APPLY)?, WITHIN).await }
+
+    pub(super) async fn converge(&self) -> Outcome { self.apply().await?.whole() }
+
+    async fn plan(&self) -> Outcome<Plan> {
+        let output = self.output(&["plan", "--json", "production"]).await?;
+        read(&output.stdout).map_err(|error| format!("{error}: {output:?}").into())
     }
 
-    async fn serving(&self) -> [Option<String>; 2] {
-        let through = async |service: &str| self.machine.visited(HOST, service).await.ok();
-        let tunnelled = match self.tunnelled().await {
-            Some(service) => through(&service).await,
-            None => None,
-        };
-        [tunnelled, through(&format!("http://{}:80", self.machine.private)).await]
+    fn start(&self) -> Outcome<Applying> {
+        let mut command = self.engine(APPLY)?.spawn()?;
+        let progress = BufReader::new(command.stderr.take().ok_or("the apply reports no progress")?).lines();
+        Ok(Applying { command, progress })
     }
+}
 
-    fn engine(&self, arguments: &[&str]) -> Result<Command, Box<dyn Error>> { self.names.entered(self.machine.engine(arguments).envs(internet())) }
+struct Applying {
+    command: Child,
+    progress: Lines<BufReader<ChildStderr>>,
+}
 
-    fn applying(&self) -> Result<Child, Box<dyn Error>> { Ok(self.engine(&["apply", "production"])?.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?) }
-
-    async fn apply(&self) -> Outcome<Report> { Report::read(&timeout(WITHIN, self.engine(&["apply", "--json", "production"])?.output()).await??) }
-
-    async fn answered(&self, arguments: &[&str]) -> Result<Value, Box<dyn Error>> {
-        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(arguments)?.output()).await??;
-        Ok(zirbana::decoding::read(&stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&stderr)))?)
-    }
-
-    async fn planned(&self) -> Result<Value, Box<dyn Error>> { self.answered(&["plan", "--json", "production"]).await }
-
-    async fn unlocked(&self) -> Result<(), Box<dyn Error>> {
-        while self.answered(&["state", "unlock", "--json", "production"]).await?.pointer("/removed").and_then(Value::as_array).is_none_or(Vec::is_empty) {
-            sleep(Duration::from_millis(250)).await;
+impl Applying {
+    async fn until(mut self, event: impl Future<Output = ()>) -> Outcome<Self> {
+        tokio::select! {
+            biased;
+            reached = timeout(WITHIN, event) => Ok(reached.map(|()| self)?),
+            _ = drained(&mut self.progress) => Err(format!("the apply ended first: {:?}", self.command.wait_with_output().await?).into()),
         }
-        Ok(())
     }
+
+    async fn waiting(mut self) -> Outcome<Self> {
+        let entrance = "machine:web/ingress/release".parse::<Address>()?;
+        let waits = |line: &str| {
+            let progress = read::<Progress>(line.as_bytes());
+            matches!(progress, Ok(Progress::RunEvent { event: RunEvent { address, phase: Phase::Waiting { needs, .. }, .. }, .. }) if address == entrance && needs.is_empty())
+        };
+        loop {
+            match timeout(WITHIN, self.progress.next_line()).await?? {
+                Some(line) if waits(&line) => break Ok(self),
+                Some(_) => (),
+                None => break Err(format!("the apply ended before it waited for resolvers: {:?}", self.command.wait_with_output().await?).into()),
+            }
+        }
+    }
+
+    async fn interrupted(self) -> Outcome<Output> {
+        signal_worker(&self.command, Signal::INT)?;
+        self.ended(<Stop>::GRACE / 2).await
+    }
+
+    async fn killed(self) -> Outcome {
+        signal_worker(&self.command, Signal::KILL)?;
+        self.ended(WITHIN).await.map(drop)
+    }
+
+    async fn ended(self, within: Duration) -> Outcome<Output> {
+        let Self { command, mut progress } = self;
+        let ending = async { tokio::join!(command.wait_with_output(), drained(&mut progress)) };
+        let (output, _) = timeout(within, ending).await.map_err(|_| format!("the apply still runs after {within:?}"))?;
+        Ok(output?)
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn drained(progress: &mut Lines<BufReader<ChildStderr>>) -> io::Result<()> {
+    while progress.next_line().await?.is_some() {}
+    Ok(())
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn responding(port: u16, within: zirbana::quantities::Duration, response: &str) -> Value {
-    let listen = format!(r#"rm -f /tmp/stalled && exec nc -lk -p {port} -e sh -c "$1""#);
-    let request = r#"read -r method path _ && [ "$method" = GET ] && [ "$path" = / ] || exit
-        while read -r line && [ ${#line} -gt 1 ]; do :; done
-        headers() { printf 'HTTP/1.1 %s\r\nContent-Length: 8\r\nConnection: close\r\n\r\n' "$1"; }"#;
-    json!({ "port": port, "entry": ["sh", "-c", listen, "serve", format!("{request}\n{response}")], "keep": { "ready": { "tcp": port, "within": within }, "stop": { "within": "1s" } } })
+// --- [DEFINITIONS]
+
+pub(super) fn page() -> Value { json!([app("web", &json!({}), &json!({ "serve": answering("page") }))]) }
+
+pub(super) fn entered(machines: [&Machine; 2]) -> Value {
+    let entrances = machines.map(|machine| json!({ "machine": format!("machine:{}", machine.name()), "addresses": [machine.address()] }));
+    json!({ "entrances": entrances, "ttl": TTL.as_secs() })
 }
 
-fn public_routes(target: &str, edge: &Value, ingress: &Value) -> Value {
+fn entrance(machine: &Machine, addresses: &[Ipv4Addr]) -> Value { json!({ "entrances": { "machine": format!("machine:{}", machine.name()), "addresses": addresses }, "ttl": TTL.as_secs() }) }
+
+pub(super) fn public(target: &str, ingress: &Value, edge: &Value) -> Value {
     json!({
         "zone": { "cloudflare.zone": { "id": format!("zone:{HOST}") } },
-        "ingress": with(json!({ "machine": "machine:web", "addresses": ["203.0.113.7"], "ttl": 30 }), ingress),
+        "ingress": ingress,
         "routes": [with(json!({ "target": target }), edge), { "target": target, "subdomain": "beside" }]
     })
 }
 
-fn define(machine: &Machine, edge: &Value, ingress: &Value) -> io::Result<()> {
-    let process = "app:web/process:serve";
-    let environment = with(machine.routed(process), &public_routes(process, edge, ingress));
-    machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering("page") }))]), &environment)
+fn downloadable() -> Value {
+    let answer = r#"read -r _ path _ || exit
+        while read -r line && [ ${#line} -gt 1 ]; do :; done
+        printf 'HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhalf'
+        [ "$path" = /download ] && touch /tmp/begun && until [ -e /tmp/finish ]; do sleep 0.1; done
+        printf full"#;
+    let listen = r#"exec nc -lk -p 8080 -e sh -c "$1""#;
+    let keep = json!({ "ready": { "tcp": 8080, "within": "10s" }, "drain": "1m", "stop": { "signal": "KILL", "within": "1s" } });
+    json!([app("web", &json!({}), &json!({ "serve": { "port": 8080, "entry": ["sh", "-c", listen, "serve", answer], "keep": keep } }))])
 }
 
-fn with_zone(purpose: &str, run: impl AsyncFnOnce(Entrances<'_>) -> Outcome) -> Outcome {
-    let shelf = Shelf::cloudflare(|objects| {
+fn responding(stalled: StatusCode, body: &str) -> Value {
+    let respond = format!(
+        r#"read -r method path _ || exit
+        [ "$method" = GET ] || {{ [ -p /tmp/stalled ] && exec cat /tmp/stalled; exit; }}
+        while read -r line && [ ${{#line}} -gt 1 ]; do :; done
+        headers() {{ printf 'HTTP/1.1 %s\r\nContent-Length: 8\r\nConnection: close\r\n\r\n' "$1"; }}
+        [ -p /tmp/stalled ] && {{ headers '{stalled}'; exec cat /tmp/stalled; }}
+        headers '{}'; printf {body}"#,
+        StatusCode::OK
+    );
+    let listen = r#"rm -f /tmp/stalled && exec nc -lk -p 8080 -e sh -c "$1""#;
+    json!({ "port": 8080, "entry": ["sh", "-c", listen, "serve", respond], "keep": { "ready": { "tcp": 8080, "within": "10s" }, "stop": { "signal": "KILL", "within": "1s" } } })
+}
+
+// --- [SITES]
+
+fn with_site<const MACHINES: usize>(purpose: &str, machines: [&str; MACHINES], run: impl AsyncFnOnce(Site<'_, MACHINES>) -> Outcome) -> Outcome {
+    with_site_on(Network::create()?, purpose, machines, run)
+}
+
+fn with_site_on<const MACHINES: usize>(network: Network, purpose: &str, machines: [&str; MACHINES], run: impl AsyncFnOnce(Site<'_, MACHINES>) -> Outcome) -> Outcome {
+    let systems = Runtime::new()?;
+    let shop = systems.block_on(Deployment::over(network, purpose, machines))?;
+    with_names(&shop, run)
+}
+
+pub(super) fn with_names<const MACHINES: usize>(shop: &Deployment<MACHINES>, run: impl AsyncFnOnce(Site<'_, MACHINES>) -> Outcome) -> Outcome {
+    let account = Shelf::cloudflare(|objects| {
         objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": HOST, "name_servers": ["ns.test"], "plan": { "legacy_id": "enterprise" } }));
         objects.stock("certificate_packs", "zones/shop/ssl/certificate_packs", &json!([{ "hosts": [HOST, "*.example.test"], "status": "active" }]));
         objects.stock("custom_certificates", "zones/shop/custom_certificates", &json!([]));
     });
-    let names = Names::new(HOST, shelf)?;
-    let cloud = names.clone();
-    supplied(
-        purpose,
-        |_| cloud,
-        "CLOUDFLARE_API_TOKEN",
-        async |machine| {
-            names.start(&machine.docker).await?;
-            run(Entrances { names: &names, machine }).await
-        },
-    )
+    let names = Names::new(HOST, account)?;
+    shop.supplied(names.clone(), "CLOUDFLARE_API_TOKEN", async || {
+        names.start(&shop.network).await?;
+        run(Site { shop, names: &names }).await
+    })
 }
 
-async fn expires(machine: &Machine) -> Result<Option<Timestamp>, Box<dyn Error>> {
-    let state = machine.state().await?;
-    let cached = state.record(&ROUTE.parse()?).and_then(|record| record.outputs()?.values.get("published")?.pointer("/publication/cached")?.as_array());
-    let until = cached.into_iter().flatten().map(|held| text(held, "until").parse::<Timestamp>()).collect::<Result<Vec<_>, _>>()?;
-    Ok(until.into_iter().max().filter(|last| *last > Timestamp::now()))
-}
-
-async fn expire(machine: &Machine, until: Timestamp) -> Result<(), Box<dyn Error>> {
-    let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
-    let claim = machine.store().open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
-    let route = ROUTE.parse::<Address>()?;
-    let changing = claim.update(|state| {
-        let outputs = state.records.get_mut(&route).and_then(|record| record.outputs_mut());
-        let cached = outputs.and_then(|held| held.values.get_mut("published")?.pointer_mut("/publication/cached")?.as_array_mut());
-        cached.into_iter().flatten().filter_map(Value::as_object_mut).for_each(|held| drop(held.insert("until".to_owned(), json!(until))));
+async fn expire_answers<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome {
+    let claim = shop.store().open(&literal!(Name, "production"), Scope::everything(), &holder("resolvers")).await?;
+    let expiring = claim.update(|state| {
+        let publications = state.operations.values_mut().filter_map(|record| match &mut record.outputs_mut()?.values {
+            work::Outputs::Route(records) => Some(&mut records.publication),
+            _ => None,
+        });
+        publications.flat_map(|publication| &mut publication.cached).for_each(|answer| answer.until = Timestamp::now());
         Ok::<_, StateFailure>(())
     });
-    let changed = changing.await;
+    let expired = expiring.await;
     claim.release().await?;
-    Ok(changed?)
-}
-
-async fn switched(entrances: &Entrances<'_>, edge: &Value, is_tunnelled: bool) -> Result<(), Box<dyn Error>> {
-    let page = || Some("page".to_owned());
-    define(entrances.machine, edge, &Value::Null)?;
-    let plan = entrances.planned().await?;
-    let mut stopped = entrances.applying()?;
-    let answered_anew = async {
-        while entrances.leads_to_a_tunnel().await != is_tunnelled {
-            sleep(Duration::from_millis(100)).await;
-        }
-    };
-    timeout(WITHIN, answered_anew).await?;
-    signal_worker(&stopped, Signal::INT)?;
-    timeout(WITHIN, stopped.wait()).await??;
-    assert_eq!(entrances.serving().await, [page(), page()], "the apply stopped once the record had changed, and it leads to a tunnel: {is_tunnelled}");
-
-    let mut cut = entrances.applying()?;
-    for _ in 0..20 {
-        assert_eq!(entrances.serving().await, [page(), page()], "resolvers hold both answers, and the record leads to a tunnel: {is_tunnelled}");
-        sleep(Duration::from_millis(250)).await;
-    }
-    let announced = interruptions(&plan);
-    assert!(announced.contains_key(ROUTE) && announced.values().all(|interruption| *interruption == "none"), "nobody noticed the change: {plan}");
-    let recorded = async {
-        while expires(entrances.machine).await?.is_none() {
-            sleep(Duration::from_millis(250)).await;
-        }
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(WITHIN, recorded).await??;
-    signal_worker(&cut, Signal::KILL)?;
-    cut.wait().await?;
-
-    let until = Timestamp::now() + Duration::from_secs(20);
-    expire(entrances.machine, until).await?;
-    let mut superseded = entrances.applying()?;
-    let visited = async {
-        while Timestamp::now() + Duration::from_secs(2) < until {
-            assert_eq!(entrances.serving().await, [page(), page()], "the next apply waits for the rest of the time");
-            sleep(Duration::from_millis(250)).await;
-        }
-    };
-    let unlocking = async {
-        sleep(Duration::from_secs(10)).await;
-        timeout(WITHIN, entrances.unlocked()).await?
-    };
-    let (unlocked, ()) = join(unlocking, visited).await;
-    unlocked?;
-    let ended = timeout(WITHIN, superseded.wait()).await??;
-    assert_eq!((ended.success(), entrances.serving().await), (false, [page(), page()]), "an apply that lost its claim while it waited closes no entrance");
-    entrances.apply().await?.whole()?;
-    assert_eq!(entrances.serving().await, if is_tunnelled { [page(), None] } else { [None, page()] }, "the former entrance is closed");
-    let settled = entrances.planned().await?;
-    assert_eq!(interruptions(&settled), BTreeMap::new(), "nothing is left to change: {settled}");
-    Ok(())
+    Ok(expired?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [BACKENDS]
+// --- [ENTRANCES]
 
-#[tokio::test]
-async fn a_truncated_success_response_keeps_the_previous_release_serving() -> Result<(), Box<dyn Error>> {
-    const PARTIAL_FILE: u8 = 18;
-    let machine = Machine::with_engine("truncated").await?;
-    let environment = with(machine.routed("app:web/process:serve"), &json!({ "place": [] }));
-    let deploy = |serve: Value| machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve }))]), &environment);
-    let page = unique("original");
-    deploy(answering(&page))?;
-    machine.converge().await?;
-    let original = machine.running().await?;
-    let port = 8080;
-    deploy(responding(port, WITHIN.try_into()?, &format!(r#"headers "{}" && printf cut"#, StatusCode::OK)))?;
-    let transfer = async {
-        let helper = Project::helper(machine.project.namespace.clone());
-        let label = format!("{}={helper}", helper.namespace.key(Label::Project));
-        let filters = HashMap::from([("label".to_owned(), vec![label])]);
-        let mut events = pin!(machine.docker.api().events(Some(EventsOptions { since: Some(Timestamp::now().as_second().to_string()), until: None, filters: Some(filters) })));
-        let endpoint = format!(".{}:{port}/", machine.project.network().name);
-        let mut probe = None;
-        while let Some(event) = events.try_next().await? {
-            let Some((action, mut fields)) = event.action.zip(event.actor.and_then(|actor| actor.attributes)) else { continue };
-            let Some(id) = fields.remove("execID") else { continue };
-            match action.as_str() {
-                "exec_die" if probe.as_ref() == Some(&id) => return Ok::<_, Box<dyn Error>>(fields.get("exitCode").ok_or("Docker omitted the probe exit code")?.parse::<u8>()?),
-                _ if action.ends_with(&endpoint) => probe = Some(id),
-                _ => (),
-            }
+#[test]
+fn an_app_with_a_public_name_that_no_visitor_could_use_is_not_released() -> Outcome {
+    with_site("refused", ["web"], async |site| {
+        let [web] = &site.shop.machines;
+        let (tunnel, addresses) = (json!({ "edge": { "cloudflare.tunnel": {} } }), [web.address()]);
+        let refusals = [
+            ("no certificate of the zone covers it", "v1.api.example.test".to_owned(), entrance(web, &addresses), with(tunnel.clone(), &json!({ "subdomain": "v1.api" }))),
+            ("no public address leads to its machine", BESIDE.to_owned(), json!({ "entrances": "machine:web", "ttl": TTL.as_secs() }), tunnel),
+            ("the zone serves no lifetime that short", format!("{}s", TTL.as_secs() - 1), with(entrance(web, &addresses), &json!({ "ttl": TTL.as_secs() - 1 })), json!({})),
+        ];
+        for (case, subject, ingress, edge) in refusals {
+            site.shop.define(&page(), &public(SERVE, &ingress, &edge))?;
+            let plan = site.plan().await?;
+            assert_matches!(plan.failures.as_slice(), [failure] if failure.contains(&subject), "{subject}: {case}");
+            let report = connecting(site.names, web, site.apply()).await?;
+            assert_matches!(report.failures.as_slice(), [failure] if failure.contains(&subject), "{subject}: {case}: {report:?}");
+            let records = site.names.records().await;
+            let led = records.iter().map(|record| text(record, "name")).filter(|name| [HOST, BESIDE].contains(name)).collect::<Vec<_>>();
+            assert_eq!((led, report.released), (Vec::new(), BTreeSet::new()), "{case}");
         }
-        Err("Docker ended its events before the probe finished".into())
-    };
-    let (observed, applied) = tokio::join!(biased; timeout(WITHIN, transfer), machine.apply());
-    let report = applied?;
-    let code = observed.map_err(|error| format!("waiting for the candidate's ingress probe: {error}, {report:?}"))??;
-    assert_eq!((code, report.status.map(ExitCode::try_from)), (PARTIAL_FILE, Some(Ok(ExitCode::DataErr))), "{report:?}");
-    assert_matches!(report.failures.as_slice(), [_, ..] if report.released.is_empty(), "{report:?}");
-    assert_eq!(machine.running().await?, original, "{report:?}");
-    assert_eq!(machine.served("example.org").await?, page);
-    Ok(())
+        Ok(())
+    })
+}
+
+#[test]
+fn a_name_answers_at_every_moment_it_moves_between_its_address_and_a_tunnel() -> Outcome {
+    with_site("tunnel", ["web"], async |site| {
+        let Site { shop, names } = site;
+        let ([web], route) = (&shop.machines, ROUTE.parse::<Address>()?);
+        let (direct, tunnel) = (json!({}), json!({ "edge": { "cloudflare.tunnel": {} } }));
+        let publish = |edge: &Value| shop.define(&page(), &public(SERVE, &entrance(web, &[web.address()]), edge));
+        let visitors = Visitors::new(names, [web], [HOST, BESIDE], "page")?;
+        publish(&direct)?;
+        site.converge().await?;
+
+        publish(&tunnel)?;
+        let announced = site.plan().await?;
+        let interruptions = announced.interruptions();
+        assert!(interruptions.contains_key(&route), "{interruptions:?}");
+        assert_eq!(interruptions.values().max(), Some(&Interruption::None), "{interruptions:?}");
+        let lag = names.lag()?;
+        let changing = visitors.during(connecting(names, web, async {
+            let applying = site.start()?.until(names.publishes(|record| text(record, "name") == HOST && is_proxied(record))).await?;
+            applying.interrupted().await
+        }));
+        let interrupted = changing.await?;
+        assert_eq!(ExitCode::try_from(interrupted.status), Ok(ExitCode::TempFail), "the name servers still give the former answer: {interrupted:?}");
+        lag.end()?;
+
+        let superseding = visitors.during(async {
+            let applying = site.start()?.waiting().await?;
+            let unlocked = shop.answer::<Value>(&["state", "unlock", "production"]).await?;
+            assert_matches!(unlocked.pointer("/removed").and_then(Value::as_array).map(Vec::as_slice), Some([_, ..]), "{unlocked}");
+            applying.ended(WITHIN).await
+        });
+        let superseded = superseding.await?;
+        assert_eq!(ExitCode::try_from(superseded.status), Ok(ExitCode::TempFail), "an apply that lost its claim while it waited closes no entrance: {superseded:?}");
+        visitors.during(site.converge()).await?;
+        visitors.arrive().await?;
+        assert_matches!(web.visit(80, HOST).await, Err(error) if error.status() == Some(StatusCode::NOT_FOUND), "the former address stays open");
+        let components = web.components().await?;
+        let [app, proxy] = [COPY, "ingress"].map(|component| component.parse::<Address>().ok().and_then(|address| components.get(&address)));
+        let (app, proxy) = app.zip(proxy).ok_or_else(|| format!("the page or its entrance does not run: {components:?}"))?;
+        let (named, origin) = (format!("Host: {HOST}"), format!("http://{}:8082/", proxy.get(..12).unwrap_or(proxy)));
+        let posing = ["wget", "-qO-", "--header", &named, "--header", "X-Forwarded-For: 203.0.113.9", &origin].map(str::to_owned).into();
+        let answer = web.docker.output(app, ExecConfig { cmd: Some(posing), ..ExecConfig::default() }).await;
+        assert_eq!(answer.ok(), None, "an app gets the page as if it were the tunnel");
+
+        publish(&direct)?;
+        visitors.during(async { site.start()?.waiting().await?.killed().await }).await?;
+        visitors.arrive().await?;
+        expire_answers(shop).await?;
+        visitors.forget();
+        visitors.during(site.converge()).await?;
+        visitors.arrive().await?;
+        assert_eq!(visitors.visit_through_tunnel(HOST).await.ok(), None, "the former tunnel still leads to the page");
+        assert_eq!(site.plan().await?.interruptions(), BTreeMap::new(), "changes after the last apply");
+        let components = web.components().await?;
+        assert!(!components.keys().any(|component| component.segments().contains(&Segment::Tunnel)), "a connector still runs although no name leads through its tunnel: {components:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_private_name_leads_inside_with_a_certificate_to_check_and_answers_there_beside_a_public_route() -> Outcome {
+    const OUTSIDE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    with_site("inside", ["web"], async |site| {
+        let Site { shop, names } = site;
+        let [web] = &shop.machines;
+        let root = names.start_authority(&shop.network).await?;
+        let account = json!({ "email": "ops@example.test", "authority": { "directory": format!("https://{AUTHORITY}/dir") }, "profile": "default", "challenge": "dns" });
+        let ingress = with(entrance(web, &[OUTSIDE]), &json!({ "certificates": account }));
+        let define = |visibilities: &[&str]| {
+            let routes = visibilities.iter().map(|visibility| json!({ "target": SERVE, "visibility": visibility })).collect::<Value>();
+            shop.define(&page(), &with(public(SERVE, &ingress, &json!({})), &json!({ "networks": shop.networks(), "routes": routes })))
+        };
+        let addresses = async || {
+            let records = names.records().await;
+            records.iter().filter(|record| [text(record, "name"), text(record, "type")] == [HOST, "A"]).map(|record| text(record, "content").to_owned()).collect::<Vec<_>>()
+        };
+        let visitor = reqwest::Client::builder().no_proxy().tls_certs_only([root]).resolve(HOST, (web.address(), Ingress::PRIVATE_HTTPS_PORT).into()).timeout(WITHIN).build()?;
+        let visit = async |url: String| visitor.get(url).send().await?.error_for_status()?.text().await;
+
+        define(&["private"])?;
+        site.converge().await?;
+        assert_eq!(addresses().await, [web.address().to_string()], "where DNS leads a private name");
+        assert_eq!([visit(private_url(HOST, "/")).await?, visit(format!("http://{HOST}:8081/")).await?], ["page"; 2]);
+        assert_eq!(site.plan().await?.interruptions(), BTreeMap::new(), "changes after the last apply");
+
+        define(&["private", "public"])?;
+        site.converge().await?;
+        assert_eq!(addresses().await, [OUTSIDE.to_string()], "where DNS leads a name with a public route");
+        assert_eq!(visit(private_url(HOST, "/")).await?, "page", "the private route beside the public one");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_name_answers_at_every_moment_its_entrance_moves_to_another_machine() -> Outcome {
+    with_site("moving", ["web", "edge"], async |site| {
+        let Site { shop, names } = site;
+        let [web, edge] = &shop.machines;
+        let reserved = shop.network.subnet().hosts().nth(199).ok_or("the network has no spare address")?;
+        edge.exec(&["ip", "address", "add", &format!("{reserved}/24"), "dev", "eth0"])?;
+        let private = json!({ "networks": shop.networks(), "place": [{ "workload": SERVE, "on": "machine:web", "replicas": 1 }] });
+        let enter = |at: &Machine, addresses: &[Ipv4Addr]| shop.define(&page(), &with(public(SERVE, &entrance(at, addresses), &json!({})), &private));
+        enter(web, &[web.address()])?;
+        site.converge().await?;
+
+        let visitors = Visitors::new(names, [web], [HOST, BESIDE], "page")?;
+        visitors.arrive().await?;
+        enter(edge, &[edge.address(), reserved])?;
+        visitors.during(async { site.start()?.waiting().await?.killed().await }).await?;
+        visitors.arrive().await?;
+        expire_answers(shop).await?;
+        visitors.forget();
+        visitors.during(site.converge()).await?;
+        visitors.arrive().await?;
+        assert_matches!(web.visit(80, HOST).await, Err(error) if error.is_connect(), "the former entrance still listens");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_name_leads_to_every_entrance_and_an_interrupted_change_goes_on_without_the_one_that_left() -> Outcome {
+    with_site("shared", ["web", "edge"], async |site| {
+        let Site { shop, names } = site;
+        let [web, edge] = &shop.machines;
+        let private = json!({ "networks": shop.networks(), "place": [{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }] });
+        let enter = |machines: &[&Machine]| {
+            let entrances = machines.iter().map(|machine| json!({ "machine": format!("machine:{}", machine.name()), "addresses": [machine.address()] })).collect::<Vec<_>>();
+            shop.define(&page(), &with(public(SERVE, &json!({ "entrances": entrances, "ttl": TTL.as_secs() }), &json!({})), &private))
+        };
+        let leads_to = |record: &Value, machine: &Machine| text(record, "name") == HOST && text(record, "content").parse() == Ok(machine.address());
+        enter(&[edge])?;
+        site.converge().await?;
+        let visitors = Visitors::new(names, [edge], [HOST, BESIDE], "page")?;
+        visitors.arrive().await?;
+
+        enter(&[web, edge])?;
+        let lag = names.lag()?;
+        let interrupted = visitors.during(async { site.start()?.until(names.publishes(|record| leads_to(record, web))).await?.interrupted().await }).await?;
+        assert_eq!(ExitCode::try_from(interrupted.status), Ok(ExitCode::TempFail), "the name servers still give the former answer: {interrupted:?}");
+        lag.end()?;
+        assert_eq!([web.visit(80, HOST).await?, edge.visit(80, HOST).await?], ["page"; 2], "a name leads to an entrance that does not serve it");
+
+        enter(&[edge])?;
+        visitors.during(async { site.start()?.waiting().await?.killed().await }).await?;
+        let records = names.records().await;
+        assert_eq!([web, edge].map(|machine| records.iter().any(|record| leads_to(record, machine))), [false, true], "{records:?}");
+        assert_eq!(web.visit(80, HOST).await?, "page", "resolvers can still give the address of the entrance that left");
+        expire_answers(shop).await?;
+        visitors.forget();
+        visitors.during(site.converge()).await?;
+        visitors.arrive().await?;
+        assert_matches!(web.visit(80, HOST).await, Err(error) if error.is_connect(), "the former entrance still listens");
+        Ok(())
+    })
 }
 
 #[rstest]
-#[case::success(StatusCode::OK)]
-#[case::fallback(StatusCode::NOT_FOUND)]
-#[tokio::test]
-async fn a_copy_that_stalls_after_accepted_headers_restarts_without_an_apply(#[case] status: StatusCode) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::with_engine("stalled").await?;
-    let environment = with(machine.routed("app:web/process:serve"), &json!({ "place": [] }));
-    let port = 8080;
-    let response = format!(
-        r#"[ -p /tmp/stalled ] && {{ headers "{status}"; exec cat /tmp/stalled; }}
-        headers "{}"; printf complete"#,
-        StatusCode::OK
-    );
-    let serve = responding(port, "10s".parse()?, &response);
-    machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve }))]), &environment)?;
-    machine.converge().await?;
-    let running = machine.running().await?;
-    let id = running.get("app.web.serve.1").ok_or("the routed copy is missing")?;
-    let page = machine.served("example.org").await?;
-    let held = machine.docker.container(id).await?.ok_or("the routed copy disappeared")?;
-    let ip = networks::addresses(&held, &machine.project.network().name).next().ok_or("the routed copy has no network address")?;
-    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
-    let request = client.get(format!("http://{}/", SocketAddr::new(ip, port))).header(http::header::HOST, "example.org");
-    let restart = async {
-        let filters = HashMap::from([("container".to_owned(), vec![id.clone()]), ("event".to_owned(), vec!["restart".to_owned()])]);
-        let mut events = pin!(machine.docker.api().events(Some(EventsOptions { since: Some(Timestamp::now().as_second().to_string()), until: None, filters: Some(filters) })));
-        let event = timeout(Duration::from_secs(45), events.try_next()).await.map_err(|error| {
-            let unit = format!("{}{LIVENESS}.service", service_prefix(&machine.project));
-            let journal = machine.exec(&["journalctl", "--no-pager", "-n", "20", "-u", &unit]).unwrap_or_else(|failure| failure.to_string());
-            format!("waiting for Docker to report a restart of {id} after a stalled {status} response: {error}\n{journal}")
-        })??;
-        event.ok_or("Docker closed its events before the restart")?;
-        Ok::<_, Box<dyn Error>>(())
-    };
-    let stall = async {
-        let cmd = ["mkfifo", "/tmp/stalled"].map(str::to_owned);
-        machine.docker.output(id, ExecConfig { cmd: Some(cmd.into()), ..ExecConfig::default() }).await?;
-        let stalled = request.send().await?;
-        assert_eq!(stalled.status(), status);
-        assert_matches!(stalled.bytes().await, Err(error) if error.is_timeout());
-        Ok::<_, Box<dyn Error>>(())
-    };
-    let (observed, triggered) = tokio::join!(biased; restart, stall);
-    triggered.and(observed)?;
-    let serving = async {
-        let mut visits = interval(Duration::from_secs(1));
-        loop {
-            visits.tick().await;
-            if let Ok(answer) = machine.served("example.org").await {
-                break answer;
-            }
+#[case::at_its_addresses("drained", json!({}))]
+#[case::behind_a_tunnel("disconnected", json!({ "edge": { "cloudflare.tunnel": {} } }))]
+fn a_drained_entrance_finishes_a_download_leaves_its_names_and_comes_back_without_a_failed_visit(#[case] purpose: &str, #[case] edge_of_host: Value) -> Outcome {
+    with_site(purpose, ["web", "edge"], async |site| {
+        let Site { shop, names } = site;
+        let ([web, edge], tunnel) = (&shop.machines, format!("zone:{HOST}/tunnel").parse::<Address>()?);
+        let private = json!({ "networks": shop.networks(), "place": [{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }] });
+        shop.define(&downloadable(), &with(public(SERVE, &entered([web, edge]), &edge_of_host), &private))?;
+        connecting(names, web, connecting(names, edge, site.converge())).await?;
+
+        let visitors = Visitors::new(names, [web, edge], [HOST, BESIDE], "halffull")?;
+        visitors.arrive().await?;
+        let leading = async || -> Outcome<_> {
+            let records = names.records().await;
+            let named = [web, edge].map(|machine| records.iter().any(|record| text(record, "name") == BESIDE && text(record, "content").parse() == Ok(machine.address())));
+            Ok((named, [web.components().await?.contains_key(&tunnel), edge.components().await?.contains_key(&tunnel)]))
+        };
+        let (named, connected) = leading().await?;
+        assert_eq!((named, connected), ([true; 2], [edge_of_host.get("edge").is_some(); 2]));
+        let change = async |command: &str| visitors.during(connecting(names, web, site.output(&["machine", command, "production", "machine:web", "--json"]))).await;
+        let changed = async |command: &str, is_led: bool, ended: Output| -> Outcome {
+            let expected = ([is_led, true], [is_led && connected[0], connected[1]]);
+            assert_eq!((ExitCode::try_from(ended.status), leading().await?), (Ok(ExitCode::Ok), expected), "{command}: {ended:?}");
+            Ok(())
+        };
+
+        let copies = edge.components().await?;
+        let copy = copies.get(&COPY.parse::<Address>()?).ok_or("no copy serves the download")?;
+        let mut download = pin!(visitors.download(HOST, web));
+        tokio::select! {
+            biased;
+            begun = eventually(async || edge.run(copy, &["test", "-e", "/tmp/begun"]).await) => drop(begun?),
+            ended = &mut download => return Err(format!("the download ended before the drain: {ended:?}").into()),
         }
-    };
-    let recovered = timeout(Duration::from_secs(20), serving).await.map_err(|error| format!("waiting for example.org through ingress after Docker restarted {id}: {error}"))?;
-    assert_eq!((machine.running().await?, recovered), (running, page));
+        let finishing = async {
+            let left = async || {
+                let ([is_named, _], _) = leading().await?;
+                let is_led = is_named || names.connected().iter().any(|name| name == web.name());
+                Ok((!is_led).ok_or("visitors are still led to the drained entrance")?)
+            };
+            eventually(left).await?;
+            edge.run(copy, &["touch", "/tmp/finish"]).await?;
+            download.await
+        };
+        let (drained, whole) = tokio::join!(change("drain"), finishing);
+        let (drained, whole) = (drained?, whole?);
+        assert_eq!(whole, "halffull", "the drain cut a download: {drained:?}");
+        changed("drain", false, drained).await?;
+        changed("return", true, change("return").await?).await?;
+        assert_eq!([web.visit(80, BESIDE).await?, edge.visit(80, BESIDE).await?], ["halffull"; 2], "a name leads to an entrance that does not serve it");
+        assert_eq!(site.plan().await?.interruptions(), BTreeMap::new(), "changes after the machine returned");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_entrance_whose_proxy_stops_leaves_its_name_and_comes_back_once_it_runs_without_an_apply() -> Outcome {
+    const UNATTENDED: Duration = Duration::from_mins(4);
+    let systems = Runtime::new()?;
+    let shop = systems.block_on(async { Deployment::on("unserving", ["web", "edge"]).await?.with_shared_state().await })?;
+    with_names(&shop, async |site| {
+        let ([web, edge], names) = (&shop.machines, site.names);
+        let private = json!({ "networks": shop.networks(), "place": [{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }] });
+        shop.define(&page(), &with(public(SERVE, &entered([web, edge]), &json!({})), &private))?;
+        site.converge().await?;
+        names.guide(edge)?;
+        shop.install_controller(edge).await?;
+
+        let led = async || {
+            let records = names.records().await;
+            records.iter().filter(|record| text(record, "name") == HOST).filter_map(|record| text(record, "content").parse::<Ipv4Addr>().ok()).collect::<BTreeSet<_>>()
+        };
+        let leads_to = async |entrances: &[&Machine]| -> Outcome {
+            let expected = entrances.iter().map(|entrance| entrance.address()).collect::<BTreeSet<_>>();
+            let reaching = async {
+                while led().await != expected {
+                    sleep(Duration::from_millis(250)).await;
+                }
+            };
+            Ok(timeout(UNATTENDED, reaching).await.map_err(|elapsed| format!("{HOST} does not lead to {expected:?} alone: {elapsed}"))?)
+        };
+        let visit = async || -> Outcome {
+            let addresses = led().await;
+            let entrances = [web, edge].into_iter().filter(|entrance| addresses.contains(&entrance.address()));
+            let pages = join_all(entrances.map(async |entrance| entrance.visit(80, HOST).await)).await;
+            Ok(pages.iter().flatten().any(|page| page == "page").ok_or_else(|| format!("a visitor who tries every address of {HOST} gets {pages:?}"))?)
+        };
+        let stopping = async {
+            let proxy = web.components().await?.remove(&Address::from(Segment::Ingress)).ok_or("no proxy runs on web")?;
+            let start = Pause::before(0);
+            let _repair = web.intercept(&start.point, starts_a_container)?;
+            web.docker.api().stop_container(&proxy, None).await?;
+            leads_to(&[edge]).await?;
+            let status: Value = shop.answer(&["machine", "status", "production"]).await?;
+            let told = ["/machines/machine:web/state", "/machines/machine:web/entrance/cause/kind"].map(|field| status.pointer(field).and_then(Value::as_str));
+            assert_eq!(told, [Some("active"), Some("unserving")], "a machine that answers and whose proxy does not run: {status}");
+
+            let repaired = timeout(UNATTENDED, start.during(pending::<!>())).await;
+            repaired.map_err(|elapsed| format!("nobody starts the proxy again: {elapsed}"))??.resume();
+            leads_to(&[web, edge]).await?;
+            Ok(web.visit(80, HOST).await?)
+        };
+        let returned = undisturbed(visit, stopping).await.map_err(|error| format!("{error}\n{}", shop.controller_journals()))?;
+        assert_eq!(returned, "page", "the name leads to an entrance that does not serve it");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_entrance_leaves_service_while_a_name_moves_from_its_address_to_a_tunnel() -> Outcome {
+    with_site("underway", ["web", "edge"], async |site| {
+        let Site { shop, names } = site;
+        let [web, edge] = &shop.machines;
+        let private = json!({ "networks": shop.networks(), "place": [{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }] });
+        let publish = |edge_of_host: &Value| shop.define(&page(), &with(public(SERVE, &entered([web, edge]), edge_of_host), &private));
+        publish(&json!({}))?;
+        site.converge().await?;
+        let visitors = Visitors::new(names, [web, edge], [HOST, BESIDE], "page")?;
+        visitors.arrive().await?;
+
+        publish(&json!({ "edge": { "cloudflare.tunnel": {} } }))?;
+        let lag = names.lag()?;
+        let moving = async { site.start()?.until(names.publishes(|record| text(record, "name") == HOST && is_proxied(record))).await?.interrupted().await };
+        let interrupted = visitors.during(connecting(names, web, connecting(names, edge, moving))).await?;
+        assert_eq!(ExitCode::try_from(interrupted.status), Ok(ExitCode::TempFail), "the name servers still give the former answer: {interrupted:?}");
+        lag.end()?;
+
+        let drained = visitors.during(site.output(&["machine", "drain", "production", "machine:web", "--json"])).await?;
+        let records = names.records().await;
+        let led = records.iter().filter(|record| !is_proxied(record)).map(|record| (text(record, "name"), text(record, "content"))).collect::<BTreeSet<_>>();
+        assert_eq!((ExitCode::try_from(drained.status), led), (Ok(ExitCode::Ok), BTreeSet::from([(BESIDE, edge.address().to_string().as_str())])), "{drained:?}");
+        visitors.arrive().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tunnel_leads_past_a_lost_machine_that_still_runs_until_it_returns() -> Outcome {
+    with_site("silent", ["web", "edge"], async |site| {
+        let Site { shop, names } = site;
+        let ([web, edge], tunnel) = (&shop.machines, format!("zone:{HOST}/tunnel").parse::<Address>()?);
+        let through = |route: Value| with(route, &json!({ "target": SERVE, "edge": { "cloudflare.tunnel": {} } }));
+        let environment = json!({
+            "networks": shop.networks(),
+            "place": [{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }],
+            "routes": [through(json!({})), through(json!({ "subdomain": "beside" }))]
+        });
+        shop.define(&page(), &with(public(SERVE, &entered([web, edge]), &json!({})), &environment))?;
+        connecting(names, web, connecting(names, edge, site.converge())).await?;
+        let visitors = Visitors::new(names, [web, edge], [HOST, BESIDE], "page")?;
+        visitors.arrive().await?;
+        let connectors = async || -> Outcome<_> { Ok([web.components().await?.remove(&tunnel), edge.components().await?.remove(&tunnel)]) };
+        let [lost, renewed] = connectors().await?;
+        assert_eq!(names.connected(), ["edge", "web"]);
+
+        let outage = web.interrupt(Outage::Partition(vec![shop.network.gateway().into()])).await?;
+        let fencing = connecting(names, edge, site.output(&["machine", "fence", "production", "machine:web", "--off", "--json"]));
+        let fenced = visitors.during(fencing).await?;
+        let [left, current] = connectors().await?;
+        assert_eq!((names.connected(), &left), (vec!["edge".to_owned()], &lost), "the connector that nobody could stop leads nowhere: {fenced:?}");
+        assert!(current.is_some() && current != renewed, "the other connector keeps the token that the lost one holds: {fenced:?}");
+
+        outage.end().await?;
+        let returning = eventually(async || {
+            let returned = site.output(&["machine", "return", "production", "machine:web", "--json"]).await?;
+            Ok((ExitCode::try_from(returned.status) == Ok(ExitCode::Ok)).ok_or_else(|| format!("{returned:?}"))?)
+        });
+        visitors.during(connecting(names, web, returning)).await?;
+        let [returned, kept] = connectors().await?;
+        assert_eq!((names.connected(), kept), (vec!["edge".to_owned(), "web".to_owned()], current), "a return leaves the other connector alone");
+        assert!(returned.is_some() && returned != left, "a machine that returned connects with the former token");
+        assert_eq!(site.plan().await?.interruptions(), BTreeMap::new(), "changes after the machine returned");
+        Ok(())
+    })
+}
+
+#[test]
+fn the_only_entrance_answers_at_the_address_of_its_new_server_without_an_apply() -> Outcome {
+    const BOX: &str = "container:box";
+    with_site_on(Network::public()?, "replaced", ["edge"], async |site| {
+        let Site { shop, names } = site;
+        let ([edge], incus) = (&shop.machines, Incus::serve(shop).await?);
+        let serve = answering("box");
+        let boxed = json!({ "id": BOX, "image": BUSYBOX, "command": serve.get("entry"), "port": serve.get("port"), "keep": serve.get("keep") });
+        let environment = json!({
+            "machines": [edge.declaration(), incus.order("web")],
+            "containers": [boxed],
+            "routes": [{ "target": SERVE }, { "target": BOX, "subdomain": "beside" }],
+            "place": [{ "workload": SERVE, "on": "machine:web", "replicas": 1 }, { "workload": BOX, "on": "machine:web" }]
+        });
+        shop.define(&page(), &with(public(SERVE, &json!({ "entrances": "machine:web", "ttl": TTL.as_secs() }), &json!({})), &environment))?;
+        site.converge().await?;
+        let pages = async |server: &Machine| -> Outcome<_> { Ok([server.visit(80, HOST).await?, server.visit(80, BESIDE).await?]) };
+        let former = shop.machine(incus.server("web")?)?;
+        assert_eq!(pages(&former).await?, ["page", "box"]);
+
+        incus.lose("web").await?;
+        let replaced = site.output(&["machine", "replace", "production", "machine:web", "--apply", "--json"]).await?;
+        let server = shop.machine(incus.server("web")?)?;
+        let records = names.records().await;
+        let led = records.iter().map(|record| (text(record, "name"), text(record, "content"))).collect::<BTreeSet<_>>();
+        let address = server.address().to_string();
+        assert_ne!(server.address(), former.address(), "the new server has the address of the former one");
+        assert_eq!((ExitCode::try_from(replaced.status), led), (Ok(ExitCode::Ok), BTreeSet::from([(HOST, address.as_str()), (BESIDE, address.as_str())])), "{replaced:?}");
+        assert_eq!(pages(&server).await?, ["page", "box"], "{replaced:?}");
+        assert_eq!(site.plan().await?.interruptions(), BTreeMap::new(), "changes after the machine was replaced");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_drained_entrance_that_starts_with_another_address_never_leads_a_name_to_its_former_one() -> Outcome {
+    with_site_on(Network::public()?, "readdressed", ["edge"], async |site| {
+        let Site { shop, names } = site;
+        let ([edge], incus) = (&shop.machines, Incus::serve(shop).await?);
+        let environment = json!({
+            "machines": [edge.declaration(), incus.order("web")],
+            "mesh": { "wireguard.network": { "range": "10.77.0.0/24" } },
+            "place": [{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }]
+        });
+        let ingress = json!({ "entrances": ["machine:web", "machine:edge"], "ttl": TTL.as_secs() });
+        shop.define(&page(), &with(public(SERVE, &ingress, &json!({})), &environment))?;
+        site.converge().await?;
+        let former = shop.machine(incus.server("web")?)?;
+        let visitors = Visitors::new(names, [edge], [HOST, BESIDE], "page")?;
+        visitors.arrive().await?;
+
+        let drained = visitors.during(site.output(&["machine", "drain", "production", "machine:web", "--off", "--json"])).await?;
+        assert_eq!(ExitCode::try_from(drained.status), Ok(ExitCode::Ok), "{drained:?}");
+        incus.readdress("web").await?;
+        let returning = visitors.during(site.output(&["machine", "return", "production", "machine:web", "--json"]));
+        let returned = tokio::select! {
+            biased;
+            () = names.publishes(|record| text(record, "content").parse() == Ok(former.address())) => Err("a name leads to an address that can belong to somebody else".into()),
+            returned = returning => returned,
+        }?;
+        let server = shop.machine(incus.server("web")?)?;
+        let records = names.records().await;
+        let led = records.iter().filter(|record| text(record, "name") == HOST).filter_map(|record| text(record, "content").parse::<Ipv4Addr>().ok()).collect::<BTreeSet<_>>();
+        assert_eq!((ExitCode::try_from(returned.status), led), (Ok(ExitCode::Ok), BTreeSet::from([server.address(), edge.address()])), "{returned:?}");
+        assert_eq!([server.visit(80, HOST).await?, edge.visit(80, HOST).await?], ["page"; 2]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_failed_move_off_a_tunnel_leaves_every_visitor_with_the_former_page() -> Outcome {
+    with_site("returned", ["web"], async |site| {
+        let Site { shop, names } = site;
+        let ([web], container) = (&shop.machines, "container:page");
+        let publish = |word: &str, edge: &Value| {
+            let serve = answering(word);
+            let page = json!({ "id": container, "image": BUSYBOX, "command": serve.get("entry"), "port": serve.get("port"), "keep": serve.get("keep") });
+            shop.define(&json!([]), &with(public(container, &entrance(web, &[web.address()]), edge), &json!({ "containers": [page] })))
+        };
+        publish("original", &json!({ "edge": { "cloudflare.tunnel": {} } }))?;
+        connecting(names, web, site.converge()).await?;
+        let before = web.components().await?;
+        let proxy = before.get(&"ingress".parse::<Address>()?).ok_or("no proxy serves the page")?;
+
+        let (point, upload) = (Fault::LostReply.at(0), format!("/containers/{proxy}/archive"));
+        let interception = web.intercept(&point, move |method, uri| *method == Method::PUT && uri.path().ends_with(&upload))?;
+        publish("candidate", &json!({}))?;
+        let visitors = Visitors::new(names, [web], [HOST, BESIDE], "original")?;
+        let report = visitors.during(site.apply()).await?;
+        assert!(point.is_reached(), "the proxy took its new routes in another way: {report:?}");
+        assert_matches!(report.failures.as_slice(), [_, ..], "{report:?}");
+        drop(interception);
+        visitors.arrive().await?;
+        assert_eq!(web.components().await?, before, "{report:?}");
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn every_entrance_serves_the_next_version_or_all_keep_the_former_one() -> Outcome {
+    let shop = Deployment::on("entrances", ["web", "edge"]).await?;
+    let [web, edge] = &shop.machines;
+    let entrances = |entrances: Value| with(shop.routed(SERVE), &json!({ "ingress": { "entrances": entrances } }));
+    let define = |word: &str, environment: &Value| shop.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), environment);
+    let pages = async || -> Outcome<_> { Ok([web.served("example.org").await?, edge.served("example.org").await?]) };
+    let both = entrances(json!(["machine:web", "machine:edge"]));
+    define("original", &both)?;
+    shop.converge().await?;
+    assert_eq!(pages().await?, ["original"; 2], "one of the entrances does not lead to the copies on the other machine");
+
+    let point = Fault::LostReply.at(0);
+    let interception = edge.intercept(&point, writes_the_routes)?;
+    define("candidate", &both)?;
+    let report = shop.apply().await?;
+    assert!(point.is_reached(), "the second entrance took its new routes in another way: {report:?}");
+    assert_matches!(report.failures.as_slice(), [_, ..], "{report:?}");
+    assert_eq!(pages().await?, ["original"; 2], "{report:?}");
+    drop(interception);
+    shop.converge().await?;
+    assert_eq!(pages().await?, ["candidate"; 2]);
+
+    define("candidate", &entrances(json!("machine:web")))?;
+    shop.converge().await?;
+    assert_eq!(web.served("example.org").await?, "candidate");
+    assert_matches!(edge.served("example.org").await, Err(error) if error.is_connect(), "the former entrance still listens");
     Ok(())
 }
 
-// --- [ROLLBACK]
+#[tokio::test]
+async fn an_address_leads_to_the_app_that_took_it_from_another_after_one_apply() -> Outcome {
+    let shop = Deployment::on("handover", ["web"]).await?;
+    let [web] = &shop.machines;
+    let apps = ["blog", "web"].map(|name| app(name, &json!({}), &json!({ "serve": answering(name) })));
+    for owner in ["blog", "web", "blog"] {
+        shop.define(&json!(apps), &shop.routed(&format!("app:{owner}/process:serve")))?;
+        shop.converge().await?;
+        assert_eq!(web.served("example.org").await?, owner);
+    }
+    Ok(())
+}
 
 #[test]
-fn a_failed_container_switch_keeps_the_previous_page_where_visitors_arrive_and_shows_no_candidate() -> Outcome {
-    with_zone("listeners", async |entrances| {
-        let machine = entrances.machine;
-        let unit = literal!(Name, "page");
-        let target = Address::from(Segment::Container(unit.clone()));
-        let publish = |page: &str, edge: &Value| {
-            let web = answering(page);
-            let container = json!({ "id": target, "image": BUSYBOX, "command": web.get("entry"), "port": web.get("port"), "keep": web.get("keep") });
-            let environment = with(json!({ "containers": [container] }), &public_routes(&target.to_string(), edge, &Value::Null));
-            machine.define(&json!([]), &environment)
+fn a_public_port_stays_open_until_the_last_version_that_answers_there_has_left() -> Outcome {
+    with_site("closing", ["web"], async |site| {
+        let shop = site.shop;
+        let [web] = &shop.machines;
+        let zone = json!({ "zone": { "cloudflare.zone": { "id": format!("zone:{HOST}") } }, "ingress": entrance(web, &[web.address()]) });
+        let closed = with(shop.routed(SERVE), &zone);
+        let open = with(closed.clone(), &json!({ "routes": [{ "target": SERVE, "visibility": "private" }, { "target": SERVE }] }));
+        let define = |process: Value, environment: &Value| shop.define(&json!([app("web", &json!({}), &json!({ "serve": process }))]), environment);
+        define(answering("former"), &open)?;
+        site.converge().await?;
+        assert_eq!(web.visit(80, HOST).await?, "former");
+
+        let failing = json!({ "keep": { "ready": { "tcp": 9, "within": "2s" }, "stop": { "signal": "KILL", "within": "1s" } } });
+        define(with(answering("next"), &failing), &closed)?;
+        let report = site.apply().await?;
+        assert_matches!(report.failures.as_slice(), [_, ..], "{report:?}");
+        assert_eq!(web.visit(80, HOST).await?, "former", "{report:?}");
+
+        define(answering("next"), &closed)?;
+        site.converge().await?;
+        assert_eq!(web.served(HOST).await?, "next");
+        assert_matches!(web.visit(80, HOST).await, Err(error) if error.is_connect(), "the entrance still listens for visitors that nobody answers");
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn an_entrance_that_joins_reaches_a_copy_that_runs_on_and_one_that_left_no_longer_does() -> Outcome {
+    let shop = Deployment::on("joining", ["web", "edge"]).await?;
+    let [web, edge] = &shop.machines;
+    let place = json!([{ "workload": SERVE, "on": "machine:edge", "replicas": 1 }]);
+    let define = |entrances: Value| shop.define(&page(), &with(shop.routed(SERVE), &json!({ "ingress": { "entrances": entrances }, "place": place })));
+    let process = SERVE.parse::<Address>()?;
+    let copy = async || -> Outcome<_> { Ok(edge.components().await?.into_iter().find(|(component, _)| process.contains(component)).ok_or("no copy runs")?.1) };
+    define(json!("machine:edge"))?;
+    shop.converge().await?;
+    let running = copy().await?;
+    let endpoints = edge.exec(&["docker", "port", &running, "8080/tcp"])?;
+    let endpoint = endpoints.lines().next().ok_or("the copy has no port on its machine")?;
+    let is_reached = || web.exec(&["timeout", "5", "bash", "-c", r#"exec 3<>"/dev/tcp/${0%:*}/${0##*:}""#, endpoint]).is_ok();
+    assert!(!is_reached(), "a machine that leads nobody there reaches the copy");
+
+    define(json!(["machine:edge", "machine:web"]))?;
+    shop.converge().await?;
+    assert_eq!([web.served("example.org").await?, edge.served("example.org").await?], ["page"; 2]);
+    assert_eq!((copy().await?, is_reached()), (running.clone(), true), "the copy was replaced for an entrance that joins");
+
+    define(json!("machine:edge"))?;
+    shop.converge().await?;
+    assert_eq!((edge.served("example.org").await?.as_str(), copy().await?), ("page", running));
+    assert!(!is_reached(), "an entrance that left still reaches the copy");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_ends_whole_while_the_last_route_and_its_entrance_go() -> Outcome {
+    let shop = Deployment::start("download").await?;
+    let [web] = &shop.machines;
+    let apps = downloadable();
+    shop.define(&apps, &with(shop.routed(SERVE), &json!({ "place": [] })))?;
+    shop.converge().await?;
+    let copies = web.components().await?;
+    let copy = copies.get(&COPY.parse::<Address>()?).ok_or("no copy serves the download")?;
+    let inspected = |copy: &str| -> io::Result<BTreeSet<String>> { Ok(web.exec(&["docker", "inspect", copy])?.lines().map(|line| line.trim().to_owned()).collect()) };
+    let started = inspected(copy)?;
+
+    let visitor = web.browser("example.org").timeout(WITHIN).build()?;
+    let asked = visitor.get(private_url("example.org", "/download")).send().await?;
+    let mut download = asked.error_for_status()?;
+    let begun = download.chunk().await?.unwrap_or_default();
+    shop.define(&apps, &json!({ "networks": shop.networks() }))?;
+    let finishing = async {
+        let closed = async || match web.served("example.org").await {
+            Err(error) if error.is_connect() => Ok(()),
+            answer => Err(format!("the entrance still takes requests: {answer:?}").into()),
         };
-        let original = unique("original");
-        publish(&original, &json!({ "edge": { "cloudflare.tunnel": {} } }))?;
-        entrances.apply().await?.whole()?;
-        let page = Some(original.as_str());
-        assert_eq!(entrances.serving().await.each_ref().map(Option::as_deref), [page, None]);
-        let running = machine.running().await?;
-        let previous = running.get::<str>(unit.as_ref()).ok_or("the serving container is missing")?;
-        let proxy = running.get("ingress.proxy").ok_or("the serving proxy is missing")?;
-        let upload = format!("/containers/{proxy}/archive");
-        let line = Arc::new(Line::new(Fault::Unanswered, 0));
-        machine.through(&line, move |method, uri| *method == Method::PUT && uri.path().ends_with(&upload))?;
-        publish(&unique("candidate"), &Value::Null)?;
-        let report = entrances.apply().await?;
-        let ingress = target.child(Segment::Ingress);
-        let blocked = report.withheld.get(ROUTE).ok_or_else(|| format!("DNS publication did not wait for the switch: {report:?}"))?;
-        assert_matches!((line.met(), report.failures.as_slice()), (1.., [_]) if blocked.contains_key(&ingress.to_string()), "{report:?}");
-        assert_eq!(machine.running().await?.get::<str>(unit.as_ref()), Some(previous), "{report:?}");
-        let [tunnelled, direct] = entrances.serving().await;
-        assert_eq!((tunnelled.as_deref(), direct.is_none_or(|shown| shown == original)), (page, true), "the records still lead to the tunnel: {report:?}");
-        Ok(())
-    })
+        eventually(closed).await?;
+        web.run(copy, &["touch", "/tmp/finish"]).await?;
+        Outcome::Ok(download.bytes().await?)
+    };
+    let (converged, rest) = tokio::join!(web.changes(shop.converge()), finishing);
+    let ((), events) = converged?;
+    let next = inspected(&web.copy(SERVE).await?)?;
+    let rest = rest.map_err(|error| format!("{error}, after {events:#?}. Its container changed in {:#?}", &started ^ &next))?;
+    assert_eq!([begun, rest].concat(), b"halffull", "the proxy left before its last answer ended: {events:#?}");
+    assert_eq!(web.components().await?.keys().map(ToString::to_string).collect::<Vec<_>>(), [COPY], "the entrance is still there");
+    Ok(())
 }
 
-// --- [DNS]
+// --- [BACKENDS]
 
-#[test]
-fn a_direct_route_needs_a_ttl_the_zone_can_serve_before_the_first_apply() -> Outcome {
-    with_zone("ttl", async |entrances| {
-        let planned = async |ttl: u32| -> Outcome<_> {
-            define(entrances.machine, &Value::Null, &json!({ "ttl": ttl }))?;
-            let plan = entrances.planned().await?;
-            let failures = plan.get("failures").and_then(Value::as_array).ok_or("the plan omitted failures")?;
-            let blocked = plan.get("changes").ok_or("the plan omitted changes")?.is_null();
-            Ok((failures.len(), blocked, interruptions(&plan).contains_key(ROUTE)))
-        };
-        let (minimum, maximum) = (30, 86_400);
-        let refused = (1, true, false);
-        let publishes = (0, false, true);
-        assert_eq!([planned(minimum - 1).await?, planned(minimum).await?, planned(maximum).await?, planned(maximum + 1).await?], [refused, publishes, publishes, refused]);
-        Ok(())
-    })
-}
+#[tokio::test]
+async fn visitors_never_meet_a_copy_that_answers_in_part_and_one_that_stalls_starts_again() -> Outcome {
+    let shop = Deployment::start("partial").await?;
+    let [web] = &shop.machines;
+    let routes = json!([{ "target": SERVE, "visibility": "private" }, { "target": "app:api/process:serve", "subdomain": "api", "visibility": "private" }]);
+    let environment = with(shop.routed(SERVE), &json!({ "routes": routes, "place": [] }));
+    let define = |body: &str| {
+        let [page, api] =
+            [("web", StatusCode::OK, body), ("api", StatusCode::NOT_FOUND, "complete")].map(|(name, stalled, body)| app(name, &json!({}), &json!({ "serve": responding(stalled, body) })));
+        shop.define(&json!([page, api]), &environment)
+    };
+    let pages = async || -> Outcome<_> { Ok([web.served("example.org").await?, web.served("api.example.org").await?]) };
+    define("complete")?;
+    shop.converge().await?;
+    let (copies, serving) = (web.components().await?, pages().await?);
 
-#[test]
-fn changing_one_address_lifetime_reports_only_the_affected_setting() -> Outcome {
-    with_zone("lifetimes", async |entrances| {
-        let addresses = ["203.0.113.7", "203.0.113.8"];
-        let (initial, edited, desired) = (30, 60, 120);
-        let publish = |ttl| define(entrances.machine, &Value::Null, &json!({ "addresses": addresses, "ttl": ttl }));
-        publish(initial)?;
-        entrances.apply().await?.whole()?;
-        let records = entrances.names.records().await;
-        let row = records.iter().find(|record| text(record, "name") == HOST && text(record, "content") == addresses[1]).ok_or("missing second address")?;
-        let client = Client::connect("token")?;
-        let batch = client.request(Method::POST, ["zones", "shop", "dns_records", "batch"])?;
-        client.write::<Value>(batch.json(&json!({ "patches": [{ "id": row.get("id"), "ttl": edited }] }))).await?;
-        publish(desired)?;
-        let plan = entrances.planned().await?;
-        let report = drift::Report::deserialize(plan.get("drift").ok_or("the plan omitted drift")?)?;
-        let routes = report.differences.iter().filter(|difference| difference.address.kind() == Kind::Route);
-        let changed = routes.flat_map(|route| route.fields.iter().filter(|field| field.is_drifted()).map(move |field| (&route.address, field)));
-        let live = BTreeMap::from([(addresses[0], initial), (addresses[1], edited)]);
-        let [declared, recorded, observed] = [json!(desired), json!(initial), json!(live)].map(Reading::Value);
-        let expected = Field { name: format!("{HOST}. A.ttl"), declared, recorded, observed };
-        assert_eq!(changed.collect::<Vec<_>>(), [(&ROUTE.parse::<Address>()?, &expected)], "{report}");
-        Ok(())
-    })
-}
+    define("cut")?;
+    let refused = shop.apply().await?;
+    assert_matches!(refused.failures.as_slice(), [_, ..], "{refused:?}");
+    assert_eq!((web.components().await?, pages().await?), (copies.clone(), serving.clone()), "{refused:?}");
 
-#[test]
-fn a_covered_name_that_changes_its_entrance_is_served_at_both_until_the_former_answer_has_expired() -> Outcome {
-    with_zone("entrances", async |entrances| {
-        define(entrances.machine, &json!({ "subdomain": "v1.api", "edge": { "cloudflare.tunnel": {} } }), &Value::Null)?;
-        let failures = texts(&entrances.planned().await?, "failures");
-        let refusals = failures.iter().map(|failure| ["v1.api.example.test", "*.example.test"].map(|name| failure.contains(name))).collect::<Vec<_>>();
-        assert_eq!(refusals, [[true; 2]], "a tunnel hostname that no certificate of its zone covers is refused: {failures:?}");
-        define(entrances.machine, &Value::Null, &Value::Null)?;
-        entrances.apply().await?.whole()?;
-        assert_eq!(entrances.serving().await, [None, Some("page".to_owned())], "a direct route has one entrance");
-        Box::pin(switched(&entrances, &json!({ "edge": { "cloudflare.tunnel": {} } }), true)).await?;
-        Box::pin(switched(&entrances, &json!({}), false)).await
-    })
-}
-
-#[test]
-fn a_cancelled_apply_leaves_the_wait_for_its_records_to_the_next_one() -> Outcome {
-    with_zone("spreading", async |entrances| {
-        let Entrances { names, machine } = &entrances;
-        define(machine, &Value::Null, &Value::Null)?;
-        names.withhold();
-        let mut applying = entrances.engine(&["apply", "production"])?.stdout(Stdio::null()).spawn()?;
-        let mut reported = applying.stderr.take().ok_or("the apply has no error stream")?;
-        let written = async {
-            while names.records().await.iter().all(|record| text(record, "name") != HOST) {
-                sleep(Duration::from_millis(100)).await;
-            }
-        };
-        tokio::select! {
-            reached = timeout(WITHIN, written) => reached?,
-            ended = applying.wait() => {
-                let (status, mut reason) = (ended?, String::new());
-                reported.read_to_string(&mut reason).await?;
-                return Err(format!("the apply ended before it wrote its records, {status}: {reason}").into());
-            }
-        }
-        signal_worker(&applying, Signal::INT)?;
-        let ended = timeout(<Stop>::GRACE / 2, applying.wait()).await.map_err(|_| "the cancelled apply went on waiting for the name servers")??;
-        assert!(!ended.success(), "the records of {HOST} are not served yet, and the apply ended with {ended}");
-        names.spread().await?;
-        entrances.apply().await?.whole()?;
-        assert_eq!(entrances.serving().await, [None, Some("page".to_owned())], "the next apply goes on with the records that were written");
-        Ok(())
-    })
+    let stalled = copies.iter().filter(|(address, _)| matches!(address.root(), Segment::App(_))).map(|(_, id)| id.clone()).collect::<BTreeSet<_>>();
+    web.supervises(stalled.len())?;
+    let begun = Timestamp::now().as_second().to_string();
+    for id in &stalled {
+        web.run(id, &["mkfifo", "/tmp/stalled"]).await?;
+    }
+    let filters = HashMap::from([("container".to_owned(), stalled.iter().cloned().collect()), ("event".to_owned(), vec!["start".to_owned()])]);
+    let restarts = web.docker.api().events(Some(EventsOptions { since: Some(begun), until: None, filters: Some(filters) })).take(stalled.len());
+    let restarted = timeout(Duration::from_mins(1), restarts.try_collect::<Vec<_>>()).await.map_err(|elapsed| {
+        let unit = format!("{}{}.service", service_prefix(&shop.project), HostDuty::Supervisor);
+        let journal = web.exec(&["journalctl", "--no-pager", "--lines=20", "--unit", &unit]).unwrap_or_else(|error| error.to_string());
+        format!("the stalled copies {stalled:?} went on: {elapsed}\n{journal}")
+    })??;
+    assert_eq!(restarted.into_iter().filter_map(|event| event.actor?.id).collect::<BTreeSet<_>>(), stalled);
+    assert_eq!((eventually(pages).await?, web.components().await?), (serving, copies));
+    Ok(())
 }

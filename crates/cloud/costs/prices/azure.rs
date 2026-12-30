@@ -1,14 +1,13 @@
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use itertools::Itertools;
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::{Cache, Provider, ProviderError, azure, http};
+use zirbana_accounts::azure::{self, location_name};
+use zirbana_accounts::{Cache, Provider, ProviderError, http};
 
-use super::{Measure, Price, PriceList, Product, Query};
+use super::{Measure, Price, PriceList, Product, Query, Tier, lists::day};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,11 +22,17 @@ struct Meter {
     #[serde(rename = "meterId")]
     id: String,
     arm_sku_name: String,
+    #[serde(rename = "armRegionName")]
+    region: String,
     effective_start_date: Option<Timestamp>,
     currency_code: String,
     unit_of_measure: String,
     tier_minimum_units: Decimal,
     retail_price: Decimal,
+}
+
+impl Meter {
+    fn identity(&self) -> [&str; 4] { [&self.sku_id, &self.id, &self.currency_code, &self.region] }
 }
 
 #[derive(Deserialize)]
@@ -45,48 +50,50 @@ pub struct RetailPrices {
 
 impl RetailPrices {
     pub fn connect() -> Result<Self, ProviderError> { Ok(Self { api: http::Client::hosted(Provider::Azure, "https://prices.azure.com/api/retail")?, cache: Cache::default() }) }
-
-    async fn meters(&self, query: Query<'_>) -> Result<Arc<[Meter]>, ProviderError> {
-        let equal = |field: &str, value: &str| format!("{field} eq '{}'", value.replace('\'', "''"));
-        let region = query.region.map(|region| equal("armRegionName", &region.to_ascii_lowercase()));
-        let terms = query.terms.iter().map(|(field, value)| equal(&format!("tolower({field})"), &value.to_ascii_lowercase()));
-        let filter = [equal("serviceName", query.service), equal("priceType", "Consumption")].into_iter().chain(region).chain(terms).join(" and ");
-        let read = async || {
-            let mut first = self.api.url(["prices"])?;
-            first.query_pairs_mut().extend_pairs([("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)]);
-            self.api.follow(first, |page: Page| (page.items, page.next_page_link)).try_collect::<Vec<_>>().await.map(Arc::from)
-        };
-        self.cache.get(&filter, read).await
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl PriceList for RetailPrices {
-    async fn products(&self, query: Query<'_>, at: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
-        let meters = self.meters(query).await?;
-        let current = meters.iter().filter(|meter| meter.effective_start_date.is_none_or(|date| date <= at));
-        let versions = current.into_group_map_by(|meter| (&meter.sku_id, &meter.id, &meter.currency_code));
-        let products = versions.into_iter().sorted_unstable_by_key(|(key, _)| *key).flat_map(|(_, versions)| {
-            let tiers = versions.into_iter().max_set_by_key(|tier| tier.effective_start_date);
-            let has_flat_rate = tiers.iter().all(|tier| tier.tier_minimum_units.is_zero());
-            tiers.into_iter().map(move |tier| product(tier, query.region, has_flat_rate))
-        });
-        Ok(products.collect())
+    fn cache(&self) -> &Cache { &self.cache }
+
+    async fn read(&self, query: Query<'_>, on: Date) -> Result<Vec<Product>, ProviderError> {
+        let equal = |field: &str, value: &str| format!("{field} eq '{}'", value.replace('\'', "''"));
+        let region = query.region.map(|region| equal("tolower(armRegionName)", &location_name(region)));
+        let terms = query.terms.iter().map(|(field, value)| equal(&format!("tolower({field})"), &value.to_ascii_lowercase()));
+        let filter = [equal("serviceName", query.service), equal("priceType", "Consumption")].into_iter().chain(region).chain(terms).join(" and ");
+        let mut first = self.api.url(["prices"])?;
+        first.query_pairs_mut().extend_pairs([("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)]);
+        let meters = self.api.follow(first, |page: Page| (page.items, page.next_page_link)).try_collect::<Vec<_>>().await?;
+        let effective = meters.into_iter().filter(|meter| meter.effective_start_date.is_none_or(|start| day(start) <= on));
+        let effective = effective.sorted_unstable_by(|left, right| (left.identity(), left.effective_start_date).cmp(&(right.identity(), right.effective_start_date))).collect_vec();
+        let versions = effective.chunk_by(|left, right| left.identity() == right.identity());
+        let current = versions.filter_map(|versions| versions.chunk_by(|left, right| left.effective_start_date == right.effective_start_date).next_back());
+        Ok(current.filter_map(product).collect())
     }
 }
 
 #[async_trait]
 impl PriceList for azure::Client {
-    async fn products(&self, query: Query<'_>, at: Timestamp) -> Result<Arc<[Product]>, ProviderError> { self.cache.get("", async || RetailPrices::connect()).await?.products(query, at).await }
+    fn cache(&self) -> &Cache { &self.cache }
+
+    async fn read(&self, query: Query<'_>, on: Date) -> Result<Vec<Product>, ProviderError> { RetailPrices::connect()?.read(query, on).await }
 }
 
-fn product(meter: &Meter, region: Option<&str>, has_flat_rate: bool) -> Product {
-    let effective = meter.effective_start_date.map_or_default(|date| format!(", effective {date}"));
-    let limits = if has_flat_rate { String::new() } else { format!(" from {}", meter.tier_minimum_units) };
-    let title = format!("{} / {} / {} ({}, meter {}{effective})", meter.product_name, meter.sku_name, meter.name, meter.sku_id, meter.id);
-    let rate = Price::from_rate(Provider::Azure, Measure::Gibibyte, title, (meter.retail_price, meter.currency_code.clone()), &meter.unit_of_measure, &limits);
-    let attributes = [("productName", &meter.product_name), ("skuName", &meter.sku_name), ("meterName", &meter.name), ("armSkuName", &meter.arm_sku_name)];
-    Product { attributes: attributes.map(|(name, value)| (name.to_owned(), value.clone())).into(), regions: region.map(|region| [region.to_owned()].into()), rates: vec![rate] }
+fn product(tiers: &[Meter]) -> Option<Product> {
+    let Meter { product_name, sku_name, sku_id, name, id, arm_sku_name, region, .. } = tiers.first()?;
+    let attributes = [("productName", product_name), ("skuName", sku_name), ("meterName", name), ("armSkuName", arm_sku_name)];
+    let tiers = tiers.iter().map(|Meter { tier_minimum_units: from, retail_price: amount, currency_code, unit_of_measure, .. }| Tier {
+        from: *from,
+        amount: *amount,
+        currency: currency_code.clone(),
+        unit: unit_of_measure.clone(),
+        monthly_cap: None,
+    });
+    Some(Product {
+        attributes: attributes.map(|(name, value)| (name.to_owned(), value.clone())).into(),
+        regions: (!matches!(region.as_str(), "" | "Global")).then(|| [region.clone()].into()),
+        price: Price::listed(format!("{product_name} / {sku_name} / {name} ({sku_id}, meter {id})"), Measure::Gibibyte, tiers),
+    })
 }

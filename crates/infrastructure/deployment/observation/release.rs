@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Report;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use itertools::{Itertools, chain};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
@@ -12,6 +12,7 @@ use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
+use opentelemetry_semantic_conventions::attribute::DEPLOYMENT_STATUS;
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::environment::Environment;
@@ -24,13 +25,14 @@ use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
 use zirbana_telemetry::signals::{log_record, resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{BatchFilter, Export, Query};
-use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, Signal};
+use zirbana_telemetry::{Batch, ServiceIdentity, Signal};
 
 use crate::DeploymentError;
 use crate::host::{Host, Run};
 use crate::observation::Recorder;
 use crate::operator::Operator;
 use crate::state::Snapshot;
+use crate::state::work::Infrastructure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +40,7 @@ use crate::state::Snapshot;
 pub struct Import<'document> {
     pub environment: &'document Name,
     pub releases: Vec<Deployment>,
-    pub exported: Option<Export>,
+    pub exported: BTreeMap<String, Export>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -72,8 +74,8 @@ impl fmt::Display for Import<'_> {
                 }
             })
         })?;
-        self.exported.iter().try_for_each(|Export { accepted, pending, refused, failures, .. }| {
-            writeln!(out, "Collector accepted {accepted} batches and refused {}, with {pending} pending", refused.len())?;
+        self.exported.iter().try_for_each(|(destination, Export { accepted, pending, refused, failures, .. })| {
+            writeln!(out, "{destination} accepted {accepted} batches and refused {}, with {pending} pending", refused.len())?;
             refused.iter().try_for_each(|batch| writeln!(out, "  {} batch {} refused · {}", batch.signal, batch.sequence, batch.reason))?;
             failures.iter().try_for_each(|failure| writeln!(out, "  {} waiting · {}", failure.signal, Report::new(&failure.error)))
         })
@@ -113,7 +115,7 @@ impl<'state> Operation<'state> {
         Self { release: id, parent: None, id, address: Segment::Release.into(), action: Action::Update, began: at, ended, failure: None }
     }
 
-    fn requested(release: Uuid, address: Address, request: &'state Request<Address>) -> Self {
+    fn requested(release: Uuid, address: Address, request: &'state Request<Infrastructure>) -> Self {
         Self {
             release,
             parent: Some(release),
@@ -133,7 +135,10 @@ impl<'state> Operation<'state> {
         ServiceIdentity { version: Some(release.clone()), deployment: Some(release), host, ..ServiceIdentity::new(backend.as_ref(), environment.as_ref(), service) }
     }
 
-    fn attributes(&self) -> [KeyValue; 2] { [KeyValue::new("deployment.action.target", self.address.to_string()), KeyValue::new("deployment.action.id", self.id.to_string())] }
+    fn attributes(&self) -> impl Iterator<Item = KeyValue> {
+        let settled = self.ended.filter(|_| self.parent.is_none()).map(|_| KeyValue::new(DEPLOYMENT_STATUS, self.failure.map_or("succeeded", |_| "failed")));
+        chain!([KeyValue::new("deployment.action.target", self.address.to_string()), KeyValue::new("deployment.action.id", self.id.to_string())], settled)
+    }
 
     fn span(&self) -> Option<Span> {
         Some(Span {
@@ -164,7 +169,7 @@ fn span_id(request: Uuid) -> Vec<u8> { request.as_u64_pair().1.to_be_bytes().to_
 
 pub(super) async fn import<'document>(
     run: &Run,
-    Recorder { store, destination }: Recorder<'_>,
+    Recorder { store, destinations }: Recorder<'_>,
     document: &'document Document,
     environment: &'document Environment,
     host: &Host,
@@ -184,20 +189,20 @@ pub(super) async fn import<'document>(
     });
     let imported = read.buffered(run.parallel.get()).and_then(async |(stored, release)| {
         let record = async |batch: &Batch| {
-            let identity = Uuid::new_v5(&release.revision.id, &batch.encode(Protocol::HttpProtobuf)?);
-            Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence: store.record(batch, at, Some(identity), destination.as_slice()).await? })
+            let identity = Uuid::new_v5(&release.revision.id, &batch.to_protobuf());
+            Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence: store.record(batch, at, Some(identity), destinations).await? })
         };
-        stream::iter(destination.iter().flat_map(|_| &stored)).map(Ok).try_for_each(async |batch| record(batch).await.map(drop)).await?;
+        stream::iter(destinations.first().iter().flat_map(|_| &stored)).map(Ok).try_for_each(async |batch| record(batch).await.map(drop)).await?;
         let is_known = |batch: &Batch| stored.iter().any(|known| known.signal() == batch.signal());
         let unstored = release.unstored(&document.backend, name, &stored).into_iter().filter(|batch| !batch.is_empty() || is_known(batch)).collect::<Vec<_>>();
         Ok(Deployment { revision: release.revision, ended: release.ended, signals: stream::iter(&unstored).then(record).try_collect().await? })
     });
-    Ok(Import { environment: name, releases: imported.try_collect().await?, exported: None })
+    Ok(Import { environment: name, releases: imported.try_collect().await?, exported: BTreeMap::new() })
 }
 
 fn releases(state: &Snapshot) -> Vec<Release<'_>> {
-    let committed = state.history().rev().map(|held| (held.release.revision, Some(held.at.max(held.release.revision.at))));
-    let pending = state.holders().filter_map(|holder| Some((state.unsettled(&zirbana_state::Scope::write([holder]))?.revision, None)));
+    let committed = state.releases.history().rev().map(|held| (held.release.revision, Some(held.at.max(held.release.revision.at))));
+    let pending = state.releases.unfinished().map(|(_, release)| (release.revision, None));
     let standing = state.records.iter().flat_map(|(address, record)| record.requests().map(move |request| (address.clone(), request)));
     let released = state.released().map(|(app, request)| (app.child(Segment::Release), request));
     let requests = standing.chain(released).unique_by(|(_, request)| request.id);

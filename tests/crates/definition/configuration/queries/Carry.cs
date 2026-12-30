@@ -1,4 +1,5 @@
 using Npgsql;
+using NpgsqlTypes;
 using Zirbana.ShopApp;
 
 Uri address = new(Environment.GetEnvironmentVariable("DATABASE_URL")!);
@@ -20,8 +21,9 @@ foreach (bool isKept in new[] { false, true })
         if ((written.SoldAt, written.Fee, written.Medium) != (row.SoldAt, row.Fee, row.Medium)) throw new InvalidOperationException($"{written}");
     }
 
+    if (!isKept && await Queries.Db.ClearAsync(connection) != rows.Count) throw new InvalidOperationException("A statement without rows returns how many it changed");
     await (isKept ? transaction.CommitAsync() : transaction.RollbackAsync());
 }
 
-Queries.Db.OverlapRow overlap = await Queries.Db.OverlapAsync(source, [1, null], DateTimeOffset.UnixEpoch, [3], 7.5m).SingleAsync();
-if (overlap is not { Grid: [1, null], HasThree: true, Rounded: { } rounded } || overlap.At != DateTimeOffset.UnixEpoch || (decimal)rounded != 8m) throw new InvalidOperationException($"{overlap}");
+Queries.Db.OverlapRow overlap = await Queries.Db.OverlapAsync(source, [1, null], DateTimeOffset.UnixEpoch, [3], 7.5m, new(1, 4)).SingleAsync();
+if (overlap is not { Grid: [1, null], HasThree: true, Rounded: { } rounded } || (overlap.At, overlap.Span, (decimal)rounded) != (DateTimeOffset.UnixEpoch, new NpgsqlRange<long>(1, true, 5, false), 8m)) throw new InvalidOperationException($"{overlap}");

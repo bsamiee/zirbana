@@ -5,7 +5,6 @@
     <PackageTags>infrastructure;deployment;postgresql;queue;testing</PackageTags>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Zirbana/ScalarQuery.cs" />
     <ProjectReference Include="../Zirbana/Zirbana.csproj" />
   </ItemGroup>
   <ItemGroup>
@@ -13,4 +12,5 @@
     <None Include="Zirbana.Engine.targets" Pack="true" PackagePath="buildTransitive" />
     <None Include="$(EngineRuntimes)/**/zirbana" Condition="'$(EngineRuntimes)' != ''" Pack="true" PackagePath="runtimes" />
   </ItemGroup>
+  <Import Project="../Zirbana/Zirbana.targets" />
 </Project>

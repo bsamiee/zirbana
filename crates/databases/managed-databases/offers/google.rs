@@ -46,7 +46,7 @@ impl Catalog for Project {
         let parts = edition.zip(vcpus).zip(memory_bytes).map(|((edition, vcpus), bytes)| {
             [("vCPU", Decimal::from(vcpus)), ("RAM", Decimal::from(bytes))].map(|(part, quantity)| (format!("Cloud SQL for PostgreSQL: Zonal - {edition}{part}"), quantity))
         });
-        let unpriced = || Estimate::default().warn([format!("The price list does not say which rates {size} is billed at")]);
+        let unpriced = || Estimate { omissions: vec![format!("The price list does not say which rates {size} is billed at")], .. };
         let estimate = meters.as_ref().map_or_else(Estimate::unknown, |meters| parts.map_or_else(unpriced, |parts| meters.hourly(size, &parts)));
         let is_regional = tier.region.iter().any(|name| name == region);
         let region_unknown = memory_bytes.is_some() && tier.region.is_empty();

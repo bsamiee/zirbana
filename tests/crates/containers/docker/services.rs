@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -11,9 +12,16 @@ use http::Request;
 use object_store::azure::{AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder};
 use object_store::client::{HttpConnector, HttpRequestBody, ReqwestConnector};
 use object_store::{ClientOptions, ObjectStore};
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::{docker, unique_name};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const AZURITE_ACCOUNT: &str = "devstoreaccount1";
+
+pub const AZURITE_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,6 +29,7 @@ use crate::{docker, unique_name};
 pub struct Service {
     pub container: String,
     pub address: String,
+    pub port: u16,
 }
 
 impl Service {
@@ -28,17 +37,22 @@ impl Service {
         let container = unique_name(&format!("zirbana-{name}"))?;
         docker(&[&["run", "--detach", "--name", &container, "--publish", &format!("127.0.0.1::{port}")], options, &[image(name)?.as_str()], command].concat(), "")?;
         let address = docker(&["port", &container, &format!("{port}/tcp")], "")?;
-        Self { container, address }.wait_ready(ready)
+        Self { container, address, port }.wait_ready(ready)
     }
 
     pub fn moto() -> io::Result<Self> { Self::start("moto", 5000, &[], &[], "/") }
+
+    pub fn pebble(resolver: &str, configuration: &str, options: &[&str]) -> io::Result<Self> {
+        let settings = ["--env=PEBBLE_VA_NOSLEEP=1", "--env=PEBBLE_AUTHZREUSE=0"];
+        Self::start("pebble", 14_000, &[&settings[..], options].concat(), &["-strict", "-config", configuration, "-dnsserver", resolver], "/dir")
+    }
 
     pub fn registry(users: Option<&str>) -> io::Result<Self> {
         const SERVE: &str = r#"printf '%s\n' "$USERS" > /users && exec registry serve /etc/distribution/config.yml"#;
         const PASSWORDS: [&str; 4] = ["--env=REGISTRY_AUTH=htpasswd", "--env=REGISTRY_AUTH_HTPASSWD_REALM=apps", "--env=REGISTRY_AUTH_HTPASSWD_PATH=/users", "--entrypoint=sh"];
         let users = users.map(|users| format!("--env=USERS={users}"));
-        let (options, command) = users.as_deref().map_or_default(|users| ([&[users], &PASSWORDS[..]].concat(), vec!["-c", SERVE]));
-        Self::start("registry", 5000, &options, &command, "/")
+        let (passwords, command) = users.as_deref().map_or_default(|users| ([&[users], &PASSWORDS[..]].concat(), vec!["-c", SERVE]));
+        Self::start("registry", 5000, &[&["--env=REGISTRY_STORAGE_DELETE_ENABLED=true"], passwords.as_slice()].concat(), &command, "/")
     }
 
     pub fn rustfs(id: &str, secret: &str) -> io::Result<Self> {
@@ -62,7 +76,7 @@ impl Service {
         loop {
             match self.status(path) {
                 Ok(100..500) => break Ok(self),
-                Ok(_) | Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(100)),
+                Ok(_) | Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(10)),
                 answer => break Err(io::Error::other(format!("{} never got ready. GET {path} gave {answer:?}, and it logged:\n{}", self.container, self.logs()?))),
             }
         }
@@ -111,15 +125,40 @@ fn acquire(reference: &str) -> io::Result<()> {
     acquired.map(drop)
 }
 
-pub async fn azurite(container: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
-    const ACCOUNT: &str = "devstoreaccount1";
-    const KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+pub fn build_image(name: &str, definition: &str, options: &[&str]) -> io::Result<String> {
+    let parts = iter::chain([definition], options.iter().copied());
+    let digest = parts.fold(Sha256::new(), |digest, part| digest.chain_update(part.len().to_be_bytes()).chain_update(part)).finalize();
+    let reference = format!("{name}:{}", hex::encode(digest));
+    let inspect = || docker(&["image", "inspect", "--format", "{{.Id}}", &reference], "");
+    let build = || {
+        docker(&[["build", "--progress=plain", "--tag", &reference].as_slice(), options, &["-"]].concat(), definition)?;
+        let built = docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", name], "")?;
+        built.lines().filter(|other| *other != reference).for_each(|former| drop(docker(&["image", "rm", former], "")));
+        inspect()
+    };
+    inspect().or_else(|_| {
+        let lock = fs_err::File::create(format!("/tmp/{name}.lock"))?;
+        lock.lock()?;
+        inspect().or_else(|_| build())
+    })?;
+    Ok(reference)
+}
+
+pub fn buildkit(options: &[&str], command: &[&str]) -> io::Result<String> {
+    let name = unique_name("zirbana-buildkit")?;
+    docker(&[&["run", "--detach", "--privileged", "--name", &name], options, &[image("buildkit")?.as_str(), "--addr=unix:///run/buildkit/buildkitd.sock"], command].concat(), "")?;
+    docker(&["exec", &name, "buildctl", "--wait", "debug", "workers"], "")?;
+    Ok(name)
+}
+
+pub async fn azurite(container: &str) -> Result<(Service, Arc<dyn ObjectStore>), Box<dyn Error>> {
     let command = ["azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--inMemoryPersistence"];
-    let endpoint = format!("{}/{ACCOUNT}", Service::start("azurite", 10_000, &[], &command, "/")?.url());
+    let service = Service::start("azurite", 10_000, &[], &command, "/")?;
+    let endpoint = format!("{}/{AZURITE_ACCOUNT}", service.url());
     let mut creation = Request::put(format!("{endpoint}/{container}?restype=container")).header("content-length", "0").body(HttpRequestBody::empty())?;
-    AzureAuthorizer::new(&AzureCredential::AccessKey(AzureAccessKey::try_new(KEY)?), ACCOUNT).try_authorize(&mut creation)?;
+    AzureAuthorizer::new(&AzureCredential::AccessKey(AzureAccessKey::try_new(AZURITE_KEY)?), AZURITE_ACCOUNT).try_authorize(&mut creation)?;
     let status = ReqwestConnector::default().connect(&ClientOptions::new().with_allow_http(true))?.execute(creation).await?.status();
     status.is_success().ok_or_else(|| format!("Azurite answered {status} to a new container"))?;
-    let store = MicrosoftAzureBuilder::new().with_account(ACCOUNT).with_access_key(KEY).with_container_name(container);
-    Ok(Arc::new(store.with_endpoint(endpoint).with_allow_http(true).build()?))
+    let store = MicrosoftAzureBuilder::new().with_account(AZURITE_ACCOUNT).with_access_key(AZURITE_KEY).with_container_name(container);
+    Ok((service, Arc::new(store.with_endpoint(endpoint).with_allow_http(true).build()?)))
 }

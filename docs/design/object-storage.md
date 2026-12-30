@@ -14,15 +14,30 @@ Resource `documents` belongs to `shop`. An [instance](../SHAPE.md#012-environmen
 
 Each server keeps one copy on one machine. Its buckets share the disk without per-bucket quotas. A full or lost disk affects every bucket there. Set `volume` on the instance to choose a [declared volume](machines.md#051-volumes).
 
-Configure an S3 client with the generated endpoint, bucket, region, credentials, `forcePathStyle` and `requestChecksumCalculation`. The endpoint speaks HTTP on its machine and across the environment's private paths. A [route](routes.md) cannot target a bucket. Even a presigned URL needs a reachable endpoint. Serve objects and accept uploads through an app process for outside clients.
+Servers without room stay healthy and refuse writes. Plans show the size and free space of the disk of each running server. When a server fails a valid request, the message names its container and the same numbers.
 
-[Object storage](../../crates/storage/object-storage/README.md) manages S3, R2, Spaces and B2 buckets without a deployment. `Supplier<Bucket>` reports unread settings separately. `container::ServerConfig` describes a SeaweedFS or RustFS container, and `tenants::Server` manages its users and keys. The engine decides which instance runs, where, and for which apps. After partial failure, read the server again and apply the remaining changes.
+Plans and drift compare the buckets and users of a running server with the definition. A setting or key that somebody changed by hand is named, and the next `apply` restores it.
+
+Configure an S3 client with the generated endpoint, bucket, region, credentials, `forcePathStyle` and `requestChecksumCalculation`. The endpoint speaks HTTP on its machine. Across [private paths](networks.md) that a mesh does not encrypt, the same host and port answer over TLS with a certificate of the environment, and apps get an `https` endpoint. A presigned URL is valid at both, as host and port stay the same. A [route](routes.md) cannot target a bucket. Even a presigned URL needs a reachable endpoint. Serve objects and accept uploads through an app process for outside clients.
+
+[Object storage](../../crates/storage/object-storage/README.md) manages S3, R2, Spaces and B2 buckets without a deployment. `Supplier<Bucket>` reports unread settings separately. `container::ServerConfig` describes a SeaweedFS or RustFS container, and `servers::Server` manages its buckets, users and keys. The engine decides which instance runs, where, and for which apps. After partial failure, read the server again and apply the remaining changes.
 
 ## [01]-[OPTIONS]
 
 Apps can list, read and write objects in their buckets. Changing bucket settings requires the administrator. [`existing`](definition.md#031-databases_and_buckets) leaves settings with the owner. Use `adopt` to manage the bucket.
 
-`public` lets anyone who reaches the endpoint read an object by its key. Anonymous clients cannot list keys. Plans report that a public bucket has no public route.
+Apps can share a bucket. A named bucket has one key for all apps that request it. With `existing`, an app gets a key of its own to the bucket of another app, also when one `apply` makes both.
+
+- Plans refuse a second `adopt` of a bucket on the same server, and name both apps
+- Settings of a bucket follow the app that owns it. Its `lock` binds every other app there, and stays when the owner leaves
+- S3 Object Lock that an administrator set by hand keeps versions alone
+- Apps with `existing` can hide an object there, unless their own request has `lock`
+- `destroy --delete` keeps a bucket that another app of the environment uses, and names that app
+- Users an administrator made on the server by hand keep their access. `adopt` ends the keys of the user named after the bucket, and the plan says so
+
+To hand a bucket over, state it as `existing` in the former app and apply. Then `adopt` it in the next one, which gets a new key. In between, the bucket keeps its settings.
+
+`public` lets anyone who reaches the endpoint read an object by its key. Anonymous clients cannot list keys. Public ACLs that somebody set on an adopted bucket or its objects no longer count. Plans report that a public bucket has no public route.
 
 `expire` sets a maximum age in whole days, including objects written before the rule. Plans show `data: deleted` when adding or shortening expiry or removing `lock`. [Protection](definition.md#022-protection) leaves expiry in effect. Expiry rules also schedule cleanup of multipart uploads unfinished for seven days.
 
@@ -62,9 +77,9 @@ Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana
 |  [02]   | Replace a changed object          | `PutObject` or `CompleteMultipartUpload` | `If-Match` with the reviewed ETag |
 |  [03]   | Remove a key absent from the copy | `DeleteObject`                           | `If-Match` with the reviewed ETag |
 
-In the CLI's `--json` preview and completed result, read `bucket.operations` for the reviewed changes by key and `bucket.conditions` for the destination `provider` and what it enforces. The archive location has no effect on these conditions. In a combined restore, each bucket appears under `resources[].bucket`.
+With `--json`, the preview and the completed result hold the report under `value`. Read `bucket.operations` there for the reviewed changes by key and `bucket.conditions` for the destination `provider` and what it enforces. The archive location has no effect on these conditions. In a combined restore, each bucket appears under `resources[].bucket`.
 
-Each of `add`, `replace` and `remove` is `supported`, `requested` or `unsupported` for the condition in the table, or `null` when the restore has no such change. Multipart uploads send the condition at completion. `If-Match` compares the visible object's ETag with `replace.current.etag` or `remove.etag` in the operation for that key.
+Each of `add`, `replace` and `remove` is `supported`, `requested`, `recoverable` or `unsupported` for the condition in the table, or `null` when the restore has no such change. Multipart uploads send the condition at completion. `If-Match` compares the visible object's ETag with `replace.current.etag` or `remove.etag` in the operation for that key.
 
 Before replacement or removal, recovery rereads the visible revision, including properties and any holds the server reports. For these operations, `etagOmissions` lists properties outside the ETag comparison for the selected server. The list is empty for additions alone. On SeaweedFS and RustFS it can include the following properties.
 
@@ -72,9 +87,9 @@ Before replacement or removal, recovery rereads the visible revision, including 
 - Retention and legal holds
 - `Content-Type`, `Content-Encoding`, `Content-Disposition`, `Content-Language`, `Cache-Control`, `Expires` and website redirects
 
-Recovery can overwrite or hide a change made after that read if the ETag still matches. In a versioned bucket, a delete marker can hide even a held version. Recovery compares each upload with the archived bytes and properties. When the archive lacks tag information, replacement reuses the tags it could read from the destination. The final listing compares only keys and ETags.
+Recovery can overwrite or hide a change made after that read if the ETag still matches. In a versioned bucket, a delete marker can hide even a held version. Recovery sends the checksum of the archived bytes with each upload, which SeaweedFS and RustFS compare, and then reads checksum and properties of the stored object. When the archive lacks tag information, replacement reuses the tags it could read from the destination. The final listing compares only keys and ETags.
 
-Use the [object storage library](../../crates/storage/object-storage/README.md#041-bucket_archives) for other stores. An `unsupported` condition blocks the restore before any write. For `requested`, the client sends the header but the server might ignore it. Only Amazon S3 and generic S3-compatible plans include event holds in `etagOmissions`.
+Use the [object storage library](../../crates/storage/object-storage/README.md#041-bucket_archives) for other stores. An `unsupported` condition blocks the restore before any write. For `requested`, the client sends the header but the server might ignore it. For `recoverable`, as at Backblaze B2, it sends none, and the store keeps what a change replaces as a version. Only Amazon S3 and generic S3-compatible plans include event holds in `etagOmissions`.
 
 ### [02.3]-[REMOVAL]
 
@@ -97,8 +112,7 @@ Definitions accept `aws.objectStorage`, `cloudflare.objectStorage` and `digitalo
 - Copy metadata, versions, delete markers and holds. Record new version IDs and refuse a move that would lose history or shorten a hold
 - Compare checksums of the bytes. Equal ETags or sizes cannot establish equal content
 - At cutover, finish or abort multipart uploads and stop writes through former keys and presigned URLs
-- Apps receive no certificate authority with a bucket. Clients refuse a store whose certificate comes from a private authority, unless the image trusts that authority
-- A canceled upload of a large object leaves its parts at the store, billed until a lifecycle rule or `abort_uploads` of the [library](../../crates/storage/object-storage/README.md) removes them
-- SeaweedFS creates no volume on a disk with less than 1 % free. Writes then hang until their time limit or end with `SlowDown`, and no message names the disk
+- Give apps the certificate authority of their store, as the [library](../../crates/storage/object-storage/README.md#02-stores) takes one
+- Until then, clients refuse a store with a private authority that their image does not trust
 
 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) lets a new version or delete marker hide a held version. App policies must also require conditional writes and deny deletion. [R2 bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/) prevent both changes. Concurrent uploads through the B2 adapter can replace each other.

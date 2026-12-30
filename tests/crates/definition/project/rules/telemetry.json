@@ -1,0 +1,31 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "environments": [
+        {
+            "id": "environment:production",
+            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "web.internal" } } }, { "id": "machine:quoted", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } }],
+            "prometheus": [
+                { "endpoint": { "related": "https://shop.example.com/metrics" }, "service": "shop", "instance": { "related": "primary" } },
+                { "endpoint": { "refused": "https://shop.example.com/metrics" }, "service": "docs" },
+                { "endpoint": "https://docs.example.com/metrics", "service": "shop", "instance": { "refused": "primary" } }
+            ],
+            "collection": {
+                "stores": [
+                    { "on": { "related": "machine:web" }, "listen": "10.20.0.4:4318", "endpoint": "http://10.20.0.4:4318" },
+                    { "on": { "refused": "machine:web" }, "listen": "10.20.0.4:4319", "endpoint": "http://10.20.0.4:4319" },
+                    { "on": { "refused": "machine:ghost" }, "listen": "10.20.0.5:4318", "endpoint": "http://10.20.0.5:4318" }
+                ]
+            },
+            "monitoring": { "probeFrom": { "refused": "machine:quoted" }, "rehearsals": { "refused": { "every": "1d", "freshFor": "72h", "on": { "refused": "machine:ghost" } } } },
+            "alerts": [
+                { "rule": { "related": "disk=above:0.9:10m:3m" }, "metric": "system.filesystem.utilization" },
+                { "rule": { "refused": "disk=above:0.8:30m:3m" }, "metric": "system.filesystem.utilization" }
+            ],
+            "objectives": [
+                { "name": { "related": "shop" }, "of": { "probe": { "endpoint": "https://shop.example.com", "every": "1m", "on": { "refused": "machine:ghost" } } }, "target": 0.999, "window": "30d" },
+                { "name": { "refused": "shop" }, "of": { "requests": { "to": { "refused": "app:shop/process:web" }, "within": "300ms" } }, "target": 0.99, "window": "30d" }
+            ]
+        }
+    ]
+}

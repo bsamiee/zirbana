@@ -1,6 +1,8 @@
-use core::{fmt, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 use std::{collections::BTreeMap, error::Report, sync::Arc};
+use std::{io, path::Path};
 
+use itertools::Itertools;
 use oci_spec::image::{Arch, Os};
 use procfs_core::PressureRecord;
 use schemars::JsonSchema;
@@ -8,6 +10,7 @@ use serde::{Serialize, Serializer};
 use serde_with::SerializeDisplay;
 use uuid::Uuid;
 
+use crate::files::assignments;
 use crate::{errors::MachineError, facts::storage::Filesystem, machine::Machine};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -98,11 +101,60 @@ impl fmt::Display for Host {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Platform {
+    pub operating_system: Os,
+    pub kernel: String,
+    pub architecture: Arch,
+}
+
+impl Platform {
+    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
+        let names = machine.exec(["uname", "-srm"]).await?;
+        Self::parse(&String::from_utf8_lossy(&names)).ok_or_else(|| machine.malformed("names of the platform", None))
+    }
+
+    fn parse(names: &str) -> Option<Self> {
+        let [operating_system, kernel, machine] = names.split_ascii_whitespace().collect_array()?;
+        Some(Self { operating_system: Os::from(&*operating_system.to_ascii_lowercase()), kernel: kernel.to_owned(), architecture: architecture(machine) })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Distribution {
-    pub id: Option<String>,
+    pub id: String,
+    pub like: Vec<String>,
     pub version: Option<String>,
-    pub name: Option<String>,
+    pub codename: Option<String>,
+    pub name: String,
+}
+
+impl Distribution {
+    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
+        const FILES: [&str; 2] = ["/etc/os-release", "/usr/lib/os-release"];
+        let files = machine.contents::<Vec<u8>>(FILES.map(Path::new)).await?;
+        let release = FILES.iter().find_map(|file| files.get(Path::new(file))).ok_or_else(|| machine.malformed("`os-release` file", None))?;
+        Self::parse(release).map_err(|source| machine.malformed("`os-release` file", Some(source.into())))
+    }
+
+    fn parse(release: &[u8]) -> io::Result<Self> {
+        let mut variables = assignments(release)?;
+        let mut value = |name: &str| variables.remove(name).filter(|value| !value.is_empty());
+        Ok(Self {
+            id: value("ID").unwrap_or_else(|| "linux".to_owned()),
+            like: value("ID_LIKE").map_or_default(|families| families.split_ascii_whitespace().map(str::to_owned).collect()),
+            version: value("VERSION_ID"),
+            codename: ["UBUNTU_CODENAME", "DEBIAN_CODENAME", "VERSION_CODENAME"].into_iter().find_map(&mut value),
+            name: value("PRETTY_NAME").unwrap_or_else(|| "Linux".to_owned()),
+        })
+    }
+
+    #[must_use]
+    pub fn is_like(&self, id: &str) -> bool { iter::chain([&self.id], &self.like).any(|name| name == id) }
+}
+
+impl fmt::Display for Distribution {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.name) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -173,9 +225,9 @@ pub struct InterfaceActivity {
 
 impl Host {
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
-        match machine {
+        match &machine.transport {
             #[cfg(target_os = "macos")]
-            Machine::Local => Ok(macos::observe(machine)),
+            crate::machine::Transport::Local => Ok(macos::observe(machine)),
             #[cfg(any(target_os = "linux", feature = "ssh"))]
             _ => linux::observe(machine).await,
         }
@@ -209,8 +261,6 @@ pub fn outcome<T: Serialize, E: core::error::Error, S: Serializer>(outcome: &Res
     }
     .serialize(serializer)
 }
-
-fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch) { (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture(machine)) }
 
 #[must_use]
 pub fn architecture(machine: &str) -> Arch {

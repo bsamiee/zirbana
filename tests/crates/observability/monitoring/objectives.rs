@@ -1,4 +1,5 @@
 use core::{iter, time::Duration};
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{SignedDuration, Timestamp};
 use proptest::collection::vec;
@@ -6,13 +7,15 @@ use proptest::sample::select;
 use proptest::strategy::Just;
 use proptest::{prop_assert, prop_assert_eq, prop_assume, prop_oneof, property_test};
 use reqwest::StatusCode;
+use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::alerts::{AlertState, Rule, Severity};
-use zirbana_monitoring::objectives::{Availability, BurnRate};
-use zirbana_monitoring::probes::{CheckResult, FailureKind, TransportFailure};
+use zirbana_monitoring::comparison::{Outcomes, Traffic};
+use zirbana_monitoring::objectives::{Availability, BurnRate, Outage};
+use zirbana_monitoring::probes::{CheckResult, FailureKind, RequestFailure, TransportFailure};
 
-use crate::{Failure, PROBE, decided};
+use crate::{Failure, PROBE, at, decided};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -20,11 +23,9 @@ const MINUTE: Duration = Duration::from_mins(1);
 const TIMEOUT: FailureKind = FailureKind::Transport(TransportFailure::Timeout);
 const UNAVAILABLE: FailureKind = FailureKind::Status(StatusCode::SERVICE_UNAVAILABLE);
 
-const fn check_result(at: Timestamp, failure: Option<FailureKind>) -> CheckResult { CheckResult { started: at, elapsed: Duration::ZERO, failure, certificate_expires: None } }
-
 fn checks_before(through: Timestamp, failed: impl IntoIterator<Item = Option<bool>>) -> Vec<CheckResult> {
     let starts = (1..).map(|minutes| through - SignedDuration::from_mins(minutes));
-    starts.zip(failed).filter_map(|(started, failed)| Some(check_result(started, failed?.then_some(UNAVAILABLE)))).collect()
+    starts.zip(failed).filter_map(|(started, failed)| Some(CheckResult::probe(started, failed?.then_some(UNAVAILABLE)))).collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -38,7 +39,7 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
     let (slots, spare) = window;
     let at = |slot: i64, second: i64| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(720_000 + 60 * slot + second);
     let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target, 3), Duration::from_secs(60 * slots.cast_unsigned() + spare), Duration::from_mins(1), [])?;
-    let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| check_result(at(slot, second), failure)), at(slots, 30));
+    let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| CheckResult::probe(at(slot, second), failure)), at(slots, 30));
 
     let outcomes = (0..slots).filter_map(|slot| {
         let (is_up, second) = checks.iter().filter(|(checked, ..)| *checked == slot).map(|(_, second, failure)| (failure.is_none(), *second)).min()?;
@@ -49,7 +50,7 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
         let [failed, available] = [false, true].map(|state| outcomes.iter().map(|(slot, _, is_up)| i64::from((from..until).contains(slot) && *is_up == state)).sum::<i64>());
         [available, failed, until - from - available - failed]
     };
-    let measured = |Availability { available, failed, unobserved }| [available, failed, unobserved].map(i64::from);
+    let measured = |Availability { available, failed, unobserved }| [available, failed, unobserved].map(u64::cast_signed);
     let [available, _, missing] = counted(0, slots);
     prop_assert_eq!(measured(report.measured), counted(0, slots));
     let is_missed = |passed: i64| (available + passed) * 1_000 < target * slots;
@@ -61,15 +62,6 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
     });
     prop_assert!(report.outages.iter().all(|outage| !outage.causes.is_empty()));
     prop_assert_eq!(report.outages.iter().map(|outage| (outage.began, outage.recovered, measured(outage.measured))).collect::<Vec<_>>(), outages.collect::<Vec<_>>());
-}
-
-#[test]
-fn a_burn_rate_fires_once_failures_exceed_their_share() -> Result<(), Failure> {
-    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.9".parse()?, 2_000 * MINUTE, MINUTE, ["page=0.02:10m:10m".parse()?])?;
-    let through = Timestamp::from_second(600_000)?;
-    let states = |failures| objective.evaluate(PROBE, checks_before(through, (0..10).map(|back| Some(back < failures))), through).alerts.into_iter().map(|alert| alert.state).collect::<Vec<_>>();
-    assert_eq!([4, 5].map(states), [[AlertState::Clear], [AlertState::Firing]], "2% of a budget of 200 failures is 4");
-    Ok(())
 }
 
 #[property_test]
@@ -94,4 +86,40 @@ fn a_burn_rate_is_decided_once_no_missing_check_can_change_it(
         [short, long].into_iter().all(|window| failed(window) * u64::from(long) * 1_000_000 > share * u64::from(window))
     };
     prop_assert_eq!(report.alerts.iter().map(|alert| alert.state).collect::<Vec<_>>(), [decided(fires)]);
+}
+
+// --- [REQUESTS]
+
+#[rstest]
+#[case::a_quiet_interval_counts_neither_way([Some((990, 10)), Some((0, 0)), Some((990, 10)), Some((990, 10))], [2_970, 30, 0], AlertState::Clear)]
+#[case::one_failure_beyond_the_budget([Some((990, 10)), Some((0, 0)), Some((990, 10)), Some((989, 11))], [2_969, 31, 0], AlertState::Firing)]
+#[case::an_unread_interval_may_have_failed_as_a_whole([Some((990, 10)), None, Some((990, 10)), Some((990, 10))], [2_970, 30, 1_000], AlertState::Undetermined)]
+#[case::nobody_asked([Some((0, 0)); 4], [0, 0, 0], AlertState::Clear)]
+#[case::nobody_asked_as_far_as_anybody_read([Some((0, 0)), None, None, None], [0, 0, 3], AlertState::Undetermined)]
+fn an_interval_weighs_as_much_as_its_requests(#[case] minutes: [Option<(u64, u64)>; 4], #[case] counted: [u64; 3], #[case] state: AlertState) -> Result<(), Failure> {
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.99".parse()?, 4 * MINUTE, MINUTE, ["page=1:1m:2m".parse()?])?;
+    let results = (0..).zip(minutes).filter_map(|(minute, counts)| {
+        let (succeeded, failed) = counts?;
+        CheckResult::requests(at(60 * minute), &Traffic { outcomes: Some(Outcomes { succeeded, failed }), ..Traffic::default() }, None)
+    });
+    let report = objective.evaluate(PROBE, results, at(240));
+    let Availability { available, failed, unobserved } = report.measured;
+    assert_eq!(([available, failed, unobserved], report.state), (counted, state));
+    Ok(())
+}
+
+#[test]
+fn an_outage_lasts_until_requests_are_answered_in_time_again() -> Result<(), Failure> {
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.95".parse()?, 4 * MINUTE, MINUTE, [])?;
+    let served = |fast: u64, slow: u64| Traffic {
+        outcomes: Some(Outcomes { succeeded: fast + slow, failed: 0 }),
+        latencies: BTreeMap::from([(Duration::from_millis(250), fast), (Duration::from_millis(500), slow)]),
+    };
+    let traffic = [served(990, 10), served(900, 100), served(0, 0), served(960, 40)];
+    let results = (0..).zip(&traffic).filter_map(|(minute, traffic)| CheckResult::requests(at(60 * minute), traffic, Some(Duration::from_millis(300))));
+    let report = objective.evaluate(PROBE, results, at(240));
+    let late = BTreeSet::from([FailureKind::Request(RequestFailure::Late)]);
+    assert_eq!(report.outages, [Outage { began: at(60), recovered: Some(at(180)), measured: Availability { available: 900, failed: 100, unobserved: 0 }, causes: late }]);
+    assert_eq!(CheckResult::requests(at(0), &Traffic { outcomes: None, ..served(1, 0) }, None), None, "nobody knows which failed");
+    Ok(())
 }

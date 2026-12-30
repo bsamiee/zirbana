@@ -2,11 +2,9 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod actions;
 mod checkout;
-mod github;
+pub mod github;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use checkout::origin;
-pub use github::{Comment, Commit, CommitState, DeploymentState, GitHub, GitHubError, Origin, PublicationAttempt, PullRequest, Revision};
+pub use checkout::{CheckoutError, Commit, Remote};

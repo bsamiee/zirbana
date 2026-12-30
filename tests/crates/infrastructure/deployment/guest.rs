@@ -1,9 +1,7 @@
 use core::assert_matches;
 use core::num::NonZero;
 use core::time::Duration;
-use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -12,11 +10,10 @@ use tokio::time::timeout;
 use zirbana::local::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::development::docker::LocalEngine;
 use zirbana_deployment::development::docker::guest::largest;
-use zirbana_deployment::host::paths::{EngineHome, LIMA_INSTANCE, Location};
-use zirbana_lima::configuration::Allocation;
-use zirbana_lima::{Lima, LimaError};
+use zirbana_deployment::host::docker::LocalEngine;
+use zirbana_deployment::host::paths::EngineHome;
+use zirbana_lima::Allocation;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -47,19 +44,5 @@ async fn a_docker_that_accepts_and_never_answers_is_given_up() -> io::Result<()>
     let _silent = UnixListener::bind(&socket)?;
     let answered = timeout(Duration::from_mins(1), LocalEngine::at(EngineHome::User(home.path()), socket).connect()).await;
     assert_matches!(answered, Ok(Err(DeploymentError::Foreign(_))));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_home_too_deep_for_a_socket_is_refused_where_the_guest_is_read() -> Result<(), LimaError> {
-    let read = async |home: &Path| {
-        let home = EngineHome::User(home);
-        let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Lima), OsStr::new(""))?;
-        lima.instance(LIMA_INSTANCE, Duration::ZERO).await
-    };
-    let short = Path::new("/Users").join("é".repeat(24));
-    let long = short.join("é".repeat(24));
-    assert_eq!(read(&short).await?, None, "{}", short.display());
-    assert_matches!(read(&long).await, Err(LimaError::SocketPath { instance, .. }) if instance == LIMA_INSTANCE, "{}", long.display());
     Ok(())
 }

@@ -2,7 +2,7 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use core::{fmt, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, nonpoison::Mutex};
 
 use bytesize::ByteSize;
@@ -17,13 +17,15 @@ use zirbana::names::Name;
 use zirbana::overrides::{DataOwner, SchemaAuthority};
 use zirbana::reference::{Address, Producer, Segment};
 use zirbana_docker::progress::{Event, Observer};
-use zirbana_monitoring::storage::Resend;
+use zirbana_managed_databases::servers::Copying;
+use zirbana_monitoring::alerts::Resend;
 use zirbana_object_storage::RestoreConditions;
+use zirbana_postgres::schema::backfill::Batch;
+use zirbana_postgres::schema::execution;
 use zirbana_provisioning::graph::{Wait, waiting};
 
 use super::Run;
-use crate::releases::runs::RunEvent;
-use crate::requests::{Failure, SuggestedCall};
+use crate::errors::failure::Failure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,8 +33,7 @@ use crate::requests::{Failure, SuggestedCall};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-#[schemars(rename = "Progress")]
-pub enum Progress<C = SuggestedCall> {
+pub enum Progress {
     Run {
         environment: Name,
         id: Uuid,
@@ -41,14 +42,18 @@ pub enum Progress<C = SuggestedCall> {
         environment: Name,
         id: Uuid,
         #[serde(flatten)]
-        event: RunEvent<C>,
+        event: RunEvent,
+    },
+    Takeover {
+        environment: Name,
+        id: Uuid,
     },
     Revision {
         revision: Option<String>,
     },
     Change {
         address: Address,
-        phase: Phase<C>,
+        phase: Phase,
     },
     Current {
         address: Address,
@@ -75,7 +80,7 @@ pub enum Progress<C = SuggestedCall> {
         url: Url,
     },
     Failed {
-        failure: Failure<(), C>,
+        failure: Failure<()>,
     },
     Settled,
     Resend(Resend),
@@ -83,29 +88,24 @@ pub enum Progress<C = SuggestedCall> {
         address: Address,
         conditions: RestoreConditions,
     },
+    ServerCopy {
+        address: Address,
+        source: String,
+        copying: Copying,
+        price: String,
+    },
 }
 
-impl<C> Progress<C> {
+impl Progress {
     #[must_use]
     pub const fn is_live(&self) -> bool { matches!(self, Self::Activity { .. } | Self::Output { .. }) }
 
-    #[must_use]
-    pub fn map_next<D>(self, map: impl FnOnce(C) -> D) -> Progress<D> {
+    pub(super) fn in_directory(self, directory: Option<&Path>) -> Self {
         match self {
-            Self::Run { environment, id } => Progress::Run { environment, id },
-            Self::RunEvent { environment, id, event } => Progress::RunEvent { environment, id, event: event.map_next(map) },
-            Self::Revision { revision } => Progress::Revision { revision },
-            Self::Change { address, phase } => Progress::Change { address, phase: phase.map_next(map) },
-            Self::Current { address, current } => Progress::Current { address, current },
-            Self::Activity { address, activity } => Progress::Activity { address, activity },
-            Self::Output { address, text } => Progress::Output { address, text },
-            Self::Exception { address, exception } => Progress::Exception { address, exception },
-            Self::Written { address, path } => Progress::Written { address, path },
-            Self::Dashboard { url } => Progress::Dashboard { url },
-            Self::Failed { failure } => Progress::Failed { failure: failure.map_next(map) },
-            Self::Settled => Progress::Settled,
-            Self::Resend(resend) => Progress::Resend(resend),
-            Self::BucketRestore { address, conditions } => Progress::BucketRestore { address, conditions },
+            Self::Change { address, phase } => Self::Change { address, phase: phase.in_directory(directory) },
+            Self::RunEvent { environment, id, event } => Self::RunEvent { environment, id, event: event.in_directory(directory) },
+            Self::Failed { failure } => Self::Failed { failure: failure.in_directory(directory) },
+            event => event,
         }
     }
 
@@ -117,18 +117,27 @@ impl<C> Progress<C> {
             | Self::Failed { .. }
             | Self::Resend(_)
             | Self::BucketRestore { .. } => tracing::warn!(event = %self),
-            Self::Run { .. } | Self::RunEvent { .. } | Self::Revision { .. } | Self::Change { .. } | Self::Current { .. } | Self::Written { .. } | Self::Dashboard { .. } | Self::Settled =>
-                tracing::info!(event = %self),
+            Self::Run { .. }
+            | Self::RunEvent { .. }
+            | Self::Takeover { .. }
+            | Self::Revision { .. }
+            | Self::Change { .. }
+            | Self::Current { .. }
+            | Self::Written { .. }
+            | Self::Dashboard { .. }
+            | Self::Settled
+            | Self::ServerCopy { .. } => tracing::info!(event = %self),
             Self::Activity { .. } | Self::Output { .. } => tracing::debug!(event = %self),
         }
     }
 }
 
-impl<C> fmt::Display for Progress<C> {
+impl fmt::Display for Progress {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Run { environment, id } => write!(out, "run {id} in {environment}"),
             Self::RunEvent { event: RunEvent { attempt, address, phase, .. }, .. } => write!(out, "attempt {attempt} {address} {phase}"),
+            Self::Takeover { environment, id } => write!(out, "run {id} in {environment} has no worker and waits for a controller"),
             Self::Revision { revision: Some(revision) } => write!(out, "attempts {revision}"),
             Self::Revision { revision: None } => out.write_str("attempts the current files"),
             Self::Change { address, phase } => write!(out, "{address} {phase}"),
@@ -143,8 +152,25 @@ impl<C> fmt::Display for Progress<C> {
             Self::Settled => out.write_str("settled"),
             Self::Resend(resend) => resend.fmt(out),
             Self::BucketRestore { address, conditions } => write!(out, "{address} {conditions}"),
+            Self::ServerCopy { address, source, copying, price } =>
+                write!(out, "{address} orders a temporary copy of {source}, on which its databases are sanitized. It is {copying}. A server of this size costs {price}"),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEvent {
+    pub attempt: u64,
+    pub sequence: u64,
+    #[schemars(with = "String")]
+    pub at: Timestamp,
+    pub address: Address,
+    pub phase: Phase,
+}
+
+impl RunEvent {
+    pub(crate) fn in_directory(self, directory: Option<&Path>) -> Self { Self { phase: self.phase.in_directory(directory), ..self } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -177,14 +203,15 @@ impl fmt::Display for Exception {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
-#[schemars(rename = "Phase")]
-pub enum Phase<C = SuggestedCall> {
+pub enum Phase {
     Preparing,
     Started { request: Uuid, resumed: bool },
-    Waiting { needs: BTreeMap<Producer, Wait>, retry_in: Option<Duration> },
+    Waiting { needs: BTreeMap<Producer, Wait>, reason: Option<String>, retry_in: Option<Duration> },
     Submitted { object: Option<String> },
+    Advanced { activity: Activity },
     Completed,
-    Failed { failure: Failure<(), C> },
+    Pending { reason: String },
+    Failed { failure: Failure<()> },
     Withheld { needs: BTreeMap<Producer, Wait> },
 }
 
@@ -195,16 +222,11 @@ enum Stage {
     Ended,
 }
 
-impl<C> Phase<C> {
-    pub(crate) fn map_next<D>(self, map: impl FnOnce(C) -> D) -> Phase<D> {
+impl Phase {
+    fn in_directory(self, directory: Option<&Path>) -> Self {
         match self {
-            Self::Preparing => Phase::Preparing,
-            Self::Started { request, resumed } => Phase::Started { request, resumed },
-            Self::Waiting { needs, retry_in } => Phase::Waiting { needs, retry_in },
-            Self::Submitted { object } => Phase::Submitted { object },
-            Self::Completed => Phase::Completed,
-            Self::Failed { failure } => Phase::Failed { failure: failure.map_next(map) },
-            Self::Withheld { needs } => Phase::Withheld { needs },
+            Self::Failed { failure } => Self::Failed { failure: failure.in_directory(directory) },
+            phase => phase,
         }
     }
 
@@ -213,8 +235,8 @@ impl<C> Phase<C> {
     const fn stage(&self) -> Stage {
         match self {
             Self::Waiting { needs, .. } if !needs.is_empty() => Stage::Waiting,
-            Self::Preparing | Self::Started { .. } | Self::Waiting { .. } | Self::Submitted { .. } => Stage::Working,
-            Self::Completed | Self::Failed { .. } | Self::Withheld { .. } => Stage::Ended,
+            Self::Preparing | Self::Started { .. } | Self::Waiting { .. } | Self::Submitted { .. } | Self::Advanced { .. } => Stage::Working,
+            Self::Completed | Self::Pending { .. } | Self::Failed { .. } | Self::Withheld { .. } => Stage::Ended,
         }
     }
 
@@ -223,28 +245,33 @@ impl<C> Phase<C> {
             (Self::Failed { failure }, Some(Self::Failed { failure: former })) => failure.message != former.message,
             (Self::Withheld { needs }, Some(Self::Withheld { needs: former })) => !needs.is_empty() && needs != former,
             (Self::Withheld { needs }, _) => !needs.is_empty(),
-            (Self::Failed { .. }, _) => true,
-            (Self::Preparing | Self::Started { .. } | Self::Waiting { .. } | Self::Submitted { .. } | Self::Completed, _) => false,
+            (Self::Waiting { reason: Some(reason), .. }, Some(Self::Waiting { reason: former, .. })) => former.as_ref() != Some(reason),
+            (Self::Pending { reason }, Some(Self::Pending { reason: former })) => reason != former,
+            (Self::Waiting { reason: Some(_), .. } | Self::Pending { .. } | Self::Failed { .. }, _) => true,
+            (Self::Preparing | Self::Started { .. } | Self::Waiting { .. } | Self::Submitted { .. } | Self::Advanced { .. } | Self::Completed, _) => false,
         }
     }
 }
 
-impl<C> fmt::Display for Phase<C> {
+impl fmt::Display for Phase {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Preparing => out.write_str("prepares"),
             Self::Started { resumed: true, .. } => out.write_str("resumed"),
             Self::Started { resumed: false, .. } => out.write_str("started"),
-            Self::Waiting { needs, retry_in } => {
-                match needs.first_key_value() {
-                    None => out.write_str("waits for the operation"),
-                    Some(_) => write!(out, "{}", waiting(needs)),
+            Self::Waiting { needs, reason, retry_in } => {
+                match (reason, needs.first_key_value()) {
+                    (Some(reason), _) => write!(out, "waits: {reason}"),
+                    (None, Some(_)) => write!(out, "{}", waiting(needs)),
+                    (None, None) => out.write_str("waits for the operation"),
                 }?;
                 retry_in.iter().try_for_each(|wait| write!(out, ", retries in {}s", wait.as_secs_f64()))
             }
             Self::Submitted { object: Some(object) } => write!(out, "ordered as {object}"),
             Self::Submitted { object: None } => out.write_str("ordered"),
+            Self::Advanced { activity } => activity.fmt(out),
             Self::Completed => out.write_str("completed"),
+            Self::Pending { reason } => write!(out, "stays open: {reason}"),
             Self::Failed { failure } => write!(out, "failed: {}", failure.message),
             Self::Withheld { needs } if !needs.is_empty() => write!(out, "withheld, as it {}", waiting(needs)),
             Self::Withheld { .. } => out.write_str("withheld"),
@@ -260,6 +287,13 @@ pub struct Activity {
     pub transfer: Option<Transfer>,
     #[schemars(with = "String")]
     pub since: Timestamp,
+}
+
+impl Activity {
+    pub(crate) fn is_news(&self, earlier: Option<&Self>, parts: u64) -> bool {
+        let part = |activity: &Self| activity.transfer.and_then(|transfer| transfer.done_bytes.checked_mul(parts)?.checked_div(transfer.total_bytes?.get()));
+        earlier.is_none_or(|former| former.step != self.step || part(former) != part(self))
+    }
 }
 
 impl fmt::Display for Activity {
@@ -435,12 +469,13 @@ pub struct External {
     pub account: Option<Account>,
     pub schema: Option<SchemaAuthority>,
     pub changes: Vec<String>,
+    pub denied_prefix: Option<String>,
     pub refused: BTreeMap<Address, String>,
 }
 
 impl fmt::Display for External {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { endpoint, login, owner, account, schema, changes, refused } = self;
+        let Self { endpoint, login, owner, account, schema, changes, denied_prefix, refused } = self;
         write!(out, "uses `{endpoint}`")?;
         login.iter().try_for_each(|login| write!(out, " as `{login}`"))?;
         write!(out, ", data of `{owner}`")?;
@@ -451,6 +486,10 @@ impl fmt::Display for External {
             (Some(SchemaAuthority::Reconcile), []) => out.write_str(", whose schema the app declares"),
             (Some(SchemaAuthority::Reconcile), changes) => write!(out, ", and changes its schema: {}", changes.iter().format("; ")),
         }?;
+        denied_prefix.iter().try_for_each(|prefix| match prefix.as_str() {
+            "" => out.write_str("\nits login may not use every key. State as `prefix` which ones it may"),
+            prefix => write!(out, "\nits login may not use keys that begin with `{prefix}`. State as `prefix` which ones it may, or have its owner allow these"),
+        })?;
         refused.values().try_for_each(|refusal| write!(out, "\n{refusal}"))
     }
 }
@@ -464,10 +503,9 @@ pub struct Account {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "Component")]
-pub struct Component<C = SuggestedCall> {
+pub struct Component {
     pub current: Current,
-    pub update: Option<Phase<C>>,
+    pub update: Option<Phase>,
     pub activity: Option<Activity>,
     pub exception: Option<Exception>,
     #[schemars(with = "String")]
@@ -476,12 +514,7 @@ pub struct Component<C = SuggestedCall> {
     has_failed: bool,
 }
 
-impl<C> Component<C> {
-    fn map_next<D>(self, map: impl FnOnce(C) -> D) -> Component<D> {
-        let Self { current, update, activity, exception, since, has_failed } = self;
-        Component { current, update: update.map(|phase| phase.map_next(map)), activity, exception, since, has_failed }
-    }
-
+impl Component {
     fn exists(&self) -> bool { self.update.is_some() || self.current != Current::Absent }
 
     const fn absent(since: Timestamp) -> Self { Self { current: Current::Absent, update: None, activity: None, exception: None, since, has_failed: false } }
@@ -489,46 +522,34 @@ impl<C> Component<C> {
 
 // --- [SESSIONS]
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "Session")]
-pub struct Session<C = SuggestedCall> {
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Session {
     pub revision: Option<String>,
     pub settled: bool,
-    pub components: BTreeMap<Address, Component<C>>,
+    pub components: BTreeMap<Address, Component>,
     pub files: BTreeSet<PathBuf>,
     #[schemars(with = "Option<String>")]
     pub telemetry: Option<Url>,
-    pub failure: Option<Failure<(), C>>,
+    pub failure: Option<Failure<()>>,
+    #[serde(skip)]
+    has_failed: bool,
 }
 
-impl<C> Default for Session<C> {
-    fn default() -> Self { Self { revision: None, settled: false, components: BTreeMap::new(), files: BTreeSet::new(), telemetry: None, failure: None } }
-}
-
-impl<C> fmt::Display for Session<C> {
+impl fmt::Display for Session {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.components.iter().try_for_each(|(address, component)| writeln!(out, "{address} {}", component.current))?;
         self.failure.iter().try_for_each(|failure| writeln!(out, "failed: {}", failure.message))
     }
 }
 
-impl<C> Session<C> {
-    #[must_use]
-    pub fn map_next<D>(self, mut map: impl FnMut(C) -> D) -> Session<D> {
-        let Self { revision, settled, components, files, telemetry, failure } = self;
-        let components = components.into_iter().map(|(address, component)| (address, component.map_next(&mut map))).collect();
-        Session { revision, settled, components, files, telemetry, failure: failure.map(|failure| failure.map_next(map)) }
-    }
-
+impl Session {
     pub fn activities(&self) -> impl Iterator<Item = (&Address, Activity)> {
         let underway = self.components.iter().filter_map(|(address, component)| Some((component.update.as_ref()?, address, component)));
         let ordered = underway.filter(|(phase, ..)| phase.stage() != Stage::Ended).sorted_by_key(|(phase, ..)| phase.stage());
         ordered.map(|(phase, address, Component { activity, since, .. })| (address, activity.clone().unwrap_or_else(|| Activity { step: phase.to_string(), transfer: None, since: *since })))
     }
-}
 
-impl<C: Clone> Session<C> {
-    pub fn apply(&mut self, event: &Progress<C>, at: Timestamp) -> Option<String> {
+    pub fn apply(&mut self, event: &Progress, at: Timestamp) -> Option<String> {
         match event {
             Progress::Revision { revision } => {
                 (self.revision, self.settled, self.failure) = (revision.clone(), false, None);
@@ -555,21 +576,28 @@ impl<C: Clone> Session<C> {
             Progress::Dashboard { url } => (self.telemetry.replace(url.clone()).as_ref() != Some(url)).then(|| event.to_string()),
             Progress::Failed { failure } => {
                 let earlier = self.failure.replace(failure.clone());
+                self.has_failed = true;
                 earlier.is_none_or(|former| former.message != failure.message).then(|| event.to_string())
             }
             Progress::Settled => {
                 self.settled = true;
-                None
+                (self.failure.is_none() && core::mem::take(&mut self.has_failed)).then(|| "recovered".to_owned())
             }
-            Progress::Run { .. } | Progress::Resend(_) | Progress::BucketRestore { .. } => Some(event.to_string()),
+            Progress::Run { .. } | Progress::Takeover { .. } | Progress::Resend(_) | Progress::BucketRestore { .. } | Progress::ServerCopy { .. } => Some(event.to_string()),
             Progress::Output { .. } => None,
         }
     }
 
-    fn updated(&mut self, address: &Address, phase: &Phase<C>, at: Timestamp, shortest: SignedDuration) -> Option<String> {
+    fn updated(&mut self, address: &Address, phase: &Phase, at: Timestamp, shortest: SignedDuration) -> Option<String> {
         let earlier = self.components.remove(address).unwrap_or_else(|| Component::absent(at));
         let took = at.duration_since(earlier.since);
         let (next, line) = match phase {
+            Phase::Advanced { activity } => {
+                const TENTHS: u64 = 10;
+                let line = activity.is_news(earlier.activity.as_ref(), TENTHS).then(|| format!("{address} {activity}"));
+                let update = earlier.update.filter(|former| former.is_working() && !matches!(former, Phase::Waiting { .. })).unwrap_or(Phase::Preparing);
+                (Component { update: Some(update), activity: Some(activity.clone()), ..earlier }, line)
+            }
             Phase::Completed => {
                 let has_worked = earlier.update.as_ref().is_some_and(|former| former.stage() == Stage::Working);
                 let line = match earlier.current {
@@ -579,7 +607,7 @@ impl<C: Clone> Session<C> {
                 (Component { update: None, activity: None, since: at, has_failed: false, ..earlier }, line)
             }
             phase => {
-                let is_serving = |component: &Component<C>| matches!(component.current, Current::Serving(_));
+                let is_serving = |component: &Component| matches!(component.current, Current::Serving(_));
                 let serves_on = match address.segments() {
                     [app @ Segment::App(_), Segment::Artifacts] => self.components.iter().any(|(process, component)| process.root() == app && is_serving(component)),
                     _ => is_serving(&earlier),
@@ -643,6 +671,24 @@ impl Run {
             let changed = steps.lock().advance(report, Timestamp::now());
             changed.into_iter().for_each(|event| progress(event));
         })
+    }
+
+    pub(crate) fn schema_observer(&self, address: &Address) -> impl Fn(execution::Progress<'_>) + Send + Sync + use<> {
+        let (observer, progress, address) = (self.observer(address), Arc::clone(&self.progress), address.clone());
+        move |execution::Progress { step, position, total, event }: execution::Progress<'_>| {
+            let id = step.to_string();
+            let name = format!("{position} of {total}: {}", id.lines().next().unwrap_or_default());
+            let advance = |event| observer(zirbana_docker::progress::Progress { step: zirbana_docker::progress::Step { id, name, parent: None }, event });
+            let wait = |reason| progress(Progress::Change { address: address.clone(), phase: Phase::Waiting { needs: BTreeMap::new(), reason: Some(reason), retry_in: None } });
+            match event {
+                execution::Event::Started => advance(Event::Started),
+                execution::Event::Batch(Batch::Filled { read_bytes, total_bytes, .. }) => advance(Event::Advanced { done: *read_bytes, total: NonZero::new(*total_bytes) }),
+                execution::Event::Batch(Batch::Waiting(obstruction)) => wait(obstruction.to_string()),
+                execution::Event::Batch(Batch::Complete) => (),
+                execution::Event::Blocked(sessions) => wait(format!("held up by {}", sessions.iter().format("; "))),
+                execution::Event::Completed => advance(Event::Completed { cached: false }),
+            }
+        }
     }
 
     #[must_use]

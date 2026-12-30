@@ -46,6 +46,7 @@
   <label>Compare with revision <input name="baseline"></label>
   <label>Trace <input name="trace"></label>
   <label>Route <input name="route"></label>
+  <label>Event <input name="event"></label>
   <label>Severity from <select name="severity">
     <option value="">any</option><option>debug</option><option>info</option><option>warn</option><option>error</option><option>fatal</option>
   </select></label>
@@ -64,12 +65,13 @@
   const VIEWS = {
     errors: { title: 'Failures', report: 'errors', filters: [...PERIOD, ...ORIGIN, 'baseline', 'trace', 'route', 'severity', 'contains'], rows: failures },
     traces: { title: 'Traces', report: 'traces', filters: [...PERIOD, ...ORIGIN, 'trace', 'route'], rows: traces },
-    logs: batches('Logs', 'logs', 'severity', 'contains'),
+    logs: batches('Logs', 'logs', 'event', 'severity', 'contains'),
     services: { title: 'Requests', report: 'services', filters: [...PERIOD, ...ORIGIN, 'baseline', 'trace', 'route'], rows: timings },
     routes: { title: 'Ingress', report: 'routes', filters: [...PERIOD, ...ORIGIN, 'baseline', 'route'], rows: timings },
     series: { title: 'Metric series', report: 'series', filters: [...PERIOD, ...ORIGIN, 'route', 'metric', 'step'], rows: series },
     metrics: batches('Metrics', 'metrics', 'metric'),
-    all: batches('All signals', '', 'severity', 'contains', 'metric'),
+    copies: { title: 'Copies', report: 'copies', fixed: { metric: 'container.cpu.usage' }, filters: [...PERIOD, ...ORIGIN, 'metric'], rows: copies },
+    all: batches('All signals', '', 'event', 'severity', 'contains', 'metric'),
     exports: { title: 'Export queues', report: 'exports', filters: [], rows: queues },
   };
 
@@ -94,7 +96,16 @@
   const scope = ({ checkout, session, service, process }) => said([checkout, session && `session ${session}`, [service ?? 'Unknown service', process].filter(Boolean).join(' ')]);
   const level = ({ severityText: name, severityNumber: number }) => name || (number > 0 ? ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'][Math.ceil(number / 4) - 1] : '');
   const place = ({ function: called, file, frame }) => [called, file, frame].filter(Boolean).join(' ');
-  const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${millis(side.p50_ns)}, p95 ${millis(side.p95_ns)}, p99 ${millis(side.p99_ns)}` : 'no measured requests';
+  const list = parts => parts.filter(Boolean).join(', ');
+  const seconds = value => millis(value * 1e9);
+  const duration = ({ value, low, high }) => high == null ? `${seconds(low)} or more` : `${seconds(value)}${low === high ? '' : ` (${seconds(low)} to ${seconds(high)})`}`;
+  const percentiles = side => ['p50', 'p95', 'p99'].map(name => side[name] && `${name} ${duration(side[name])}`);
+  const timing = side => side ? list([`${side.failed} of ${side.requests} requests failed`, side.unknown > 0 && `${side.unknown} unknown`, ...percentiles(side)]) : 'no measured requests';
+  const rate = side => 100 * side.failed / Math.max(side.requests - side.unknown, 1);
+  const change = (side, before) => {
+    const [slower, failing] = [side.p95 && before.p95 && side.p95.value - before.p95.value, rate(side) - rate(before)];
+    return list([slower != null && `p95 ${signed(slower, seconds(slower))}`, `error rate ${signed(failing, failing.toFixed(2))} points`]);
+  };
 
   // --- [ELEMENTS]
 
@@ -170,7 +181,7 @@
   function timings(records) {
     return records.map(record => [scope(record), row(JSON.stringify([scope(record), record.kind, record.method, record.route, record.deployment, record.version]), [
       element('strong', {}, [record.method, record.route ?? record.kind].filter(Boolean).join(' ')), ` ${said([record.deployment, timing(record.latency), query.has('baseline') && `baseline ${timing(record.baseline)}`,
-        record.change && `p95 ${signed(record.change.p95_ns, millis(record.change.p95_ns))}, error rate ${signed(record.change.error_rate, (100 * record.change.error_rate).toFixed(2))} points`])}`,
+        record.latency && record.baseline && change(record.latency, record.baseline)])}`,
     ], json(record))]);
   }
 
@@ -179,6 +190,15 @@
       const { at, age, value, rate } = record.samples.at(-1);
       const labels = Object.entries(record.attributes).map(([key, held]) => `${key}=${held}`);
       return [scope(origin(record.resource)), row(JSON.stringify([record.name, record.resource, record.attributes]), [element('strong', {}, record.name), ` ${said([...labels, `${value ?? 'no value'} ${record.unit}`, rate != null && `${rate.toPrecision(4)} per second`, clock(at), age])}`], json(record))];
+    });
+  }
+
+  function copies(records) {
+    return records.map(record => {
+      const { at, age, value, rate } = record.reading ?? {};
+      return [scope(record), row(JSON.stringify([scope(record), record.host, record.container]), [
+        element('strong', {}, record.container ?? 'Copy'), ` ${said([record.host, record.deployment, `${value ?? 'no value'} ${record.unit}`, rate != null && `${rate.toPrecision(4)} per second`, at && clock(at), age])}`,
+      ], json(record))];
     });
   }
 
@@ -233,7 +253,7 @@
   for (const label of form.querySelectorAll('label')) {
     const { control } = label;
     label.hidden = control.disabled = !view.filters.includes(control.name);
-    control.value = address.get(control.name) ?? '';
+    control.value = address.get(control.name) ?? view.fixed?.[control.name] ?? '';
     const value = control.value.trim();
     if (!control.disabled && value) query.set(control.name, control.type === 'datetime-local' ? new Date(value).toISOString() : value);
   }

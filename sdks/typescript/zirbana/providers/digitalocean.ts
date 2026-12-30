@@ -2,6 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
+import type * as definition from "#definition";
 import { build, type Declared } from "#values";
 
 /** Image and network of a Droplet to create. */
@@ -16,14 +17,14 @@ export type Launch = {
 };
 
 export type DropletOptions = {
+    /** The size slug of the Droplet. */
+    readonly size: string;
     /** Credential variable prefix for DigitalOcean. */
     readonly credential?: string;
     /** Image and network of the Droplet to create. */
     readonly launch?: Launch;
     /** A region slug. Omit it to discover the size in every offered region. Required with `launch`. */
     readonly region?: string;
-    /** The size slug of the Droplet. */
-    readonly size: string;
 };
 
 /** A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing. */
@@ -36,29 +37,29 @@ function droplet(...stated: unknown[]): unknown {
 }
 
 export type PostgresOptions = {
-    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
-    readonly admits?: ReadonlyArray<import("#definition").Admission>;
-    readonly credential?: string;
     /** The DigitalOcean region slug. */
     readonly region: string;
     /** The database plan size slug. */
     readonly size: string;
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<definition.Admission>;
+    readonly credential?: string;
 };
 
-/** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
+/** DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 export interface Postgres extends Declared<"digitalocean.postgres"> {}
 
-/** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
+/** DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 function postgres(options: PostgresOptions): Postgres;
 function postgres(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.postgres","kind":"HostedService","tag":"digitalocean.postgres"}, stated);
 }
 
 export type SpacesOptions = {
-    /** Credential variable prefix for the provider account. */
-    readonly credential?: string;
     /** Provider region for the bucket. */
     readonly region: string;
+    /** Credential variable prefix for the provider account. */
+    readonly credential?: string;
 };
 
 /** DigitalOcean Spaces for app object storage. Provisioning is unavailable. */
@@ -70,9 +71,7 @@ function spaces(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.spaces","kind":"HostedService","tag":"digitalocean.spaces"}, stated);
 }
 
-export type VpcOptions = {
-    readonly credential?: string;
-};
+export type VpcOptions = { readonly credential?: string };
 
 /** DigitalOcean VPC network in one region. */
 export interface Vpc extends Declared<"digitalocean.vpc"> {}
@@ -87,7 +86,7 @@ export type ZoneOptions = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#definition").Address>;
+    readonly aliases?: ReadonlyArray<definition.Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;

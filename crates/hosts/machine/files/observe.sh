@@ -11,36 +11,28 @@ case $(uname -s) in
     *) status() { stat -L -c '%a:%u:%U:%g:%G' -- "$1"; };;
 esac
 
-ownership() {
-    attributes=$(status "$1")
+file() {
+    attributes=$(status "$1") && content=$(test "$reader" = : || "$reader" < "$1") || return
     name=${attributes#*:*:} name=${name%%:*}
     test "$name" = "$user" || { user=$name login=$(id -g -- "$name" 2>/dev/null || echo 0); }
-    printf '%s:%s:%s' "$attributes" "$login" "$own"
-}
-
-contents() {
-    test "$reader" != : || return 0
-    test -r "$1" || denied "$1"
-    "$reader" < "$1"
+    kind=file attributes=$attributes:$login:$own
 }
 
 node() {
-    test -L "$1" || ! absent "$1" || return 0
+    test -e "$1" || test -L "$1" || ! absent -d -- "$1" || return 0
+    kind=missing attributes='' content=''
+    if test -f "$1" || test "$1" -ef /dev/null; then
+        file "$1" || { absent -d -- "$1" && return 0; exit 1; }
+    elif test -d "$1"; then
+        kind=folder
+    elif test -e "$1"; then
+        kind=other
+    else
+        absent -Ld -- "$1" || :
+    fi
     printf '%s\0' "$1"
     test ! -L "$1" || readlink -- "$1"
-    if test -f "$1" || test "$1" -ef /dev/null; then
-        printf '\0file\0'
-        ownership "$1"
-        printf '\0'
-        contents "$1"
-    elif test -d "$1"; then
-        printf '\0folder\0\0'
-    elif test -e "$1"; then
-        printf '\0other\0\0'
-    else
-        printf '\0missing\0\0'
-    fi
-    printf '\0'
+    printf '\0%s\0%s\0%s\0' "$kind" "$attributes" "$content"
 }
 
 paths() { for path do node "$path"; done; }
@@ -49,8 +41,7 @@ folders() {
     prefix=$1
     shift
     for folder do
-        absent "$folder/." && continue
-        test -r "$folder" || denied "$folder"
+        absent -- "$folder/." && continue
         for path in "$folder"/* "$folder"/.*; do
             case ${path##*/} in "$prefix"*) node "$path";; esac
         done

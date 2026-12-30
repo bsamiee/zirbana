@@ -1,7 +1,7 @@
 import type { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
-import type { Child, Invocation } from '#engine';
-import { decodeInteger, readLines } from '#exchange';
+import type { Child, Invocation, OperationOptions, Suggestion } from '#engine';
+import { decode, readLines } from '#exchange';
 import { PROGRESS_PREFIX, type OperationResult, type Operations, type Progress, type RunFollowInput } from '#operations';
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -31,10 +31,17 @@ class OperationError extends Error {
 const isResult = (reply: unknown): reply is OperationResult<unknown> =>
     isRecord(reply) && ((reply['status'] === 'completed' && 'result' in reply) || (reply['status'] === 'failed' && 'failure' in reply));
 
-async function readProgress(stream: Readable, args: Invocation) {
-    const onProgress = args[2]?.onProgress;
-    let follow: RunFollowInput | undefined = args[0] === 'run follow' || args[0] === 'run cancel' || args[0] === 'run resume' ? { ...args[1] } : undefined;
-    if (onProgress === undefined) return { diagnostics: (await text(stream)).trimEnd(), follow };
+/** The run that a call is about, which its caller can follow when the reply gets lost. */
+const findRun = (args: Invocation | Suggestion): RunFollowInput | undefined => {
+    const [call] = args;
+    return args[0] === 'run-cancel' || args[0] === 'run-follow' || args[0] === 'run-resume' ? { ...args[1] }
+        : typeof call === 'object' && (call.name === 'run-cancel' || call.name === 'run-resume') ? { ...call.arguments }
+        : undefined;
+};
+
+async function readProgress(stream: Readable, run: RunFollowInput | undefined, onProgress: OperationOptions['onProgress']) {
+    if (onProgress === undefined) return { diagnostics: (await text(stream)).trimEnd(), follow: run };
+    let follow = run;
     const diagnostics: string[] = [];
     for await (const line of readLines(stream.setEncoding('utf8').iterator({ destroyOnReturn: false }))) {
         if (!line.startsWith(PROGRESS_PREFIX)) {
@@ -54,7 +61,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => value !==
 
 const decodeEvent = (json: string): Progress | undefined => {
     try {
-        return JSON.parse(json, decodeInteger) as Progress;
+        return decode(json) as Progress;
     } catch (cause) {
         if (cause instanceof SyntaxError || cause instanceof RangeError) return undefined;
         throw cause;
@@ -69,4 +76,4 @@ const advance = (follow: RunFollowInput | undefined, event: Progress): RunFollow
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { isResult, OperationError, readProgress };
+export { findRun, isResult, OperationError, readProgress };

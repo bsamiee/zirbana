@@ -2,13 +2,14 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::{num::NonZero, time::Duration};
 use std::{collections::BTreeMap, io, thread};
 
+use oci_spec::image::Os;
 use sysctl::{Ctl, Sysctl};
 use sysinfo::{Disks, LoadAvg, MemoryRefreshKind, Networks, RefreshKind, System};
 use uuid::Uuid;
 
 use super::network::{Program, Socket};
-use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, platform, storage::Filesystem};
-use crate::commands::{Privilege, shell};
+use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, architecture, storage::Filesystem};
+use crate::commands::shell;
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -21,7 +22,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
     }
     let native = rustix::system::uname();
     let [operating_system, kernel, processor] = [native.sysname(), native.release(), native.machine()].map(|name| name.to_string_lossy());
-    let (operating_system, kernel, architecture) = platform([&operating_system, &kernel, &processor]);
+    let (operating_system, architecture) = (Os::from(&*operating_system.to_ascii_lowercase()), architecture(&processor));
     let disks = read(machine, "disks", Disks::new_with_refreshed_list());
     let interface = |network: &sysinfo::NetworkData| InterfaceActivity {
         received_bytes: network.total_received(),
@@ -32,11 +33,11 @@ pub(super) fn observe(machine: &Machine) -> Host {
     Host {
         architecture,
         operating_system,
-        kernel,
+        kernel: kernel.into_owned(),
         distribution: read(
             machine,
             "distribution",
-            System::os_version().and_then(|version| Ok(Distribution { id: Some(System::distribution_id()), version: Some(version), name: Some(System::long_os_version()?) })),
+            System::os_version().and_then(|version| Ok(Distribution { id: System::distribution_id(), like: Vec::new(), version: Some(version), codename: None, name: System::long_os_version()? })),
         ),
         boot_id: read(machine, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()))
             .and_then(|text| Uuid::parse_str(text.trim_ascii()).map_err(|source| machine.malformed("boot identity", Some(source.into())))),
@@ -80,7 +81,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
 
 pub(super) async fn sockets(machine: &Machine) -> Result<Vec<Socket>, MachineError> {
     const LIST: &str = "lsof -nP +c 0 -iTCP -sTCP:LISTEN,ESTABLISHED -Fpcn || :";
-    let printed = String::from_utf8_lossy_owned(machine.exec(shell(LIST, [""; 0]), &[], Privilege::User).await?);
+    let printed = String::from_utf8_lossy_owned(machine.exec(shell(LIST)).await?);
     let sockets = printed.lines().scan(Program { pid: 0, name: String::new() }, |program, line| {
         Some(match line.split_at_checked(1).unwrap_or_default() {
             ("p", pid) => {

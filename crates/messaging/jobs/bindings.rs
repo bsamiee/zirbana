@@ -16,17 +16,17 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_resources::DatabaseUrl;
 
-use crate::delivery::Delivery;
-use crate::errors::{ErrorCode, JobsError};
+use crate::configuration::WorkerConfig;
+use crate::errors::{self, ErrorCode, JobsError, Pause};
 use crate::job::{CancellationReason, Envelope, InitialPosition, Outcome};
 use crate::postgres::Postgres;
-use crate::worker::{Worker, WorkerConfig, attempt::Cancellation};
+use crate::worker::{Revocation, Worker, delivery::Delivery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WorkerOptions {
+pub struct Initialize {
     pub protocol: String,
     pub source: Source,
     #[serde(default)]
@@ -74,6 +74,19 @@ pub enum Request {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Failure {
+    pub reason: Option<String>,
+    #[serde(deserialize_with = "ErrorCode::deserialize_state")]
+    #[schemars(with = "Option<String>")]
+    pub code: Option<ErrorCode>,
+}
+
+impl From<Failure> for errors::Failure {
+    fn from(Failure { reason, code }: Failure) -> Self { Self { reason, code } }
+}
+
 #[derive(Deserialize)]
 struct ProtocolVersion {
     protocol: Option<String>,
@@ -114,21 +127,26 @@ const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
 
 #[must_use]
 pub fn protocol() -> String {
-    let mut messages = schema_for!((WorkerOptions, Request, Response<'_>)).to_value();
+    let mut messages = schema_for!((Initialize, Request, Response<'_>)).to_value();
     messages.sort_all_objects();
     let [first, second, third, fourth, ..] = <[u8; 16]>::from(Md5::digest(messages.to_string()));
     format!("{:08x}", u32::from_be_bytes([first, second, third, fourth]))
 }
 
-pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpin, stopped: impl Future<Output = ()>) -> Result<(), ServeError> {
+pub async fn serve(
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+    stopped: impl Future<Output = ()>,
+    open: impl AsyncFnOnce(Source, WorkerConfig) -> Result<Worker, JobsError>,
+) -> Result<(), ServeError> {
     let (mut requests, mut stopped) = (BufReader::new(input).lines(), pin!(stopped));
     let ((starting, started), (lines, outgoing)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-    let options = tokio::select! {
+    let first = tokio::select! {
         biased;
         () = &mut stopped => None,
-        line = requests.next_line() => Some(decode_options(&line?.ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?)?),
+        line = requests.next_line() => Some(decode_initialize(&line?.ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?)?),
     };
-    let Some(WorkerOptions { source, worker: config, slots, .. }) = options else {
+    let Some(Initialize { source, worker: config, slots, .. }) = first else {
         drop(lines);
         return write_responses(output, outgoing).await;
     };
@@ -148,7 +166,7 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
     let opened = tokio::select! {
         biased;
         ended = &mut connected => return ended,
-        opened = stop.run_until_cancelled(source.open(config)) => opened.transpose()?,
+        opened = stop.run_until_cancelled(open(source, config)) => opened.transpose()?,
     };
     let mut working = pin!(async move {
         match opened {
@@ -167,7 +185,7 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
     finished.map_err(ServeError::from).and(ended)
 }
 
-fn decode_options(line: &str) -> Result<WorkerOptions, ServeError> {
+fn decode_initialize(line: &str) -> Result<Initialize, ServeError> {
     let ProtocolVersion { protocol: client } = decode(line)?;
     match client {
         Some(spoken) if spoken == protocol() => Ok(decode(line)?),
@@ -214,7 +232,7 @@ async fn write_responses(mut output: impl AsyncWrite + Unpin, mut lines: mpsc::U
 }
 
 async fn handle_delivery(
-    delivery: &Delivery,
+    delivery: Delivery<'_>,
     starting: &mpsc::UnboundedSender<(Uuid, mpsc::UnboundedSender<Result<Request, JobsError>>)>,
     lines: &mpsc::UnboundedSender<serde_json::Result<Vec<u8>>>,
 ) -> Outcome {
@@ -222,25 +240,26 @@ async fn handle_delivery(
     let respond = |response: Response<'_>| drop(lines.send(serde_json::to_vec(&response)));
     drop(starting.send((lease.delivery, handler)));
     respond(Response::Work(delivery.envelope()));
-    let revoking = DropGuard::new(delivery, |delivery| {
-        let reason = delivery.cancellation.borrow().map_or(CancellationReason::Lost, |latest| latest.reason);
+    let (guard, mut revocation) = (&delivery.guard, delivery.guard.observe());
+    let revoking = DropGuard::new(revocation.clone(), |latest| {
+        let reason = latest.borrow().map_or(CancellationReason::Lost, |latest| latest.reason);
         respond(Response::Revoke { delivery: lease.delivery, reason });
     });
-    let (mut cancellations, mut asked) = (delivery.cancellations(), FuturesUnordered::new());
+    let mut asked = FuturesUnordered::new();
     loop {
         tokio::select! {
             biased;
             Some((request, answer)) = asked.next() => match answer {
-                Ok(Answer::Suspended) => {}
                 Ok(value) => respond(Response::Answer { delivery: lease.delivery, request, value }),
-                Err(failure) if JobsError::code(&failure) == Some(ErrorCode::LeaseExpired) => {}
-                Err(failure) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
+                Err(Pause::Suspended) => {}
+                Err(Pause::Failed(failure)) if failure.code() == Some(ErrorCode::LeaseExpired) => {}
+                Err(Pause::Failed(failure)) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
             },
             line = requests.recv() => match line {
-                Some(Ok(Request::Call { request, action, .. })) => asked.push(delivery.ask(request, action).map(move |answer| (request, answer))),
-                Some(Ok(Request::End { request, failure, .. })) => delivery.end(request, failure),
+                Some(Ok(Request::Call { request, action, .. })) => asked.push(guard.ask(request, action).map(move |answer| (request, answer))),
+                Some(Ok(Request::End { request, failure, .. })) => guard.end(request, failure.map(errors::Failure::from)),
                 Some(Ok(Request::Complete { outcome, .. })) => {
-                    let _delivery = DropGuard::dismiss(revoking);
+                    let _revocation = DropGuard::dismiss(revoking);
                     break outcome;
                 }
                 Some(Err(malformed)) => {
@@ -248,14 +267,15 @@ async fn handle_delivery(
                     tracing::error!(job = %lease.id, delivery = %lease.delivery, reason, "Worker client sent a message that cannot be read");
                     break Outcome::Failed { reason: Some(reason) };
                 }
-                Some(Ok(Request::Shutdown)) | None => break Err::<(), _>(ServeError::from(Error::from(ErrorKind::ConnectionAborted))).into(),
+                Some(Ok(Request::Shutdown)) | None => break ServeError::from(Error::from(ErrorKind::ConnectionAborted)).into(),
             },
-            Ok(()) = cancellations.changed() => {
-                let latest = *cancellations.borrow();
+            Ok(()) = revocation.changed() => {
+                let latest = *revocation.borrow();
                 match latest {
-                    Some(Cancellation { reason: reason @ CancellationReason::Timeout, until }) if until > Some(Instant::now()) => respond(Response::Cancel { delivery: lease.delivery, reason }),
-                    Some(Cancellation { reason: CancellationReason::Lost | CancellationReason::Suspended, .. }) => break Outcome::Completed,
-                    Some(Cancellation { reason: CancellationReason::Timeout | CancellationReason::Shutdown, .. }) | None => {}
+                    Some(Revocation { reason: reason @ (CancellationReason::Timeout | CancellationReason::Expired), until }) if until > Instant::now() =>
+                        respond(Response::Cancel { delivery: lease.delivery, reason }),
+                    Some(Revocation { reason: CancellationReason::Lost | CancellationReason::Suspended, .. }) => break Outcome::Completed,
+                    Some(Revocation { reason: CancellationReason::Timeout | CancellationReason::Expired | CancellationReason::Shutdown, .. }) | None => {}
                 }
             }
         }
@@ -271,4 +291,4 @@ fn decode<T: DeserializeOwned>(line: &str) -> Result<T, JobsError> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use crate::worker::workflow::{Action, Answer, Failure, Reservation};
+pub use crate::operation::{Action, Answer, Reservation};

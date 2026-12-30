@@ -4,21 +4,24 @@ use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
-use azure_core::http::{Method, Url};
-use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Client, OperationResponse, PROVIDER, is_pending, provisioning};
+use super::operations::{self, failure, provisioning};
+use super::{Client, PROVIDER};
 use crate::errors::{ProviderError, Refusal, present};
 use crate::http::omit_nulls;
-use crate::provider::{Operation, OperationReceipt, Progress, Provider, Submission};
-use crate::resource::{Location, Lookup, Observation, Owner};
-use crate::supplier::{Kind, Natives, Scope};
+use crate::natives::{Kind, Natives};
+use crate::operations::{Operation, OperationReceipt, Progress};
+use crate::orders::Submission;
+use crate::polling::uncontended;
+use crate::provider::Provider;
+use crate::resource::{Location, Lookup, Observation, Owner, Ownership};
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -249,7 +252,7 @@ impl Subscription {
 
     pub fn resources<P>(&self, kind: ResourceType) -> BoxStream<'_, Result<Resource<P>, ProviderError>>
     where P: DeserializeOwned + Send + 'static {
-        stream::iter([self.resource_url(["providers", kind.namespace, kind.name], kind.version)]).map_ok(|first| self.client.list(first)).try_flatten().boxed()
+        stream::iter([self.resource_url(["providers", kind.namespace, kind.name], kind.version)]).map_ok(|first| self.client.rows(first)).try_flatten().boxed()
     }
 
     pub async fn related<P>(&self, kind: ResourceType, ids: BTreeSet<String>) -> Result<ResourceIndex<P>, ProviderError>
@@ -272,29 +275,33 @@ impl Subscription {
 
     pub async fn put<T: Kind<Self, Native = Resource<Value>>>(&self, request: &T::Request<'_>, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
         let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
-        self.place(T::ENDPOINT, &id, owner, if T::MARKS { self.tracked(owner, body)? } else { body }).await
+        let body = match T::GUARANTEES.ownership {
+            Ownership::Writable => self.tracked(owner, body)?,
+            Ownership::ReadOnly | Ownership::Unrecorded => body,
+        };
+        self.place(T::ENDPOINT, &id, owner, body).await
     }
 
     pub async fn place(&self, kind: ResourceType, id: &str, request: Uuid, body: Value) -> Result<Submission, ProviderError> {
         let url = self.url(kind, id)?;
-        let operation = self.client.change(Method::Put, &url, Some(Revision::New), request, Some(&omit_nulls(body))).await?;
+        let operation = self.client.change(Method::PUT, &url, Some(Revision::New), request, Some(&omit_nulls(body))).await?;
         Ok(Submission::new(url.path(), operation))
     }
 
     pub async fn discard(&self, kind: ResourceType, id: &str, revision: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.change(Method::Delete, &self.url(kind, id)?, revision.map(Revision::Match), request, None::<&Value>).await
+        self.client.change(Method::DELETE, &self.url(kind, id)?, revision.map(Revision::Match), request, None::<&Value>).await
     }
 
     pub async fn patch<T: Kind<Self, Native = Resource<Value>>>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
         let url = self.url(T::ENDPOINT, &found.identity.id)?;
-        self.client.change(Method::Patch, &url, found.revision.as_deref().map(Revision::Match), request, Some(&omit_nulls(body))).await
+        self.client.change(Method::PATCH, &url, found.revision.as_deref().map(Revision::Match), request, Some(&omit_nulls(body))).await
     }
 
     pub async fn act<T: Kind<Self, Native = Resource<Value>>>(&self, id: &str, step: &str, query: &[(&str, &str)], request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
         let mut url = self.url(T::ENDPOINT, id)?;
         url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, id))?.push(step);
         url.query_pairs_mut().extend_pairs(query);
-        self.client.change(Method::Post, &url, None, request, body).await
+        self.client.change(Method::POST, &url, None, request, body).await
     }
 
     pub async fn edit<P>(&self, kind: ResourceType, id: &str, attempt: Uuid, change: impl Fn(&mut Resource<P>) -> Result<(), ProviderError> + Send + Sync) -> Result<Option<Operation>, ProviderError>
@@ -305,9 +312,9 @@ impl Subscription {
             (*holder.get_or_init(|| native.owner()) == native.owner()).ok_or_else(|| PROVIDER.refuse(id, Refusal::Foreign))?;
             let etag = native.etag.clone().ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
             change(&mut native)?;
-            self.client.change(Method::Put, &url, Some(Revision::Match(&etag)), attempt, Some(&omit_nulls(json!(native)))).await
+            self.client.change(Method::PUT, &url, Some(Revision::Match(&etag)), attempt, Some(&omit_nulls(json!(native)))).await
         };
-        send.retry(ExponentialBuilder::default().with_jitter()).when(|error| error.status() == Some(StatusCode::PRECONDITION_FAILED)).await
+        uncontended(self.limits(), |error| error.status() == Some(StatusCode::PRECONDITION_FAILED), send).await
     }
 }
 
@@ -320,13 +327,8 @@ impl Scope for Subscription {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
     async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
-        let Some(response) = present(self.client.read(&receipt.decode::<String>(PROVIDER)?).await)? else { return Ok(Progress::Expired) };
-        let report = OperationResponse::of(&response)?;
-        Ok(match report.state() {
-            Some(state @ (PollerStatus::Failed | PollerStatus::Canceled)) => Progress::Failed { reason: format!("it ended as {state:?}: {}", report.error) },
-            state if state.as_ref().map_or(response.status == StatusCode::ACCEPTED, is_pending) => Progress::Pending { after: response.retry_after() },
-            _ => Progress::Finished,
-        })
+        let answer = present(self.client.read(&receipt.decode::<String>(PROVIDER)?).await)?;
+        answer.map_or(Ok(Progress::Expired), |response| operations::progress(&response))
     }
 }
 
@@ -359,8 +361,3 @@ impl Natives<Resource<Value>> for Subscription {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn is_name(segment: &str) -> bool { !matches!(segment, "" | "." | "..") }
-
-#[must_use]
-pub fn failure(state: Option<&PollerStatus>) -> Option<String> {
-    state.filter(|state| matches!(state, PollerStatus::Failed | PollerStatus::Canceled)).map(|state| format!("its provisioning ended as {state:?}"))
-}

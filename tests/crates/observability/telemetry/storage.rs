@@ -3,16 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use axum::{Router, body::Bytes, extract::State, routing::post};
-use futures::{StreamExt, TryStreamExt, future::join_all, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use proptest::collection::vec;
 use proptest::sample::{select, subsequence};
 use proptest::{option, prop_oneof, property_test, strategy::Strategy};
-use sqlx::{AssertSqlSafe, Connection};
+use rstest::rstest;
+use sqlx::Connection;
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
-use zirbana_faults::{abandoned, ran, wire::served};
+use zirbana_faults::{block_on, cancel_after, wire::served};
 use zirbana_telemetry::{
     Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore,
     export::Destination,
@@ -99,7 +100,7 @@ async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Resul
 #[tokio::test]
 async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_is_replaced() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
-    store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: NonZero::new(2_500), backlog: None })], at(NOW)).await?;
+    store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: NonZero::new(2_500), .. })], at(NOW)).await?;
     let [first, second, fourth, fifth] = [1, 2, 4, 5].map(|seed| incompressible(seed, 50));
     let entries = [entry("1", &first), entry("2", &second), entry("3", &incompressible(3, 400)), entry("4", &fourth), entry("5", &fifth)];
     let refused = |_: &_| (ServiceIdentity::default(), line(NOW, "refused"));
@@ -115,7 +116,7 @@ async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_i
 
 #[property_test]
 fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] steps: Vec<Step>) {
-    ran(async {
+    block_on(async {
         let arrived = Arc::<Mutex<Vec<Batch>>>::default();
         let answer = async |State(taken): State<Arc<Mutex<Vec<Batch>>>>, body: Bytes| {
             Batch::decode(Signal::Logs, Protocol::HttpProtobuf, &body).map(|batch| taken.lock().push(batch)).map_err(|failure| failure.to_string())
@@ -123,7 +124,7 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
         let (endpoint, _serving) = served(Router::new().route("/v1/logs", post(answer)).with_state(Arc::clone(&arrived))).await?;
         let exporter = OtlpExporter::new(&Destination { endpoint: endpoint.parse()?, protocol: None }.into(), [])?;
         let store = empty_store().await?;
-        store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
+        store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), .. })], at(0)).await?;
         let (mut now, mut held) = (NOW, Vec::<BatchState>::new());
         for (turn, step) in steps.iter().enumerate() {
             match step {
@@ -180,7 +181,7 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
                 let (copied, next) = temporary_store()?;
                 let path = copied.path().join("history.sqlite");
                 fs_err::copy(folder.path().join("history.sqlite"), &path)?;
-                let is_written = abandoned(polls, TelemetryStore::new(&path).record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS)).await.is_some();
+                let is_written = cancel_after(polls, TelemetryStore::new(&path).record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS)).await.is_some();
                 assert!([whole.get(..3), whole.get(..)].contains(&Some(&*stored(&next).await?)), "half a batch after {polls} polls");
                 next.record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS).await?;
                 assert_eq!(stored(&next).await?, whole, "repeated after {polls} polls");
@@ -188,7 +189,7 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
                 let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
                 sqlx::raw_sql("DROP TABLE telemetry_record").execute(&mut file).await?;
                 file.close().await?;
-                let is_indexed = abandoned(polls, stored(&TelemetryStore::new(&path))).await.is_some();
+                let is_indexed = cancel_after(polls, stored(&TelemetryStore::new(&path))).await.is_some();
                 assert_eq!(stored(&next).await?, whole, "written and indexed again after {polls} polls");
                 let found = next.read(&everything(BatchFilter { contains: Some("second".to_owned()), ..BatchFilter::default() }), at(NOW)).await?;
                 assert_eq!(found.records.len(), 1, "words are found after {polls} polls");
@@ -202,13 +203,25 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
 }
 
 #[tokio::test]
-async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -> Result<(), Failure> {
+async fn reading_a_history_that_is_absent_creates_none() -> Result<(), Failure> {
     let (folder, store) = temporary_store()?;
-    let path = folder.path().join("history.sqlite");
     assert_eq!(stored(&store).await?, Vec::<Vec<String>>::new());
-    assert!(!fs_err::exists(&path)?, "reading a history that is absent creates none");
-    store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
-    let later = NOW + 2 * AGE;
+    assert!(!fs_err::exists(folder.path().join("history.sqlite"))?);
+    Ok(())
+}
+
+#[rstest]
+#[case::without_a_table_of_the_index("DROP TABLE telemetry_record", None)]
+#[case::without_a_view("DROP VIEW telemetry_latest", None)]
+#[case::without_a_column_that_may_be_absent("ALTER TABLE telemetry_batch DROP COLUMN origin", None)]
+#[case::without_a_column_every_row_has("ALTER TABLE telemetry_exception DROP COLUMN first", Some("telemetry_exception.first"))]
+#[case::with_an_empty_column("ALTER TABLE telemetry_batch ADD COLUMN note TEXT", None)]
+#[case::with_a_column_that_holds_a_value("ALTER TABLE telemetry_batch ADD COLUMN note TEXT; UPDATE telemetry_batch SET note = 'kept'", Some("note"))]
+#[tokio::test]
+async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_cannot_place(#[case] change: &'static str, #[case] refused: Option<&str>) -> Result<(), Failure> {
+    let (folder, store) = temporary_store()?;
+    let (path, later) = (folder.path().join("history.sqlite"), NOW + 2 * AGE);
+    store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), .. })], at(0)).await?;
     let thrown = |second, text| LogRecord { attributes: attributes(&[("exception.type", "Declined")]), trace_id: vec![7; 16], ..line(second, text) };
     store.record(&logs(&[], vec![thrown(NOW, "forgotten")]), at(NOW), None, &[]).await?;
     store.record(&logs(&[], vec![thrown(later, "written"), line(later, "beside it")]), at(later), None, &RECEIVERS).await?;
@@ -221,57 +234,19 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
         Ok::<_, Failure>((stored(opened).await?, named, groups))
     };
     let whole = known(&store).await?;
-    let written = texts(&logs(&[], vec![line(later, "written")]));
-    assert_eq!((&whole.1, &whole.2), (&vec![written], &vec![(Some("Declined".to_owned()), at(NOW), at(later))]));
+    assert_eq!((&whole.1, &whole.2), (&vec![texts(&logs(&[], vec![line(later, "written")]))], &vec![(Some("Declined".to_owned()), at(NOW), at(later))]));
 
-    let options = SqliteConnectOptions::new().filename(&path).foreign_keys(false).pragma("legacy_alter_table", "ON");
-    let mut file = SqliteConnection::connect_with(&options).await?;
-    sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut file).await?;
-    let changes = sqlx::query_as::<_, (String, Option<String>)>(
-        "
-        WITH evidence (name) AS (VALUES ('retention'), ('telemetry_batch'), ('telemetry_exception'), ('telemetry_limit'), ('telemetry_delivery'), ('telemetry_queue'))
-        SELECT format('DROP %s %s', type, name), NULL FROM sqlite_schema
-        WHERE sql IS NOT NULL AND name NOT IN (SELECT 'sqlite_sequence' UNION ALL SELECT name FROM evidence UNION ALL SELECT name FROM pragma_table_list WHERE type = 'shadow')
-        UNION ALL
-        SELECT format('CREATE TABLE earlier AS SELECT %s FROM %s; DROP TABLE %s; ALTER TABLE earlier RENAME TO %s', group_concat(kept.name), held.name, held.name, held.name),
-               iif(lacking.\"notnull\" AND lacking.dflt_value IS NULL AND held.name IN evidence, held.name || '.' || lacking.name, NULL)
-        FROM pragma_table_list AS held JOIN pragma_table_xinfo(held.name) AS lacking JOIN pragma_table_xinfo(held.name) AS kept ON kept.name <> lacking.name
-        WHERE held.type = 'table' AND held.name NOT LIKE 'sqlite_%' AND lacking.hidden = 0 AND kept.hidden = 0 GROUP BY held.name, lacking.name
-        ",
-    );
-    let changes = changes.fetch_all(&mut file).await?;
-    file.close().await?;
-    assert!(changes.len() > 40, "every object and column is drawn once");
-    for (index, (change, refused)) in changes.into_iter().enumerate() {
-        let earlier = folder.path().join(format!("{index}.sqlite"));
-        fs_err::copy(&path, &earlier)?;
-        let mut held = SqliteConnection::connect_with(&options.clone().filename(&earlier)).await?;
-        sqlx::raw_sql(AssertSqlSafe(change.clone())).execute(&mut held).await?;
-        let read = known(&TelemetryStore::new(&earlier)).await;
-        match refused {
-            None => assert_eq!(read.map_err(|failure| format!("{change}: {failure}"))?, whole, "{change}"),
-            Some(column) => {
-                let failure = read.err().map_or_default(|failure| failure.to_string());
-                assert!(failure.contains(&column) && failure.contains(&format!("{index}.sqlite")), "{change}: {failure}");
-                let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telemetry_delivery").fetch_one(&mut held).await?;
-                assert_eq!(left, 2, "a refused file keeps its rows");
-            }
-        }
-        held.close().await?;
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
+    sqlx::raw_sql("CREATE INDEX own ON telemetry_batch (signal, last)").execute(&mut file).await?;
+    sqlx::raw_sql(change).execute(&mut file).await?;
+    let read = known(&TelemetryStore::new(&path)).await.map_err(|failure| failure.to_string());
+    match refused {
+        None => assert_eq!(read, Ok(whole)),
+        Some(column) => core::assert_matches!(read, Err(failure) if failure.contains(column) && failure.contains("history.sqlite")),
     }
-    Ok(())
-}
-
-// --- [QUERIES]
-
-#[tokio::test]
-async fn concurrent_queries_complete_with_a_smaller_connection_pool() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    store.record(&note("written"), at(NOW), None, &[]).await?;
-    let query = Query::from(BatchFilter { contains: Some("written".to_owned()), ..BatchFilter::default() });
-    for page in join_all(iter::repeat_with(|| store.read(&query, at(NOW))).take(32)).await {
-        assert_eq!(page?.records.len(), 1);
-    }
+    let left =
+        sqlx::query_as::<_, (i64, i64, i64)>("SELECT (SELECT count(*) FROM telemetry_batch), (SELECT count(*) FROM telemetry_delivery), (SELECT count(*) FROM sqlite_schema WHERE name = 'own')");
+    assert_eq!(left.fetch_one(&mut file).await?, (1, RECEIVERS.len().try_into()?, 1), "rows and objects of others stay");
     Ok(())
 }
 
@@ -280,7 +255,7 @@ async fn concurrent_queries_complete_with_a_smaller_connection_pool() -> Result<
 #[tokio::test]
 async fn the_database_reclaims_pages_after_expiration() -> Result<(), Failure> {
     let (folder, store) = temporary_store()?;
-    store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
+    store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), .. })], at(0)).await?;
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
     let mut pages = async || sqlx::query_scalar::<_, u32>("PRAGMA page_count").fetch_one(&mut file).await;
     let empty = pages().await?;

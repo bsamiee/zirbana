@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Kind, Observation, Operation, ProviderError, Replay, Scope, Submission, http::omit_nulls};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Observation, Operation, Ownership, ProviderError, Scope, Submission, http::omit_nulls};
 
 use super::{PROVIDER, observed, state};
 use crate::networks::named;
@@ -50,14 +50,13 @@ impl Kind<Team> for NatGateway {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_nat_gateways", listings: &[("vpc_nat_gateways", &[])], tagged_as: None };
-    const REPLAY: Replay = Replay::Mark;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::None };
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let native = PROVIDER.decode::<NativeGateway>(native)?;
         let (state, failure) = state(native.state);
         let addresses = native.egresses.and_then(|egresses| egresses.public_gateways).into_iter().flatten().filter_map(|gateway| gateway.ipv4).collect();
-        let gateway = Self { state, size: native.size, placements: native.vpcs.unwrap_or_default(), addresses, timeouts: native.timeouts };
+        let gateway = Self { state, size: native.size, placements: native.vpcs.unwrap_or_default(), uplink: None, addresses, timeouts: native.timeouts };
         Ok(Observation { failure, ..observed(&native.id, native.name, Some(native.region), state == State::Active, gateway) })
     }
 

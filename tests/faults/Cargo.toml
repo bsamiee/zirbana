@@ -11,6 +11,10 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "faults"
+path = "main.rs"
+
 [dependencies]
 aws-smithy-runtime-api = { workspace = true, features = ["client"] }
 axum.workspace = true
@@ -19,9 +23,12 @@ futures = { workspace = true, features = ["alloc"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
 proptest.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["codec", "net", "rt"] }
+
+[dev-dependencies]
+proptest = { workspace = true, features = ["attr-macro"] }
+rstest.workspace = true
 
 [lints]
 workspace = true

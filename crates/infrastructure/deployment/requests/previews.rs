@@ -4,10 +4,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::names::Name;
 
-use super::{Reply, declared};
+use super::{Answered, Operation, Reply, Single, declared, operations};
 use crate::DeploymentError;
 use crate::host::{Host, Run};
 use crate::releases::delivery::preview::{self, Summary};
+use crate::releases::rollback;
 use crate::retirement::Applied;
 use crate::retirement::report::Outcome;
 
@@ -20,6 +21,16 @@ pub struct List {
     pub environment: Name,
 }
 
+impl Operation for List {
+    type Answer<'answer> = Single<Listed>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { environment } = self;
+        let previews = declared(lifetime, host, Some(&environment), async |run, document| preview::list(run, document, &environment, host).await).await?;
+        reply.send(&Listed { environment, previews })
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Remove {
@@ -29,11 +40,31 @@ pub struct Remove {
     pub preview: Name,
 }
 
+impl Operation for Remove {
+    type Answer<'answer> = Single<Removed>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { environment, preview } = self;
+        let removed = declared(lifetime, host, Some(&environment), async |run, document| preview::remove(run, document, &environment, &preview, host).await).await?;
+        let (found, pending) = (removed.is_some(), removed.as_ref().is_some_and(Applied::is_partial));
+        let (outcomes, failures) = removed.map_or_default(|Applied { outcomes, failures }| (outcomes, failures));
+        reply.send_partial(Removed { environment, preview, found, pending, outcomes }, |report| Applied { outcomes: report.outcomes, failures }.unresolved())
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Resume {
     #[arg(help = "The environment held at a rollback")]
     pub environment: Name,
+}
+
+impl Operation for Resume {
+    type Answer<'answer> = Single<rollback::Resumed>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        reply.send(&declared(lifetime, host, Some(&self.environment), async |run, document| rollback::resume(run, document, &self.environment, host).await).await?)
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -74,20 +105,10 @@ impl fmt::Display for Removed {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub(super) async fn list(List { environment }: List, lifetime: &Run, host: &Host) -> Result<Listed, DeploymentError> {
-    let previews = declared(lifetime, host, Some(&environment), async |run, document| preview::list(run, document, &environment, host).await).await?;
-    Ok(Listed { environment, previews })
-}
-
-pub(super) async fn remove(Remove { environment, preview }: Remove, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Remove>) -> Result<(), DeploymentError> {
-    let removed = declared(lifetime, host, Some(&environment), async |run, document| preview::remove(run, document, &environment, &preview, host).await).await?;
-    let (found, pending) = (removed.is_some(), removed.as_ref().is_some_and(Applied::is_partial));
-    let (outcomes, failures) = removed.map_or_default(|Applied { outcomes, failures }| (outcomes, failures));
-    reply.send_partial(Removed { environment, preview, found, pending, outcomes }, |report| Applied { outcomes: report.outcomes, failures }.unresolved())
-}
-
-pub(super) async fn resume(Resume { environment }: Resume, lifetime: &Run, host: &Host) -> Result<crate::releases::rollback::Resumed, DeploymentError> {
-    declared(lifetime, host, Some(&environment), async |run, document| crate::releases::rollback::resume(run, document, &environment, host).await).await
+operations! {
+    preview list: Read List, "List the environment's preview releases";
+    preview remove: Replace Remove, "Remove a named preview and its resources";
+    release resume: Change Resume, "Allow delivery to release again after a rollback";
 }

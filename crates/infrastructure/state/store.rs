@@ -1,12 +1,13 @@
 use core::any::Any;
 use core::fmt::{Debug, Display};
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use http::StatusCode;
 use jiff::Timestamp;
-use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, Result, RetryError, UpdateVersion, path::Path};
+use object_store::{Error, GetOptions, ObjectStore, ObjectStoreExt, PutMode, Result, RetryError, UpdateVersion, path::Path};
 use serde::de::DeserializeOwned;
 
 use crate::errors::StateFailure;
@@ -26,34 +27,67 @@ pub struct Stored {
     pub bytes: Bytes,
 }
 
+#[derive(Debug, Clone)]
+pub enum Since {
+    Unchanged,
+    Changed(Option<Stored>),
+}
+
+impl Since {
+    #[must_use]
+    pub fn new(known: Option<&UpdateVersion>, current: Option<Stored>) -> Self { if current.as_ref().map(|stored| &stored.version) == known { Self::Unchanged } else { Self::Changed(current) } }
+}
+
 #[async_trait]
 pub trait Store: Debug + Display + Send + Sync {
     async fn read(&self, key: &Path) -> Result<Option<Stored>>;
+
+    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Since> { Ok(Since::new(known, self.read(key).await?)) }
 
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>>;
 
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>>;
 
+    async fn folders(&self, prefix: &Path) -> Result<BTreeSet<Path>> {
+        let folder = |key: &Path| {
+            let mut names = key.prefix_match(prefix)?;
+            let name = names.next()?;
+            names.next().map(|_| prefix.clone().join(name))
+        };
+        Ok(self.list(prefix).await?.iter().filter_map(folder).collect())
+    }
+
     async fn remove(&self, key: &Path) -> Result<()>;
 
-    async fn hold(&self, _key: &Path) -> Result<Option<Box<dyn Any + Send + Sync>>> { Ok(None) }
+    async fn watch(&self, _prefix: &Path) -> Result<BoxStream<'static, ()>> { Ok(stream::empty().boxed()) }
 
-    async fn is_held(&self, _key: &Path) -> Result<Option<bool>> { Ok(None) }
+    async fn time(&self, trial: &Path) -> Result<Timestamp> {
+        self.write(trial, None, Bytes::new()).await?;
+        let (written, removed) = (self.read(trial).await, self.remove(trial).await);
+        let time = written?.map(|stored| stored.modified).ok_or_else(|| failed("object", "the record that dates it was removed"))?;
+        removed.map(|()| time)
+    }
+
+    fn locks(&self) -> Option<&dyn Locks> { None }
+}
+
+#[async_trait]
+pub trait Locks: Send + Sync {
+    async fn lock(&self, key: &Path) -> Result<Box<dyn Any + Send + Sync>>;
+
+    async fn is_locked(&self, key: &Path) -> Result<bool>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl<T: ObjectStore> Store for T {
-    async fn read(&self, key: &Path) -> Result<Option<Stored>> {
-        match self.get(key).await {
-            Ok(found) => {
-                let version = UpdateVersion { e_tag: found.meta.e_tag.clone(), version: found.meta.version.clone() };
-                let modified = Timestamp::from_millisecond(found.meta.last_modified.timestamp_millis()).map_err(|source| failed("object", source))?;
-                Ok(Some(Stored { version, modified, bytes: found.bytes().await? }))
-            }
-            Err(Error::NotFound { source, .. }) if !source.downcast_ref().is_some_and(missing_container) => Ok(None),
-            Err(source) => Err(source),
+    async fn read(&self, key: &Path) -> Result<Option<Stored>> { fetch(self, key, GetOptions::new()).await }
+
+    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Since> {
+        match fetch(self, key, GetOptions::new().with_if_none_match(known.and_then(|version| version.e_tag.as_deref()))).await {
+            Err(Error::NotModified { .. }) => Ok(Since::Unchanged),
+            current => Ok(Since::new(known, current?)),
         }
     }
 
@@ -68,13 +102,27 @@ impl<T: ObjectStore> Store for T {
         }
     }
 
-    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { ObjectStore::list(self, Some(prefix)).map_ok(|found| found.location).try_collect().await }
+    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { ObjectStore::list(self, Some(prefix)).map_ok(|object| object.location).try_collect().await }
+
+    async fn folders(&self, prefix: &Path) -> Result<BTreeSet<Path>> { Ok(self.list_with_delimiter(Some(prefix)).await?.common_prefixes.into_iter().collect()) }
 
     async fn remove(&self, key: &Path) -> Result<()> {
         match self.delete(key).await {
             Err(Error::NotFound { .. }) => Ok(()),
             removed => removed,
         }
+    }
+}
+
+async fn fetch(store: &impl ObjectStore, key: &Path, options: GetOptions) -> Result<Option<Stored>> {
+    match store.get_opts(key, options).await {
+        Ok(object) => {
+            let version = UpdateVersion { e_tag: object.meta.e_tag.clone(), version: object.meta.version.clone() };
+            let modified = Timestamp::from_millisecond(object.meta.last_modified.timestamp_millis()).map_err(|source| failed("object", source))?;
+            Ok(Some(Stored { version, modified, bytes: object.bytes().await? }))
+        }
+        Err(Error::NotFound { source, .. }) if !source.downcast_ref().is_some_and(missing_container) => Ok(None),
+        Err(source) => Err(source),
     }
 }
 
@@ -85,7 +133,7 @@ pub async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVe
         Err(source) => Some(source),
     };
     match store.read(key).await {
-        Ok(Some(found)) if Some(&found.version) != at => Ok((found.bytes == *bytes).then_some(found.version)),
+        Ok(Some(stored)) if Some(&stored.version) != at => Ok((stored.bytes == *bytes).then_some(stored.version)),
         Ok(None) if at.is_some() && refused.is_none() => Ok(None),
         unchanged => Err(refused.or(unchanged.err()).unwrap_or_else(|| {
             let source = "the store refused this write, and nobody else changed the record. Look for a lock, a lease or a retention rule on it".into();
@@ -94,10 +142,21 @@ pub async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVe
     }
 }
 
+pub(crate) async fn require_conditional_writes(store: &dyn Store, key: &Path, at: &UpdateVersion, [first, second]: [Bytes; 2]) -> Result<(), StateFailure> {
+    let recreated = match write_confirmed(store, key, None, &first).await? {
+        Some(_) => write_confirmed(store, key, None, &second).await?,
+        None => None,
+    };
+    write_confirmed(store, key, Some(at), &first).await?;
+    let stale = write_confirmed(store, key, Some(at), &second).await?;
+    recreated.or(stale).map_or(Ok(()), |_| Err(StateFailure::Unconditional { store: store.to_string() }))
+}
+
 pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: &[u8]) -> Result<T, StateFailure> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut input).map_err(|source| StateFailure::unread(store, key, source))?;
-    input.end().map_err(|source| StateFailure::unread(store, key, source))?;
+    let unread = |source: Box<dyn core::error::Error + Send + Sync>| StateFailure::unread(format_args!("`{key}` of {store}"), source);
+    let value = serde_path_to_error::deserialize(&mut input).map_err(|source| unread(source.into()))?;
+    input.end().map_err(|source| unread(source.into()))?;
     Ok(value)
 }
 

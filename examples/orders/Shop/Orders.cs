@@ -1,3 +1,4 @@
+using Messaging;
 using Npgsql;
 using Zirbana;
 using Zirbana.ShopApp;
@@ -8,14 +9,15 @@ namespace Shop;
 
 public sealed class Orders(NpgsqlDataSource source, IJobSender<ReceiptsMessage> receipts)
 {
-    public async Task PlaceAsync(string id, long cents, CancellationToken cancellationToken = default)
+    public async Task<Guid> PlaceAsync(string id, long cents, CancellationToken cancellationToken = default)
     {
         await using NpgsqlConnection connection = await source.OpenConnectionAsync(cancellationToken);
         await using NpgsqlTransaction transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using NpgsqlCommand insert = new("INSERT INTO orders (id, cents) VALUES ($1, $2)", connection, transaction) { Parameters = { new() { Value = id }, new() { Value = cents } } };
         await insert.ExecuteNonQueryAsync(cancellationToken);
-        await receipts.SendAsync(connection, new() { Order = id, Cents = cents }, new() { Key = id }, cancellationToken: cancellationToken);
+        Guid job = await receipts.SendOnceAsync(transaction, id, new() { Order = id, Cents = cents }, TimeSpan.FromDays(1), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        return job;
     }
 
     public async Task<Guid?> FindReceiptAsync(string id, CancellationToken cancellationToken = default)
@@ -36,10 +38,7 @@ public sealed class Receipts(NpgsqlDataSource source, Engine engine, IJobReceive
         await using NpgsqlConnection connection = await source.OpenConnectionAsync(cancellationToken);
         await job.CompleteInTransactionAsync(connection, async transaction =>
         {
-            await using NpgsqlCommand update = new("UPDATE orders SET receipt = $2 WHERE id = $1", connection, (NpgsqlTransaction)transaction)
-            {
-                Parameters = { new() { Value = job.Payload.Order }, new() { Value = Guid.Parse(job.Id) } },
-            };
+            await using NpgsqlCommand update = new("UPDATE orders SET receipt = $2 WHERE id = $1", connection, (NpgsqlTransaction)transaction) { Parameters = { new() { Value = job.Payload.Order }, new() { Value = Guid.Parse(job.Id) } } };
             await update.ExecuteNonQueryAsync(cancellationToken);
         });
     }

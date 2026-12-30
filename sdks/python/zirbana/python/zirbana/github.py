@@ -4,38 +4,35 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import TypedDict
 from zirbana._values import Declaration, build
-import zirbana
-
-lazy from typing import NotRequired
+lazy import zirbana
+lazy from typing import NotRequired, TypedDict
 
 __all__ = ["Cron", "Delivery", "EngineRelease", "PreviewPolicy", "Repository", "delivery"]
-
 
 
 type Cron = str
 """Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`."""
 
 
-class EngineRelease(TypedDict):
+class EngineRelease(TypedDict, closed=True):
     repository: Repository
     """GitHub repository that publishes the engine release."""
-    run: NotRequired[int]
-    """GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets."""
     version: str
     """Exact engine version, without the release tag's `v` prefix."""
+    run: NotRequired[int]
+    """GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets."""
 
 
-class PreviewPolicy(TypedDict):
-    applicationSecrets: NotRequired[zirbana.SecretSource]
-    """Application secret source for previews. Keys are scoped to each preview's environment name."""
-    data: NotRequired[zirbana.Environment]
-    """Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds."""
+class PreviewPolicy(TypedDict, closed=True):
     environment: zirbana.Environment
     """Named environment to use as the preview template."""
     lifetime: zirbana.Duration
     """Maximum lifetime from pull request creation."""
+    applicationSecrets: NotRequired[zirbana.SecretSource]
+    """Application secret source for previews. Keys are scoped to each preview's environment name."""
+    data: NotRequired[zirbana.Environment]
+    """Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds."""
     schedules: NotRequired[bool]
     """Run the schedules of processes and queues in previews that start from `data`. Defaults to `False`, so no preview repeats what the original does by the clock."""
 

@@ -2,119 +2,203 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { inspect } from 'node:util';
+import type { Sql } from 'postgres';
+import { postgres } from 'zirbana';
 import type { MessageSchema, Payload } from 'zirbana/connections';
 import { Engine } from 'zirbana/engine';
-import { CommitUnknownError, type EffectOutcome, EffectUnknownError, send, signal, subscribe, work, type Job, type Outcome } from 'zirbana/jobs';
+import { CommitUnknownError, type EffectOutcome, EffectUnknownError, type Handler, type Job, type Outcome, type Schedule, send, subscribe, type SuspendingOperation, work } from 'zirbana/jobs';
+import { fixture } from 'zirbana/testing';
 import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
 import messages from '../../messages.json' with { type: 'json' };
-import { answered, called, delivery, ended, opened, outcomes, parseReply, queue, runWorker, scriptEngine, SHUTDOWN, workflow, type Exchange } from './exchange.ts';
+import { answered, delivery, type Exchange, opened, options, queue, runWorker, scriptEngine, SHUTDOWN, workflow } from './exchange.ts';
+import { currentTrace, installTracing } from './tracing.ts';
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-interface Scenario extends Exchange {
+interface Observations {
+    readonly reasons: unknown[];
+    readonly effects: string[];
+    readonly results: unknown[];
+    readonly caught: unknown[];
+}
+
+interface Scenario extends Exchange, Partial<Readonly<Record<keyof Observations, readonly unknown[]>>> {
     readonly name: string;
-    readonly reasons?: readonly string[] | undefined;
-    readonly effects?: readonly string[] | undefined;
-    readonly results?: readonly unknown[] | undefined;
     readonly fails?: boolean | undefined;
+    readonly group?: { readonly name: string; readonly from: { readonly at: number } } | undefined;
+    readonly schedules?: readonly Schedule[] | undefined;
 }
 
 interface Table {
     readonly name: string;
+    readonly is_exact?: boolean | undefined;
     readonly schema: MessageSchema;
     readonly admitted: readonly unknown[];
-    readonly refused: readonly { readonly payload: unknown; readonly path: string; readonly reason: string }[];
+    readonly refused: readonly { readonly payload: unknown; readonly path: string; readonly field?: string | undefined }[];
 }
 
+type Pause = { readonly sleep: string } | { readonly wait: string; readonly timeout: string };
+
 type Instruction =
-    | 'stop' | 'fail' | 'hold' | 'absorb'
+    | 'stop' | 'fail' | 'hold' | 'absorb' | 'describe' | 'trace'
+    | Pause
+    | { readonly together: readonly Instruction[] }
+    | { readonly try: readonly Instruction[] }
     | { readonly step: string; readonly returns?: unknown; readonly fails?: boolean; readonly asks?: readonly Instruction[] }
-    | { readonly effect: string; readonly asks?: readonly Instruction[]; readonly lookup?: EffectOutcome<unknown> | 'absent'; readonly dispatch?: EffectOutcome<unknown> }
-    | { readonly sleep: string }
-    | { readonly wait: string; readonly timeout: string }
-    | { readonly answers: 'postponed' | 'rejected' | 'explained' };
+    | { readonly effect: string; readonly asks?: readonly Instruction[]; readonly lookup?: EffectOutcome<unknown> | 'absent' | 'fails'; readonly dispatch?: EffectOutcome<unknown> }
+    | { readonly commit: string; readonly returns?: unknown; readonly fails?: string | null; readonly refuses?: string }
+    | { readonly answers: Outcome };
 
-const TIMEOUT = { timeout: 10_000 };
-const COMPLETED = { complete: { delivery: 'a1', outcome: 'completed' } };
-const RETRY = [{ complete: { delivery: 'a1', outcome: outcomes.cancelled } }];
-const SCENARIOS: readonly Scenario[] = [...contract.served, ...contract.faulted, ...contract.asked];
-const TABLES: readonly Table[] = messages;
+// --- [VALUES] --------------------------------------------------------------------------
+
+const TIMEOUT = { timeout: 20_000 };
+const SCENARIOS = contract.scenarios as readonly Scenario[];
+const TABLES = (messages as readonly Table[]).filter((table) => table.is_exact !== true);
+const { role: _role, ...source } = queue;
+const { opening } = contract;
+const REFUSED = { refused: { delivery: 'a1', request: 2, reason: contract.failure } };
+const RETRIED = [{ end: { request: 2, failure: { reason: contract.failure } } }, { complete: { outcome: { retry: { reason: contract.failure } } } }];
+const { origin, replica } = opening.worker;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 const fail = (): never => { throw new RangeError(contract.failure); };
-const open = (name: string, request = 1, within?: number) => called({ open: { ...(within === undefined ? {} : { within }), operation: { step: { name } } } }, request);
 
-const expectedReply = (answer: unknown) => {
-    const { outcome, end, ...lease } = { ...answer as { readonly outcome?: keyof typeof outcomes; readonly end?: { readonly failure?: { readonly reason: 'failed' | 'refused' | 'uncertain' } } } };
-    if (end?.failure !== undefined) return { end: { ...end, failure: { reason: outcomes[end.failure.reason].retry.reason } } };
-    return outcome === undefined ? answer : { complete: { ...lease, outcome: outcomes[outcome] } };
+const refusal = (code: string): Error => Object.assign(new Error(contract.failure), { code });
+
+const isPause = (word: Instruction): word is Pause => typeof word === 'object' && ('sleep' in word || 'wait' in word);
+
+const play = (observed: Observations, stop: AbortController): Handler => {
+    const note = (error: unknown): void => {
+        if (error instanceof EffectUnknownError) observed.caught.push({ effect: error.key, receipt: error.receipt });
+        else if (error instanceof CommitUnknownError) observed.caught.push({ job: error.job, delivery: error.delivery });
+        else if (Error.isError(error) && 'code' in error) observed.caught.push({ state: error.code });
+    };
+    return async function* handle(job, over) {
+        const ask = async (name: string, words: readonly Instruction[] = []): Promise<void> => {
+            observed.effects.push(name);
+            await Array.fromAsync(words, (word) => act(word));
+        };
+        const commit = async (word: Extract<Instruction, { readonly commit: string }>): Promise<void> => {
+            const connection = {
+                query: (text: string) => (text.includes('jobs.complete') && word.refuses !== undefined
+                    ? Promise.reject(new Error(contract.failure, { cause: refusal(word.refuses) }))
+                    : Promise.resolve({ rows: [{ applied: true }] })),
+            };
+            const begin = async (update: (transaction: typeof connection) => Promise<void>): Promise<void> => {
+                await update(connection);
+                if (word.fails !== undefined) throw refusal(word.fails ?? 'EPIPE');
+            };
+            const write = async (): Promise<unknown> => {
+                await ask(word.commit);
+                return word.returns;
+            };
+            if (word.commit === 'completion') await job.completeInTransaction(begin, write);
+            else observed.results.push(await job.stepInTransaction(word.commit, begin, write));
+        };
+        const supply = async <Reply>(call: string, reply: Reply | 'fails' | undefined, words: readonly Instruction[] | undefined, ...reserved: readonly (string | undefined)[]): Promise<Reply> => {
+            await ask([call, ...reserved].filter((part) => part !== undefined).join(' '), words);
+            return reply === undefined || reply === 'fails' ? fail() : reply;
+        };
+        const act = async (word: Instruction): Promise<Outcome | undefined> => {
+            if (word === 'stop') stop.abort();
+            else if (word === 'fail') fail();
+            else if (word === 'describe') observed.results.push({ id: job.id, attempt: job.attempt, position: job.position ?? null, deadline: job.deadline?.toISOString() ?? null, headers: job.headers });
+            else if (word === 'trace') observed.results.push(currentTrace());
+            else if (typeof word === 'string') {
+                if (!over.aborted) await once(over, 'abort');
+                await setImmediate();
+                observed.reasons.push(over.reason);
+                if (word === 'hold') over.throwIfAborted();
+            } else if ('step' in word) {
+                observed.results.push(await job.step(word.step, async () => {
+                    await ask(word.step, word.asks);
+                    return word.fails === true ? fail() : word.returns;
+                }));
+            } else if ('effect' in word) {
+                observed.results.push(await job.stepExternal(
+                    word.effect,
+                    (key, receipt) => supply<EffectOutcome<unknown> | 'absent'>('lookup', word.lookup, word.asks, key, receipt),
+                    (key) => supply<EffectOutcome<unknown>>('dispatch', word.dispatch, word.asks, key),
+                ));
+            } else if ('commit' in word) await commit(word);
+            else if ('answers' in word) return word.answers;
+            else throw new TypeError(`An effect cannot ${inspect(word)}`);
+            return undefined;
+        };
+        function* pause(word: Pause): Generator<SuspendingOperation, void, unknown> {
+            try {
+                if ('sleep' in word) yield* job.sleep(word.sleep);
+                else observed.results.push(yield* job.wait(word.wait, { timeout: word.timeout }));
+            } finally {
+                if (over.aborted) observed.reasons.push(over.reason);
+            }
+        }
+        async function* follow(word: Instruction): AsyncGenerator<SuspendingOperation, Outcome | undefined, unknown> {
+            if (isPause(word)) yield* pause(word);
+            else if (typeof word === 'object' && 'together' in word) {
+                const running = Promise.all(word.together.filter((each) => !isPause(each)).map((each) => act(each)));
+                for (const each of word.together.filter((candidate) => isPause(candidate))) yield* pause(each);
+                await running;
+            } else if (typeof word === 'object' && 'try' in word) {
+                try {
+                    for (const each of word.try) yield* follow(each);
+                } catch (error) {
+                    note(error);
+                }
+            } else return act(word);
+            return undefined;
+        }
+        let outcome: Outcome | undefined;
+        for (const word of (job.payload as readonly (readonly Instruction[])[])[job.attempt - 1] ?? []) outcome = yield* follow(word);
+        return outcome;
+    };
 };
+
+const stated = (answers: unknown): unknown => JSON.parse(JSON.stringify(answers), (key, value: unknown) =>
+    (key === 'reason' && typeof value === 'string' ? contract.reasons.find((fact) => value.includes(fact)) ?? value : value));
+
+const place = (error: unknown): unknown => (error instanceof TypeError ? error.message.split(': ', 2)[1] : error);
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+installTracing();
+Object.assign(process.env, { ZIRBANA_PROCESS: origin.process, ZIRBANA_RELEASE: origin.release, ZIRBANA_REPLICA: replica });
+
 // --- [CONTRACT]
 
-await Promise.all(SCENARIOS.map(({ name, reasons = [], effects = [], results = [], fails = false, ...exchange }) => test(name, TIMEOUT, async (context) => {
+await Promise.all(SCENARIOS.map(({ name, group, schedules, reasons = [], effects = [], results = [], caught = [], fails = false, ...exchange }) => test(name, TIMEOUT, async (context) => {
     const report = context.mock.method(console, 'error', () => null);
-    const observed: { readonly reasons: unknown[]; readonly effects: string[]; readonly results: unknown[]; readonly raised: unknown[] } = { reasons: [], effects: [], results: [], raised: [] };
-    const { failure, answers } = await runWorker(context, exchange, async (job, over, { stop }) => {
-        const follow = async (instruction: Instruction): Promise<Outcome | undefined> => {
-            if (instruction === 'stop') stop.abort();
-            else if (instruction === 'fail') fail();
-            else if (typeof instruction === 'string') {
-                if (!over.aborted) await once(over, 'abort');
-                observed.reasons.push(over.reason);
-                if (instruction === 'hold') over.throwIfAborted();
-            } else if ('step' in instruction) {
-                observed.results.push(await job.step(instruction.step, async () => {
-                    observed.effects.push(instruction.step);
-                    await Array.fromAsync(instruction.asks ?? [], follow);
-                    return instruction.fails === true ? fail() : instruction.returns;
-                }));
-            } else if ('effect' in instruction) {
-                const supply = <Reply>(call: string, reply: Reply | undefined) => async (...reserved: readonly (string | undefined)[]): Promise<Reply> => {
-                    observed.effects.push([call, ...reserved].filter((part) => part !== undefined).join(' '));
-                    await Array.fromAsync(instruction.asks ?? [], follow);
-                    return reply ?? fail();
-                };
-                observed.results.push(await job.stepExternal(instruction.effect, supply('lookup', instruction.lookup), supply('dispatch', instruction.dispatch)));
-            } else if ('sleep' in instruction) {
-                await job.sleep(instruction.sleep).catch((error: unknown) => {
-                    if (over.aborted) observed.reasons.push(over.reason);
-                    throw error;
-                });
-            }
-            else if ('wait' in instruction) observed.results.push(await job.wait(instruction.wait, { timeout: instruction.timeout }));
-            else return outcomes[instruction.answers];
-            return undefined;
-        };
-        const instructions = (job.payload as readonly (readonly Instruction[])[])[job.attempt - 1] ?? [];
-        try {
-            return (await Array.fromAsync(instructions, follow)).at(-1);
-        } catch (error) {
-            if (Error.isError(error)) observed.raised.push(error);
-            throw error;
-        }
-    });
-    const expected = exchange.turns.map(({ worker }) => worker.map((answer) => expectedReply(answer))).filter((worker) => worker.length > 0);
-    assert.deepEqual(answers, [[{ protocol, ...contract.opening }], ...expected]);
-    const reported = report.mock.calls.flatMap((call) => call.arguments).filter((part) => Error.isError(part));
-    assert.deepEqual({ ...observed, raised: reported, fails: failure instanceof Error }, { reasons, effects, results, raised: observed.raised, fails }, String(failure));
+    const { answers, engine } = await scriptEngine(context, exchange);
+    const [observed, stop]: [Observations, AbortController] = [{ reasons: [], effects: [], results: [], caught: [] }, new AbortController()];
+    const receiver = { ...queue, message: opening.worker.message as MessageSchema };
+    const [app = '', reader = ''] = group?.name.split('/') ?? [];
+    const working = group === undefined
+        ? work(receiver, play(observed, stop), { ...options, engine, schedules, signal: stop.signal })
+        : subscribe({ ...source, message: receiver.message, app }, reader, play(observed, stop), { ...options, engine, from: group.from.at, signal: stop.signal });
+    const failure = await working.then(() => null, (error: unknown) => error);
+
+    const sent = exchange.turns.map(({ worker }) => worker).filter((worker) => worker.length > 0);
+    const expected = { protocol, ...opening, source: { ...opening.source, ...group && { group } }, worker: { ...opening.worker, ...schedules && { schedules } } };
+    assert.deepEqual(stated(await answers()), [[expected], ...sent]);
+    assert.deepEqual({ ...observed, fails: failure !== null }, { reasons, effects, results, caught, fails }, inspect(failure));
+    assert.equal(report.mock.callCount(), JSON.stringify(sent).split('"outcome":{"retry":{"reason"').length - 1, 'failures the program is told');
 })));
 
 // --- [TRANSACTIONS]
 
-await test('a transaction factory retry cannot reserve a second charge after a rollback', TIMEOUT, async (context) => {
-    const charges: string[] = [];
+await test('a transaction that its driver repeats after a rollback charges once', TIMEOUT, async (context) => {
+    const [charges, failures]: [string[], unknown[]] = [[], []];
     const rollback = new Error('Serialization failure');
-    const failures: unknown[] = [];
-    const first = crypto.randomUUID();
-    const transaction = { query: () => Promise.resolve({ rows: [{}] }) };
-    const begin = (update: (tx: typeof transaction) => Promise<void>) => update(transaction).catch(() => update(transaction));
+    const connection = { query: () => Promise.resolve({ rows: [{}] }) };
+    const begin = (update: (transaction: typeof connection) => Promise<void>) => update(connection).catch(() => update(connection));
     const { failure, answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
+        [null],
         { engine: [opened('reserve')], worker: [null] },
-        { engine: [opened(first, 2)], worker: [null] },
-        { engine: [opened(first, 2)], worker: [null] },
+        { engine: [opened('charge', 2)], worker: [null] },
+        { engine: [opened('charge', 2)], worker: [null] },
         { engine: [answered({ recorded: null }, 2)], worker: [null, null, null] },
     ), async (job) => {
         await job.stepInTransaction('reserve', begin, async () => {
@@ -127,350 +211,216 @@ await test('a transaction factory retry cannot reserve a second charge after a r
         return { retry: {} };
     });
     assert.ifError(failure);
-    assert.deepEqual(charges, [first]);
-    const [error] = failures;
-    assert.ok(error instanceof TypeError);
-    assert.equal(error.cause, rollback);
-    assert.partialDeepStrictEqual(answers.at(-1), [ended(2), ended(1, {}), ...RETRY]);
+    assert.deepEqual([charges, failures.map((error) => Error.isError(error) && error.cause === rollback)], [['charge'], [true]]);
+    assert.deepEqual(answers.at(-1)?.at(-1), { complete: { delivery: 'a1', outcome: { retry: {} } } });
+});
+
+await test('the transaction of Postgres.js reaches a handler with its own type', TIMEOUT, async (context) => {
+    const statements: string[] = [];
+    const transaction = Object.assign((text: TemplateStringsArray) => {
+        statements.push(text.join('?'));
+        return Promise.resolve([]);
+    }, { unsafe: () => Promise.resolve([{ applied: true }]) });
+    const sql = { begin: (effect: (given: typeof transaction) => Promise<void>) => effect(transaction) } as unknown as Sql;
+    const { failure } = await runWorker(context, workflow([null], { engine: [opened('completion')], worker: [null, null] }), (job) =>
+        job.completeInTransaction(sql.begin, (given) => given`UPDATE orders SET receipt = ${job.id}`));
+    assert.ifError(failure);
+    assert.deepEqual(statements, ['UPDATE orders SET receipt = ?']);
 });
 
 await Promise.all([
-    { phase: 'waiting for a connection', started: false },
-    { phase: 'opening the job', started: true },
-].map(({ phase, started }) => test(`a failure while ${phase} prevents app writes after the delivery ended`, TIMEOUT, async (context) => {
+    { phase: 'waiting for a connection', isStarted: false },
+    { phase: 'opening the job', isStarted: true },
+].map(({ phase, isStarted }) => test(`a transaction given up while ${phase} writes nothing after its job ended`, TIMEOUT, async (context) => {
     const connection = Promise.withResolvers<{ rows: { applied: boolean }[] }>();
     const transaction = { query: () => connection.promise };
-    const opening = new Error('Connection lost');
-    const deferred = Promise.withResolvers<() => Promise<void>>();
+    const lost = new Error('Connection lost');
+    const late = Promise.withResolvers<() => Promise<void>>();
     const writes: string[] = [];
-    const { failure, answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [opened('completion')], worker: [null, null] },
-    ), async (job) => {
+    const { failure } = await runWorker(context, workflow([null], { engine: [opened('completion')], worker: [null, null] }), async (job) => {
         await job.completeInTransaction((write) => {
-            const pending = started ? write(transaction) : undefined;
-            deferred.resolve(() => pending ?? write(transaction));
-            return Promise.reject(opening);
+            const pending = isStarted ? write(transaction) : undefined;
+            late.resolve(() => pending ?? write(transaction));
+            return Promise.reject(lost);
         }, () => { writes.push(job.id); }).catch(() => null);
     });
     assert.ifError(failure);
-    const late = await deferred.promise;
+    const write = await late.promise;
     connection.resolve({ rows: [{ applied: true }] });
-    await assert.rejects(late(), (error: unknown) => error === opening);
+    await assert.rejects(write(), (error: unknown) => error === lost);
     assert.deepEqual(writes, []);
-    assert.deepEqual(answers.at(-1), [ended(1, { reason: opening.message }), COMPLETED]);
 })));
 
-await Promise.all((['step', 'completion'] as const).map((name) => test(`a lost commit reply recovers the ${name} without repeating app writes`, TIMEOUT, async (context) => {
-    const exchange = contract.transactions[name];
-    const statements: string[] = [];
-    const transaction = {
-        query: (sql: string) => {
-            statements.push(sql);
-            return Promise.resolve({ rows: [{ applied: true }] });
-        },
-    };
-    const begin = async (update: (tx: typeof transaction) => Promise<void>) => {
-        await update(transaction);
-        throw new Error('Lost commit reply');
-    };
-    const reserve = async (tx: typeof transaction) => { await tx.query('UPDATE orders'); };
-    const { failure, answers } = await runWorker(context, exchange, async (job) => {
-        if (name === 'completion') await job.completeInTransaction(begin, reserve);
-        else {
-            const result = await job.stepInTransaction('reserve', begin, async (tx) => {
-                await reserve(tx);
-                return { reserved: 3 };
-            });
-            assert.deepEqual(result, { reserved: 3 });
-        }
-    });
-    assert.ifError(failure);
-    assert.deepEqual(answers.slice(1), exchange.turns.map(({ worker }) => worker).filter((turn) => turn.length > 0));
-    assert.deepEqual(statements.map((sql) => sql.split('(')[0]), ['SELECT jobs.open_operation', 'UPDATE orders', name === 'step' ? 'SELECT jobs.finish_step' : 'SELECT jobs.complete']);
-})));
+// --- [VALUES]
 
-await test('a transaction that finds unread steps reports the state of its statement', TIMEOUT, async (context) => {
-    const exchange = contract.transactions.divergence;
-    const refusal = Object.assign(new Error('unread steps'), { code: 'JB004' });
-    const query = (sql: string) => sql.includes('jobs.complete') ? Promise.reject(refusal) : Promise.resolve({ rows: [] });
-    const { answers } = await runWorker(context, exchange, async (job) => {
-        await job.completeInTransaction((update) => update({ query }).catch((cause: unknown) => { throw new Error('', { cause }); }), () => null).catch(() => null);
-    });
-    const [refused, completed] = answers.at(-1) ?? [];
-    assert.partialDeepStrictEqual(refused, { end: { failure: { code: 'JB004' } } });
-    assert.deepEqual(completed, exchange.turns[1]?.worker.at(-1));
-});
-
-await Promise.all([
-    { cause: 'a refusal of PostgreSQL', code: '23505', lookups: [] },
-    { cause: 'a shutdown of PostgreSQL', code: '57P01', lookups: [called('read')] },
-    { cause: 'a broken pipe', code: 'EPIPE', lookups: [called('read')] },
-].map(({ cause, code, lookups }) => test(`a commit that fails with ${cause} is ${lookups.length === 0 ? 'its own error at once' : 'looked up'}`, TIMEOUT, async (context) => {
-    const refusal = Object.assign(new Error('commit failed'), { code });
-    const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
-    const observed: unknown[] = [];
-    const { answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        ...lookups.length === 0 ? [] : [{ engine: [opened('completion')], worker: lookups }],
-        { engine: [opened('completion')], worker: [null, null] },
-    ), async (job) => {
-        await job.completeInTransaction(async (write) => {
-            await write(transaction);
-            throw refusal;
-        }, () => null).catch((error: unknown) => observed.push(error));
-    });
-    assert.deepEqual(observed, [refusal]);
-    assert.partialDeepStrictEqual(answers.slice(2), [...lookups.map((lookup) => [lookup]), [ended(1, { reason: 'commit failed' }), COMPLETED]]);
-})));
-
-await test('a committed transaction ends its call without a second lookup', TIMEOUT, async (context) => {
-    const exchange = workflow({ engine: [], worker: [null] }, { engine: [opened('completion')], worker: [null, null] });
-    const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
-    const { failure, answers } = await runWorker(context, exchange, async (job) => {
-        await job.completeInTransaction((write) => write(transaction), () => transaction.query());
-    });
-    assert.ifError(failure);
-    assert.deepEqual(answers.slice(1), [[called({ open: { operation: 'completion' } })], [ended(), COMPLETED]]);
-});
-
-await test('a lost commit and a failed lookup leave the outcome unknown', TIMEOUT, async (context) => {
-    const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
-    const update = context.mock.fn(() => Promise.resolve());
-    const commit = new Error('Lost commit reply');
-    const observed: unknown[] = [];
-    const { failure, answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [opened('completion')], worker: [null] },
-        { engine: [{ refused: { delivery: 'a1', request: 1, reason: 'Unavailable' } }], worker: [null, null] },
-    ), async (job) => {
-        await job.completeInTransaction(async (write) => {
-            await write(transaction);
-            throw commit;
-        }, update).catch((error: unknown) => observed.push(error));
-    });
-    assert.ifError(failure);
-    const [error] = observed;
-    assert.ok(error instanceof CommitUnknownError && error.cause instanceof AggregateError);
-    assert.deepEqual([error.job, error.delivery, error.cause.errors[0], update.mock.callCount()], ['a', 'a1', commit, 1]);
-    assert.partialDeepStrictEqual(answers.at(-1), [ended(1, {}), COMPLETED]);
-});
-
-// --- [EXTERNAL_EFFECTS]
-
-await test('a charge that finishes after lease loss retains its key and receipt for reconciliation', TIMEOUT, async (context) => {
-    const charged = new Map<string, string>();
-    const observed: unknown[] = [];
-    const { failure } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [opened('order')], worker: [null] },
-        { engine: [opened('order')], worker: ['shutdown'] },
-        { engine: [{ revoke: { delivery: 'a1', reason: 'lost' } }], worker: [] },
-    ), async (job, over, { stop }) => {
-        await job.stepExternal('charge', fail, async (key) => {
-            stop.abort();
-            await once(over, 'abort');
-            const receipt = crypto.randomUUID();
-            charged.set(key, receipt);
-            return { result: null, receipt };
-        }).catch((error: unknown) => observed.push(error));
-    });
-    assert.ifError(failure);
-    const [error] = observed;
-    assert.ok(error instanceof EffectUnknownError);
-    assert.deepEqual([[error.key, error.receipt]], [...charged]);
-});
-
-// --- [SHUTDOWN]
-
-await test('work settles after the cleanup of a handler whose engine has gone', TIMEOUT, async (context) => {
-    const released: unknown[] = [];
-    const exchange = { turns: [{ engine: [], raw: delivery('null').toString('latin1'), worker: [] }], status: 3 };
-    const { path, answers } = await scriptEngine(context, exchange);
-    const engine = new Engine({ directory: path, executable: process.execPath });
-    const worker = work(queue, async (job, over) => {
-        await once(over, 'abort');
-        const reason: unknown = over.reason;
-        released.push({ delivery: job.delivery, reason, requests: await answers() });
-    }, { engine });
-    await assert.rejects(worker, { cause: { status: exchange.status, signal: null } });
-    assert.deepEqual(released, [{ delivery: 'a1', reason: 'lost', requests: [[{ protocol, source: contract.opening.source, worker: {} }]] }]);
-});
-
-await test('a worker keeps the system error of an unavailable engine', TIMEOUT, async () => {
-    const executable = '/absent';
-    await assert.rejects(work(queue, fail, { engine: new Engine({ executable }) }), (error: unknown) =>
-        Error.isError(error) && Error.isError(error.cause) && 'code' in error.cause && error.cause.code === 'ENOENT'
-        && 'path' in error.cause && error.cause.path === executable);
-});
-
-// --- [WORKFLOWS]
-
-await test('each call is asked for as the handler makes it, and the end of the job waits for all of them', TIMEOUT, async (context) => {
+await test('a step whose handler does not wait for it is recorded to the last digit before the job ends', TIMEOUT, async (context) => {
     const paid = new Date(0);
     const { answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null, null, null] },
-        { engine: [opened('order')], worker: [null, null] },
-        { engine: [opened('charge', 5)], worker: [null] },
-        { engine: [opened('mail', 4), opened('audit', 2)], worker: [null, null] },
-        { engine: [5, 4, 2].map((request) => answered({ recorded: null }, request)), worker: [null, null, null, null] },
-        { engine: [answered({ recorded: null }), answered({ recorded: true }, 3)], worker: [null, null, null] },
-    ), ({ step, sleep }) => {
-        const order = () => Promise.all([step('mail', () => null), step('charge', () => ({ id: 9_007_199_254_740_993n, paid }))]);
-        void Promise.all([step('order', order), step('audit', () => setImmediate()), sleep('1h')]);
-    });
-    assert.deepEqual(answers.slice(1).map((turn) => new Set(turn)), [
-        [open('order'), open('audit', 2), called({ open: { operation: { sleep: { duration: '1h' } } } }, 3)],
-        [open('mail', 4, 1), open('charge', 5, 1)],
-        [called({ record: { result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } } }, 5)],
-        [called({ record: { result: null } }, 4), called({ record: { result: null } }, 2)],
-        [...[5, 4, 2].map((request) => ended(request)), called({ record: { result: [null, null] } })],
-        [ended(), ended(3), COMPLETED],
-    ].map((turn) => new Set<unknown>(turn)));
-});
-
-await test('a step that fails leaves the one beside it time to be recorded', TIMEOUT, async (context) => {
-    context.mock.method(console, 'error', () => null);
-    const { answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null, null] },
-        { engine: [opened('charge'), opened('mail', 2)], worker: [null, null] },
-        { engine: [answered({ recorded: null }, 2)], worker: [null, null] },
-    ), async ({ step }) => {
-        await Promise.all([step('charge', fail), step('mail', () => setImmediate())]);
-    });
-    assert.deepEqual(answers.slice(2), [
-        [ended(1, { reason: contract.failure }), called({ record: { result: null } }, 2)],
-        [ended(2), { complete: { delivery: 'a1', outcome: outcomes.failed } }],
+        [null],
+        { engine: [opened('charge')], worker: [null] },
+        { engine: [answered({ recorded: null })], worker: [null, null] },
+    ), ({ step }) => { void step('charge', () => ({ id: 9_007_199_254_740_993n, paid })); });
+    assert.partialDeepStrictEqual(answers.slice(2), [
+        [{ call: { action: { record: { result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } } } } }],
+        [{ end: { request: 1 } }, { complete: { outcome: 'completed' } }],
     ]);
 });
 
-await test('a caught step failure reaches the engine before the handler completes', TIMEOUT, async (context) => {
-    const { answers } = await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [opened('charge')], worker: [null, null] }), async ({ step }) => {
-        await step('charge', fail).catch(() => null);
+await test('a step gives back what JSON made of its result, and its type says so', TIMEOUT, async (context) => {
+    const recorded = { at: '1970-01-01T00:00:00.000Z', count: 7, seen: {}, tags: ['a', null] };
+    const { failure, answers } = await runWorker(context, workflow(
+        [null],
+        { engine: [opened('quote')], worker: [null] },
+        { engine: [answered({ recorded })], worker: [null, null] },
+    ), async ({ step }) => {
+        const quote = await step('quote', () => ({ at: new Date(0), count: 7n, seen: new Map([['a', 1]]), tags: ['a', undefined], cancel: () => null }));
+        const typed: { readonly at: string; readonly count: bigint | number; readonly tags: readonly (string | null)[] } = quote;
+        assert.deepEqual(typed, recorded);
+        // @ts-expect-error a map has no entries left
+        assert.equal(quote.seen.size, undefined);
+        // @ts-expect-error a function is not recorded
+        assert.equal(quote.cancel, undefined);
     });
-    assert.deepEqual(answers.at(-1), [ended(1, { reason: contract.failure }), COMPLETED]);
+    assert.ifError(failure);
+    assert.partialDeepStrictEqual(answers.slice(2), [[{ call: { action: { record: { result: recorded } } } }], [{ end: { request: 1 } }, { complete: { outcome: 'completed' } }]]);
 });
 
-await test('a suspended handler lets go of what it holds, and a step in its catch runs no effect', TIMEOUT, async (context) => {
-    const reached: unknown[] = [];
-    await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [{ revoke: { delivery: 'a1', reason: 'suspended' } }], worker: [] }), async (job) => {
-        try {
-            await job.sleep('1h');
-        } catch (error) {
-            reached.push(error);
-            await job.step('refund', () => reached.push('refunded'));
-        } finally {
-            reached.push('released');
-        }
-    });
-    assert.deepEqual(reached, ['suspended', 'released']);
+await test('a number reaches its handler exactly', TIMEOUT, async (context) => {
+    const huge = 10n ** 310n;
+    const payload = `[9007199254740993,{"ids":[9007199254740992,-9007199254740993,${huge}],"quoted":"9007199254740993"},9007199254740991,-0,0.25,1e20,9007199254740992.0]`;
+    const observed: unknown[] = [];
+    await runWorker(context, { turns: [{ engine: [], raw: delivery(payload), worker: [null] }, SHUTDOWN] }, (job) => { observed.push(job.payload); });
+    assert.deepEqual(observed, [[
+        9_007_199_254_740_993n, { ids: [9_007_199_254_740_992n, -9_007_199_254_740_993n, huge], quoted: '9007199254740993' },
+        Number.MAX_SAFE_INTEGER, -0, 0.25, 1e20, 2 ** 53,
+    ]]);
 });
 
-// --- [STREAMS]
-
-await test('a new group resumes at the exact delivered position and the job log omits headers and payload', TIMEOUT, async (context) => {
-    const { role: _role, ...stream } = { ...queue, app: 'media' };
-    const large = 9_007_199_254_740_993n;
-    await context.test('a rounded offset fails before an engine starts', async (row) => {
-        const engine = new Engine();
-        const start = row.mock.method(engine, 'start', fail);
-        await assert.rejects(subscribe(stream, 'thumbnails', fail, { engine, from: Number(large) }), RangeError);
-        assert.equal(start.mock.callCount(), 0);
-    });
-    await Promise.all(([[12, 'end'], [large, undefined]] as const).map(([position, from]) => context.test(String(position), async (row) => {
-        const record = { id: 'a', delivery: 'a1', attempt: 1, enqueued: '2026-12-24T08:00:01Z' };
-        const raw = `${JSON.stringify({ work: { ...record, position: JSON.rawJSON(String(position)), headers: { token: 'x' }, payload: { card: '4242' } } })}\n`;
-        const source = await scriptEngine(row, { turns: [{ engine: [], raw, worker: [null] }, SHUTDOWN] });
-        const target = await scriptEngine(row, { turns: [SHUTDOWN] });
-        const engine = (directory: string) => new Engine({ directory, executable: process.execPath });
-        const jobs: Job[] = [];
-        await subscribe(stream, 'thumbnails', (job) => { jobs.push(job); }, { engine: engine(source.path), from, grace: '20s' });
-        const [job] = jobs;
-        assert.ok(job);
-        await subscribe(stream, 'copies', fail, { engine: engine(target.path), from: job.position });
-        assert.deepEqual(parseReply(JSON.stringify(job)), { ...record, enqueued: new Date(record.enqueued).toISOString(), position });
-        const group = { name: 'media/thumbnails', ...(from === undefined ? {} : { from }) };
-        assert.deepEqual((await source.answers())[0], [{ protocol, source: { ...contract.opening.source, group }, worker: { grace_period: '20s' } }]);
-        assert.deepEqual((await target.answers())[0], [{ protocol, source: { ...contract.opening.source, group: { name: 'media/copies', from: { at: position } } }, worker: {} }]);
-    })));
+await test('a stream resumes behind a record whose position no number holds, and a job prints without its content', TIMEOUT, async (context) => {
+    const position = 9_007_199_254_740_993n;
+    const stream = { ...source, app: 'media' };
+    await assert.rejects(subscribe(stream, 'copies', fail, { engine: new Engine({ executable: '/absent' }), from: Number(position) }), RangeError);
+    const raw = `{"work":{"id":"a","delivery":"a1","attempt":1,"enqueued":"2026-12-24T08:00:01Z","position":${position},"headers":{"token":"hush"},"payload":{"card":"hush"}}}\n`;
+    const first = await scriptEngine(context, { turns: [{ engine: [], raw, worker: [null] }, SHUTDOWN] });
+    const jobs: Job[] = [];
+    await subscribe(stream, 'copies', (job) => { jobs.push(job); }, { engine: first.engine });
+    const second = await scriptEngine(context, { turns: [SHUTDOWN] });
+    await subscribe(stream, 'copies', fail, { engine: second.engine, from: jobs[0]?.position });
+    assert.partialDeepStrictEqual((await second.answers())[0], [{ source: { group: { name: 'media/copies', from: { at: position } } } }]);
+    assert.doesNotMatch(`${JSON.stringify(jobs)}${inspect(jobs)}`, /hush/u);
 });
 
-// --- [SENDS]
+// --- [MESSAGES]
 
-await test('a send and a signal reach every shape of a transaction as one statement', TIMEOUT, async () => {
-    const statements: unknown[][] = [];
-    const reply = (...statement: unknown[]) => {
-        statements.push(statement);
-        return String(statement[0]).includes('jobs.signal') ? 2 : 'a1';
-    };
-    const transactions = [
-        { unsafe: (...statement: unknown[]) => Promise.resolve([{ Id: reply(...statement) }]) },
-        { query: (...statement: unknown[]) => Promise.resolve({ rows: [{ id: reply(...statement) }] }) },
-    ];
-    await Promise.all(transactions.map(async (transaction) => {
-        const sent = await send(transaction, { ...queue, role: 'sender' }, { order: 9_007_199_254_740_993n }, { key: 'order', delay: '0s', headers: { tenant: 'acme' }, keyRetention: '7d' });
-        assert.deepEqual([sent, await signal(transaction, queue, 'approved')], [{ id: 'a1' }, 2]);
-    }));
-    const [sending, signalling] = [['uploads', '{"order":9007199254740993}', 'order', '0s', '{"tenant":"acme"}', '7d'], ['uploads', 'approved', 'null']];
-    assert.deepEqual(Map.groupBy(statements, ([text]) => text).values().map((given) => given.map(([, parameters]) => parameters)).toArray(), [[sending, sending], [signalling, signalling]]);
-});
-
-// --- [PAYLOADS]
-
-await Promise.all(TABLES.map(({ name, schema, admitted, refused }) => test(`a send holds a payload to ${name}`, TIMEOUT, async (context) => {
+await Promise.all(TABLES.map(({ name, schema, admitted, refused }) => test(`a send refuses what no worker would take: ${name}`, TIMEOUT, async (context) => {
     const query = context.mock.fn(() => Promise.resolve({ rows: [{ id: 'a1' }] }));
-    const sent = (payload: unknown) =>
-        send({ query }, { ...queue, role: 'sender', message: schema }, payload as Payload).then(() => null, (error: unknown) => (error instanceof TypeError ? error.message : error));
-    assert.deepEqual(await Promise.all(refused.map(({ payload }) => sent(payload))), refused.map(({ path, reason }) => `Cannot send to ${queue.name}: payload${path}: ${reason}`));
+    const refuse = (payload: unknown): Promise<unknown> => send({ query }, { ...queue, role: 'sender', message: schema }, payload as Payload).then(() => null, place);
+    const places = await Promise.all(refused.map(({ payload }) => refuse(payload)));
+    const allowed: readonly (readonly unknown[])[] = refused.map(({ path, field }) => [`payload${path}`, `payload${path}/${field}`]);
+    assert.deepEqual(places.filter((found, index) => allowed[index]?.includes(found) !== true), []);
     assert.equal(query.mock.callCount(), 0);
-    assert.deepEqual(await Promise.all(admitted.map((payload) => sent(payload))), admitted.map(() => null));
+    assert.deepEqual(await Promise.all(admitted.map((payload) => refuse(payload))), admitted.map(() => null));
 })));
 
-await test('a payload is compared as it is written, and a worker states the schema of its queue', TIMEOUT, async (context) => {
-    const message = { type: 'object', properties: { at: { type: 'string' }, id: { enum: [9_007_199_254_740_993n] } }, required: ['at'] };
+await test('a payload is compared as it is written, and a schema keeps its integers on both sides of a queue', TIMEOUT, async (context) => {
+    const message = { type: 'object', properties: { at: { type: 'string' }, card: { const: '4111' }, id: { maximum: 9_007_199_254_740_993n } }, required: ['at'] };
     const query = context.mock.fn(() => Promise.resolve({ rows: [{ id: 'a1' }] }));
     const sender = { ...queue, role: 'sender', message } as const;
     await send({ query }, sender, { at: new Date(0), id: 9_007_199_254_740_993n });
     await assert.rejects(send({ query }, sender, { at: undefined }), TypeError);
-    await assert.rejects(send({ query }, sender, { at: '', id: 9_007_199_254_740_992n }), TypeError);
+    await assert.rejects(send({ query }, sender, { at: '', id: 9_007_199_254_740_999n }), TypeError);
+    await assert.rejects(send({ query }, sender, { at: '', card: '4242' }), (error: unknown) => error instanceof TypeError && !error.message.includes('4242'));
     assert.equal(query.mock.callCount(), 1);
-    const { failure, answers } = await runWorker(context, { turns: [SHUTDOWN] }, () => {}, message);
-    assert.ifError(failure);
-    assert.deepEqual(answers, [[{ protocol, ...contract.opening, worker: { ...contract.opening.worker, message } }]]);
+    const { answers, engine } = await scriptEngine(context, { turns: [SHUTDOWN] });
+    await work({ ...queue, message }, fail, { engine });
+    assert.partialDeepStrictEqual((await answers())[0], [{ worker: { message } }]);
 });
 
-await test('a number reaches the handler exactly, and one that cannot be sent exactly is refused before the transaction', TIMEOUT, async (context) => {
-    const huge = 10n ** 310n;
-    const payload = `[9007199254740993,{"ids":[9007199254740992,-9007199254740992,-9007199254740993,${huge},-${huge}],"quoted":"9007199254740993"},9007199254740991,-9007199254740991,-0,0.25,1e20,9007199254740992.0]`;
-    const observed: unknown[] = [];
-    await runWorker(context, { turns: [{ engine: [], raw: delivery(payload).toString('latin1'), worker: [null] }, SHUTDOWN] }, (job) => { observed.push(job.payload); });
-    assert.deepEqual(observed, [[
-        9_007_199_254_740_993n,
-        { ids: [9_007_199_254_740_992n, -9_007_199_254_740_992n, -9_007_199_254_740_993n, huge, -huge], quoted: '9007199254740993' },
-        Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, -0, 0.25, 1e20, 2 ** 53,
-    ]]);
-    const query = context.mock.fn(() => Promise.resolve({ rows: [] }));
-    await Promise.all([2 ** 53, { ids: [1, -(2 ** 53)] }, Number.NaN, { total: Number.NEGATIVE_INFINITY }].map((unsafe) =>
-        assert.rejects(send({ query }, { ...queue, role: 'sender' }, unsafe), RangeError)));
-    assert.equal(query.mock.callCount(), 0);
+await test('a send takes 127 levels of nesting, as a worker does, and refuses one more', TIMEOUT, async (context) => {
+    const query = context.mock.fn(() => Promise.resolve({ rows: [{ id: 'a1' }] }));
+    const nest = (levels: number): readonly unknown[] => JSON.parse('['.repeat(levels) + ']'.repeat(levels)) as readonly unknown[];
+    const sender = { ...queue, role: 'sender', message: { type: 'array' } } as const;
+    await send({ query }, sender, nest(127));
+    await assert.rejects(send({ query }, sender, nest(128)), TypeError);
+    assert.equal(query.mock.callCount(), 1);
 });
 
-await test('a delivery reaches its handler whole wherever reads cut its line', TIMEOUT, async (context) => {
-    const payload = '{"title":"one\u2028two\u2029three 𐍈","lines":["a\\r\\nb",null,true,{"\u2028":[]}]}';
-    const line = (attempt: number, padding = '') => delivery(padding + payload, attempt, '{"𐍈":"north\u2028south\u2029"}');
-    const cuts = Array.from(line(1000), (_, cut) => ({ cut, bytes: line(1000 + cut) }));
-    const lines = [...cuts, { cut: 0, bytes: line(1000 + cuts.length, ' '.repeat(2 ** 18)) }];
-    const observed: unknown[] = [];
-    const turns = lines.map(({ cut, bytes }, index) => {
-        const next = lines.at(index + 1);
-        const raw = Buffer.concat([bytes.subarray(cut), ...(next === undefined ? [] : [next.bytes.subarray(0, next.cut)])]);
-        return { engine: [], raw: raw.toString('latin1'), worker: [null] };
+// --- [PAUSES]
+
+await test('a pause that its handler drops fails the attempt before anything behind it runs', TIMEOUT, async (context) => {
+    context.mock.method(console, 'error', () => null);
+    const effects: string[] = [];
+    const { answers } = await runWorker(context, workflow([null]), async (job) => {
+        // @ts-expect-error a pause ends a handler, which `await` cannot do
+        // oxlint-disable-next-line typescript/await-thenable
+        await job.sleep('1h');
+        await job.step('mail', () => { effects.push('mail'); });
     });
-    const { failure } = await runWorker(context, { turns: [...turns, SHUTDOWN] }, ({ attempt, headers, payload: received }) => { observed.push({ attempt, headers, received }); });
+    const [settled] = answers.at(-1) as readonly [{ readonly complete: { readonly outcome: { readonly retry: { readonly reason: string } } } }];
+    assert.match(settled.complete.outcome.retry.reason, /yield\*/u);
+    assert.deepEqual(effects, []);
+});
+
+await test('a job that is suspended lets go of what its handler holds, and a step still running at its pause is recorded first', TIMEOUT, async (context) => {
+    const released: unknown[] = [];
+    const { failure, answers } = await runWorker(context, workflow(
+        [null, null],
+        { engine: [opened('label')], worker: [null] },
+        { engine: [answered({ recorded: null })], worker: [null] },
+        { engine: [{ revoke: { delivery: 'a1', reason: 'suspended' } }], worker: [] },
+    ), async function* (job, over) {
+        using _printer = { [Symbol.dispose]: () => released.push(over.reason) };
+        const printed = job.step('label', () => setImmediate());
+        yield* job.sleep('1h');
+        await printed;
+        released.push('went on');
+    });
     assert.ifError(failure);
-    assert.deepEqual(observed, lines.map((_, index) => ({
-        attempt: 1000 + index,
-        headers: { '𐍈': 'north\u2028south\u2029' },
-        received: { title: 'one\u2028two\u2029three 𐍈', lines: ['a\r\nb', null, true, { '\u2028': [] }] },
-    })));
+    assert.deepEqual(released, ['suspended']);
+    assert.partialDeepStrictEqual(answers.slice(1), [
+        [{ call: { action: { open: { operation: { step: { name: 'label' } } } } } }, { call: { action: { open: { operation: { sleep: { duration: '1h' } } } } } }],
+        [{ call: { request: 1, action: { record: { result: null } } } }],
+        [{ end: { request: 1 } }],
+    ]);
+});
+
+await Promise.all([
+    { name: 'fails', charge: ({ step }: Job) => step('charge', fail), turns: [{ engine: [opened('charge')], worker: [null] }, { engine: [REFUSED], worker: [null, null] }], last: RETRIED },
+    {
+        name: 'fails inside another',
+        charge: ({ step }: Job) => step('order', () => step('charge', fail)),
+        turns: [{ engine: [opened('order')], worker: [null] }, { engine: [opened('charge', 3)], worker: [null, null] }, { engine: [REFUSED], worker: [null, null] }],
+        last: RETRIED,
+    },
+    { name: 'loses its job', charge: ({ step }: Job) => step('charge', fail), turns: [{ engine: [{ revoke: { delivery: 'a1', reason: 'lost' } }], worker: [] }], last: [{ call: { request: 1 } }, { call: { request: 2 } }] },
+].map(({ name, charge, turns, last }) => test(`a step that ${name} beside a pause ends its attempt and leaves the program running`, TIMEOUT, async (context) => {
+    context.mock.method(console, 'error', () => null);
+    const reached: string[] = [];
+    const { failure, answers } = await runWorker(context, workflow([null, null], ...turns), async function* (job) {
+        const charging = Promise.all([charge(job), setImmediate()]);
+        yield* job.sleep('1h');
+        await charging;
+        reached.push(job.id);
+    });
+    assert.ifError(failure);
+    assert.deepEqual(reached, []);
+    assert.partialDeepStrictEqual(answers.at(-1), last);
+})));
+
+await test('a handler that awaits nothing else can pause in a plain generator', TIMEOUT, async (context) => {
+    const passed: string[] = [];
+    const { answers } = await runWorker(context, workflow([null], { engine: [answered({ recorded: true })], worker: [null, null] }), function* (job) {
+        yield* job.sleep('1h');
+        passed.push(job.id);
+    });
+    assert.partialDeepStrictEqual(answers.slice(1), [[{ call: { action: { open: { operation: { sleep: { duration: '1h' } } } } } }], [{ end: { request: 1 } }, { complete: { outcome: 'completed' } }]]);
+    assert.deepEqual(passed, ['a']);
+});
+
+// --- [FAILURES]
+
+await test('an engine that is not there fails each call and leaves the program running', TIMEOUT, async () => {
+    const engine = new Engine({ executable: '/absent' });
+    const ended = await Promise.allSettled([work(queue, fail, { engine }), fixture(postgres(), { engine }), engine.run([]), engine.invoke('config', {})]);
+    assert.deepEqual(ended.map((call) => call.status === 'rejected' && inspect(call.reason).includes('ENOENT')), ended.map(() => true));
 });

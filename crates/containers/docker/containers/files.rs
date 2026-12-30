@@ -5,7 +5,7 @@ use std::path::Path;
 use bollard::models::{ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
 use bollard::{body_try_stream, container::PathStatResponse, errors::Error};
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretSlice};
@@ -17,11 +17,10 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite,
 use tokio_util::io::{ReaderStream, StreamReader};
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
+use super::{exec::Limits, temporary};
 use crate::client::{Docker, within};
-use crate::containers::exec::Limits;
-use crate::containers::temporary;
 use crate::errors::{DockerError, allow_missing};
-use crate::projects::Namespace;
+use crate::ownership::Namespace;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -84,6 +83,7 @@ impl UploadChange {
 pub struct FileUpdate {
     pub uploads: Vec<Upload> = Vec::new(),
     pub removed: BTreeSet<String> = BTreeSet::new(),
+    pub replaces_folders: bool = false,
 }
 
 impl FileUpdate {
@@ -168,7 +168,7 @@ impl Docker {
         let now = Timestamp::now();
         let modified = format!("{}.{:09}", now.as_second(), now.subsec_nanosecond());
         let packing = owned.into_iter().map(async |(owner, files)| {
-            let ids = self.owner_ids(container, owner).await?;
+            let ids = self.owner_ids(container, owner).boxed().await?;
             let (uid, gid) = ids.unwrap_or_default();
             let mut archive = Builder::new(Vec::new());
             files.into_iter().try_for_each(|(path, Upload { mode, bytes, .. })| {
@@ -204,10 +204,10 @@ impl Docker {
         };
         let (users, groups) = future::join(table("/etc/passwd"), future::OptionFuture::from(group.map(|_| table("/etc/group")))).await;
         let (users, groups) = (users?, groups.transpose()?.unwrap_or_default());
+        let known = |name: &str, id: &str| number(id).ok_or_else(|| DockerError::UnknownAccount { container: container.to_owned(), name: name.to_owned() });
         let (uid, primary) = account(&users, user).unwrap_or((user, "0"));
         let gid = group.map_or(primary, |name| account(&groups, name).map_or(name, |(id, _)| id));
-        let ids = number(uid).zip(number(gid));
-        ids.map(Some).ok_or_else(|| DockerError::UnknownOwner { container: container.to_owned(), owner: owner.clone() })
+        Ok(Some((known(user, uid)?, known(group.unwrap_or(user), gid)?)))
     }
 
     async fn extract_each(&self, container: &str, archives: Vec<(UploadToContainerOptions, Vec<u8>)>) -> Result<(), DockerError> {
@@ -335,4 +335,5 @@ fn absolute(path: &str) -> String { format!("/{}", path.trim_matches('/')) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+pub(crate) use self::exchange::EditError;
 pub use self::exchange::{Contents, Edit};

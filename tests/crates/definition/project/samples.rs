@@ -2,10 +2,17 @@ use core::{cell::RefCell, iter};
 use std::collections::BTreeSet;
 
 use itertools::{Either, Itertools};
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use zirbana::project::{Document, Version};
+use zirbana::resource::connection::Interface;
+use zirbana::schema::Annotation;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const KEYS: &[(&str, &str)] = &[("", ""), ("/", ""), ("", ":5000"), ("public.", "")];
+
+const PROCESS: &str = "app:app/process:web";
 
 const GRANTED: &str = "studio/production/app:app/database:db@0198c0de-0000-7000-8000-000000000001";
 
@@ -35,16 +42,14 @@ impl<'schema> Sampler<'schema, '_> {
             _ if let Some(Value::Array(choices)) = node.get("enum") => choices.iter().take(self.limit()).cloned().collect(),
             Some("object") if let Some(Value::Object(fields)) = node.get("properties") => self.records(node, fields),
             Some("object") => {
-                let pattern = node.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next());
-                let Some(item) = pattern.or_else(|| node.get("additionalProperties").filter(|item| item.is_object())) else { return vec![json!({})] };
-                let entries = examples(item).into_iter().enumerate().map(|(index, value)| {
-                    let key = match name {
-                        "files" | "mounts" => format!("/k{index}"),
-                        "registries" => format!("k{index}:5000"),
-                        "fields" => ["url", "host", "port"].iter().cycle().nth(index).map_or_default(ToString::to_string),
-                        _ => format!("k{index}"),
-                    };
-                    (key, value)
+                let matched = node.get("patternProperties").and_then(|patterns| patterns.as_object()?.iter().next()).map(|(pattern, item)| (Some(pattern.as_str()), item));
+                let named = || node.get("additionalProperties").filter(|item| item.is_object()).map(|item| (node.pointer("/propertyNames/pattern").and_then(Value::as_str), item));
+                let Some((pattern, item)) = matched.or_else(named) else { return vec![json!({})] };
+                let pattern = pattern.and_then(|pattern| Regex::new(pattern).ok());
+                let is_admitted = |key: &String| pattern.as_ref().is_none_or(|pattern| pattern.is_match(key));
+                let entries = examples(item).into_iter().enumerate().filter_map(|(index, value)| {
+                    let keys = KEYS.iter().map(|(start, end)| format!("{start}k{index}{end}"));
+                    Some((keys.find_or_last(is_admitted)?, value))
                 });
                 let entries = entries.collect_vec();
                 if self.together && !entries.is_empty() { vec![Value::from_iter(entries)] } else { entries.into_iter().map(|entry| Value::from_iter([entry])).collect() }
@@ -78,7 +83,7 @@ impl<'schema> Sampler<'schema, '_> {
                 };
                 Either::Right(columns.iter().flat_map(move |(key, samples)| samples.iter().map(move |sample| record(key, sample))))
             };
-            iter::once(Value::Object(base.clone())).chain(variants).take(self.limit()).collect()
+            iter::once(Value::Object(base.clone())).chain(variants).map(supplied).take(self.limit()).collect()
         })
     }
 }
@@ -101,7 +106,10 @@ pub fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Opti
 pub fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
 
 #[must_use]
-pub fn is_entry(key: &str) -> bool { key.trim_start_matches('/').trim_end_matches(":5000").strip_prefix('k').is_some_and(|index| index.parse::<usize>().is_ok()) }
+pub fn is_entry(key: &str) -> bool {
+    let index = |&(start, end): &(&str, &str)| key.strip_prefix(start)?.strip_suffix(end)?.strip_prefix('k');
+    KEYS.iter().filter_map(index).any(|index| index.parse::<usize>().is_ok())
+}
 
 fn messages() -> Vec<Value> {
     let line = json!({ "type": "object", "description": "One article", "properties": { "k0": { "type": "string" }, "k1": { "type": "number" } }, "required": ["k0"] });
@@ -114,21 +122,37 @@ fn messages() -> Vec<Value> {
     vec![whole, tree, json!({ "oneOf": [{ "type": "string" }, { "type": "null" }] })]
 }
 
+fn supplied(mut record: Value) -> Value {
+    let Annotation::Outputs(kinds) = Interface::outputs() else { return record };
+    let field = record.get("field").and_then(Value::as_str).map(str::to_owned);
+    let gives = |field: &str, kind: &str| kinds.get(kind).is_some_and(|outputs| outputs.fields.contains_key(field));
+    if let (Some(field), Some(from)) = (field.filter(|field| !gives(field, "process")), record.get_mut("from").filter(|from| **from == PROCESS)) {
+        let segment = kinds.values().find(|outputs| outputs.fields.contains_key(&field)).map_or("setting", |outputs| outputs.segment.as_str());
+        *from = Value::String(format!("app:app/{segment}:{segment}"));
+    }
+    record
+}
+
 fn text(node: &Value, name: &str) -> String {
+    let describes = |subject: &str| node.get("description").and_then(Value::as_str).is_some_and(|description| description.contains(subject));
     let example = match name {
         _ if let Some(kind) = name.strip_prefix("Id_") => return format!("{kind}:{kind}"),
-        "schema" | "version" => Version::VERSION,
+        "schema" | "version" if node.get("examples").is_none() => Version::VERSION,
         "ZoneId" => "zone:example.com",
-        "Address" | "Producer" | "target" | "workload" | "ProcessReference" => "app:app/process:web",
+        "Address" | "Producer" | "target" | "workload" | "ProcessReference" => PROCESS,
         "RecordedAddress" => GRANTED,
         "EnvironmentAddress" => "studio/production",
+        "ExportLocation" => "nas.example.com:/archive",
         "Duration" => "1h 30m",
         "Days" => "30d",
         "Interval" => "6h",
         "Size" => "50 MB",
         "HttpProbe" => ":9100/metrics?full=1",
         "callback" => "/orders",
-        "path" if node.get("description").and_then(Value::as_str).is_some_and(|description| description.starts_with("URL path")) => "/orders",
+        "path" if describes("URL path") => "/orders",
+        "document" => "openapi.json",
+        "GrpcProbe" => ":9090/orders.v1.Orders",
+        "image" if node.get("description").is_none() || describes("pinned by digest") => return text(&Value::Null, "reference"),
         "reference" | "builder" | "runtime" => "ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         "ImageRepository" => "ghcr.io/acme/shop",
         "authority" => "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
@@ -138,7 +162,8 @@ fn text(node: &Value, name: &str) -> String {
         "listen" | "SocketAddr" => "192.0.2.7:4318",
         "DatabaseUrl" => "postgresql://zirbana@state.internal/deployments",
         "native" => "com.example.shop:/callback",
-        "MountPath" | "cwd" => "/srv/shop",
+        "cwd" => "/srv/shop",
+        "endpoint" if describes("tcp://") => "tcp://builder.internal:1234",
         "endpoint" => "https://endpoint.example.com/v1",
         "billingExports" => "shop.billing.gcp_billing_export_v1_0A1B2C",
         "unix" => "/run/incus.socket",

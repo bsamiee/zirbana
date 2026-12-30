@@ -1,57 +1,41 @@
-use core::assert_matches;
 use core::error::Error;
-use core::iter;
-use core::net::Ipv4Addr;
+use core::time::Duration;
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
-use std::env;
-use std::io;
-#[cfg(target_os = "linux")]
 use std::process::{Command, Output, Stdio};
+#[cfg(target_os = "linux")]
+use std::{env, io};
 
 use bollard::models::ExecConfig;
+use rustix::process::{Pid, Signal, kill_process};
 #[cfg(target_os = "linux")]
 use rustix::process::{getgid, getuid};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use zirbana::errors::Subject;
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
 use zirbana::reference::Address;
-#[cfg(target_os = "linux")]
-use zirbana::{
-    literal,
-    reference::{LOCAL, Segment},
-};
-use zirbana_deployment::DeploymentError;
-#[cfg(target_os = "linux")]
-use zirbana_deployment::plan::report::local;
-use zirbana_docker::DockerError;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker_tests::Service;
-#[cfg(target_os = "linux")]
-use zirbana_machine::docker;
+use zirbana_terminal::process::ExitStatus;
 
-use crate::support::checkout::Checkout;
-use crate::support::endpoint::local_docker;
-use crate::support::services::{LocalServices, deployment_failure};
-use crate::support::{BUSYBOX, running, succeeded};
 #[cfg(target_os = "linux")]
-use crate::support::{ENGINE, Report};
+use crate::support::ENGINE;
+use crate::support::checkout::{Checkout, with};
+use crate::support::endpoint::local_docker;
+use crate::support::{BUSYBOX, Report, running, succeeded};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn containers(stated: &[Value]) -> Value { json!({ "local": { "containers": stated } }) }
-
 fn idle(name: &str) -> Value { json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["httpd", "-f"], "keep": { "stop": { "signal": "KILL" } } }) }
 
-fn web(word: &str, ready: &Value) -> Value {
+fn web(word: &str) -> Value {
     let command = ["sh", "-c", &format!("mkdir -p /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")];
-    json!({ "id": "container:web", "image": BUSYBOX, "command": command, "port": 8080, "keep": { "ready": ready, "stop": { "signal": "KILL" } } })
+    json!({ "id": "container:web", "image": BUSYBOX, "command": command, "port": 8080, "keep": { "ready": { "http": "/" }, "stop": { "signal": "KILL" } } })
 }
 
-async fn answer_to_neighbor(trial: &Checkout) -> Result<String, DockerError> {
-    let command = ["wget", "-qO-", "http://web:8080/"].map(str::to_owned);
-    let answer = trial.docker.output(&trial.project.container_name("neighbor"), ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
-    Ok(String::from_utf8_lossy_owned(answer))
+async fn printed(trial: &Checkout, container: &str, command: [&str; 3]) -> Result<String, Box<dyn Error>> {
+    let config = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
+    Ok(String::from_utf8(trial.docker.output(&trial.project.container_name(container), config).await?)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -70,90 +54,126 @@ fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&st
 
 #[tokio::test]
 async fn a_private_image_without_a_login_leaves_a_cached_container_free_to_start() -> Result<(), Box<dyn Error>> {
-    let trial = LocalServices::new("private").await?;
+    let trial = Checkout::new(&local_docker().await?, "private")?;
     let platform = trial.docker.daemon().await?.platform;
     let cached = trial.docker.acquire(&BUSYBOX.parse()?, Some(&platform)).await?;
     let registry = Service::registry(Some(""))?.address;
-    let private = "container:private".parse::<Address>()?;
-    let document = json!({
-        "schema": env!("CARGO_PKG_VERSION"), "backend": trial.backend,
+    trial.define(&json!({
         "secrets": { "suppliers": { "sealedFile": { "file": "supplier.age", "identity": { "file": "absent.identity" } } } },
-        "local": { "containers": [idle("web"), { "id": private, "image": format!("{registry}/private:current") }] }
-    });
-    let refusal = deployment_failure(trial.apply_document(&document).await).ok_or("the private image needed no login")?;
-    assert_matches!(&refusal, DeploymentError::At { subject: Subject::Declared(address), .. } if address == &private);
-    let mut causes = iter::successors(refusal.source(), |&cause| cause.source());
-    assert_eq!(causes.find_map(|cause| cause.downcast_ref::<io::Error>().map(io::Error::kind)), Some(io::ErrorKind::NotFound), "{refusal:?}");
+        "local": { "containers": [idle("web"), { "id": "container:private", "image": format!("{registry}/private:current") }] }
+    }))?;
+    let refused = trial.apply().await?;
+    let named = refused.failures.iter().map(|failure| ["container:private", "supplier.age"].map(|name| failure.contains(name))).collect::<Vec<_>>();
+    assert_eq!(named, [[true; 2]], "the container and the file its login needs: {refused:?}");
     let web = trial.docker.container(&trial.project.container_name("web")).await?.ok_or("the cached container never started")?;
-    let image = web.image.ok_or("Docker omitted the image ID")?.parse()?;
+    let image = web.inspection.image.ok_or("Docker omitted the image ID")?.parse()?;
     assert!(cached.has_digest(&image), "{image:?}");
-    assert_eq!(running(&trial.docker, &trial.project).await?, BTreeMap::from([("web".to_owned(), web.id.ok_or("Docker omitted the container ID")?)]));
+    assert_eq!(running(&trial.docker, &trial.project).await?, BTreeMap::from([("web".to_owned(), web.id)]));
     Ok(())
 }
 
 #[tokio::test]
-async fn an_apply_touches_what_its_definition_changed_and_an_empty_definition_leaves_nothing() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "local")?;
-    let (ready, neighbor) = (json!({ "http": "/" }), idle("neighbor"));
-    trial.define(&containers(&[web("amber", &ready), neighbor.clone(), idle("old")]))?;
+async fn a_container_answers_at_its_recorded_port_and_under_its_name_after_a_restart_and_after_its_replacement() -> Result<(), Box<dyn Error>> {
+    let (trial, address) = (Checkout::new(&local_docker().await?, "recorded")?, "container:web".parse::<Address>()?);
+    let answers = async || {
+        let recorded = trial.state().await?.checkout.and_then(|checkout| checkout.container_ports.get(&address).copied()).ok_or("the port of the container is not recorded")?;
+        let at_port = reqwest::get(format!("http://127.0.0.1:{recorded}/")).await?.error_for_status()?.text().await?;
+        Ok::<_, Box<dyn Error>>([at_port, printed(&trial, "neighbor", ["wget", "-qO-", "http://web:8080/"]).await?])
+    };
+    trial.define(&json!({ "local": { "containers": [web("amber"), idle("neighbor")] } }))?;
     trial.converge().await?;
-    let before = trial.running().await?;
+    let before = trial.components().await?;
+    assert_eq!(answers().await?, ["amber", "amber"], "at the port, and to a neighbor");
+    let unit = trial.project.container_name("web");
+    trial.docker.restart(&unit).await?;
+    let restarted = trial.docker.container(&unit).await?.ok_or("the container is gone")?;
+    trial.docker.wait_ready_as_recorded(&trial.project, &restarted).await?;
+    assert_eq!(answers().await?, ["amber", "amber"], "after a restart without a session");
 
-    trial.define(&containers(&[web("indigo", &ready), neighbor, idle("new")]))?;
+    trial.define(&json!({ "local": { "containers": [web("indigo"), idle("neighbor")] } }))?;
     let ((), changes) = trial.changes(trial.converge()).await?;
-    assert_eq!(answer_to_neighbor(&trial).await?, "indigo", "the neighbor reaches the new version under the same name");
-    let running = trial.running().await?;
-    let kept = before.get("neighbor").ok_or("the neighbor never ran")?;
-    assert!(changes.iter().all(|event| !event.contains(kept.as_str())), "{changes:?}");
-    assert_eq!(running.into_keys().collect::<Vec<_>>(), ["neighbor", "new", "web"]);
+    assert_eq!(answers().await?, ["indigo", "indigo"], "after its replacement");
+    let neighbor = before.get("container:neighbor").ok_or("the neighbor never ran")?;
+    assert_eq!(changes.iter().filter(|event| event.contains(neighbor.as_str())).collect::<Vec<_>>(), [""; 0], "events of the neighbor meanwhile");
 
     trial.define(&json!({}))?;
     trial.converge().await?;
-    let left = (trial.docker.project_containers(&trial.project).await?, trial.docker.network(&trial.project.network().name).await?);
-    assert_eq!(left, (Vec::new(), None));
+    assert_eq!(trial.docker.project_containers(&trial.project).await?, [], "containers of an empty definition");
+    assert_eq!(trial.docker.network(&trial.project.network().name).await?, None, "the network of an empty definition");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_container_answers_at_its_recorded_port_without_a_session_and_after_its_replacement() -> Result<(), Box<dyn Error>> {
-    let (trial, web_container) = (Checkout::new(&local_docker().await?, "recorded")?, "container:web".parse::<Address>()?);
-    let unit = trial.project.container_name("web");
-    let answer = async || {
-        let recorded = trial.state().await?.checkout.and_then(|checkout| checkout.container_ports.get(&web_container).copied()).ok_or("the port of the container is not recorded")?;
-        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, recorded.get())).await?;
-        client.write_all(b"GET / HTTP/1.0\r\n\r\n").await?;
-        let mut response = String::new();
-        client.read_to_string(&mut response).await?;
-        Ok::<_, Box<dyn Error>>(response.lines().last().unwrap_or_default().to_owned())
+async fn a_container_has_the_files_of_its_declaration_and_follows_a_renewed_secret() -> Result<(), Box<dyn Error>> {
+    const KEY: &str = "SEARCH_KEY";
+    const LISTING: &str = "cd /etc/settings && for file in *; do stat -c '%n %U %a' $file; cat $file; echo; done";
+    let trial = Checkout::new(&local_docker().await?, "files")?;
+    let private = json!({ "content": { "join": { "parts": ["key=", { "secret": { "name": KEY } }] } }, "owner": "nobody" });
+    let vault = with(idle("vault"), &json!({ "files": { "/etc/settings/tls.pem": private } }));
+    let apply = async |search: Value, key: &str| {
+        trial.define(&json!({ "local": { "containers": [with(idle("search"), &json!({ "files": search })), vault] } }))?;
+        Report::read(&trial.engine(&["apply", "--json"])?.env(KEY, key).output().await?)?.whole()
     };
-    for word in ["amber", "indigo"] {
-        trial.define(&containers(&[web(word, &json!({ "http": "/" }))]))?;
-        trial.converge().await?;
-        assert_eq!(answer().await?, word);
-        trial.docker.restart(&unit).await?;
-        let restarted = trial.docker.container(&unit).await?.ok_or("the container is gone")?;
-        trial.docker.wait_ready_as_recorded(&trial.project, &restarted).await?;
-        assert_eq!(answer().await?, word, "after a restart");
-    }
+    apply(json!({ "/etc/settings/notice.txt": "closed", "/etc/settings/site.conf": "port 80" }), "first").await?;
+    assert_eq!(printed(&trial, "search", ["sh", "-c", LISTING]).await?, "notice.txt root 644\nclosed\nsite.conf root 644\nport 80\n");
+    assert_eq!(printed(&trial, "vault", ["sh", "-c", LISTING]).await?, "tls.pem nobody 600\nkey=first\n");
+
+    apply(json!({ "/etc/settings/site.conf": { "content": "port 81", "mode": "0600" } }), "second").await?;
+    assert_eq!(printed(&trial, "search", ["sh", "-c", LISTING]).await?, "site.conf root 600\nport 81\n", "a file leaves with its declaration");
+    assert_eq!(printed(&trial, "vault", ["sh", "-c", LISTING]).await?, "tls.pem nobody 600\nkey=second\n", "a container whose secret alone changed");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_container_named_like_the_pooler_of_a_protected_cache_leaves_with_its_declaration() -> Result<(), Box<dyn Error>> {
+async fn a_container_named_like_the_pooler_of_a_protected_store_leaves_while_the_store_stays() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "pooler")?;
     let shop =
         json!({ "id": "app:shop", "source": { "image": { "reference": BUSYBOX } }, "resources": { "cart": { "kv": { "protect": true } } }, "processes": { "web": { "entry": ["httpd", "-f"] } } });
-    let apply = async |stated: Value| {
-        trial.define(&stated)?;
-        succeeded(trial.engine(&["apply"])?.output().await?)
+    trial.define(&json!({ "apps": [shop], "local": { "instances": [{ "service": "kv", "id": "instance:carts" }], "containers": [idle("carts-pgbouncer")] } }))?;
+    trial.converge().await?;
+    let before = trial.components().await?;
+    assert_eq!(before.keys().collect::<Vec<_>>(), ["container:carts-pgbouncer", "instance:carts"]);
+
+    trial.define(&json!({}))?;
+    succeeded(trial.engine(&["apply"])?.output().await?)?;
+    let store = before.into_iter().filter(|(address, _)| address == "instance:carts").collect::<BTreeMap<_, _>>();
+    assert_eq!(trial.components().await?, store, "what an empty definition leaves");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_ends_in_its_container_when_its_client_is_interrupted_or_its_reader_leaves() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "connect")?;
+    trial.define(&json!({ "local": { "containers": [idle("web")] } }))?;
+    trial.converge().await?;
+    let container = trial.project.container_name("web");
+    let processes_after = async |signal: Option<Signal>| {
+        let mut client = trial.engine(&["connect", "container:web", "--", "yes"])?.spawn()?;
+        let mut printed = client.stdout.take().ok_or("the client has no output")?;
+        printed.read_exact(&mut [0; 2]).await?;
+        match signal {
+            Some(signal) => kill_process(client.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("the client has ended")?, signal)?,
+            None => drop(printed),
+        }
+        timeout(Duration::from_mins(1), client.wait()).await.map_err(|_| "the client runs on")??;
+        let found = trial.docker.capture(&container, ExecConfig { cmd: Some(["pgrep", "yes"].map(str::to_owned).into()), ..ExecConfig::default() }, None, Limits { .. }).await?;
+        Ok::<_, Box<dyn Error>>((found.status, found.stdout))
     };
-    apply(json!({ "apps": [shop] })).await?;
-    let state = trial.state().await?;
-    let server = state.services.instances.keys().next().ok_or("no key-value server is recorded")?;
-    apply(json!({ "apps": [shop], "local": { "containers": [idle(&format!("{server}-pgbouncer"))] } })).await?;
-    let beside = trial.running().await?.len();
-    apply(json!({})).await?;
-    assert_eq!((beside, trial.running().await?.into_keys().collect::<Vec<_>>()), (2, vec![server.to_string()]));
+    assert_eq!(processes_after(Some(Signal::INT)).await?, (ExitStatus::Exited(1), Vec::new()), "processes of the command after its client was interrupted");
+    assert_eq!(processes_after(None).await?, (ExitStatus::Exited(1), Vec::new()), "processes of the command after its reader left");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_plan_of_somebody_outside_the_group_of_docker_says_that_an_apply_adds_them() -> Result<(), Box<dyn Error>> {
+    const EMPTIED: (&str, &str) = ("/etc/group", r"s/^\(docker:[^:]*:[^:]*:\).*/\1/");
+    let trial = Checkout::new(&local_docker().await?, "outsider")?;
+    trial.define(&json!({ "local": { "containers": [idle("web")] } }))?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, EMPTIED, &["plan", "--json"])?)?.as_bytes())?;
+    let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
+    let docker = changes.filter(|change| change.get("address").and_then(Value::as_str) == Some("machine:local/runtime")).filter_map(|change| change.get("work")).collect::<Vec<_>>();
+    assert_eq!(docker, [&json!({ "add": ["this user to the group `docker`"] })], "{planned}");
     Ok(())
 }
 
@@ -162,24 +182,10 @@ async fn a_container_named_like_the_pooler_of_a_protected_cache_leaves_with_its_
 async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Box<dyn Error>> {
     const LOCKED: (&str, &str) = ("/etc/shadow", r"s/^\([^:]*\)::/\1:*:/");
     let trial = Checkout::new(&local_docker().await?, "regroup")?;
-    trial.define(&containers(&[idle("web")]))?;
+    trial.define(&json!({ "local": { "containers": [idle("web")] } }))?;
     Report::read(&without_groups(&trial, LOCKED, &["apply", "--json"])?)?.whole()?;
+    assert_eq!(trial.components().await?.into_keys().collect::<Vec<_>>(), ["container:web"]);
     let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, LOCKED, &["plan", "--json"])?)?.as_bytes())?;
-    assert_eq!((trial.running().await?.len(), planned.get("observed").is_some_and(Value::is_object)), (1, true), "{planned}");
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_plan_of_somebody_outside_the_group_says_that_an_apply_would_add_them() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "outsider")?;
-    trial.define(&containers(&[idle("web")]))?;
-    let emptied = format!(r"s/^\({}:[^:]*:[^:]*:\).*/\1/", docker::GROUP);
-    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, ("/etc/group", &emptied), &["plan", "--json"])?)?.as_bytes())?;
-    let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
-    let address = json!(Address::from(Segment::Machine(literal!(Name, LOCAL))).child(Segment::Runtime));
-    let runtime = changes.filter(|change| change.get("address") == Some(&address)).filter_map(|change| change.get("work")).collect::<Vec<_>>();
-    let addition = local::engine(&[docker::Change::AddToGroup]).next().ok_or("no group operation")?;
-    assert_eq!(runtime, [&json!({ (addition.action): [addition.subject] })], "{planned}");
+    assert!(planned.get("observed").is_some_and(Value::is_object), "a plan that did not reach Docker: {planned}");
     Ok(())
 }

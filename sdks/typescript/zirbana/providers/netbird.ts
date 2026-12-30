@@ -6,13 +6,15 @@ import { build, type Declared } from "#values";
 
 export type NetworkOptions = {
     readonly credential?: string;
+    /** Names of the groups that machines join. Policies of the network admit these groups. */
+    readonly groups?: ReadonlyArray<string>;
 };
 
-/** NetBird network that already connects the machines. */
+/** NetBird network, hosted or on your own server. */
 export interface Network extends Declared<"netbird.network"> {}
 
 /**
- * NetBird network that already connects the machines.
+ * NetBird network, hosted or on your own server.
  *
  * @param endpoint Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.
  */

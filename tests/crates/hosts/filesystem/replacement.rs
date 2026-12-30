@@ -10,7 +10,9 @@ use proptest::{property_test, sample::select};
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use walkdir::WalkDir;
-use zirbana_filesystem::replacement::{Content, Placement, Source, place, replace};
+use zirbana_filesystem::replacement::{Content, Occupied, Placement, Source, place, rename, replace};
+
+use crate::folder_in_memory;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -74,7 +76,7 @@ fn expected_entries(before: &BTreeMap<PathBuf, Entry>, batch: &[(&str, Content)]
 
 #[property_test]
 fn batches_copy_original_entries_and_preserve_paths_on_staging_failure(#[strategy = vec(vec(placement(), 1..5), 1..4)] batches: Vec<Vec<(&'static str, Content)>>) {
-    let root = TempDir::new()?;
+    let root = folder_in_memory()?;
     for batch in batches {
         drop(fs_err::create_dir(root.path().join("box")));
         let before = entries(root.path())?;
@@ -128,8 +130,35 @@ fn batches_refuse_writes_through_staged_symlinks_and_keep_moved_files_on_failure
 }
 
 #[test]
+fn a_file_is_only_copied_from_a_regular_file() -> io::Result<()> {
+    let root = TempDir::new()?;
+    let at = |path: &str| root.path().join(path);
+    replace(&at("kept"), Some(0o600), b"kept".as_slice())?;
+    let before = entries(root.path())?;
+    let copied = place([(at("kept"), Content::File { source: Source::File(root.path().to_owned()), mode: 0o600, .. })]);
+    assert_matches!(copied, Err(refused) if refused.kind() == ErrorKind::InvalidInput);
+    assert_eq!(entries(root.path())?, before);
+    Ok(())
+}
+
+#[test]
+fn a_folder_takes_a_free_name_and_another_only_in_exchange() -> io::Result<()> {
+    let root = TempDir::new()?;
+    let [new, old, free] = ["new", "old", "deep/free"].map(|name| root.path().join(name));
+    place([(new.join("text"), Content::file("new", 0o600)), (old.join("text"), Content::file("old", 0o600))])?;
+    let texts = || Ok::<_, io::Error>([opened(&new.join("text"))?.1, opened(&old.join("text"))?.1]);
+    assert_matches!(rename(&new, &old, Occupied::Refuse), Err(taken) if taken.kind() == ErrorKind::AlreadyExists);
+    assert_eq!(texts()?, ["new", "old"], "after a refusal");
+    rename(&new, &old, Occupied::Exchange)?;
+    assert_eq!(texts()?, ["old", "new"], "after an exchange");
+    rename(&old, &free, Occupied::Refuse)?;
+    assert_eq!((fs_err::exists(&old)?, opened(&free.join("text"))?.1.as_str()), (false, "new"));
+    Ok(())
+}
+
+#[test]
 fn readers_observe_complete_versions_with_their_modes() -> io::Result<()> {
-    let folder = TempDir::new()?;
+    let folder = folder_in_memory()?;
     let path = folder.path().join("state");
     let version = |turn: u8| (if turn.is_multiple_of(2) { 0o600 } else { 0o666 }, char::from(turn).to_string().repeat(1 + 64 * usize::from(turn)));
     let placing = |turn: u8| {

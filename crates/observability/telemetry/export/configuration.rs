@@ -7,7 +7,8 @@ use percent_encoding::{percent_decode_str, percent_encode};
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, TE, USER_AGENT};
 use reqwest::{Certificate, Client, ClientBuilder, Identity, Url, redirect::Policy};
 
-use super::{DeliveryError, Destinations, Route};
+use super::requests::Route;
+use super::{DeliveryError, Destinations};
 use crate::signals::attributes::RESERVED;
 use crate::{Protocol, Signal, protocol::is_loopback};
 
@@ -93,8 +94,8 @@ impl Route {
         let (protocol, endpoint) = address(signal, destinations, settings)?;
         let files = [Setting::Certificate, Setting::ClientCertificate, Setting::ClientKey].map(|setting| settings.find(signal, setting).map(|(_, file)| file.clone()));
         let client = match clients.entry((protocol == Protocol::Grpc, endpoint.origin().ascii_serialization(), files)) {
-            Entry::Occupied(shared) => shared.get().clone(),
-            Entry::Vacant(missing) => missing.insert(connect(signal, settings, protocol, &endpoint)?).clone(),
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => entry.insert(connect(signal, settings, protocol, &endpoint)?).clone(),
         };
         let is_compressed = settings.read(signal, Setting::Compression, |text| match text.map(str::to_ascii_lowercase).as_deref() {
             None | Some("none") => Ok(false),
@@ -132,16 +133,13 @@ impl Route {
 
 fn address(signal: Signal, Destinations { base, signals, .. }: &Destinations, settings: &Settings) -> Result<(Protocol, Url), DeliveryError> {
     let own = signals.get(&signal);
-    let declared = own.and_then(|target| target.protocol).or_else(|| base.as_ref().map(|base| base.protocol.unwrap_or_default()));
-    let configured = || settings.read(signal, Setting::Protocol, |text| text.map_or(Ok(Protocol::default()), |text| text.parse().map_err(|_| unsupported(text))));
-    let protocol = declared.map_or_else(configured, Ok)?;
-    let standard = match protocol {
-        Protocol::Grpc => "http://localhost:4317",
-        Protocol::HttpProtobuf | Protocol::HttpJson => "http://localhost:4318",
-    };
+    let protocol = own.and_then(|target| target.protocol).or_else(|| base.as_ref().map(|base| base.protocol.unwrap_or_default()));
+    let from_variable = || settings.read(signal, Setting::Protocol, |text| text.map_or(Ok(Protocol::default()), |text| text.parse().map_err(|_| unsupported(text))));
+    let protocol = protocol.map_or_else(from_variable, Ok)?;
+    let standard = format!("http://localhost:{}", protocol.port());
     let is_insecure = settings.read(signal, Setting::Insecure, |text| Ok(text.is_some_and(|text| text.eq_ignore_ascii_case("true"))))?;
-    let inherited = || {
-        settings.read(signal, Setting::Endpoint, |text| match (text.unwrap_or(standard), protocol) {
+    let variable = || {
+        settings.read(signal, Setting::Endpoint, |text| match (text.unwrap_or(&standard), protocol) {
             (text, Protocol::Grpc) if !text.contains("://") => Ok(format!("{}://{text}", if is_insecure { "http" } else { "https" }).parse::<Url>()?),
             (text, _) => Ok(text.parse()?),
         })
@@ -149,10 +147,10 @@ fn address(signal: Signal, Destinations { base, signals, .. }: &Destinations, se
     let (scope, mut endpoint) = match (own, base) {
         (Some(target), _) => (Some(signal), target.endpoint.clone()),
         (None, Some(target)) => (None, target.endpoint.clone()),
-        (None, None) => (settings.find(signal, Setting::Endpoint).and_then(|(variable, _)| variable.signal), inherited()?),
+        (None, None) => (settings.find(signal, Setting::Endpoint).and_then(|(variable, _)| variable.signal), variable()?),
     };
-    let refused = || DeliveryError::Setting { name: Variable { signal: scope, setting: Setting::Endpoint }.to_string(), source: unsupported(endpoint.scheme()) };
-    matches!(endpoint.scheme(), "http" | "https").ok_or_else(refused)?;
+    let error = || DeliveryError::Setting { name: Variable { signal: scope, setting: Setting::Endpoint }.to_string(), source: unsupported(endpoint.scheme()) };
+    matches!(endpoint.scheme(), "http" | "https").ok_or_else(error)?;
     let path = match (protocol, scope) {
         (Protocol::Grpc, _) => Some(signal.grpc_path().to_owned()),
         (Protocol::HttpProtobuf | Protocol::HttpJson, None) => Some(format!("/v1/{signal}")),
@@ -165,12 +163,12 @@ fn address(signal: Signal, Destinations { base, signals, .. }: &Destinations, se
 }
 
 fn connect(signal: Signal, settings: &Settings, protocol: Protocol, endpoint: &Url) -> Result<Client, DeliveryError> {
-    let authority = settings.read(signal, Setting::Certificate, |stated| match stated.map(fs_err::read).transpose()? {
+    let authority = settings.read(signal, Setting::Certificate, |file| match file.map(fs_err::read).transpose()? {
         None => Ok(Vec::new()),
         Some(pem) => Some(Certificate::from_pem_bundle(&pem)?).filter(|certificates| !certificates.is_empty()).ok_or_else(|| "the file holds no certificate".into()),
     })?;
-    let key = settings.read(signal, Setting::ClientKey, |stated| Ok(stated.map(fs_err::read).transpose()?))?;
-    let identity = settings.read(signal, Setting::ClientCertificate, |stated| match (stated, key) {
+    let key = settings.read(signal, Setting::ClientKey, |file| Ok(file.map(fs_err::read).transpose()?))?;
+    let identity = settings.read(signal, Setting::ClientCertificate, |file| match (file, key) {
         (None, None) => Ok(None),
         (Some(certificate), Some(key)) => Ok(Some(Identity::from_pem(&[fs_err::read(certificate)?, key].join(&b'\n'))?)),
         (Some(_), None) | (None, Some(_)) => Err("a client certificate and its key are stated together".into()),

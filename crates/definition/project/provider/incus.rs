@@ -2,9 +2,8 @@ use core::num::NonZero;
 use core::ops::Deref;
 use std::path::Path;
 
-use crate::machine::{AssetOption, Offering, ProviderLocation, ProviderScope};
 use crate::names::{HttpsEndpoint, VariableName, text};
-use crate::provider::ProviderName;
+use crate::provider::{AssetOption, Offering, ProviderLocation, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Kind;
 use crate::schema::record;
@@ -62,6 +61,8 @@ pub enum Endpoint {
 text! {
     SocketPath(withheld "the path of a Unix socket such as `/var/lib/incus/unix.socket`, from `/`", r"/[^\x00]+");
 }
+
+crate::Rewrite! { SocketPath }
 
 impl Deref for SocketPath {
     type Target = Path;

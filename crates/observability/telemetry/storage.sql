@@ -1,23 +1,17 @@
-INSERT OR IGNORE INTO retention SELECT column1, 7 * 24 * 3600 * 1000000000 FROM (VALUES ('metrics'), ('logs'), ('traces'));
+INSERT OR IGNORE INTO retention (subject, age) SELECT column1, 7 * 24 * 3600 * 1000000000 FROM (VALUES ('metrics'), ('logs'), ('traces'));
 
-CREATE TABLE IF NOT EXISTS telemetry_limit (
-    signal TEXT PRIMARY KEY,
-    bytes INTEGER,
-    backlog INTEGER,
-    capacity INTEGER GENERATED ALWAYS AS (coalesce(backlog, 256 << 20))
+CREATE TABLE IF NOT EXISTS telemetry_store (
+    identity TEXT PRIMARY KEY
 ) STRICT, WITHOUT ROWID;
 
-INSERT OR IGNORE INTO telemetry_limit (signal) VALUES ('metrics'), ('logs'), ('traces');
+INSERT INTO telemetry_store SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM telemetry_store);
 
 CREATE TABLE IF NOT EXISTS telemetry_checkpoint (
     source TEXT PRIMARY KEY,
     position TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS telemetry_replica (
-    destination TEXT PRIMARY KEY,
-    target TEXT NOT NULL
-) STRICT, WITHOUT ROWID;
+-- --- [BATCHES]
 
 CREATE TABLE IF NOT EXISTS telemetry_batch (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,60 +44,68 @@ CREATE TABLE IF NOT EXISTS telemetry_exception (
     deployment TEXT
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS telemetry_delivery (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch INTEGER NOT NULL,
-    signal TEXT NOT NULL,
-    destination TEXT NOT NULL,
-    bytes INTEGER NOT NULL,
-    replica INTEGER NOT NULL DEFAULT FALSE,
-    history INTEGER NOT NULL DEFAULT FALSE,
-    outcome TEXT,
-    UNIQUE (batch, destination, replica)
-) STRICT;
+-- --- [DELIVERIES]
 
-CREATE INDEX IF NOT EXISTS telemetry_delivery_pending
-    ON telemetry_delivery (destination, signal, sequence) WHERE outcome IS NULL;
-
-CREATE TABLE IF NOT EXISTS telemetry_queue (
-    destination TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS telemetry_destination (
+    name TEXT NOT NULL,
     signal TEXT NOT NULL,
-    pending INTEGER NOT NULL,
-    bytes INTEGER NOT NULL,
+    endpoint TEXT,
+    position INTEGER,
+    store TEXT,
+    history INTEGER,
     dropped INTEGER NOT NULL DEFAULT 0,
     refused INTEGER NOT NULL DEFAULT 0,
     attempted INTEGER,
     available INTEGER,
     owner TEXT,
     failure TEXT,
-    PRIMARY KEY (destination, signal)
+    PRIMARY KEY (name, signal)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS telemetry_queue_bytes
-    ON telemetry_queue (signal, bytes);
+CREATE TABLE IF NOT EXISTS telemetry_delivery (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch INTEGER NOT NULL,
+    destination TEXT NOT NULL,
+    signal TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    outcome TEXT,
+    store TEXT,
+    UNIQUE (batch, destination)
+) STRICT;
 
-CREATE TRIGGER IF NOT EXISTS telemetry_superseded BEFORE INSERT ON telemetry_delivery WHEN NEW.replica AND NOT NEW.history
-BEGIN
-    UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE batch = NEW.batch AND destination = NEW.destination AND history AND outcome IS NULL;
-    DELETE FROM telemetry_delivery WHERE batch = NEW.batch AND destination = NEW.destination AND history;
-END;
+CREATE INDEX IF NOT EXISTS telemetry_delivery_pending
+    ON telemetry_delivery (destination, signal, sequence, bytes) WHERE outcome IS NULL;
 
-CREATE TRIGGER IF NOT EXISTS telemetry_enqueued AFTER INSERT ON telemetry_delivery
-BEGIN
-    INSERT INTO telemetry_queue (destination, signal, pending, bytes, dropped)
-    VALUES (NEW.destination, NEW.signal, NEW.outcome IS NULL, iif(NEW.outcome IS NULL, NEW.bytes, 0), NEW.outcome IS 'dropped')
-    ON CONFLICT (destination, signal) DO UPDATE SET pending = pending + excluded.pending, bytes = bytes + excluded.bytes, dropped = dropped + excluded.dropped;
-END;
+CREATE VIEW IF NOT EXISTS telemetry_owed AS
+SELECT destination, signal, batch, FALSE AS is_history FROM telemetry_delivery WHERE outcome IS NULL
+UNION ALL
+SELECT target.name, target.signal, batch.sequence, TRUE
+FROM telemetry_destination AS target CROSS JOIN telemetry_batch AS batch ON batch.signal = target.signal AND batch.sequence < target.history
+WHERE NOT EXISTS (
+    SELECT 1 FROM telemetry_delivery AS known
+    WHERE known.batch = batch.sequence AND (known.store = target.store OR (known.destination = target.name AND ifnull(known.outcome, 'refused') = 'refused'))
+);
 
-CREATE TRIGGER IF NOT EXISTS telemetry_settled AFTER UPDATE OF outcome ON telemetry_delivery WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL
+CREATE VIEW IF NOT EXISTS telemetry_sendable AS
+SELECT own.destination, own.signal, own.sequence, own.batch, EXISTS (
+    SELECT 1 FROM telemetry_delivery AS other CROSS JOIN telemetry_destination AS taker ON (taker.name, taker.signal) = (other.destination, other.signal)
+    WHERE other.batch = own.batch AND other.destination <> own.destination
+        AND (other.outcome = 'relayed' OR (target.endpoint IS NOT NULL AND taker.endpoint IS NULL AND ifnull(other.outcome, 'owed') <> 'abandoned'))
+) AS is_copy
+FROM telemetry_delivery AS own CROSS JOIN telemetry_destination AS target ON (target.name, target.signal) = (own.destination, own.signal)
+WHERE own.outcome IS NULL AND (is_copy OR NOT EXISTS (
+    SELECT 1 FROM telemetry_delivery AS earlier CROSS JOIN telemetry_destination AS store ON (store.name, store.signal) = (earlier.destination, earlier.signal)
+    WHERE earlier.batch = own.batch AND earlier.outcome IS NULL AND store.endpoint IS NOT NULL AND store.position < target.position AND store.failure IS NULL
+));
+
+CREATE TRIGGER IF NOT EXISTS telemetry_overflowed AFTER UPDATE OF outcome ON telemetry_delivery WHEN NEW.outcome = 'dropped'
 BEGIN
-    UPDATE telemetry_queue SET pending = pending - 1, bytes = bytes - NEW.bytes,
-        dropped = dropped + (NEW.outcome = 'dropped'), refused = refused + (NEW.outcome = 'refused')
-    WHERE destination = NEW.destination AND signal = NEW.signal;
+    UPDATE telemetry_destination SET dropped = dropped + (history IS NULL), history = max(history, NEW.batch + 1) WHERE (name, signal) = (NEW.destination, NEW.signal);
 END;
 
 CREATE TRIGGER IF NOT EXISTS telemetry_batch_evicted AFTER DELETE ON telemetry_batch
 BEGIN
-    UPDATE telemetry_delivery SET outcome = 'dropped' WHERE batch = OLD.sequence AND outcome IS NULL;
+    UPDATE telemetry_destination SET dropped = dropped + 1
+    WHERE (name, signal) IN (SELECT destination, signal FROM telemetry_delivery WHERE batch = OLD.sequence AND outcome IS NULL);
     DELETE FROM telemetry_delivery WHERE batch = OLD.sequence;
 END;

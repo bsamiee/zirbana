@@ -1,19 +1,18 @@
-use core::convert::identity;
-use core::fmt::{self, Debug, Display};
+use core::fmt::{self, Display};
+use core::{convert::identity, ops::Not, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use jiff::SignedDuration;
+use jiff::fmt::serde::unsigned_duration;
 use petgraph::{algo::kosaraju_scc, graph::DiGraph};
 use rust_decimal::Decimal;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::errors::{ChangeError, Fault};
-use crate::outputs::{Output, Outputs};
 use crate::record::{Record, Request};
+use crate::resources::Resources;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -98,33 +97,20 @@ pub struct Charge {
     pub amount: Decimal,
     pub currency: String,
     pub per: Option<String>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    #[schemars(description = "Rate of what is stored, sent or read, which nobody knows beforehand. A total names it and never adds it up.")]
+    pub by_use: bool = false,
 }
 
 impl Display for Charge {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{} {}", self.amount, self.currency)?;
-        self.per.iter().try_for_each(|unit| write!(out, " per {unit}"))
+        self.per.iter().try_for_each(|unit| write!(out, " per {unit}"))?;
+        if self.by_use { out.write_str(" by use") } else { Ok(()) }
     }
 }
 
 // --- [EDGES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[display("`{name}` of {producer}")]
-pub struct Input<Address> {
-    pub producer: Address,
-    pub name: String,
-    pub output: Output,
-}
-
-impl<Address> Input<Address> {
-    #[must_use]
-    pub fn of<T: JsonSchema>(producer: Address, name: impl Into<String>) -> Self { Self { producer, name: name.into(), output: Output::of::<T>() } }
-
-    #[must_use]
-    pub fn secret(producer: Address, name: impl Into<String>) -> Self { Self { producer, name: name.into(), output: Output::Secret } }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -166,71 +152,69 @@ pub enum Hold {
 
 // --- [CHANGES]
 
-#[expect(unevaluated_default_field_value, reason = "the defaults are the same for every address")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>, Work: Deserialize<'de>"))]
-pub struct Change<Address, Work = ()> {
-    pub address: Address,
+#[expect(unevaluated_default_field_value, reason = "the defaults are the same for all resources")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, bound = "")]
+#[schemars(rename = "Change", bound = "R: schemars::JsonSchema, R::Address: schemars::JsonSchema, R::Scope: schemars::JsonSchema, R::Work: schemars::JsonSchema, R::Observed: schemars::JsonSchema")]
+pub struct Change<R: Resources> {
+    pub address: R::Address,
     pub action: Action,
     pub reason: Reason,
-    pub work: Work,
-    pub dependencies: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new(),
-    pub after: BTreeSet<Address> = BTreeSet::new(),
-    pub references: BTreeSet<Address> = BTreeSet::new(),
-    pub part_of: Option<Address> = None,
-    pub inputs: BTreeMap<String, Input<Address>> = BTreeMap::new(),
-    pub outputs: BTreeMap<String, Output> = BTreeMap::new(),
+    pub work: R::Work,
+    pub dependencies: BTreeMap<R::Address, BTreeSet<String>> = BTreeMap::new(),
+    pub after: BTreeSet<R::Address> = BTreeSet::new(),
+    pub references: BTreeSet<R::Address> = BTreeSet::new(),
+    pub part_of: Option<R::Address> = None,
+    pub inputs: BTreeSet<R::Address> = BTreeSet::new(),
     pub basis: Option<Uuid> = None,
-    pub observed: Option<Value> = None,
-    pub scope: Option<String> = None,
+    pub observed: Option<R::Observed> = None,
+    pub scope: Option<R::Scope> = None,
     pub protected: bool = false,
     pub recorded: bool = true,
+    pub supersedes: bool = false,
+    #[serde(default, serialize_with = "unsigned_duration::optional::serialize", deserialize_with = "unsigned_duration::optional::deserialize")]
     #[schemars(with = "Option<String>")]
-    pub within: Option<SignedDuration> = None,
+    pub within: Option<Duration> = None,
     pub interruption: Interruption = Interruption::Unknown,
     pub data: DataEffect = DataEffect::Unknown,
     pub cost: Option<Vec<Charge>> = None,
 }
 
-impl<Address: Ord, Work> Change<Address, Work> {
-    pub(crate) fn required(&self) -> impl Iterator<Item = &Address> { self.dependencies.keys().chain(self.inputs.values().map(|input| &input.producer)) }
+impl<R: Resources> Change<R> {
+    pub(crate) fn with_basis(&self, basis: Option<Uuid>) -> Box<Self> { Box::new(Self { basis, ..self.clone() }) }
 
-    fn prerequisites(&self) -> impl Iterator<Item = &Address> { self.required().chain(&self.part_of) }
+    pub(crate) fn required(&self) -> impl Iterator<Item = &R::Address> { self.dependencies.keys().chain(&self.inputs) }
 
-    #[must_use]
-    pub fn needs(&self) -> BTreeSet<&Address> { self.prerequisites().collect() }
-
-    fn earlier(&self) -> impl DoubleEndedIterator<Item = &Address> { self.needs().into_iter().chain(&self.after) }
+    fn prerequisites(&self) -> impl Iterator<Item = &R::Address> { self.required().chain(&self.part_of) }
 
     #[must_use]
-    pub fn waits(&self) -> BTreeMap<&Address, Wait> {
+    pub fn needs(&self) -> BTreeSet<&R::Address> { self.prerequisites().collect() }
+
+    pub(crate) fn earlier(&self) -> impl DoubleEndedIterator<Item = &R::Address> { self.needs().into_iter().chain(&self.after) }
+
+    #[must_use]
+    pub fn waits(&self) -> BTreeMap<&R::Address, Wait> {
         let needed = self.dependencies.iter().map(|(address, names)| match self.action {
             _ if !names.is_empty() => (address, Wait::Values(names.clone())),
             Action::Remove => (address, Wait::Release),
             Action::Keep | Action::Check | Action::Create | Action::Read | Action::Adopt | Action::Update | Action::Replace | Action::Run => (address, Wait::Success),
         });
-        let read = self.inputs.values().map(|input| (&input.producer, Wait::Values(BTreeSet::from([input.name.clone()]))));
-        let ordered = self.after.iter().map(|address| (address, Wait::End)).chain(self.part_of.iter().map(|whole| (whole, Wait::Success)));
-        merged(ordered.chain(needed).chain(read))
+        let read = self.inputs.iter().chain(&self.part_of).map(|address| (address, Wait::Success));
+        merged(self.after.iter().map(|address| (address, Wait::End)).chain(needed).chain(read))
     }
 
-    fn uses(&self, address: &Address) -> bool { self.references.contains(address) || self.prerequisites().any(|needed| needed == address) }
+    fn uses(&self, address: &R::Address) -> bool { self.references.contains(address) || self.prerequisites().any(|needed| needed == address) }
+
+    pub(crate) fn refused(&self, request: Option<Uuid>, fault: Fault) -> ChangeError<R::Address> { ChangeError { address: self.address.clone(), request, fault } }
 }
 
-impl<Address: Clone, Work> Change<Address, Work> {
-    pub(crate) fn refused(&self, request: Option<Uuid>, fault: Fault) -> ChangeError<Address> { ChangeError { address: self.address.clone(), request, fault } }
-
-    pub(crate) fn accept(&self, outputs: Outputs, request: Option<Uuid>) -> Result<Outputs, ChangeError<Address>> {
-        outputs.check(&self.outputs).map(|()| outputs).map_err(|fault| self.refused(request, fault))
-    }
-}
-
-impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
+impl<R: Resources> Display for Change<R> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { address, action, reason, work, inputs, observed, scope, interruption, data, cost, .. } = self;
         write!(out, "{action} {address}")?;
         scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
         writeln!(out, ", as {reason}")?;
+        let observed = observed.as_ref().map(serde_json::to_value).transpose().map_err(|_| fmt::Error)?;
         let has_observation = |name: &str| observed.as_ref().is_some_and(|observed| observed.get(name).is_some());
         match serde_json::to_value(work) {
             Ok(Value::Null) => Ok(()),
@@ -239,19 +223,17 @@ impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
             Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
         }?;
         observed.iter().try_for_each(|observed| write_observation(out, observed, 2))?;
-        inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
+        inputs.iter().try_for_each(|producer| writeln!(out, "  reads {producer}"))?;
         writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", display_charges(cost.as_deref()))
     }
 }
 
 // --- [GRAPHS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::IntoIterator, schemars::JsonSchema)]
-#[serde(
-    try_from = "Vec<Change<Address, Work>>",
-    bound(serialize = "Address: Serialize, Work: Serialize", deserialize = "Address: Clone + Debug + Display + Ord + Deserialize<'de>, Work: Deserialize<'de>")
-)]
-pub struct Graph<Address, Work = ()>(#[deref(forward)] pub(crate) Vec<Change<Address, Work>>);
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, derive_more::Deref, derive_more::IntoIterator, schemars::JsonSchema)]
+#[serde(try_from = "Vec<Change<R>>", bound = "")]
+#[schemars(rename = "Graph", bound = "R: schemars::JsonSchema, R::Address: schemars::JsonSchema, R::Scope: schemars::JsonSchema, R::Work: schemars::JsonSchema, R::Observed: schemars::JsonSchema")]
+pub struct Graph<R: Resources>(#[deref(forward)] pub(crate) Vec<Change<R>>);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Invalid<Address> {
@@ -261,19 +243,18 @@ pub enum Invalid<Address> {
     Protected(Address),
     #[error("{change} needs {needs}, which is not in the graph")]
     Missing { change: Address, needs: Address },
-    #[error("input `{input}` of {change} expects an output that its producer does not declare")]
-    Undeclared { change: Address, input: String },
     #[error("{removed} cannot be removed while {consumer} {hold} it")]
     Stranded { removed: Address, consumer: Address, hold: Hold },
     #[error("changes wait on each other: {}", _0.iter().map(|members| members.iter().join(", ")).join("; "))]
     Cycles(Vec<BTreeSet<Address>>),
 }
 
-impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
-    pub fn new<'record>(changes: impl IntoIterator<Item = Change<Address, Work>>, records: impl IntoIterator<Item = (&'record Address, &'record Record<Address>)>) -> Result<Self, Invalid<Address>>
-    where Address: 'record {
-        let mut changes = changes.into_iter().map(|change| Change { basis: change.basis.filter(|_| change.recorded), ..change });
-        let mut by_address = changes.try_fold(BTreeMap::new(), |mut by_address, change| match by_address.try_insert(change.address.clone(), change) {
+impl<R: Resources> Graph<R> {
+    // --- [CONSTRUCTION]
+
+    pub fn new<'record>(changes: impl IntoIterator<Item = Change<R>>, records: impl IntoIterator<Item = (&'record R::Address, &'record Record<R>)>) -> Result<Self, Invalid<R::Address>> {
+        let mut changes = changes.into_iter().map(|change| Change::<R> { basis: change.basis.filter(|_| change.recorded), ..change });
+        let mut by_address = changes.try_fold(BTreeMap::<R::Address, Change<R>>::new(), |mut by_address, change| match by_address.try_insert(change.address.clone(), change) {
             Ok(_) => Ok(by_address),
             Err(repeated) => Err(Invalid::Repeated(repeated.value.address)),
         })?;
@@ -284,11 +265,13 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         let planned = by_address.values().flat_map(|change| change.references.iter().map(|named| (named, &change.address, Hold::Reference)));
         let holds = recorded.chain(planned).filter(|(needed, ..)| by_address.get(*needed).is_some_and(|change| change.action == Action::Remove));
         let released = holds.map(|(removed, consumer, hold)| match (by_address.get(consumer), hold) {
-            (Some(change), Hold::Reference) if change.action == Action::Remove => Ok(Either::Right((removed.clone(), consumer.clone()))),
-            (Some(change), _) if change.action == Action::Remove || change.recorded && change.action.is_change() && !change.uses(removed) => Ok(Either::Left((removed.clone(), consumer.clone()))),
+            (Some(change), _) if change.action == Action::Remove && change.part_of.as_ref() == Some(removed) => Ok(None),
+            (Some(change), Hold::Reference) if change.action == Action::Remove => Ok(Some(Either::Right((removed.clone(), consumer.clone())))),
+            (Some(change), _) if change.action == Action::Remove || change.recorded && change.action.is_change() && !change.uses(removed) =>
+                Ok(Some(Either::Left((removed.clone(), consumer.clone())))),
             _ => Err(Invalid::Stranded { removed: removed.clone(), consumer: consumer.clone(), hold }),
         });
-        let (released, named): (Vec<_>, Vec<_>) = released.collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(identity);
+        let (released, named): (Vec<_>, Vec<_>) = released.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().partition_map(identity);
         await_release(&mut by_address, released);
         let groups = components(&by_address, &named);
         let group = groups.iter().enumerate().flat_map(|(index, members)| members.iter().map(move |&address| (address, index))).collect::<BTreeMap<_, _>>();
@@ -297,15 +280,11 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         Self::ordered(by_address)
     }
 
-    fn ordered(mut changes: BTreeMap<Address, Change<Address, Work>>) -> Result<Self, Invalid<Address>> {
+    fn ordered(mut changes: BTreeMap<R::Address, Change<R>>) -> Result<Self, Invalid<R::Address>> {
         let missing = changes.iter().find_map(|(address, change)| Some((address, change.prerequisites().filter(|needed| !changes.contains_key(*needed)).min()?)));
         missing.map_or(Ok(()), |(address, needs)| Err(Invalid::Missing { change: address.clone(), needs: needs.clone() }))?;
-        let is_undeclared = |(_, Input { producer, name, output }): &(&String, &Input<Address>)| changes.get(producer).and_then(|made| made.outputs.get(name)) != Some(output);
-        let undeclared = changes.iter().find_map(|(address, change)| Some((address, change.inputs.iter().find(is_undeclared)?.0)));
-        undeclared.map_or(Ok(()), |(address, input)| Err(Invalid::Undeclared { change: address.clone(), input: input.clone() }))?;
-
         let components = components(&changes, &[]);
-        let waits_on_itself = |address: &Address| changes.get(address).is_some_and(|change| change.earlier().any(|earlier| earlier == address));
+        let waits_on_itself = |address: &R::Address| changes.get(address).is_some_and(|change| change.earlier().any(|earlier| earlier == address));
         let cycles = components.iter().filter(|members| members.len() > 1 || members.iter().any(|&address| waits_on_itself(address)));
         let cycles = cycles.map(|members| members.iter().copied().cloned().collect()).collect::<Vec<_>>();
         cycles.is_empty().ok_or(Invalid::Cycles(cycles))?;
@@ -314,7 +293,12 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
     }
 
     #[must_use]
-    pub fn select(mut self, chosen: impl Fn(&Change<Address, Work>) -> bool) -> (Self, BTreeSet<Address>) {
+    pub fn map<S: Resources<Address = R::Address, Scope = R::Scope>>(self, work: impl Fn(&R::Address, R::Work) -> S::Work, observed: impl Fn(R::Observed) -> S::Observed) -> Graph<S> {
+        Graph(self.0.into_iter().map(|change| Change { work: work(&change.address, change.work), observed: change.observed.map(&observed), ..change }).collect())
+    }
+
+    #[must_use]
+    pub fn select(mut self, chosen: impl Fn(&Change<R>) -> bool) -> (Self, BTreeSet<R::Address>) {
         let mut included = BTreeSet::new();
         self.iter().rev().for_each(|change| {
             let selected = chosen(change) || included.contains(&change.address);
@@ -329,11 +313,13 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         });
         (self, affected)
     }
-}
 
-impl<Address: Ord, Work> Graph<Address, Work> {
+    // --- [QUESTIONS]
+
+    pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<R>> { self.iter().filter(|change| change.action.is_change()) }
+
     #[must_use]
-    pub fn waits(&self) -> BTreeMap<&Address, BTreeMap<&Address, Wait>> {
+    pub fn waits(&self) -> BTreeMap<&R::Address, BTreeMap<&R::Address, Wait>> {
         let changing = self.changes().map(|change| &change.address).collect::<BTreeSet<_>>();
         self.iter().fold(BTreeMap::new(), |mut waits, change| {
             let nearest = merged(change.waits().into_iter().flat_map(|(earlier, wait)| {
@@ -344,39 +330,34 @@ impl<Address: Ord, Work> Graph<Address, Work> {
             waits
         })
     }
-}
 
-impl<Address: Ord, Work: Serialize> Graph<Address, Work> {
     #[must_use]
-    pub fn carries(&self, release: Uuid, address: &Address, record: &Record<Address>) -> bool {
+    pub fn carries(&self, release: Uuid, address: &R::Address, record: &Record<R>) -> bool {
         let planned = self.iter().find(|change| change.recorded && &change.address == address);
-        planned.zip(record.last()).is_some_and(|(change, request)| request.release == Some(release) && serde_json::to_value(&change.work).is_ok_and(|work| request.is_of(change, &work)))
+        planned.zip(record.last()).is_some_and(|(change, request)| request.release == Some(release) && request.is_of(change))
     }
-}
-
-impl<Address, Work> Graph<Address, Work> {
-    pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<Address, Work>> { self.iter().filter(|change| change.action.is_change()) }
 
     #[must_use]
     pub fn cost(&self) -> Option<Vec<Charge>> {
+        let charges = self.changes().map(|change| change.cost.as_ref()).collect::<Option<Vec<_>>>()?;
+        let (rates, fixed): (Vec<_>, Vec<_>) = charges.into_iter().flatten().partition(|charge| charge.by_use);
         let mut totals = BTreeMap::<_, Decimal>::new();
-        self.changes().try_for_each(|change| {
-            change.cost.as_ref()?.iter().try_for_each(|Charge { amount, currency, per }| {
-                let total = totals.entry((currency, per)).or_default();
-                total.checked_add(*amount).map(|sum| *total = sum)
-            })
+        fixed.into_iter().try_for_each(|Charge { amount, currency, per, .. }| {
+            let total = totals.entry((currency, per)).or_default();
+            total.checked_add(*amount).map(|sum| *total = sum)
         })?;
-        Some(totals.into_iter().map(|((currency, per), amount)| Charge { amount, currency: currency.clone(), per: per.clone() }).collect())
+        let totals = totals.into_iter().map(|((currency, per), amount)| Charge { amount, currency: currency.clone(), per: per.clone(), .. });
+        Some(totals.chain(rates.into_iter().unique_by(|rate| (rate.amount, &rate.currency, &rate.per)).cloned()).collect())
     }
 }
 
-impl<Address: Clone + Debug + Display + Ord, Work> TryFrom<Vec<Change<Address, Work>>> for Graph<Address, Work> {
-    type Error = Invalid<Address>;
+impl<R: Resources> TryFrom<Vec<Change<R>>> for Graph<R> {
+    type Error = Invalid<R::Address>;
 
-    fn try_from(changes: Vec<Change<Address, Work>>) -> Result<Self, Self::Error> { Self::new(changes, []) }
+    fn try_from(changes: Vec<Change<R>>) -> Result<Self, Self::Error> { Self::new(changes, []) }
 }
 
-impl<Address: Display + Ord, Work: Serialize> Display for Graph<Address, Work> {
+impl<R: Resources> Display for Graph<R> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut changes = self.changes().peekable();
         if changes.peek().is_none() {
@@ -399,11 +380,11 @@ impl<Address: Display + Ord, Work: Serialize> Display for Graph<Address, Work> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn await_release<Address: Ord, Work>(changes: &mut BTreeMap<Address, Change<Address, Work>>, releases: Vec<(Address, Address)>) {
+fn await_release<R: Resources>(changes: &mut BTreeMap<R::Address, Change<R>>, releases: Vec<(R::Address, R::Address)>) {
     releases.into_iter().for_each(|(removed, consumer)| _ = changes.get_mut(&removed).map(|change| change.dependencies.entry(consumer).or_default()));
 }
 
-fn components<'graph, Address: Ord, Work>(changes: &'graph BTreeMap<Address, Change<Address, Work>>, releases: &[(Address, Address)]) -> Vec<Vec<&'graph Address>> {
+fn components<'graph, R: Resources>(changes: &'graph BTreeMap<R::Address, Change<R>>, releases: &[(R::Address, R::Address)]) -> Vec<Vec<&'graph R::Address>> {
     let mut graph = DiGraph::<_, ()>::with_capacity(changes.len(), releases.len());
     let nodes = changes.keys().map(|address| (address, graph.add_node(address))).collect::<BTreeMap<_, _>>();
     let ordered = changes.iter().flat_map(|(address, change)| change.earlier().rev().map(move |earlier| (earlier, address)));

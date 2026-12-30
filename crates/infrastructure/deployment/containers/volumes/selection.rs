@@ -3,29 +3,29 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use bollard::models::Volume;
-use zirbana::reference::{Address, Id, Kind};
-use zirbana_docker::{Project, volume_identity};
+use zirbana::reference::{Address, FormerAddress, Id, Kind};
+use zirbana_docker::{Project, volumes};
 
-use super::records::Receipt;
+use super::records::{Receipt, VolumeIdentity};
 use super::{Declaration, allocation, available, device, matches, prefix};
-use crate::state::record::{MountPoint, Retained, VolumeIdentity};
+use crate::state::volumes::{NamedVolume, VolumeEntry};
 use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct Selection<'known, Origin> {
-    pub(super) record: Option<(&'known MountPoint, &'known Retained)>,
-    pub(super) receipt: Option<&'known Receipt<Origin>>,
+    pub(super) record: Option<VolumeEntry<'known>>,
+    pub(super) receipt: Option<Receipt<Origin>>,
     pub(super) observed: Option<&'known Volume>,
     pub(super) name: String,
     pub(super) identity: VolumeIdentity,
 }
 
 impl<Origin> Selection<'_, Origin> {
-    pub(super) fn require_unchanged(&self, project: &Project, current: Option<&Volume>, path: Option<&Path>) -> Result<(), RecordError> {
+    pub(super) fn require_unchanged(&self, project: &Project, current: Option<&Volume>, directory: Option<&Path>) -> Result<(), RecordError> {
         let difference = match (self.observed, current) {
             (None, None) => None,
-            (Some(before), Some(now)) if volume_identity(before) == volume_identity(now) => (!matches(project, now, path)).then_some("has another owner or mount"),
+            (Some(before), Some(now)) if volumes::identity(before) == volumes::identity(now) => (!matches(project, now, directory)).then_some("has another owner or mount"),
             (Some(_), Some(_) | None) | (None, Some(_)) => Some("changed during recovery"),
         };
         RecordError::retained(difference.map(|reason| format!("volume {} {reason}", self.name)))
@@ -35,37 +35,45 @@ impl<Origin> Selection<'_, Origin> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl VolumeIdentity {
-    fn renamed(self, owner: &Id<{ Kind::Volume }>, is_taken: impl Fn(&Id<{ Kind::Volume }>) -> bool) -> Option<Self> {
+    fn renamed(self, owner: &Id<{ Kind::Volume }>, is_taken: impl Fn(&Address) -> bool) -> Option<Self> {
         let archive = match self.archive {
             Some(original) if !is_taken(&original) => Some(original),
-            Some(original) if original != self.owner => return None,
+            Some(original) if *original != Address::from(&self.owner) => return None,
             None if self.owner == *owner => None,
-            Some(_) | None => Some(owner.clone()).filter(|name| !is_taken(name)),
+            Some(_) | None => Some(FormerAddress::from(owner)).filter(|original| !is_taken(original)),
         };
         Some(Self { owner: owner.clone(), archive })
     }
 
-    fn continues(&self, former: &Self) -> bool { self.archive == former.archive || former.archive.is_none() && self.archive.as_ref() == Some(&self.owner) }
+    fn continues(&self, recorded: &NamedVolume) -> bool { self.archive == recorded.archive || recorded.archive.is_none() && self.archive.as_deref() == Some(&(&self.owner).into()) }
 }
 
 impl<M> Declaration<'_, M> {
-    pub(super) fn select<'known, Origin>(&'known self, receipts: impl IntoIterator<Item = &'known Receipt<Origin>>, root: Option<&Path>) -> Result<Selection<'known, Origin>, DeploymentError> {
+    pub(super) fn select<'known, 'receipt, Origin: Clone + 'receipt>(
+        &'known self,
+        receipts: impl IntoIterator<Item = &'receipt Receipt<Origin>>,
+        root: Option<&Path>,
+    ) -> Result<Selection<'known, Origin>, DeploymentError> {
         let state = self.state;
         let id = &self.volume.id;
         let prefix = prefix(self.project);
         let owner = Address::from(id);
-        let archive = state.archive_owners.get(&owner).map(Id::<{ Kind::Volume }>::try_from).transpose()?;
-        let unrecorded = |name: Id<{ Kind::Volume }>| VolumeIdentity { owner: name.clone(), archive: archive.clone().or(Some(name)) };
-        let names = once(id.clone()).chain(self.volume.options.aliases.iter().filter_map(|alias| alias.try_into().ok())).collect::<Vec<_>>();
+        let archive = state.archive_owners.get(&owner);
+        let unrecorded = |owner: Id<{ Kind::Volume }>| {
+            let original = archive.cloned().unwrap_or_else(|| (&owner).into());
+            VolumeIdentity { owner, archive: Some(original) }
+        };
+        let names = once(id.clone()).chain(self.volume.options.aliases.iter().filter_map(|alias| Id::try_from(&**alias).ok())).collect::<Vec<_>>();
         let receipts = receipts.into_iter().map(|receipt| (receipt.volume.as_str(), receipt)).filter(|(name, _)| name.starts_with(&prefix)).collect::<BTreeMap<_, _>>();
         let volumes = self.observed.volumes.iter().map(|volume| (volume.name.as_str(), volume)).collect::<BTreeMap<_, _>>();
-        let record = state.volumes.named(&owner)?;
+        let record = state.volumes.named.get_key_value(id);
         let survivor = match record {
-            Some((_, retained)) => {
-                let stored = receipts.get(retained.volume.as_str()).map(|receipt| &receipt.identity);
-                let follows = |(written, recorded): (&VolumeIdentity, &VolumeIdentity)| written == recorded || recorded.owner != *id && names.contains(&written.owner) && written.continues(recorded);
-                stored.zip(retained.identity()).is_none_or(follows).ok_or_else(|| self.refuse(format!("the receipt of volume {} and the deployment disagree about its owner", retained.volume)))?;
-                Some((retained.volume.clone(), stored.or(retained.identity()).cloned().unwrap_or_else(|| unrecorded(id.clone()))))
+            Some((_, recorded)) => {
+                let written = receipts.get(recorded.volume.as_str()).map(|receipt| &receipt.identity);
+                written
+                    .is_none_or(|written| written.continues(recorded))
+                    .ok_or_else(|| self.refuse(format!("the receipt of volume {} and the deployment disagree about its owner", recorded.volume)))?;
+                Some((recorded.volume.clone(), written.cloned().unwrap_or_else(|| VolumeIdentity { owner: id.clone(), archive: recorded.archive.clone() })))
             }
             None => self.survivor(&names, &receipts, &volumes, root, unrecorded)?,
         };
@@ -79,14 +87,13 @@ impl<M> Declaration<'_, M> {
         let others = receipts.values().filter(|receipt| receipt.volume != name);
         let namesake = others.clone().find(|receipt| receipt.identity.owner == *id);
         namesake.map_or(Ok(()), |receipt| Err(self.refuse(format!("volume {} still belongs to this name. Apply its rename first", receipt.volume))))?;
-        let is_taken = |candidate: &Id<{ Kind::Volume }>| {
-            let address = Address::from(candidate);
-            let is_recorded = state.archive_owners.iter().any(|(current, original)| *current != owner && *original == address);
-            is_recorded || others.clone().any(|receipt| receipt.identity.archive.as_ref() == Some(candidate))
+        let is_taken = |original: &Address| {
+            let is_recorded = state.archive_owners.iter().any(|(current, held)| *current != owner && **held == *original);
+            is_recorded || others.clone().any(|receipt| receipt.identity.archive.as_deref() == Some(original))
         };
         let identity = former.renamed(id, is_taken).ok_or_else(|| self.refuse("another volume already holds its archives"))?;
-        (archive.is_none() || archive == identity.archive).ok_or_else(|| self.refuse("the volume and the deployment disagree about its original archive"))?;
-        Ok(Selection { record, receipt: receipts.get(name.as_str()).copied(), observed: volumes.get(name.as_str()).copied(), name, identity })
+        (archive.is_none() || archive == identity.archive.as_ref()).ok_or_else(|| self.refuse("the volume and the deployment disagree about its original archive"))?;
+        Ok(Selection { record: record.map(VolumeEntry::from), receipt: receipts.get(name.as_str()).map(|receipt| (*receipt).clone()), observed: volumes.get(name.as_str()).copied(), name, identity })
     }
 
     fn survivor<Origin>(
@@ -102,9 +109,10 @@ impl<M> Declaration<'_, M> {
         let registered = receipts.iter().map(|(name, receipt)| (*name, receipt.identity.clone(), true));
         let unregistered = volumes.iter().filter(|(name, _)| !receipts.contains_key(*name)).filter_map(|(name, volume)| {
             let (allocated, _) = allocation(&prefix, name)?;
-            Some((*name, unrecorded(Id::parse_name(allocated).ok()?), device(volume).map(Path::parent) == root.map(Some)))
+            let is_here = root.map_or(device(volume).is_none(), |root| device(volume).is_some_and(|device| device.starts_with(root)));
+            Some((*name, unrecorded(Id::parse_name(allocated).ok()?), is_here))
         });
-        let survivors = registered.chain(unregistered).filter(|(name, identity, _)| names.contains(&identity.owner) && self.state.volumes.owner(name).is_none());
+        let survivors = registered.chain(unregistered).filter(|(name, identity, _)| names.contains(&identity.owner) && self.state.volumes.find(name).is_none());
         let (here, elsewhere): (Vec<_>, Vec<_>) = survivors.partition(|(.., is_here)| *is_here);
         match (here.as_slice(), elsewhere.as_slice()) {
             ([], []) => Ok(None),

@@ -25,7 +25,8 @@ async fn network_membership_includes_created_containers_and_excludes_other_netwo
     let routes = answers.into_iter().fold(Router::new(), |routes, (path, answer)| routes.route(&format!("/{{version}}{path}"), get(async move || Json(answer))));
     let _serving = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, routes).await }));
     let observed = docker.observe_project(&project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
-    assert_eq!(observed.network_members, BTreeMap::from([("bridge".to_owned(), BTreeSet::from(["created", "web"].map(str::to_owned)))]));
+    let members = observed.network_members.into_iter().map(|(network, members)| (network, members.into_keys().collect())).collect::<BTreeMap<_, BTreeSet<_>>>();
+    assert_eq!(members, BTreeMap::from([("bridge".to_owned(), BTreeSet::from(["created", "web"].map(str::to_owned)))]));
     Ok(())
 }
 

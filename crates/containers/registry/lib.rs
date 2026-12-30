@@ -1,4 +1,4 @@
-#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, mut_restriction, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -12,14 +12,15 @@ pub mod layout;
 mod manifest;
 pub mod platforms;
 mod reference;
+pub mod removal;
 mod repository;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use client::Client;
+pub use client::{Client, ResolvedImage};
 pub use connection::Connection;
 pub use credentials::{AuthConfig, Credential, Credentials, Host};
-pub use errors::{Refusal, RegistryError};
+pub use errors::RegistryError;
 #[cfg(feature = "layout")]
 pub use layout::Layout;
 pub use manifest::{Variant, sha256};

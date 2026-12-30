@@ -1,480 +1,663 @@
-use core::assert_matches;
 use core::error::Error;
-use std::collections::BTreeSet;
+use core::iter;
+use core::net::Ipv4Addr;
+use core::num::NonZero;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::primitives::ByteStream;
-use http::{Method, StatusCode, Uri};
-use itertools::Itertools;
+use bollard::models::ContainerSummaryStateEnum::{self, CREATED, RUNNING};
+use futures::{StreamExt, TryStreamExt, stream};
+use http::StatusCode;
+use hyper::{Method, Uri};
+use itertools::{Either, Itertools};
+use jiff::Timestamp;
 use redis::ErrorKind;
-use rstest::rstest;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PublicKey};
-use serde_json::{Map, Value, json};
-use sqlx::postgres::PgConnectOptions;
-use sqlx::postgres::types::Oid;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
 use sysexits::ExitCode;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
-use uuid::Uuid;
-use zirbana::daemon::COLLECTOR;
+use url::Url;
+use zirbana::daemon::HostDuty;
 use zirbana::decoding::read;
 use zirbana::hosting::ResourceKind;
-use zirbana::names::{Key, VariableName};
-use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::resource::connection::Property;
+use zirbana::reference::{Address, Segment};
 use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_backup::Archive;
+use zirbana_deployment::host::ownership::Component;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_deployment::rotation::{Phase, Rotated};
-use zirbana_docker::containers::is_running;
-use zirbana_docker_tests::{Object, docker};
-use zirbana_faults::{Fault, Line};
-use zirbana_object_storage::{Endpoint, ObjectStorage};
-use zirbana_placement::catalog::Generated;
+use zirbana_deployment::rotation::Rotated;
+use zirbana_deployment::state::work::rotation::Phase;
+use zirbana_docker_tests::{Network, Outage};
+use zirbana_faults::Failpoint;
+use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_placement::services::resource_name;
-use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
-use zirbana_postgres_tests::options;
+use zirbana_postgres::installation::ADMINISTRATOR;
+use zirbana_postgres_tests::sqlstate;
+use zirbana_provisioning::graph::Interruption;
+use zirbana_telemetry::storage::StoredSeries;
 
-use crate::support::machine::{Machine, WITHIN, app, internet, object_server, unrouted, with};
-use crate::support::services::{recorded_port, secret};
-use crate::support::stores::login;
-use crate::support::{BUSYBOX, own, succeeded, unique};
+use super::monitoring::query;
+use super::paths::{mesh, mesh_address};
+use crate::support::checkout::with;
+use crate::support::deployment::{Deployment, WITHIN, answering, app, eventually, internet, run_to_end, undisturbed};
+use crate::support::machines::{Machine, creates_a_component, starts_a_container, writes_the_routes};
+use crate::support::stores::archive_store_on;
+use crate::support::{BUSYBOX, succeeded, variant};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const KEYS: &str = "/root/.ssh/authorized_keys";
+
+const SERVERS: [&str; 3] = ["instance:ledger", "instance:media", "instance:rows"];
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Login {
+    Database(Url),
+    Keys(Url),
+    Bucket { endpoint: Url, region: String, name: String, id: String, secret: String },
+}
+
+impl Login {
+    fn all(variables: &[String]) -> BTreeSet<Self> {
+        let variables = variables.iter().filter_map(|variable| variable.split_once('=')).collect::<BTreeMap<_, _>>();
+        let addresses = variables.values().filter_map(|value| value.parse::<Url>().ok()).filter_map(|url| match url.scheme() {
+            "postgresql" => Some(Self::Database(url)),
+            "redis" => Some(Self::Keys(url)),
+            _ => None,
+        });
+        let buckets = variables.iter().filter_map(|(name, id)| {
+            let resource = name.strip_suffix("_ACCESS_KEY_ID")?;
+            let field = |field: &str| variables.get(format!("{resource}_{field}").as_str()).map(|&value| value.to_owned());
+            Some(Self::Bucket { endpoint: field("ENDPOINT")?.parse().ok()?, region: field("REGION")?, name: field("BUCKET")?, id: (*id).to_owned(), secret: field("SECRET_ACCESS_KEY")? })
+        });
+        iter::chain(addresses, buckets).collect()
+    }
+
+    const fn address(&self) -> &Url {
+        match self {
+            Self::Database(url) | Self::Keys(url) | Self::Bucket { endpoint: url, .. } => url,
+        }
+    }
+
+    async fn is_accepted(&self, web: &Machine) -> Result<bool, Box<dyn Error>> {
+        let address = self.address();
+        let port = address.port().and_then(NonZero::new).ok_or_else(|| format!("{address} has no port"))?;
+        let local = match address.host_str().and_then(|host| host.parse::<Ipv4Addr>().ok()) {
+            Some(host) if host.is_loopback() => web.forward(port).await?,
+            _ => web.reach(port).await?,
+        };
+        let mut reached = address.clone();
+        reached.set_host(Some("127.0.0.1"))?;
+        reached.set_port(Some(local.get())).map_err(|()| format!("{address} takes no port"))?;
+        match self {
+            Self::Database(_) => match sqlstate(PgConnection::connect_with(&reached.as_str().parse()?).await)?.as_deref() {
+                None => Ok(true),
+                Some("28P01" | "28000" | "08P01") => Ok(false),
+                Some(state) => Err(format!("{address} answers {state}").into()),
+            },
+            Self::Keys(_) => match redis::Client::open(reached)?.get_multiplexed_async_connection().await {
+                Ok(_) => Ok(true),
+                Err(refusal) if refusal.kind() == ErrorKind::AuthenticationFailed => Ok(false),
+                Err(error) => Err(error.into()),
+            },
+            Self::Bucket { region, name, id, secret, .. } => {
+                let storage = ObjectStorage::compatible(&Endpoint::compatible(reached.as_str().trim_end_matches('/'), region), AccessKey { id, secret, session_token: None });
+                match storage.s3().list_objects_v2().bucket(name).send().await {
+                    Ok(_) => Ok(true),
+                    Err(SdkError::ServiceError(refusal)) if refusal.raw().status().as_u16() == StatusCode::FORBIDDEN.as_u16() => Ok(false),
+                    Err(error) => Err(error.into()),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Access {
+    programs: BTreeMap<Address, BTreeSet<Login>>,
+    roles: BTreeSet<String>,
+    duties: String,
+}
+
+impl Access {
+    async fn read(shop: &Deployment) -> Result<Self, Box<dyn Error>> {
+        let [web] = &shop.machines;
+        Ok(Self { programs: held(shop, RUNNING).await?, roles: passwords(web).await?.into_keys().collect(), duties: duties(shop)? })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Plan {
+    phase: Phase,
+    addresses: BTreeSet<Address>,
+    programs: BTreeMap<Address, Interruption>,
+    refusals: BTreeMap<Address, String>,
+}
+
+#[derive(Deserialize)]
+struct Archived {
+    archives: Vec<Archive>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [COMMANDS]
+
+fn rotation<const MACHINES: usize>(shop: &Deployment<MACHINES>, options: &[&str]) -> Command {
+    let mut command = shop.engine(&[&["rotate", "production", "--json"], options].concat());
+    command.envs(internet()).env("ZIRBANA_LOG", "zirbana=info");
+    command
+}
+
+async fn answered<T: DeserializeOwned>(mut command: Command) -> Result<(ExitCode, T), Box<dyn Error>> {
+    let output = run_to_end(&mut command, WITHIN).await?;
+    let answer = variant(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+    Ok((ExitCode::try_from(output.status).map_err(|_| format!("{output:?}"))?, answer))
+}
+
+async fn settled(mut command: Command, phase: Phase) -> Result<Rotated, Box<dyn Error>> {
+    let rotated: Rotated = variant(succeeded(run_to_end(command.envs(internet()), WITHIN).await?)?.as_bytes())?;
+    match rotated.phase {
+        reached if reached == phase => Ok(rotated),
+        _ => Err(format!("expected a rotation that is {phase}: {rotated}").into()),
+    }
+}
+
+async fn expect_refusal(mut command: Command) -> Result<(), Box<dyn Error>> {
+    let output = run_to_end(&mut command, WITHIN).await?;
+    let is_refused = ExitCode::try_from(output.status) == Ok(ExitCode::DataErr) && output.stdout.is_empty();
+    is_refused.ok_or_else(|| format!("expected a refusal before anything began: {output:?}").into())
+}
+
+// --- [MOMENTS]
+
+fn ends_a_login(servers: BTreeSet<String>) -> impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static {
+    let (servers, has_moved) = (Arc::new(servers), Arc::new(AtomicBool::new(false)));
+    move |method, uri| {
+        let has_moved = has_moved.fetch_or(creates_a_component(method, uri), Ordering::Relaxed);
+        has_moved && *method == Method::PUT && uri.path().strip_suffix("/archive").and_then(|path| path.rsplit('/').next()).is_some_and(|container| servers.contains(container))
+    }
+}
+
+async fn killed_while(shop: &Deployment, phase: Phase, options: &[&str], is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> Result<(), Box<dyn Error>> {
+    let [web] = &shop.machines;
+    match timeout(WITHIN, web.killed(rotation(shop, options), is_effect)).await {
+        Ok(killed) => killed.map_err(|error| format!("a rotation that should die while it is {phase}: {error}"))?,
+        Err(error) => return Err(format!("no step of the rotation was the one to die at while it is {phase}: {error}. It stands at {:?}", answered::<Plan>(rotation(shop, &[])).await).into()),
+    }
+    let (_, open) = answered::<Plan>(rotation(shop, &[])).await?;
+    (open.phase == phase).ok_or_else(|| format!("the rotation died while it was {}, and not {phase}", open.phase).into())
+}
+
+// --- [LOGINS]
+
+async fn held(shop: &Deployment, state: ContainerSummaryStateEnum) -> Result<BTreeMap<Address, BTreeSet<Login>>, Box<dyn Error>> {
+    let [web] = &shop.machines;
+    let containers = web.docker.project_containers(&shop.project).await?.into_iter().filter(|container| container.state == Some(state));
+    let programs = containers.filter_map(|container| Some((Address::from(&Component::read(container.labels.as_ref())?), container.id?)));
+    let programs = programs.map(|(program, container)| {
+        let variables = read::<Vec<String>>(web.exec(&["docker", "inspect", "--format", "{{json .Config.Env}}", &container])?.as_bytes())?;
+        Ok((program, Login::all(&variables)))
+    });
+    programs.filter_ok(|(_, logins)| !logins.is_empty()).collect()
+}
+
+fn joined(programs: &BTreeMap<Address, BTreeSet<Login>>) -> BTreeSet<Login> { programs.values().flatten().cloned().collect() }
+
+fn held_by_daemon(web: &Machine, unit: &str) -> io::Result<BTreeSet<Login>> {
+    let variables = web.exec(&["sh", "-ec", r#"tr '\0' '\n' <"/proc/$(systemctl show --property=MainPID --value "$0")/environ""#, unit])?;
+    Ok(Login::all(&variables.lines().map(str::to_owned).collect_vec()))
+}
+
+async fn passwords(web: &Machine) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let logins = web.query(ADMINISTRATOR, "SELECT rolname, rolpassword FROM pg_authid WHERE rolcanlogin AND rolpassword IS NOT NULL").await?;
+    Ok(logins.lines().filter_map(|login| login.split_once('|')).map(|(role, password)| (role.to_owned(), password.to_owned())).collect())
+}
+
+async fn sign_in(web: &Machine, valid: &BTreeSet<Login>, ended: &BTreeSet<Login>) -> Result<(), Box<dyn Error>> {
+    let asking = stream::iter(valid | ended).then(async |login| Ok::<_, Box<dyn Error>>((login.is_accepted(web).await?, login)));
+    let (accepted, refused): (BTreeSet<_>, BTreeSet<_>) =
+        asking.try_collect::<Vec<_>>().await?.into_iter().partition_map(|(is_accepted, login)| if is_accepted { Either::Left(login) } else { Either::Right(login) });
+    let (locked_out, open) = (&refused - ended, &accepted - valid);
+    (locked_out.is_empty() && open.is_empty()).ok_or_else(|| format!("locked out: {locked_out:#?}\nended and still accepted: {open:#?}").into())
+}
+
+fn configure_sshd(web: &Machine, settings: &str) -> io::Result<()> {
+    web.system.exec(&["tee", "/etc/ssh/sshd_config.d/sources.conf"], &format!("{settings}\n"))?;
+    web.exec(&["systemctl", "restart", "ssh.service"]).map(drop)
+}
+
+// --- [DUTIES]
+
+fn duty(shop: &Deployment, duty: HostDuty) -> String { format!("{}{duty}.service", service_prefix(&shop.project)) }
+
+fn monitor_settings(shop: &Deployment) -> String { EngineHome::System.path(Location::Store).join(shop.project.to_string()).join(format!("{}.json", HostDuty::Monitor)).display().to_string() }
+
+fn duties(shop: &Deployment) -> io::Result<String> {
+    let [web] = &shop.machines;
+    let [backup, monitor, relay] = [HostDuty::Backup, HostDuty::Monitor, HostDuty::OutboxRelay].map(|unit| duty(shop, unit));
+    web.exec(&["sh", "-ec", r#"cat "$0" && systemctl show --property=Environment "$@""#, &monitor_settings(shop), &backup, &monitor, &relay])
+}
+
+fn invocation(web: &Machine, unit: &str) -> io::Result<String> { web.exec(&["systemctl", "show", "--property=InvocationID", "--value", unit]) }
+
+async fn give_up(shop: &Deployment, issued: &BTreeSet<Login>, before: &Access) -> Result<(), Box<dyn Error>> {
+    let ([web], former) = (&shop.machines, joined(&before.programs));
+    sign_in(web, &(&former | issued), &BTreeSet::new()).await.map_err(|error| format!("both logins count until one is withdrawn: {error}"))?;
+    settled(rotation(shop, &["--withdraw", "--apply"]), Phase::Withdrawn).await?;
+    let Access { programs, roles, duties } = Access::read(shop).await?;
+    assert_eq!(programs, before.programs, "logins of the programs");
+    assert_eq!(roles, before.roles, "roles that can sign in");
+    assert_eq!(duties, before.duties, "logins of the backup, the monitor and the relay");
+    sign_in(web, &former, issued).await
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn consumer(name: &str, resources: &Value) -> Value { app(name, resources, &json!({ "serve": { "entry": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } } })) }
 
+async fn every_store(purpose: &str) -> Result<(Deployment, zirbana_docker_tests::Endpoint), Box<dyn Error>> {
+    let mut shop = Deployment::start(purpose).await?;
+    let (endpoint, [writer, _], archives) = archive_store_on(&shop.network, "archives").await?;
+    shop.credentials.extend(writer.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    let media = json!({ "bucket": { "name": "media" } });
+    let apps = [("web", json!({ "db": { "postgres": {} }, "jobs": { "queue": {} }, "cart": { "kv": {} }, "files": media })), ("worker", json!({ "files": media }))];
+    let [ledger, files, rows] = SERVERS;
+    let environment = json!({
+        "instances": [
+            { "id": ledger, "service": ResourceKind::Kv, "serves": ["app:web"] },
+            { "id": files, "service": ResourceKind::Bucket, "serves": ["app:web", "app:worker"] },
+            { "id": rows, "service": ResourceKind::Postgres, "serves": ["app:web"] },
+        ],
+        "collection": { "every": "3s" },
+        "backup": { "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } }, "schedule": { "every": "1d", "keep": "7d" } },
+    });
+    shop.define(&json!(apps.map(|(name, resources)| consumer(name, &resources))), &environment)?;
+    shop.converge().await?;
+    Ok((shop, archives))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rotating_an_app_moves_all_named_bucket_consumers() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-bucket").await?;
-    let files = "files".parse::<Key>()?;
-    let (selected, peer) = ("web", "worker");
-    let resources = json!({ (files.as_ref()): { "bucket": { "name": "media" } } });
-    let apps = [selected, peer].map(|name| consumer(name, &resources));
-    machine.define(&json!(apps), &json!({}))?;
-    machine.converge().await?;
-    let state = machine.state().await?;
-    let server = object_server(&state)?;
-    let port = server.ports.values().exactly_one().map_err(|_| "expected one object server port")?;
-    let endpoint = format!("http://127.0.0.1:{port}");
-    let variable = VariableName::from(&files);
-    let client = async |name: &str| -> Result<_, Box<dyn Error>> {
-        let unit = machine.project.container_name(format_args!("app.{name}.serve.1"));
-        let held = machine.docker.container(&unit).await?.filter(is_running).ok_or_else(|| format!("{unit} is not running"))?;
-        let env = held.config.and_then(|config| config.env).ok_or_else(|| format!("{unit} has no environment"))?;
-        let value = |property: Property| {
-            let prefix = format!("{variable}_{property}=");
-            env.iter().find_map(|entry| entry.strip_prefix(&prefix)).ok_or_else(|| format!("{unit} has no {property}"))
-        };
-        let key = AccessKey { id: value(Property::AccessKeyId)?, secret: value(Property::SecretAccessKey)?, session_token: None };
-        Ok((ObjectStorage::compatible(&Endpoint::compatible(&endpoint, value(Property::Region)?), key), value(Property::Bucket)?.to_owned()))
-    };
-    let (former, bucket) = client(selected).await?;
-    let page = Uuid::new_v4();
-    former.s3().put_object().bucket(&bucket).key("page").body(ByteStream::from(page.as_bytes().to_vec())).send().await?;
-    succeeded(timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", &format!("app:{selected}")]).envs(internet()).output()).await??)?;
-    let read = async |name: &str| -> Result<_, Box<dyn Error>> {
-        let (storage, active_bucket) = client(name).await?;
-        let object = storage.s3().get_object().bucket(active_bucket).key("page").send().await?;
-        Ok(Uuid::from_slice(&object.body.collect().await?.into_bytes())?)
-    };
-    assert_eq!([read(selected).await?, read(peer).await?], [page; 2]);
-    let old = former.s3().get_object().bucket(bucket).key("page").send().await;
-    assert_matches!(old, Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == StatusCode::FORBIDDEN.as_u16());
+async fn a_rotation_that_dies_is_finished_by_the_next_command_and_nobody_is_locked_out_or_keeps_an_ended_login() -> Result<(), Box<dyn Error>> {
+    let (shop, _archives) = every_store("rotation-finished").await?;
+    let [web] = &shop.machines;
+    let begin = [SERVERS.as_slice(), &["--apply"]].concat();
+    let (first, original) = (joined(&held(&shop, RUNNING).await?), passwords(web).await?);
+
+    killed_while(&shop, Phase::Moving, &begin, creates_a_component).await?;
+    web.interrupt(Outage::PowerLoss).await?.end().await?;
+    let issued = &joined(&held(&shop, CREATED).await?) - &first;
+    assert!(!issued.is_empty(), "the rotation handed no login to the successor of a program");
+    eventually(async || sign_in(web, &(&first | &issued), &BTreeSet::new()).await).await.map_err(|error| format!("after the machine lost its power: {error}"))?;
+    settled(rotation(&shop, &["--apply"]), Phase::Complete).await?;
+    let current = joined(&held(&shop, RUNNING).await?);
+    sign_in(web, &current, &first).await?;
+    let signing_in = passwords(web).await?;
+    let unchanged = signing_in.iter().filter(|(role, password)| original.get(*role) == Some(password)).map(|(role, _)| role).collect_vec();
+    assert!(unchanged.is_empty(), "roles that keep the password from before the rotation: {unchanged:?}");
+
+    let servers = web.components().await?.into_iter().filter(|(address, _)| matches!(address.root(), Segment::Instance(_))).map(|(_, container)| container).collect();
+    killed_while(&shop, Phase::Retiring, &begin, ends_a_login(servers)).await?;
+    let programs = held(&shop, RUNNING).await?;
+    let mover = engine_role("web_db", EngineRole::Mover);
+    web.query(ADMINISTRATOR, &format!("SELECT format('ALTER ROLE %I NOLOGIN', pg_get_userbyid(member)) FROM pg_auth_members WHERE roleid = '{mover}'::regrole \\gexec\n")).await?;
+    let mut resume = shop.elsewhere(&["rotate", "production", "--json", "--apply"]);
+    resume.env("ZIRBANA_ENGINE_ASSETS", shop.path("unstaged"));
+    settled(resume, Phase::Complete).await.map_err(|error| format!("beside a relay that somebody stopped, from a runner without an engine to install: {error}"))?;
+    assert_eq!(held(&shop, RUNNING).await?, programs, "a program changes hands once");
+    web.interrupt(Outage::PowerLoss).await?.end().await?;
+    let next = joined(&programs);
+    eventually(async || sign_in(web, &next, &(&first | &current)).await).await.map_err(|error| format!("after a restart of every server: {error}"))?;
+    let restarted = Timestamp::now().to_string();
+    eventually(async || -> Result<(), Box<dyn Error>> {
+        let series = query::<StoredSeries>(&shop, &["series", "--metric", "collection.success", "--since", &restarted])?;
+        let mut pools = series.iter().filter(|series| series.resource.get("collection.source") == Some(&json!("pgbouncer"))).flat_map(|series| &series.samples);
+        pools.any(|sample| sample.value.is_some_and(|value| value > 0.0)).ok_or_else(|| format!("the monitor does not get into the pooler: {series:?}").into())
+    })
+    .await?;
+    web.exec(&["sh", "-c", r#"systemctl start "$0" || { journalctl --no-pager --lines 30 --unit "$0" >&2; exit 1; }"#, &duty(&shop, HostDuty::Backup)])?;
+    let Archived { archives } = shop.answer(&["backup", "list", "production"]).await?;
+    let archived = archives.iter().flat_map(|Archive { subject, .. }| [subject.service.as_str(), subject.name.as_str()]).collect::<BTreeSet<_>>();
+    assert_eq!(&BTreeSet::from(["bucket", "ledger", "rows"]) - &archived, BTreeSet::new(), "what the next backup on schedule could not read: {archives:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_release_task_runs_once_when_the_logins_of_its_stores_are_rotated() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-task").await?;
-    let processes = json!({ "serve": unrouted("shop"), "migrate": { "entry": ["true"], "run": "release" } });
-    machine.define(&json!([app("web", &json!({ "cart": { "kv": {} }, "files": { "bucket": {} } }), &processes)]), &json!({}))?;
-    let rotating = async {
-        machine.converge().await?;
-        for store in ["app:web/kv:cart", "app:web/bucket:files"] {
-            let rotated = succeeded(timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", store, "--json"]).envs(internet()).output()).await??)?;
-            assert_eq!(read::<Rotated>(rotated.as_bytes())?.phase, Phase::Complete, "{store}");
-            machine.converge().await?;
-        }
-        Ok(())
+async fn a_rotation_given_up_at_any_step_leaves_every_program_and_duty_the_login_it_had() -> Result<(), Box<dyn Error>> {
+    let (shop, _archives) = every_store("rotation-withdrawn").await?;
+    let [web] = &shop.machines;
+    let begin = [SERVERS.as_slice(), &["--apply"]].concat();
+    let (original, containers) = (Access::read(&shop).await?, web.components().await?);
+    killed_while(&shop, Phase::Issuing, &begin, writes_the_routes).await?;
+    give_up(&shop, &BTreeSet::new(), &original).await?;
+    assert_eq!(web.components().await?, containers, "nobody had taken a new login, so nothing starts again");
+    killed_while(&shop, Phase::Moving, &begin, creates_a_component).await?;
+    let issued = &joined(&held(&shop, CREATED).await?) - &joined(&original.programs);
+    assert!(!issued.is_empty(), "the rotation handed no login to the successor of a program");
+    give_up(&shop, &issued, &original).await?;
+
+    settled(rotation(&shop, &begin), Phase::Complete).await?;
+    let rotated = Access::read(&shop).await?;
+    let settings = monitor_settings(&shop);
+    let unavailable = format!("{settings}.unavailable");
+    web.exec(&["mv", &settings, &unavailable])?;
+    let (answer, open) = answered::<Rotated>(rotation(&shop, &begin)).await?;
+    assert_eq!((answer, open.phase), (ExitCode::DataErr, Phase::Moving), "the former logins stay for a monitor that got no new one: {open}");
+    web.exec(&["mv", &unavailable, &settings])?;
+    let issued = &joined(&held(&shop, RUNNING).await?) - &joined(&rotated.programs);
+    assert!(!issued.is_empty(), "no program took a new login before the monitor stopped the rotation");
+    give_up(&shop, &issued, &rotated).await
+}
+
+#[tokio::test]
+async fn a_site_answers_while_its_logins_change_and_its_former_release_returns_with_the_current_ones() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation-site").await?;
+    let [web] = &shop.machines;
+    let resources = json!({ "db": { "postgres": {} }, "cart": { "kv": {} }, "files": { "bucket": {} } });
+    for page in ["first", "second"] {
+        shop.define(&json!([app("web", &resources, &json!({ "serve": answering(page) }))]), &shop.routed("app:web/process:serve"))?;
+        shop.converge().await?;
+    }
+    let former = joined(&held(&shop, RUNNING).await?);
+    let visit = async || -> Result<(), Box<dyn Error>> {
+        let page = web.served("example.org").await?;
+        (page == "second").ok_or_else(|| format!("a visitor got `{page}` while the logins changed").into())
     };
-    let ((), changes) = machine.changes(rotating).await?;
-    let runs = changes.iter().filter(|change| change.starts_with("start ") && change.contains(".app.web.migrate.")).count();
-    assert_eq!(runs, 1, "{changes:?}");
+    undisturbed(visit, settled(rotation(&shop, &["app:web", "--apply"]), Phase::Complete)).await?;
+    let current = joined(&held(&shop, RUNNING).await?);
+    sign_in(web, &current, &former).await?;
+
+    succeeded(timeout(WITHIN, shop.engine(&["rollback", "production", "--apply"]).envs(internet()).output()).await??)?;
+    assert_eq!(web.served("example.org").await?, "first");
+    assert_eq!(joined(&held(&shop, RUNNING).await?), current, "copies of the former release that stopped with a login of their own time");
+    sign_in(web, &current, &former).await
+}
+
+#[tokio::test]
+async fn a_rotated_login_outlives_a_lost_state_and_repeats_no_release_task() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation-state").await?;
+    let [web] = &shop.machines;
+    let media = json!({ "bucket": { "name": "media" } });
+    let count = r#"psql "$ZIRBANA_DB_URL" -X -v ON_ERROR_STOP=1 -c 'create table if not exists runs (at timestamptz default now())' -c 'insert into runs default values'"#;
+    let processes = json!({ "serve": { "entry": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } }, "migrate": { "entry": ["sh", "-c", count], "run": "release" } });
+    let source = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
+    let resources = json!({ "db": { "postgres": {} }, "cart": { "kv": {} }, "files": media });
+    shop.define(&json!([with(app("web", &resources, &processes), &source), consumer("worker", &json!({ "files": media }))]), &json!({}))?;
+    shop.converge().await?;
+    let first = joined(&held(&shop, RUNNING).await?);
+    let rotate = async || settled(rotation(&shop, &["app:web", "--apply"]), Phase::Complete).await;
+
+    rotate().await?;
+    let programs = held(&shop, RUNNING).await?;
+    let current = joined(&programs);
+    sign_in(web, &current, &first).await.map_err(|error| format!("with an app that shares the bucket: {error}"))?;
+    shop.converge().await?;
+    assert_eq!(held(&shop, RUNNING).await?, programs, "a new login is no new release");
+    assert_eq!(web.query("web_db", "SELECT count(*) FROM runs").await?, "1", "the task of the release ran again for a new login");
+
+    fs_err::remove_dir_all(EngineHome::User(&shop.path("home")).path(Location::Store))?;
+    shop.converge().await?;
+    let recovered = joined(&held(&shop, RUNNING).await?);
+    sign_in(web, &recovered, &BTreeSet::new()).await.map_err(|error| format!("after the state was lost: {error}"))?;
+    rotate().await?;
+    let next = joined(&held(&shop, RUNNING).await?);
+    sign_in(web, &next, &(&first | &(&current | &recovered))).await.map_err(|error| format!("logins from before and after the loss: {error}"))?;
+    let program = web.copy("app:web/process:serve").await?;
+    web.exec(&["docker", "exec", &program, "sh", "-c", count]).map_err(|error| format!("the app lost its tables with the state: {error}"))?;
     Ok(())
 }
 
 #[tokio::test]
-async fn recovering_postgres_after_rotation_keeps_only_the_current_login() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-postgres").await?;
-    let web = consumer("web", &json!({ "db": { "postgres": {} } }));
-    machine.define(&json!([web]), &json!({}))?;
-    machine.converge().await?;
-
-    let writer = async || -> Result<_, Box<dyn Error>> {
-        let state = machine.state().await?;
-        let server = state.services.instances.values().find(|held| held.ports.contains_key(&PORT)).ok_or("no PostgreSQL server is recorded")?;
-        let database = "web_db";
-        let (user, password) = server.login(database).ok_or("the database has no writer login")?;
-        Ok(options(recorded_port(server, PORT)?, user, password, database))
-    };
-    let rotate = async || -> Result<_, Box<dyn Error>> {
-        succeeded(timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", "app:web/database:db"]).envs(internet()).output()).await??)?;
-        writer().await
-    };
-    let active = rotate().await?;
-    let mut session = PgConnection::connect_with(&active).await?;
-    sqlx::query("CREATE TABLE kept AS SELECT oid AS writer FROM pg_roles WHERE rolname = session_user").execute(&mut session).await?;
-    session.close().await?;
-
-    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Store))?;
-    machine.converge().await?;
-    let recovered = writer().await?;
-    let mut original = PgConnection::connect_with(&active.port(recovered.get_port())).await?;
-    let roles = sqlx::query_as::<_, (Oid, Oid)>("SELECT writer, oid FROM kept JOIN pg_roles ON rolname = current_user");
-    let (recorded_writer, principal) = roles.fetch_one(&mut original).await?;
-    original.close().await?;
-    assert_ne!(recorded_writer, principal);
-    let mut current = PgConnection::connect_with(&recovered).await?;
-    let restored = sqlx::query_scalar::<_, Oid>("SELECT oid FROM pg_roles WHERE rolname = session_user").fetch_one(&mut current).await?;
-    current.close().await?;
-    assert_eq!(restored, recorded_writer);
-
-    let next = rotate().await?;
-    let mut successor = PgConnection::connect_with(&next).await?;
-    let enabled = sqlx::query_scalar::<_, Oid>("SELECT oid FROM pg_roles WHERE rolname = $1 AND rolcanlogin");
-    assert_eq!(enabled.bind(recovered.get_username()).fetch_optional(&mut successor).await?, None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_rotation_without_engine_assets_waits_for_the_collector_and_ends_the_login_of_a_stopped_relay() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-collector").await?;
-    let instance = "instance:rows".parse::<Id<{ Kind::Instance }>>()?;
-    let runtime = Address::from(&instance).child(Segment::Runtime);
-    let web = consumer("web", &json!({ "db": { "postgres": {} }, "jobs": { "queue": {} } }));
-    machine.define(&json!([web]), &json!({ "instances": [{ "id": instance, "service": ResourceKind::Postgres }], "collection": {} }))?;
-    machine.converge().await?;
-    let state = machine.state().await?;
-    let server = state.services.instances.get(instance.name()).ok_or("missing PostgreSQL server")?;
-    let former = options(recorded_port(server, PORT)?, ADMINISTRATOR, secret(server, Generated::Password)?, ADMINISTRATOR);
-    let unit = format!("{}{COLLECTOR}.service", service_prefix(&machine.project));
-    let invocation = || -> Result<Uuid, Box<dyn Error>> { Ok(machine.exec(&["systemctl", "show", "--property=InvocationID", "--value", &unit])?.trim().parse()?) };
-    let original = invocation()?;
-    let path = EngineHome::System.path(Location::Store).join(machine.project.to_string()).join(format!("{COLLECTOR}.json"));
-    let settings = path.to_str().ok_or("Docker needs a UTF-8 collector settings path")?;
-    let displaced = format!("{settings}.unavailable");
-    machine.exec(&["mv", settings, &displaced])?;
-    let blocked = timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", &runtime.to_string(), "--json"]).output()).await??;
-    let receipt: Rotated = read(&blocked.stdout)?;
-    assert_eq!((blocked.status.success(), receipt.phase, invocation()?), (false, Phase::Moving, original), "{blocked:?}");
-    let state = machine.state().await?;
-    let (relay, _) = state.services.instances.get(instance.name()).and_then(|server| server.login("web_db_mover")).ok_or("the relay of the queue has no login")?;
-    let mut administrator = PgConnection::connect_with(&former).await?;
-    sqlx::query(AssertSqlSafe(format!("ALTER ROLE {relay} NOLOGIN"))).execute(&mut administrator).await?;
-    administrator.close().await?;
-
-    machine.exec(&["mv", &displaced, settings])?;
-    let mut resume = machine.elsewhere(&["rotate", "production", "--apply", "--id", &receipt.id.to_string(), "--json"]);
-    resume.env("ZIRBANA_ENGINE_ASSETS", machine.path("unstaged"));
-    let finished: Rotated = read(succeeded(timeout(WITHIN, resume.output()).await??)?.as_bytes())?;
-    assert_eq!((finished.id, finished.phase), (receipt.id, Phase::Complete));
-    assert_ne!(invocation()?, original);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_rotation_interrupts_only_what_its_plan_names_and_the_caller_allows() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-plan").await?;
-    let web = consumer("web", &json!({ "db": { "postgres": {} } }));
-    let source = json!({ "output": { "from": "app:web/database:db", "field": "url" } });
-    let importer = json!({
-        "id": "container:importer", "image": BUSYBOX, "command": ["sleep", "infinity"], "mounts": { "/inbox": "volume:inbox" }, "env": { "SOURCE": source },
+async fn a_program_stops_for_a_login_only_when_its_plan_names_it_and_the_caller_allows_it() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation-plan").await?;
+    let [web] = &shop.machines;
+    let (serve, importer, feed) = ("app:web/process:serve", "container:importer", "daemon:feed");
+    let source = json!({ "SOURCE": { "output": { "from": "app:web/database:db", "field": "url" } } });
+    let container = json!({
+        "id": importer, "image": BUSYBOX, "command": ["sleep", "infinity"], "mounts": { "/inbox": "volume:inbox" }, "env": source, "after": [serve],
         "keep": { "stop": { "signal": "KILL" } }
     });
-    let feed = json!({ "id": "daemon:feed", "command": ["sleep", "infinity"], "user": "nobody", "env": { "SOURCE": source } });
-    machine.define(&json!([web]), &json!({ "volumes": [{ "id": "volume:inbox" }], "containers": [importer], "daemons": [feed] }))?;
-    machine.converge().await?;
-    let before = machine.state().await?.fingerprint()?;
-    let rotate = async |options: &[&str]| timeout(WITHIN, machine.engine(&[&["rotate", "production", "app:web", "--json"], options].concat()).envs(internet()).output()).await;
+    let daemon = json!({ "id": feed, "command": ["sleep", "infinity"], "user": "nobody", "env": source, "after": [serve] });
+    let environment = json!({ "volumes": [{ "id": "volume:inbox" }], "containers": [container], "daemons": [daemon] });
+    shop.define(&json!([consumer("web", &json!({ "db": { "postgres": {} } }))]), &environment)?;
+    shop.converge().await?;
+    let unit = format!("{}feed.service", service_prefix(&shop.project));
+    let running = async || -> Result<_, Box<dyn Error>> { Ok((held(&shop, RUNNING).await?, web.components().await?.remove(&importer.parse::<Address>()?), invocation(web, &unit)?)) };
+    let (before, keys) = (running().await?, web.exec(&["cat", KEYS])?);
+    let first = &joined(&before.0) | &held_by_daemon(web, &unit)?;
+    sign_in(web, &first, &BTreeSet::new()).await?;
 
-    let shown = rotate(&[]).await??;
-    let plan: Value = read(&shown.stdout)?;
-    let (programs, refusals) = (plan.get("programs"), plan.get("refusals").and_then(Value::as_object).into_iter().flat_map(Map::keys).cloned().collect::<Vec<_>>());
-    let expected = json!({ "app:web/process:serve": "connections", "container:importer": "service", "daemon:feed": "service" });
-    assert_eq!((ExitCode::try_from(shown.status), programs, refusals), (Ok(ExitCode::DataErr), Some(&expected), vec!["container:importer".to_owned(), "daemon:feed".to_owned()]), "{shown:?}");
-    let refused = rotate(&["--apply"]).await??;
-    assert_eq!((ExitCode::try_from(refused.status), machine.state().await?.fingerprint()?), (Ok(ExitCode::DataErr), before), "{refused:?}");
+    let (answer, plan) = answered::<Plan>(rotation(&shop, &[])).await?;
+    let stopping = BTreeMap::<Address, _>::from([(serve.parse()?, Interruption::Connections), (importer.parse()?, Interruption::Service), (feed.parse()?, Interruption::Service)]);
+    assert_eq!(plan.programs, stopping, "{plan:?}");
+    let refused = plan.refusals.keys().cloned().collect::<BTreeSet<_>>();
+    assert_eq!((answer, refused), (ExitCode::DataErr, BTreeSet::<Address>::from([importer.parse()?, feed.parse()?])), "programs that stop only when the caller allows it: {plan:?}");
+    expect_refusal(rotation(&shop, &["--apply"])).await?;
+    expect_refusal(rotation(&shop, &["--withdraw"])).await?;
+    assert_eq!(running().await?, before, "a refused rotation leaves nothing to give up");
 
-    let login = || docker(&["exec", &machine.project.container_name("importer"), "printenv", "SOURCE"], "");
-    let former = login()?;
-    let finished: Rotated = read(succeeded(rotate(&["--interrupt", "--apply"]).await??)?.as_bytes())?;
-    assert_eq!((finished.phase, finished.unsupported.len()), (Phase::Complete, 0));
-    assert_ne!(login()?, former, "the container starts again with the new login");
-    Ok(())
-}
+    killed_while(&shop, Phase::Moving, &["--interrupt", "--apply"], creates_a_component).await?;
+    assert_ne!(web.exec(&["cat", KEYS])?, keys, "the new SSH key is authorized beside the former one");
+    let (answer, plan) = answered::<Plan>(rotation(&shop, &["--withdraw"])).await?;
+    assert_eq!((answer, plan.phase), (ExitCode::Ok, Phase::Returning), "programs that kept their login have no reason to stop: {plan:?}");
+    settled(rotation(&shop, &["--withdraw", "--apply"]), Phase::Withdrawn).await?;
+    assert_eq!(running().await?, before, "programs that a withdrawn rotation never reached");
+    assert_eq!(web.exec(&["cat", KEYS])?, keys, "the SSH key of a withdrawn rotation still opens the machine");
 
-#[rstest]
-#[case::first(false)]
-#[case::after_another(true)]
-#[tokio::test]
-async fn a_rotation_given_up_returns_every_program_to_the_login_it_had(#[case] has_rotated: bool) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-withdraw").await?;
-    let instance = "instance:rows".parse::<Id<{ Kind::Instance }>>()?;
-    machine.use_authorized_keys()?;
-    let web = consumer("web", &json!({ "db": { "postgres": {} }, "jobs": { "queue": {} }, "cart": { "kv": {} }, "files": { "bucket": {} } }));
-    machine.define(&json!([web]), &json!({ "instances": [{ "id": instance, "service": ResourceKind::Postgres }], "collection": {} }))?;
-    machine.converge().await?;
-    let rotate = async |options: &[&str]| -> Result<(bool, Rotated), Box<dyn Error>> {
-        let output = timeout(WITHIN, machine.engine(&[&["rotate", "production", "--apply", "--json"], options].concat()).envs(internet()).output()).await??;
-        Ok((output.status.success(), read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?))
-    };
-    if has_rotated {
-        let (is_whole, earlier) = rotate(&[]).await?;
-        assert_eq!((is_whole, earlier.phase), (true, Phase::Complete), "{earlier}");
-    }
-    let settings = || -> Result<BTreeSet<String>, Box<dyn Error>> {
-        let env = docker(&["exec", &machine.project.container_name("app.web.serve.1"), "env"], "")?;
-        let is_connection = |line: &&str| ["DB", "JOBS", "CART", "FILES"].iter().any(|resource| line.starts_with(&format!("ZIRBANA_{resource}_")));
-        Ok(env.lines().filter(is_connection).map(str::to_owned).collect())
-    };
-    let before = settings()?;
-
-    let path = EngineHome::System.path(Location::Store).join(machine.project.to_string()).join(format!("{COLLECTOR}.json"));
-    let collected = path.to_str().ok_or("Docker needs a UTF-8 collector settings path")?;
-    let displaced = format!("{collected}.unavailable");
-    machine.exec(&["mv", collected, &displaced])?;
-    let (_, open) = rotate(&[]).await?;
-    let moved = settings()?;
-    assert_eq!((open.phase, moved == before), (Phase::Moving, false), "{open}");
-    machine.exec(&["mv", &displaced, collected])?;
-    let (is_whole, returned) = rotate(&["--withdraw"]).await?;
-    assert_eq!((is_whole, returned.id, returned.phase), (true, open.id, Phase::Withdrawn), "{returned}");
-    assert_eq!(settings()?, before, "the app has the logins it had before the rotation");
-
-    let state = machine.state().await?;
-    let server = state.services.instances.get(instance.name()).ok_or("missing PostgreSQL server")?;
-    let port = recorded_port(server, PORT)?;
-    let database = |settings: &BTreeSet<String>| -> Result<PgConnectOptions, Box<dyn Error>> {
-        let url = settings.iter().find_map(|line| line.strip_prefix("ZIRBANA_DB_URL=")).ok_or("app:web has no database")?;
-        Ok(url.parse::<PgConnectOptions>()?.host("127.0.0.1").port(port.get()))
-    };
-    PgConnection::connect_with(&database(&before)?).await?.close().await?;
-    let ended = PgConnection::connect_with(&database(&moved)?).await;
-    assert_matches!(ended, Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("28P01"));
-    for role in [EngineRole::Reader, EngineRole::Migrator, EngineRole::Mover].map(|role| engine_role("web_db", role)) {
-        if let Some((user, password)) = server.login(&role) {
-            PgConnection::connect_with(&options(port, user, password, "web_db")).await.map_err(|error| format!("{role}: {error}"))?.close().await?;
-        }
-    }
-    let (is_whole, next) = rotate(&[]).await?;
-    assert_eq!((is_whole, next.phase, next.id == open.id), (true, Phase::Complete, false), "{next}");
-    Ok(())
+    let finished = settled(rotation(&shop, &["--interrupt", "--apply"]), Phase::Complete).await?;
+    assert_eq!(finished.unsupported, BTreeMap::new());
+    let current = &joined(&held(&shop, RUNNING).await?) | &held_by_daemon(web, &unit)?;
+    sign_in(web, &current, &first).await.map_err(|error| format!("logins the app, the container and the daemon run with: {error}"))?;
+    let [former, current] = [&keys, &web.exec(&["cat", KEYS])?].map(|file| PublicKey::from_openssh(file.trim()));
+    assert_ne!(former?.key_data(), current?.key_data());
+    shop.converge().await
 }
 
 #[tokio::test]
-async fn a_rotation_given_up_while_it_issues_logins_restarts_nothing() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-issuing").await?;
-    machine.use_authorized_keys()?;
-    let rows = json!({ "db": { "postgres": {} } });
-    let store = json!({ "instances": [{ "id": "instance:ledger", "service": ResourceKind::Kv, "serves": ["app:web"] }] });
-    machine.define(&json!([consumer("web", &with(rows.clone(), &json!({ "sessions": { "kv": {} } })))]), &store)?;
-    machine.converge().await?;
-    let kept = machine.volumes().await?;
-    machine.define(&json!([consumer("web", &rows)]), &json!({}))?;
-    machine.converge().await?;
-    let serving = machine.running().await?;
-    let mounted = serving.values().map(|id| docker(&["inspect", id, "--format", "{{range .Mounts}}{{.Name}} {{end}}"], "")).collect::<Result<String, _>>()?;
-    let volume = kept.into_iter().filter(|volume| !mounted.contains(volume.as_str())).exactly_one().map_err(|_| "expected one volume that no container mounts")?;
+async fn keys_of_a_wireguard_network_change_under_an_open_connection_and_stay_while_a_member_is_silent() -> Result<(), Box<dyn Error>> {
+    const HOLD: &str = r#"nohup bash -c '
+            exec 3<>"/dev/tcp/$0/22" && read -r banner <&3 && touch /run/open
+            until [ -e /run/changed ]; do sleep 0.05; done
+            printf "SSH-2.0-client\r\n" >&3 && timeout 10 head -c 1 <&3 >/run/alive
+        ' "$0" >/dev/null 2>&1 &
+        until [ -e /run/open ]; do sleep 0.05; done"#;
+    const ANSWER: &str = "touch /run/changed; for attempt in {1..100}; do [ -s /run/alive ] && exit; sleep 0.1; done; exit 1";
+    const GREET: &str = r#"read -r banner <"/dev/tcp/$0/22" && echo "${banner%%-*}""#;
+    let shop = Deployment::over(Network::public()?, "rotation-mesh", ["web", "data"]).await?;
+    let [web, data] = &shop.machines;
+    shop.define(&json!([]), &json!({ "mesh": mesh() }))?;
+    shop.converge().await?;
+    let keys = || [web, data].try_map(|machine| machine.exec(&["sh", "-c", r#"wg show "$(wg show interfaces)" public-key"#]));
+    let members = |addresses: Vec<&Address>| {
+        let members = addresses.into_iter().filter(|address| matches!(address.segments(), [Segment::Machine(_), Segment::Mesh(_)]));
+        members.map(|address| address.root().to_string()).collect::<BTreeSet<_>>()
+    };
+    let ([former, other], [at_web, at_data]) = (keys()?, [web, data].try_map(mesh_address)?);
 
-    let writer = unique("writer");
-    own(&machine.docker, &[Object::Named(&writer)])?;
-    let id = docker(&["run", "--detach", "--name", &writer, "--volume", &format!("{volume}:/data"), BUSYBOX, "tail", "-f", "/dev/null"], "")?;
-    let rotate = async |options: &[&str]| timeout(WITHIN, machine.engine(&[&["rotate", "production", "--apply", "--json"], options].concat()).envs(internet()).output()).await;
-    let blocked = rotate(&[]).await??;
-    let open: Rotated = read(&blocked.stdout)?;
-    machine.docker.stop_and_remove(&id).await?;
-    assert_eq!((blocked.status.success(), open.phase), (false, Phase::Issuing), "{blocked:?}");
-    let returned: Rotated = read(succeeded(rotate(&["--withdraw"]).await??)?.as_bytes())?;
-    assert_eq!((returned.id, returned.phase, machine.running().await?), (open.id, Phase::Withdrawn, serving), "nobody had taken a new login");
-    let next: Rotated = read(succeeded(rotate(&[]).await??)?.as_bytes())?;
-    assert_eq!(next.phase, Phase::Complete);
+    let (_, plan) = answered::<Plan>(rotation(&shop, &["machine:web"])).await?;
+    assert_eq!(members(plan.addresses.iter().collect()), ["machine:web".to_owned()].into(), "{plan:?}");
+    data.exec(&["bash", "-c", HOLD, &at_web.to_string()])?;
+    settled(rotation(&shop, &["machine:web", "--apply"]), Phase::Complete).await?;
+    data.exec(&["bash", "-c", ANSWER]).map_err(|error| format!("the connection that was open during the change: {error}"))?;
+    let [first, unchanged] = keys()?;
+    assert_eq!((first != former, &unchanged), (true, &other), "only the machine that was asked for gets a new key");
+    shop.converge().await?;
+    assert_eq!(keys()?, [first.clone(), unchanged.clone()], "the next apply finds the key it expects");
+
+    let outage = data.interrupt(Outage::PowerLoss).await?;
+    let (answer, kept) = answered::<Rotated>(rotation(&shop, &["--apply"])).await?;
+    let both = BTreeSet::from(["machine:data".to_owned(), "machine:web".to_owned()]);
+    assert_eq!((answer, kept.phase, members(kept.unsupported.keys().collect())), (ExitCode::DataErr, Phase::Complete, both), "{kept}");
+    outage.end().await?;
+    eventually(async || data.connect().await.map(drop)).await?;
+    assert_eq!(keys()?, [first.clone(), unchanged.clone()], "nobody changed a key that a silent member had not heard of");
+
+    settled(rotation(&shop, &["--apply"]), Phase::Complete).await?;
+    let [next, after] = keys()?;
+    assert_eq!([next != first, after != unchanged], [true, true], "every member gets a new key");
+    let greeted = [(web, at_data), (data, at_web)].try_map(|(from, to)| from.exec(&["timeout", "10", "bash", "-c", GREET, &to.to_string()]))?;
+    assert_eq!(greeted, ["SSH", "SSH"], "both ways over the mesh");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_rotation_given_up_never_stops_a_program_that_still_has_its_former_login() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-unmoved").await?;
-    let web = consumer("web", &json!({ "db": { "postgres": {} } }));
-    let source = json!({ "output": { "from": "app:web/database:db", "field": "url" } });
-    let feed = json!({ "id": "daemon:feed", "command": ["sleep", "infinity"], "user": "nobody", "env": { "SOURCE": source }, "after": ["app:web/process:serve"] });
-    machine.define(&json!([web]), &json!({ "daemons": [feed] }))?;
-    machine.converge().await?;
-    let unit = format!("{}feed.service", service_prefix(&machine.project));
-    let invocation = || machine.exec(&["systemctl", "show", "--property=InvocationID", "--value", &unit]);
-    let original = invocation()?;
-    let rotate = |options: &[&str]| {
-        let mut command = machine.engine(&[&["rotate", "production", "--json"], options].concat());
-        command.envs(internet());
-        command
-    };
+async fn one_login_of_a_store_is_rotated_beside_another_and_ends_with_its_resource() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation-one").await?;
+    let [web] = &shop.machines;
+    let environment = json!({ "instances": [{ "id": "instance:ledger", "service": ResourceKind::Kv, "serves": ["app:web"] }] });
+    let (cart, sessions) = (json!({ "cart": { "kv": {} } }), "app:web/kv:sessions");
+    shop.define(&json!([consumer("web", &with(cart.clone(), &json!({ "sessions": { "kv": {} } })))]), &environment)?;
+    shop.converge().await?;
+    let first = joined(&held(&shop, RUNNING).await?);
+    let finished = settled(rotation(&shop, &[sessions, "--apply"]), Phase::Complete).await?;
+    let current = joined(&held(&shop, RUNNING).await?);
+    let (rotated, kept) = (&current - &first, &current & &first);
+    assert_eq!((finished.addresses, rotated.len(), kept.len()), (BTreeSet::<Address>::from([sessions.parse()?]), 1, 1), "one login of two");
 
-    let line = Arc::new(Line::new(Fault::KilledBefore, 0));
-    machine.through(&line, |_, uri| uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.") && query.contains(".app.web.serve.")))?;
-    let mut interrupted = rotate(&["--interrupt", "--apply"]).spawn()?;
-    assert_eq!(timeout(WITHIN, line.until_killed(interrupted.wait())).await?.transpose()?, None);
-    interrupted.kill().await?;
-    machine.reconnect()?;
-
-    let shown: Value = read(succeeded(timeout(WITHIN, rotate(&["--withdraw"]).output()).await??)?.as_bytes())?;
-    let feed = shown.get("programs").and_then(|programs| programs.get("daemon:feed"));
-    assert_eq!((shown.get("phase"), feed), (Some(&json!(Phase::Returning)), None), "{shown}");
-    let returned: Rotated = read(succeeded(timeout(WITHIN, rotate(&["--withdraw", "--apply"]).output()).await??)?.as_bytes())?;
-    assert_eq!((returned.phase, invocation()?), (Phase::Withdrawn, original), "{returned}");
-    Ok(())
+    shop.define(&json!([consumer("web", &cart)]), &environment)?;
+    shop.converge().await?;
+    sign_in(web, &kept, &rotated).await.map_err(|error| format!("a rotated login ends with its resource, and the one beside it stays: {error}"))?;
+    expect_refusal(rotation(&shop, &[sessions, "--apply"])).await
 }
 
 #[tokio::test]
-async fn a_rotation_of_a_stopped_service_leaves_the_environment_free_to_start_it() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-down").await?;
-    machine.define(&json!([consumer("web", &json!({ "cart": { "kv": {} } }))]), &json!({}))?;
-    machine.converge().await?;
-    let state = machine.state().await?;
-    let store = state.services.instances.iter().find(|(_, server)| server.ports.contains_key(&zirbana_valkey::PORT)).ok_or("missing key-value store")?.0;
-    docker(&["stop", &machine.project.container_name(store)], "")?;
-    let refused = timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", "app:web", "--json"]).envs(internet()).output()).await??;
-    assert_matches!((ExitCode::try_from(refused.status), refused.stdout.as_slice()), (Ok(ExitCode::DataErr), []), "{refused:?}");
-    machine.converge().await
-}
-
-#[tokio::test]
-async fn a_stopped_store_waits_for_other_writers_and_recovers_its_interrupted_rotation() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-stopped").await?;
-    let instance = "instance:ledger".parse::<Id<{ Kind::Instance }>>()?;
-    let runtime = Address::from(&instance).child(Segment::Runtime);
-    let store = json!({ "instances": [{ "id": instance, "service": ResourceKind::Kv, "serves": ["app:web"] }] });
-    let deploy = async |resources: &Value| -> Result<(), Box<dyn Error>> {
-        let web = consumer("web", resources);
-        machine.define(&json!([web]), &store)?;
-        machine.converge().await
-    };
+async fn a_stopped_store_is_rotated_alone_on_its_volume_and_serves_its_app_again() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation-stopped").await?;
+    let [web] = &shop.machines;
+    let ledger = "instance:ledger";
+    let environment = json!({ "instances": [{ "id": ledger, "service": ResourceKind::Kv, "serves": ["app:web"] }] });
     let cart = json!({ "cart": { "kv": {} } });
-    deploy(&with(cart.clone(), &json!({ "sessions": { "kv": {} } }))).await?;
-    let sessions = "app:web/kv:sessions".parse::<Address>()?;
-    let rotate = async || timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", &sessions.to_string(), "--json"]).envs(internet()).output()).await;
-    let active: Rotated = read(succeeded(rotate().await??)?.as_bytes())?;
-    let state = machine.state().await?;
-    let server = state.services.instances.get(instance.name()).ok_or("missing shared store")?;
-    let port = recorded_port(server, zirbana_valkey::PORT)?;
-    let (user, password) = server.login(&resource_name(&sessions, ResourceKind::Kv.into())).ok_or("missing rotated namespace")?;
-    let (peer, key) = server.login("web_cart").ok_or("missing active namespace")?;
-    drop(login(port, user, password).await?);
-    deploy(&cart).await?;
-    let refused = rotate().await??;
-    assert_eq!((active.phase, active.addresses), (Phase::Complete, BTreeSet::from([sessions])));
-    assert_matches!((ExitCode::try_from(refused.status), refused.stdout.as_slice()), (Ok(ExitCode::DataErr), []), "{refused:?}");
-    assert_matches!(login(port, user, password).await, Err(error) if error.kind() == ErrorKind::AuthenticationFailed);
-    drop(login(port, peer, key).await?);
+    shop.define(&json!([consumer("web", &cart)]), &environment)?;
+    shop.converge().await?;
+    let kept = joined(&held(&shop, RUNNING).await?);
 
-    machine.define(&json!([]), &json!({}))?;
-    machine.converge().await?;
-    let volume = machine.volumes().await?.into_iter().exactly_one()?;
-    let writer = unique("writer");
-    own(&machine.docker, &[Object::Named(&writer)])?;
-    let id = docker(&["run", "--detach", "--name", &writer, "--volume", &format!("{volume}:/data"), BUSYBOX, "tail", "-f", "/dev/null"], "")?;
-    let starts = |method: &Method, uri: &Uri| *method == Method::POST && uri.path().contains("/containers/") && uri.path().ends_with("/start");
-    let attempts = Arc::new(Line::intact());
-    machine.through(&attempts, starts)?;
-    let blocked = timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", &runtime.to_string(), "--json"]).output()).await??;
-    let receipt: Rotated = read(&blocked.stdout)?;
-    let consumers = machine.docker.volume_consumers(&volume).await?;
-    machine.docker.stop_and_remove(&id).await?;
-    assert_eq!((ExitCode::try_from(blocked.status), receipt.phase, attempts.met(), consumers), (Ok(ExitCode::DataErr), Phase::Issuing, 0, vec![(id, true)]), "{blocked:?}");
+    let server = web.components().await?.remove(&ledger.parse::<Address>()?).ok_or("the store does not run")?;
+    web.exec(&["docker", "stop", &server])?;
+    expect_refusal(rotation(&shop, &["app:web", "--apply"])).await?;
+    shop.converge().await?;
+    sign_in(web, &kept, &BTreeSet::new()).await.map_err(|error| format!("after a refused rotation of a store that did not run: {error}"))?;
 
-    let interrupted = Arc::new(Line::new(Fault::KilledAfter, 0));
-    machine.through(&interrupted, starts)?;
-    let resume = || machine.elsewhere(&["rotate", "production", "--apply", "--id", &receipt.id.to_string(), "--json"]);
-    let mut attempt = resume().spawn()?;
-    assert_eq!(timeout(WITHIN, interrupted.until_killed(attempt.wait())).await?.transpose()?, None);
-    attempt.kill().await?;
-    machine.reconnect()?;
-    let helper = machine.docker.volume_consumers(&volume).await?;
-    assert_matches!(helper.as_slice(), [(_, true)]);
-    let finished: Rotated = read(succeeded(timeout(WITHIN, resume().output()).await??)?.as_bytes())?;
-    assert_eq!((finished.id, finished.phase, finished.addresses), (receipt.id, Phase::Complete, BTreeSet::from([runtime])));
-    assert_eq!((machine.docker.volume_consumers(&volume).await?, machine.volumes().await?), (Vec::new(), BTreeSet::from([volume])));
-    Ok(())
+    shop.define(&json!([]), &json!({}))?;
+    shop.converge().await?;
+    let volume = web.volumes().await?.into_iter().exactly_one().map_err(|volumes| format!("expected the volume of the store, found {volumes:?}"))?;
+    let writer = web.exec(&["docker", "run", "--detach", "--volume", &format!("{volume}:/data"), BUSYBOX, "tail", "-f", "/dev/null"])?;
+    let attempts = Failpoint::off();
+    let interception = web.intercept(&attempts, starts_a_container)?;
+    let (answer, open) = answered::<Rotated>(rotation(&shop, &[ledger, "--apply"])).await?;
+    drop(interception);
+    assert_eq!((answer, open.phase), (ExitCode::DataErr, Phase::Issuing), "a store whose volume another program writes to: {open}");
+    let beside = web.docker.volume_consumers(&volume).await?;
+    assert_eq!((attempts.calls(), beside), (0, vec![(writer.clone(), true)]), "a second writer on the volume of another");
+    web.exec(&["docker", "rm", "--force", &writer])?;
+    let returned = settled(rotation(&shop, &["--withdraw", "--apply"]), Phase::Withdrawn).await?;
+    assert_eq!((returned.id, web.components().await?), (open.id, BTreeMap::new()));
+
+    timeout(WITHIN, web.killed(rotation(&shop, &[ledger, "--apply"]), starts_a_container)).await??;
+    let helpers = web.docker.volume_consumers(&volume).await?;
+    assert_eq!(helpers.iter().map(|(_, is_running)| *is_running).collect_vec(), [true], "the rotation died beside its own server");
+    settled(shop.elsewhere(&["rotate", "production", "--json", "--apply"]), Phase::Complete).await?;
+    let left = (web.docker.volume_consumers(&volume).await?, web.volumes().await?);
+    assert_eq!(left, (Vec::new(), BTreeSet::from([volume])), "nothing runs on the volume, and it stays");
+
+    shop.define(&json!([consumer("web", &cart)]), &environment)?;
+    shop.converge().await?;
+    let returning = joined(&held(&shop, RUNNING).await?);
+    assert_eq!(returning.len(), 1, "the app has one login at the store that was rotated without it: {returning:?}");
+    sign_in(web, &returning, &kept).await
 }
 
 #[tokio::test]
-async fn a_former_agent_key_that_another_source_accepts_keeps_the_rotation_open() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-agent").await?;
-    let (web, socket) = ("machine:web", machine.path("agent"));
+async fn a_rotated_ssh_key_takes_over_each_entry_of_the_former_one_until_no_source_accepts_that() -> Result<(), Box<dyn Error>> {
+    const PLAIN: &str = "no-x11-forwarding";
+    const QUOTED: &str = r#"environment="ROTATION_LABEL=deployment operator",no-agent-forwarding"#;
+    const COMMENT: &str = " deployment operator";
+    const AUTHORITY: &str = "cert-authority";
+
+    let shop = Deployment::start("rotation-ssh").await?;
+    let [web] = &shop.machines;
+    let socket = shop.path("agent");
     let mut agent = Command::new("ssh-agent").arg("-D").arg("-a").arg(&socket).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
-    let announced = BufReader::new(agent.stdout.take().ok_or("the agent has an output")?).lines().next_line().await?;
-    assert!(announced.is_some(), "the agent listens once it names its socket");
-    AgentClient::connect_uds(&socket).await?.add_identity(&PrivateKey::from_openssh(&machine.key)?, &[]).await?;
+    let announced = BufReader::new(agent.stdout.take().ok_or("the agent has no output")?).lines().next_line().await?;
+    assert!(announced.is_some(), "the agent ended before it named its socket");
+    let key = PrivateKey::from_openssh(shop.credentials.get("ZIRBANA_MACHINE_WEB_KEY").ok_or("the machine has no key")?)?;
+    AgentClient::connect_uds(&socket).await?.add_identity(&key, &[]).await?;
 
-    machine.use_authorized_keys()?;
-    let sources = |files: &str| -> Result<(), Box<dyn Error>> {
-        fs_err::write(machine.path("sshd/authorized.conf"), format!("AuthorizedKeysFile {files}\n"))?;
-        machine.exec(&["systemctl", "restart", "ssh.service"])?;
-        Ok(())
+    let login = web.exec(&["cat", KEYS])?;
+    let login = login.trim();
+    web.system.exec(&["tee", KEYS], &format!("# {login}\n{AUTHORITY} {login}\n{PLAIN} {login}\n{QUOTED} {login}{COMMENT}\n"))?;
+    web.system.exec(&["tee", "/etc/ssh/authorized"], &format!("{login}\n"))?;
+    configure_sshd(web, "AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized")?;
+    let connection = json!({ "host": { "hostKey": web.host_key }, "identity": { "sshAgent": { "socket": socket } } });
+    shop.define(&json!([]), &json!({ "machines": [with(web.declaration(), &json!({ "connection": connection }))] }))?;
+    succeeded(timeout(WITHIN, shop.engine(&["state", "adopt", "production", "machine:web"]).output()).await??)?;
+
+    let entries = || -> Result<_, Box<dyn Error>> {
+        let file = web.exec(&["cat", KEYS])?;
+        let lines = file.lines().collect_array::<4>().ok_or_else(|| format!("expected a disabled entry, an authority and two logins:\n{file}"))?;
+        let entry = |options: &str| lines.iter().find_map(|line| line.strip_prefix(options)?.strip_prefix(' ')).ok_or_else(|| format!("no entry with {options}:\n{file}"));
+        let quoted = entry(QUOTED)?.strip_suffix(COMMENT).ok_or_else(|| format!("a login lost its comment:\n{file}"))?;
+        let [disabled, authority, plain, quoted] = [entry("#")?, entry(AUTHORITY)?, entry(PLAIN)?, quoted].map(|entry| PublicKey::from_openssh(entry).map(|key| key.key_data().clone()));
+        Ok(([disabled?, authority?], [plain?, quoted?]))
     };
-    sources(".ssh/authorized_keys /etc/ssh/sshd_config.d/authorized")?;
-    let mut declared = machine.named(web);
-    let connection = declared.pointer_mut("/connection").and_then(Value::as_object_mut).ok_or("the machine has a connection")?;
-    drop(connection.insert("identity".to_owned(), json!({ "sshAgent": { "socket": socket } })));
-    machine.define(&json!([]), &json!({ "machines": [declared] }))?;
-    succeeded(timeout(WITHIN, machine.engine(&["state", "adopt", "production", web]).output()).await??)?;
-
-    let open = timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", web, "--json"]).output()).await??;
-    let receipt: Rotated = read(&open.stdout)?;
-    assert_eq!((open.status.success(), receipt.phase), (false, Phase::Retiring), "{open:?}");
-    sources(".ssh/authorized_keys")?;
-    let finished: Rotated = read(succeeded(timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", "--id", &receipt.id.to_string(), "--json"]).output()).await??)?.as_bytes())?;
-    assert_eq!((finished.id, finished.phase), (receipt.id, Phase::Complete));
+    let (answer, open) = answered::<Rotated>(rotation(&shop, &["machine:web", "--apply"])).await?;
+    assert_eq!((answer, open.phase), (ExitCode::DataErr, Phase::Retiring), "the former key still signs in through another file: {open}");
+    configure_sshd(web, "AuthorizedKeysFile .ssh/authorized_keys")?;
+    let finished = settled(rotation(&shop, &["--apply"]), Phase::Complete).await?;
+    assert_eq!(finished.id, open.id, "the open rotation goes on, and no other one begins");
+    let (preserved, first) = entries()?;
+    drop(agent);
+    let mut again = shop.elsewhere(&["rotate", "production", "--json", "--apply", "machine:web"]);
+    again.env_remove("ZIRBANA_MACHINE_WEB_KEY");
+    settled(again, Phase::Complete).await?;
+    let (kept, second) = entries()?;
+    let original = key.public_key().key_data().clone();
+    assert_eq!([&preserved, &kept], [&[original.clone(), original.clone()]; 2], "entries that let nobody in with the key");
+    assert!(first.iter().chain(&second).all(|entry| *entry != original) && first.iter().all_equal() && second.iter().all_equal() && first != second, "{first:?}, then {second:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn successive_ssh_rotations_preserve_restrictions_comments_and_certificate_authorities() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("rotate-ssh").await?;
-    let login = fs_err::read_to_string(machine.path("sshd/authorized"))?;
-    let plain = "no-x11-forwarding";
-    let quoted = r#"environment="ROTATION_LABEL=deployment operator",no-agent-forwarding"#;
-    let comment = " deployment operator";
-    let authority = "cert-authority";
-    fs_err::write(machine.path("sshd/authorized"), format!("# {login}\n{authority} {login}\n{plain} {login}\n{quoted} {login}{comment}\n"))?;
-    machine.use_authorized_keys()?;
-    machine.define(&json!([]), &json!({}))?;
-    succeeded(timeout(WITHIN, machine.engine(&["state", "adopt", "production", "machine:web"]).output()).await??)?;
+async fn a_key_that_a_machine_does_not_accept_is_given_up_and_its_certificate_still_signs_in() -> Result<(), Box<dyn Error>> {
+    const CERTIFY: &str = "cd /etc/ssh && ssh-keygen -q -t ed25519 -N '' -f authority && cat >operator.pub && ssh-keygen -q -s authority -I operator -n root operator.pub && cat operator-cert.pub";
+    const CERTIFICATES: &str = "TrustedUserCAKeys /etc/ssh/authority.pub";
+    const FOREIGN: &str = "# nobody signs in here by a key of their own";
 
-    let rotate = async |command: &mut Command| -> Result<_, Box<dyn Error>> {
-        succeeded(timeout(WITHIN, command.output()).await??)?;
-        let file = machine.exec(&["cat", "/root/.ssh/authorized_keys"])?;
-        let lines = file.lines().filter(|line| !line.is_empty()).collect_array::<4>().ok_or("expected one disabled entry, one authority and two restricted logins")?;
-        let entry = |options: &str| lines.iter().find_map(|line| line.strip_prefix(options)?.strip_prefix(' ')).ok_or_else(|| format!("missing entry with {options}"));
-        let preserved = [PublicKey::from_openssh(entry("#")?)?, PublicKey::from_openssh(entry(authority)?)?];
-        let restricted = entry(quoted)?.strip_suffix(comment).ok_or("the login lost its comment")?;
-        Ok((preserved, PublicKey::from_openssh(entry(plain)?)?, PublicKey::from_openssh(restricted)?))
-    };
-    let args = ["rotate", "production", "--apply", "machine:web"];
-    let (retained, first, first_quoted) = rotate(&mut machine.engine(&args)).await?;
-    let (repeated, second, second_quoted) = rotate(machine.elsewhere(&args).env_remove("ZIRBANA_MACHINE_WEB_KEY")).await?;
-    let original = PublicKey::from_openssh(&login)?;
-    assert_ne!(first.key_data(), original.key_data());
-    assert_ne!(second.key_data(), first.key_data());
-    assert_eq!(retained.each_ref().map(PublicKey::key_data), [original.key_data(); 2]);
-    assert_eq!(repeated, retained);
-    assert_eq!([first_quoted.key_data(), second_quoted.key_data()], [first.key_data(), second.key_data()]);
+    let shop = Deployment::start("rotation-certificate").await?;
+    let [web] = &shop.machines;
+    let certificate = web.system.exec(&["sh", "-ec", CERTIFY], &web.exec(&["cat", KEYS])?)?;
+    web.system.exec(&["tee", KEYS], &format!("{FOREIGN}\n"))?;
+    configure_sshd(web, &format!("{CERTIFICATES}\nAuthorizedKeysFile none"))?;
+    let connection = json!({ "host": { "hostKey": web.host_key }, "identity": { "sshCertificate": { "certificate": certificate } } });
+    shop.define(&json!([]), &json!({ "machines": [with(web.declaration(), &json!({ "connection": connection }))] }))?;
+    succeeded(timeout(WITHIN, shop.engine(&["state", "adopt", "production", "machine:web"]).output()).await??)?;
+
+    let (answer, open) = answered::<Rotated>(rotation(&shop, &["machine:web", "--apply"])).await?;
+    assert_eq!((answer, open.phase), (ExitCode::NoPerm, Phase::Issuing), "nobody signs in with the new key while the machine takes certificates alone: {open}");
+    assert_ne!(web.exec(&["cat", KEYS])?, FOREIGN, "the rotation left no key behind that somebody has to take back");
+    settled(rotation(&shop, &["--withdraw", "--apply"]), Phase::Withdrawn).await?;
+    assert_eq!(web.exec(&["cat", KEYS])?, FOREIGN, "the key that was given up is gone");
+
+    configure_sshd(web, &format!("{CERTIFICATES}\nAuthorizedKeysFile .ssh/authorized_keys"))?;
+    let (answer, rotated) = answered::<Rotated>(rotation(&shop, &["machine:web", "--apply"])).await?;
+    assert_eq!((answer, rotated.phase), (ExitCode::DataErr, Phase::Complete), "{rotated}");
+    assert_eq!(rotated.unsupported.into_keys().collect_vec(), ["machine:web".parse::<Address>()?], "whoever issued the certificate has to end it");
+    configure_sshd(web, "AuthorizedKeysFile .ssh/authorized_keys")?;
+    settled(rotation(&shop, &["machine:web", "--apply"]), Phase::Complete).await.map_err(|error| format!("the new key signs in without the certificate: {error}"))?;
     Ok(())
 }

@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 
-use heck::ToLowerCamelCase;
+use heck::{AsUpperCamelCase, ToLowerCamelCase};
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-use crate::app::source::Source;
 use crate::errors::grouped;
 use crate::hosting::{ResourceKind, ServiceKind};
-use crate::names::{Key, VariableName};
+use crate::names::{DOTNET_MEMBERS, Key, VariableName};
 use crate::reference::Kind;
 use crate::resource::queue::Queue;
 use crate::resource::{Identity, Request};
@@ -27,18 +26,24 @@ pub struct Connection<'app> {
 }
 
 impl<'app> Connection<'app> {
-    pub(crate) fn new(key: &Key, request: &'app Request, source: &Source) -> Self {
-        let (interface, variable) = (Interface::new(request, source), VariableName::from(key));
+    pub(crate) fn new(key: &Key, request: &'app Request, client: Client) -> Self {
+        let (interface, variable) = (Interface::new(request, client), VariableName::from(key));
         let fields = interface
             .properties()
             .iter()
             .filter_map(|&property| {
                 let encoding = interface.encoding(property);
-                (encoding.is_public() || !matches!(source, Source::Files(_))).then(|| Field { property, variable: variable.suffixed(property), encoding })
+                (encoding.is_public() || client == Client::Confidential).then(|| Field { property, variable: variable.suffixed(property), encoding })
             })
             .collect();
         Self { kind: interface.kind(), interface, variable, fields, request }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Client {
+    Public,
+    Confidential,
 }
 
 #[derive(Debug)]
@@ -72,12 +77,12 @@ impl Interface {
             let builder = interface.request_word().unwrap_or_else(|| interface.kind().to_string());
             Some(((builder, interface.segment()?), interface.properties().iter().map(|&property| (property, interface.encoding(property))).collect_vec()))
         });
-        let declared = DECLARED.iter().filter(|(kind, _)| *kind != Kind::Route).map(|&(kind, fields)| ((kind.to_string(), kind), fields.to_vec()));
+        let declared = DECLARED.iter().map(|&(kind, fields)| ((kind.to_string(), kind), fields.to_vec()));
         let outputs = grouped::<_, _, BTreeMap<_, _>>(requested.chain(declared).map(|(producer, fields)| (producer, fields.into_iter().map(|(property, encoding)| (property.member(), encoding)))));
         Annotation::Outputs(outputs.into_iter().map(|((builder, segment), fields)| (builder, Outputs { segment: segment.to_string(), fields })).collect())
     }
 
-    const fn segment(self) -> Option<Kind> {
+    pub(crate) const fn segment(self) -> Option<Kind> {
         match self {
             Self::RelationalDatabase => Some(Kind::Database),
             Self::ObjectStorage => Some(Kind::Bucket),
@@ -90,20 +95,20 @@ impl Interface {
         }
     }
 
-    const fn new(request: &Request, source: &Source) -> Self {
-        match request {
-            Request::Postgres(_) => Self::RelationalDatabase,
-            Request::Bucket(_) => Self::ObjectStorage,
-            Request::Cache(_) => Self::Cache,
-            Request::Kv(_) => Self::KeyValue,
-            Request::Queue(Queue { name: None, .. }) => Self::Queue,
-            Request::Queue(_) => Self::QueueSender,
-            Request::Receive(_) => Self::QueueReceiver,
-            Request::Stream(_) => Self::Stream,
-            Request::Identity(Identity { callback: None }) => Self::Identity,
-            Request::Identity(_) if matches!(source, Source::Files(_)) => Self::IdentityPublicClient,
-            Request::Identity(_) => Self::IdentityConfidentialClient,
-            Request::Process(_) => Self::Process,
+    const fn new(request: &Request, client: Client) -> Self {
+        match (request, client) {
+            (Request::Postgres(_), _) => Self::RelationalDatabase,
+            (Request::Bucket(_), _) => Self::ObjectStorage,
+            (Request::Cache(_), _) => Self::Cache,
+            (Request::Kv(_), _) => Self::KeyValue,
+            (Request::Queue(Queue { name: None, .. }), _) => Self::Queue,
+            (Request::Queue(_), _) => Self::QueueSender,
+            (Request::Receive(_), _) => Self::QueueReceiver,
+            (Request::Stream(_), _) => Self::Stream,
+            (Request::Identity(Identity { callback: None }), _) => Self::Identity,
+            (Request::Identity(_), Client::Public) => Self::IdentityPublicClient,
+            (Request::Identity(_), Client::Confidential) => Self::IdentityConfidentialClient,
+            (Request::Process(_), _) => Self::Process,
         }
     }
 
@@ -194,8 +199,8 @@ impl Interface {
             Self::Identity => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls],
             Self::IdentityPublicClient => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls, ClientId, Callback],
             Self::IdentityConfidentialClient => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls, ClientId, ClientSecret, Callback, Scopes],
-            Self::Process => &[Host, Port, Url],
-            Self::Endpoint => &[Host, Port, Url, PublicUrl],
+            Self::Process => &[Host, Port, Url, Tls, Authority],
+            Self::Endpoint => &[Host, Port, Url, Tls, Authority, PublicUrl],
         }
     }
 
@@ -216,6 +221,14 @@ impl Interface {
             Property::PublicUrl if matches!(self, Self::Endpoint) => Some("Address with a host name of its own, which keeps its cookies apart from those of another lease."),
             Property::PublicUrl => Some("Origin of the public route that reaches it, or its local address on the development computer."),
             _ => None,
+        }
+    }
+
+    pub(crate) const fn names_authority(self, property: Property) -> bool {
+        match property {
+            Property::Authority => true,
+            Property::Url | Property::PoolUrl | Property::ReadUrl | Property::Tls => matches!(self, Self::RelationalDatabase),
+            _ => false,
         }
     }
 
@@ -280,7 +293,7 @@ impl Encoding {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display, derive_more::FromStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display, derive_more::FromStr, crate::Rewrite)]
 #[serde(rename_all = "camelCase")]
 #[display(rename_all = "SCREAMING_SNAKE_CASE")]
 #[from_str(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -336,3 +349,20 @@ pub const DECLARED: &[(Kind, &[(Property, Encoding)])] = &[
     (Kind::Process, ENDPOINT),
     (Kind::Route, &[(Property::Host, Encoding::Text), (Property::Url, Encoding::Text)]),
 ];
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Key {
+    #[must_use]
+    pub fn is_dotnet_member(&self) -> bool {
+        const GENERATED: &[&str] = &["Load", "ResourceValues", "Resources"];
+        let name = AsUpperCamelCase::<&str>(self.as_ref()).to_string();
+        [DOTNET_MEMBERS, GENERATED].iter().any(|members| members.contains(&name.as_str())) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
+    }
+
+    #[must_use]
+    pub fn is_javascript_member(&self) -> bool {
+        const MEMBERS: &[&str] = &["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toJSON", "toLocaleString", "toString", "valueOf"];
+        MEMBERS.contains(&self.as_ref())
+    }
+}

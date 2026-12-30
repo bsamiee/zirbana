@@ -9,6 +9,8 @@ function Get-RestoreInputs($instance, $archives) {
         $solution, ($root ? $root : $directory), ($config ? [NuGet.Common.UriUtility]::GetAbsolutePath($PWD.Path, $config) : $null), $machine
     )
     $settings.GetConfigFilePaths()
+    $lock = $instance.GetPropertyValue('NuGetLockFilePath')
+    $lock ? [IO.Path]::GetFullPath($lock, $directory) : [NuGet.ProjectModel.PackagesLockFileUtilities]::GetNuGetLockFilePath($directory, [IO.Path]::GetFileNameWithoutExtension($instance.FullPath))
     if (!$archives.Count) { return }
     $mapping = [NuGet.Configuration.PackageSourceMapping]::GetPackageSourceMapping($settings)
     $mapped = [NuGet.Configuration.PackageSourceMappingProvider]::new($settings).GetPackageSourceMappingItems().Key
@@ -37,6 +39,11 @@ function Get-Folders($instances, $property) {
     $instances | ForEach-Object { [IO.Path]::GetFullPath($_.GetPropertyValue($property).Replace('\', '/'), $_.Directory) }
 }
 
+function ConvertTo-RepositoryPath($paths) {
+    $paths | Where-Object { "$_".StartsWith("$repository/", [StringComparison]::Ordinal) } |
+        ForEach-Object { [IO.Path]::TrimEndingDirectorySeparator($_.Substring($repository.Length + 1)) }
+}
+
 # --- [ENTRY_POINTS] ---------------------------------------------------------------------
 
 $sdk, $repository, $project, $response, $properties = $args
@@ -46,7 +53,7 @@ trap {
     exit 1
 }
 $ErrorActionPreference = 'Stop'
-foreach ($assembly in 'Microsoft.Build', 'NuGet.Common', 'NuGet.Configuration', 'NuGet.Packaging', 'NuGet.Build.Tasks') {
+foreach ($assembly in 'Microsoft.Build', 'NuGet.Common', 'NuGet.Configuration', 'NuGet.Packaging', 'NuGet.ProjectModel', 'NuGet.Build.Tasks') {
     [void][Reflection.Assembly]::LoadFrom("$sdk/$assembly.dll")
 }
 $machine = [Lazy[NuGet.Configuration.IMachineWideSettings]]::new([Func[NuGet.Configuration.IMachineWideSettings]] { [NuGet.Configuration.XPlatMachineWideSetting]::new() })
@@ -80,11 +87,11 @@ $framework = $entry.GetPropertyValue('TargetFrameworkVersion') -match '^v(\d+)' 
 $installation = [IO.Path]::GetFullPath('../..', $sdk)
 $builds = $instances.Where({ $_.GetPropertyValue('TargetFramework') })
 @{
-    projects      = [Collections.Generic.HashSet[string]] [string[]] @($instances.FullPath)
-    imports       = $imports
-    references    = [Collections.Generic.HashSet[string]] [string[]] @($references)
-    extensions    = @(Get-Folders $builds 'MSBuildProjectExtensionsPath')
-    intermediates = @(Get-Folders $builds 'IntermediateOutputPath')
+    projects      = @(ConvertTo-RepositoryPath $instances.FullPath)
+    imports       = @(ConvertTo-RepositoryPath $imports)
+    references    = @(ConvertTo-RepositoryPath $references)
+    extensions    = @(ConvertTo-RepositoryPath (Get-Folders $builds 'MSBuildProjectExtensionsPath'))
+    intermediates = @(ConvertTo-RepositoryPath (Get-Folders $builds 'IntermediateOutputPath'))
     aot           = $entry.GetPropertyValue('PublishAot') -eq 'true'
     runtime       = @{ folder = $installation; framework = $framework; supported = Test-Path "$installation/shared/Microsoft.NETCore.App/$framework.*" }
 } | ConvertTo-Json -Compress

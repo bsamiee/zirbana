@@ -1,3 +1,4 @@
+use core::iter;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, io};
@@ -24,21 +25,18 @@ pub fn git(folder: &Path, arguments: &[&str]) -> Outcome<String> {
 }
 
 pub fn committed(folder: &Path, files: &[(&str, &str)], submodules: &[(&str, &str, &str)]) -> Outcome<String> {
-    git(folder, &["init", "--quiet"])?;
-    for (path, text) in files {
+    (!fs_err::exists(folder.join(".git"))?).then(|| git(folder, &["init", "--quiet"])).transpose()?;
+    let modules = submodules.iter().map(|(path, url, _)| format!("[submodule \"{path}\"]\n\tpath = {path}\n\turl = {url}\n")).collect::<Vec<_>>().concat();
+    let modules = Some((".gitmodules", modules.as_str())).filter(|(_, modules)| !modules.is_empty());
+    for (path, text) in files.iter().copied().chain(modules) {
         let file = folder.join(path);
         fs_err::create_dir_all(file.parent().ok_or("missing parent directory")?)?;
         fs_err::write(file, text)?;
     }
-    for (path, url, _) in submodules {
-        for (setting, value) in [("path", path), ("url", url)] {
-            git(folder, &["config", "--file", ".gitmodules", &format!("submodule.{path}.{setting}"), value])?;
-        }
-    }
     git(folder, &["add", "--all"])?;
-    for (path, _, commit) in submodules {
-        git(folder, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},{path}")])?;
-    }
+    let links = submodules.iter().map(|(path, _, commit)| format!("160000,{commit},{path}")).collect::<Vec<_>>();
+    let linking = iter::chain(["update-index", "--add"], links.iter().flat_map(|link| ["--cacheinfo", link])).collect::<Vec<_>>();
+    (!links.is_empty()).then(|| git(folder, &linking)).transpose()?;
     git(folder, &["commit", "--quiet", "--message", "Change"])?;
     git(folder, &["rev-parse", "HEAD"])
 }

@@ -2,7 +2,6 @@ use core::{assert_matches, pin::pin, time::Duration};
 use std::{collections::BTreeSet, io, os::fd::AsRawFd, path::Path};
 
 use futures::{TryStreamExt, future::join_all};
-use rstest::rstest;
 use rustix::io::fcntl_dupfd_cloexec;
 use serde_json::json;
 use tempfile::TempDir;
@@ -44,11 +43,8 @@ async fn disconnect(relay: AbortOnDropHandle<io::Result<()>>, socket: &Path) -> 
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::reap_one_session(Some("one"))]
-#[case::remove_all_sessions(None)]
 #[tokio::test]
-async fn scope_removal_preserves_objects_outside_the_selected_sessions(#[case] session: Option<&str>) -> Outcome<()> {
+async fn a_session_goes_with_its_process_and_the_others_with_their_scope() -> Outcome<()> {
     let (engine, shop) = (engine()?, project("scopes")?);
     let [of_home, of_engine] = [(Label::Home, "home"), (Label::Engine, "engine")].map(|(label, value)| format!("--label={}={value}", shop.namespace.key(label)));
     own(None, &[Object::Labelled(&shop.namespace.key(Label::Home), "home")])?;
@@ -64,24 +60,17 @@ async fn scope_removal_preserves_objects_outside_the_selected_sessions(#[case] s
     assert_eq!(refused, Err(2), "only its scope removes the containers of a session");
     let networks = join_all(first.iter().map(|id| engine.remove_owned_network(&one, id))).await;
     assert_eq!(networks.iter().filter(|removed| removed.is_err()).count(), 1, "only its scope removes the network of a session: {networks:?}");
-    let scope = Scope { namespace: &shop.namespace, home: "home", engine: "engine", session };
-    let kept = match session {
-        None => {
-            engine.remove_scope(scope, BOUND).await.map_err(shown)?;
-            BTreeSet::new()
-        }
-        Some(_) => {
-            let folder = fcntl_dupfd_cloexec(fs_err::File::open("/var/run")?, 1 << 10)?;
-            let caller = Docker::connect(Host::socket(Path::new(&format!("/proc/self/fd/{}/docker.sock", folder.as_raw_fd()))))?;
-            let reaper = caller.reaper(scope, RECONNECTION).await?;
-            let id = docker(&["ps", "--quiet", "--filter", &format!("name=^/{}.reaper.", shop.namespace)], "")?;
-            assert_eq!((held(&one)?, held(&other)?), (first, second.clone()), "all stay while the caller lives");
-            drop((reaper, caller));
-            removed(&engine, &id).await?;
-            second
-        }
-    };
-    assert_eq!((held(&one)?, held(&other)?), (BTreeSet::new(), kept));
+    let scope = |session| Scope { namespace: &shop.namespace, home: "home", engine: "engine", session };
+    let folder = fcntl_dupfd_cloexec(fs_err::File::open("/var/run")?, 1 << 10)?;
+    let caller = Docker::connect(Host::socket(Path::new(&format!("/proc/self/fd/{}/docker.sock", folder.as_raw_fd()))))?;
+    let reaper = caller.reaper(scope(Some("one")), RECONNECTION).await?;
+    let id = docker(&["ps", "--quiet", "--filter", &format!("name=^/{}.reaper.", shop.namespace)], "")?;
+    assert_eq!((held(&one)?, held(&other)?), (first, second.clone()), "all stay while the caller lives");
+    drop((reaper, caller));
+    removed(&engine, &id).await?;
+    assert_eq!((held(&one)?, held(&other)?), (BTreeSet::new(), second), "after the end of the caller");
+    engine.remove_scope(scope(None), BOUND).await.map_err(shown)?;
+    assert_eq!(held(&other)?, BTreeSet::new(), "after the removal of all sessions");
     assert!(engine.volume(&durable).await?.is_some(), "a volume that no session holds");
     Ok(())
 }

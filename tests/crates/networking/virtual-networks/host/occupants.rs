@@ -5,8 +5,8 @@ use std::sync::Arc;
 use aws_sdk_ec2::Client;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
-use zirbana_virtual_networks::{Networks, Topology};
+use zirbana_virtual_networks::networks::Networks;
+use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec, Topology};
 
 use super::ec2::account;
 

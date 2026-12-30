@@ -198,6 +198,10 @@ snapshots:
 	"projects": {
 		".": {
 			"devDependencies": {
+				"@bufbuild/protobuf": "2.17.0",
+				"@bufbuild/protoc-gen-es": "2.17.0",
+				"@connectrpc/connect": "2.4.2",
+				"@connectrpc/connect-node": "2.4.2",
 				"@opentelemetry/api": "catalog:",
 				"@types/node": "catalog:",
 				"oxlint": "1.99.0",
@@ -228,6 +232,12 @@ snapshots:
 
 		"sdks/typescript/zirbana": {
 			"name": "zirbana",
+			"dependencies": {
+				"ata-validator": {
+					"specifier": "^1.66.3",
+					"version": "1.66.3",
+				},
+			},
 			"devDependencies": {
 				"@opentelemetry/api": "catalog:",
 				"@types/node": "catalog:",
@@ -242,6 +252,129 @@ snapshots:
 	},
 
 	"packages": {
+		"@ata-validator/native-darwin-arm64@1.66.3": {
+			"integrity": "sha512-cVDLqKGSxZs75svrlHXKIoqyWzMEFPc5WnWiHkEtjrrzQwv/7zIcB3GJaZuSyiE2RSs0amEqId0VzBoqCBNzWw==",
+			"cpu": ["arm64"],
+			"os": ["darwin"],
+			"optional": true,
+		},
+
+		"@ata-validator/native-darwin-x64@1.66.3": {
+			"integrity": "sha512-mHaLqKioQsTcD9AU+sxRjQhP5L0KBOMhWDcYEQ9L3KMJ4jNrNikSY/TIafYwXnswcieY7i/2ZRT0KrftAiGVLg==",
+			"cpu": ["x64"],
+			"os": ["darwin"],
+			"optional": true,
+		},
+
+		"@ata-validator/native-linux-arm64-gnu@1.66.3": {
+			"integrity": "sha512-V/CtpEXuElaKfLsA9Kf6OFVkwaR2deuPx7++EatxfRibGc2AXK5OSxV0V1mr7G1AmG23VtMZw4nN/KZn3a5O4g==",
+			"cpu": ["arm64"],
+			"os": ["linux"],
+			"libc": ["glibc"],
+			"optional": true,
+		},
+
+		"@ata-validator/native-linux-arm64-musl@1.66.3": {
+			"integrity": "sha512-8bTetzJQnsRK+zNIgzbEuxWNND2KwLXDWYYPVDZnigCjWF/jq/u5ZppryFUwsF/PysJK7SQH9Np6os1IA1PVBw==",
+			"cpu": ["arm64"],
+			"os": ["linux"],
+			"libc": ["musl"],
+			"optional": true,
+		},
+
+		"@ata-validator/native-linux-x64-gnu@1.66.3": {
+			"integrity": "sha512-A2Xi9lQ6Uhw1j2PiM8GWuuUfWxOWSOQzzuwS93lD6DvFxNIUZfQpNWJ56fSKHxizVV5PJWbqWRkoX4g8rOSPrA==",
+			"cpu": ["x64"],
+			"os": ["linux"],
+			"libc": ["glibc"],
+			"optional": true,
+		},
+
+		"@ata-validator/native-linux-x64-musl@1.66.3": {
+			"integrity": "sha512-9aC/NATiwCUpsCu4s1l5iCxRpyFv75VmE93whCfPuKJzV+drdoOaOMDux65ijlN2F3guCblOws2zCTJi3vn9Rw==",
+			"cpu": ["x64"],
+			"os": ["linux"],
+			"libc": ["musl"],
+			"optional": true,
+		},
+
+		"@ata-validator/native-win32-x64@1.66.3": {
+			"integrity": "sha512-TaUbTuYPjh6zxMZhSfcFIVR0ND12BPnnFEEebkNH0ilR+aSvP7aKRdJU6xSSdIJHiHljRcwwzv7+ErkPJQUcag==",
+			"cpu": ["x64"],
+			"os": ["win32"],
+			"optional": true,
+		},
+
+		"@bufbuild/protobuf@2.17.0": {
+			"integrity": "sha512-hcPkSz6D7MiTU/5VBBhK+kxaYDoOdQ6yJRFJ3kS8Nydp+VZXfg1vrpABKPNod8bXMufsVCmiUJVIKFzCzta4uw==",
+		},
+
+		"@bufbuild/protoc-gen-es@2.17.0": {
+			"integrity": "sha512-Uk8Hx145z76lDOEPhWChy53jtKITUnqG0vASuOiRybbZbBbx4oho9JDqt8QZsHemeTCNl6q4yy4Qpc2iV5outQ==",
+			"engines": {"node": ">=22"},
+			"hasBin": true,
+			"peerDependencies": {
+				"@bufbuild/protobuf": {
+					"specifier": "2.17.0",
+					"version": "2.17.0",
+					"optional": true,
+				},
+				"@types/bufbuild__protobuf": {
+					"specifier": "*",
+					"optional": true,
+				},
+			},
+			"dependencies": {
+				"@bufbuild/protoplugin": "2.17.0",
+			},
+		},
+
+		"@bufbuild/protoplugin@2.17.0": {
+			"integrity": "sha512-4ExU8AGygKkwIx3U8D5kyBOn9rcCM1qnj4wCP95RbP1CRe73QvVGHQ/lOp6IQiyvQMh9BGrYGht+ZDa8gwC2fg==",
+			"dependencies": {
+				"@bufbuild/protobuf": "2.17.0",
+				"@typescript/vfs": "1.6.6",
+				"typescript": "5.4.5",
+			},
+		},
+
+		"@connectrpc/connect-node@2.4.2": {
+			"integrity": "sha512-8ZTsZQC19CuwoG/lLDtfmTU/xKq1aZ+KCA4zcI022A7id8e2TAaSFFEWUA7Y3UpYN0uDEVcnVf0+UwKtHE5oow==",
+			"engines": {"node": ">=22"},
+			"peerDependencies": {
+				"@bufbuild/protobuf": {
+					"specifier": "^2.7.0",
+					"version": "2.17.0",
+				},
+				"@connectrpc/connect": {
+					"specifier": "2.4.2",
+					"version": "2.4.2",
+				},
+				"@types/bufbuild__protobuf": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"@types/connectrpc__connect": {
+					"specifier": "*",
+					"optional": true,
+				},
+			},
+		},
+
+		"@connectrpc/connect@2.4.2": {
+			"integrity": "sha512-ohZcxVOCxUsBfb7j6odZFsJivykWRkqCQLv76tOlBp+3ni35SRiIqLcFZoUjB1NmzHLzuYNE5lzx5Q2Jg0QEqg==",
+			"peerDependencies": {
+				"@bufbuild/protobuf": {
+					"specifier": "^2.7.0",
+					"version": "2.17.0",
+				},
+				"@types/bufbuild__protobuf": {
+					"specifier": "*",
+					"optional": true,
+				},
+			},
+		},
+
 		"@opentelemetry/api@1.10.0": {
 			"integrity": "sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ==",
 			"engines": {"node": ">=8.0.0"},
@@ -512,6 +645,66 @@ snapshots:
 			"optional": true,
 		},
 
+		"@typescript/vfs@1.6.6": {
+			"integrity": "sha512-gXw0+tpchiQUjTcbnNIPnyLFIhbwJ7M1VaxLQ1vXhjQxtTBK3sdDLY1ih0jxCu1I5K3V0dDxq8CkVZtIMspC3A==",
+			"peerDependencies": {
+				"@types/typescript": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"typescript": {
+					"specifier": "*",
+					"version": "5.4.5",
+				},
+			},
+			"dependencies": {
+				"debug": "4.4.3",
+			},
+		},
+
+		"ata-validator@1.66.3": {
+			"integrity": "sha512-S+m85ubhWphklj/Ss9WaVS3MnJtOWajDiIGEREksIjPMIklFg2/00XkMfB73OTH3d4eUpFQ72ve6rDoAtbYjgA==",
+			"engines": {"node": ">=20.0.0"},
+			"hasBin": true,
+			"peerDependencies": {
+				"@types/yaml": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"yaml": {
+					"specifier": "^2.0.0",
+					"optional": true,
+				},
+			},
+			"optionalDependencies": {
+				"@ata-validator/native-darwin-arm64": "1.66.3",
+				"@ata-validator/native-darwin-x64": "1.66.3",
+				"@ata-validator/native-linux-arm64-gnu": "1.66.3",
+				"@ata-validator/native-linux-arm64-musl": "1.66.3",
+				"@ata-validator/native-linux-x64-gnu": "1.66.3",
+				"@ata-validator/native-linux-x64-musl": "1.66.3",
+				"@ata-validator/native-win32-x64": "1.66.3",
+			},
+		},
+
+		"debug@4.4.3": {
+			"integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+			"engines": {"node": ">=6.0"},
+			"peerDependencies": {
+				"supports-color": {
+					"specifier": "*",
+					"optional": true,
+				},
+			},
+			"dependencies": {
+				"ms": "2.1.3",
+			},
+		},
+
+		"ms@2.1.3": {
+			"integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+		},
+
 		"oxlint-tsgolint@7.1.2000": {
 			"integrity": "sha512-68l34ESlIXFn0JtCinOxbQbGQLBUW26FNXMzyNFjNdpRdHcKGuWF9hbalDC5qaZyc9X1O4Uo3pIQj76GUJIHaA==",
 			"hasBin": true,
@@ -574,6 +767,12 @@ snapshots:
 		"postgres@4.3.0": {
 			"integrity": "sha512-szNqTXEd4J7oYteLv420B2uDz1dVciUuS15aLjiJUdLma3vRpgxXJgX6cbYiAK8BfLmSwhhdnqe8xgC5Dsuy2w==",
 			"engines": {"node": ">=18"},
+		},
+
+		"typescript@5.4.5": {
+			"integrity": "sha512-vcI4UpRgg81oIRUFwR0WSIHKt11nJ7SAVlYNIu+QpqeyXP+gpQJy/Z4+F0aGxSE4MqwjyXvW/TzgkLAx2AGHwQ==",
+			"engines": {"node": ">=14.17"},
+			"hasBin": true,
 		},
 
 		"typescript@7.2.0-dev.20261217.1": {

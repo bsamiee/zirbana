@@ -11,7 +11,7 @@ use crate::app::process::Process;
 use crate::app::source::Source;
 use crate::container::{Container, Run};
 use crate::daemon::Daemon;
-use crate::errors::{Refusal, Site, circular};
+use crate::errors::{Refusal, Site};
 use crate::file::ProgramFile;
 use crate::names::{Key, Name, VariableName};
 use crate::overrides::Binding;
@@ -148,9 +148,9 @@ pub enum ProgramKind<'document> {
     Build(&'document App),
 }
 
-struct Wait {
-    earlier: Address,
-    at: Option<Site>,
+pub(crate) struct Wait {
+    pub(crate) earlier: Address,
+    pub(crate) at: Option<Site>,
 }
 
 impl<'document> Program<'document> {
@@ -188,7 +188,7 @@ impl<'document> Program<'document> {
 
     // --- [ORDER]
 
-    fn after(&self, document: &'document Document) -> impl Iterator<Item = (&'document Address, Result<Address, String>)> + use<'document> {
+    pub(crate) fn after(&self, document: &'document Document) -> impl Iterator<Item = (&'document Address, Result<Address, String>)> + use<'document> {
         let after = match self.kind {
             ProgramKind::Process(_, _, Process { after, .. }) | ProgramKind::Container(Container { after, .. }) | ProgramKind::Daemon(Daemon { after, .. }) => Some(after),
             ProgramKind::Command(_) | ProgramKind::Build(_) => None,
@@ -196,7 +196,7 @@ impl<'document> Program<'document> {
         after.into_iter().flatten().map(|stated| (stated, document.awaited(stated)))
     }
 
-    fn is_deferred(&self) -> bool {
+    pub(crate) fn is_deferred(&self) -> bool {
         match self.kind {
             ProgramKind::Process(_, _, process) => process.run.is_deferred(),
             ProgramKind::Container(container) => container.run == Run::Manual,
@@ -205,9 +205,9 @@ impl<'document> Program<'document> {
         }
     }
 
-    fn scope(&self) -> Option<Scope> { if let ProgramKind::Daemon(daemon) = self.kind { Some(daemon.scope_at(&self.at)) } else { None } }
+    pub(crate) fn scope(&self) -> Option<Scope> { if let ProgramKind::Daemon(daemon) = self.kind { Some(daemon.scope_at(&self.at)) } else { None } }
 
-    fn waits(&self, evaluation: &Evaluation<'document>) -> Vec<Wait> {
+    pub(crate) fn waits(&self, evaluation: &Evaluation<'document>) -> Vec<Wait> {
         let after = self.after(evaluation.view.document).filter_map(|(_, earlier)| Some(Wait { earlier: earlier.ok()?, at: Some(self.at.key("after")) }));
         let ProgramKind::Process(app, name, _) = self.kind else { return after.collect() };
         let tasks = app.processes().filter(|(_, process)| process.run.is_task() && !process.run.is_deferred()).map(|(task, _)| task);
@@ -248,35 +248,4 @@ impl Evaluation<'_> {
         let waits = self.running().flat_map(|program| program.waits(self).into_iter().map(move |Wait { earlier, .. }| (program.address.clone(), earlier)));
         waits.filter(|(_, earlier)| running.contains(earlier)).collect()
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn check<'view, 'document: 'view>(evaluations: impl Iterator<Item = &'view Evaluation<'document>> + Clone) -> Vec<Refusal> {
-    let declared = evaluations.clone().flat_map(Evaluation::running).map(|program| &program.address).collect::<BTreeSet<_>>();
-    evaluations.flat_map(|evaluation| check_order(evaluation, &declared)).collect()
-}
-
-fn check_order(evaluation: &Evaluation<'_>, declared: &BTreeSet<&Address>) -> Vec<Refusal> {
-    let running = evaluation.running().map(|program| (&program.address, program)).collect::<BTreeMap<_, _>>();
-    let waits = evaluation.running().flat_map(|program| program.waits(evaluation).into_iter().map(move |Wait { earlier, at }| (program.address.clone(), earlier, at))).collect_vec();
-    evaluation.running().flat_map(|program| unready(evaluation, program, &running, declared)).chain(circular(&waits, "waits for")).collect()
-}
-
-fn unready(evaluation: &Evaluation<'_>, program: &Program<'_>, running: &BTreeMap<&Address, &Program<'_>>, declared: &BTreeSet<&Address>) -> Vec<Refusal> {
-    let refused = program.after(evaluation.view.document).filter_map(|(stated, earlier)| {
-        let reason = match earlier.map(|earlier| (running.get(&earlier), declared.contains(&earlier))) {
-            Err(reason) => reason,
-            Ok((None, false)) => "is not declared".to_owned(),
-            Ok((None, true)) if matches!(program.kind, ProgramKind::Process(..)) => return None,
-            Ok((None, true)) => format!("{} does not run. Declare it there too, or leave it out of `after`", evaluation.site.subject),
-            Ok((Some(other), _)) if other.is_deferred() => "runs on a schedule or on request and is never ready".to_owned(),
-            Ok((Some(other), _)) => {
-                let (scope, separate) = program.scope().zip(other.scope()).filter(|(scope, separate)| scope != separate)?;
-                format!("runs in the `{separate}` scope. The service manager of the `{scope}` scope does not wait for that one, so state one `scope` for both")
-            }
-        };
-        Some(program.at.key("after").refuse(format!("`{}` starts after `{stated}`, which {reason}", program.address)))
-    });
-    refused.collect()
 }

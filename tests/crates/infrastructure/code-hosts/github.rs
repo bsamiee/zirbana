@@ -1,227 +1,202 @@
-use core::{assert_matches, fmt::Debug, future::ready, mem, num::NonZero};
-use std::{io, sync::Arc};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{assert_matches, num::NonZero, time::Duration};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use http::StatusCode;
+use async_trait::async_trait;
+use http::{HeaderName, StatusCode};
+use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use url::Url;
-use zirbana_accounts::{Provider, ProviderError, http::Client};
-use zirbana_accounts_tests::{Answers, Internet, Loss, Outcome, online};
-use zirbana_code_hosts::{Commit, CommitState, DeploymentState, GitHub, GitHubError, PublicationAttempt};
-use zirbana_code_hosts_tests::{CodeHosts, State, comment, git};
-use zirbana_faults::{Fault, Line};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, online, reply};
+use zirbana_code_hosts::Commit;
+use zirbana_code_hosts::github::actions::Run;
+use zirbana_code_hosts::github::{GitHubError, RepositoryName};
+use zirbana_code_hosts_tests::{State, git, pull};
 
-use crate::{PULL_NUMBER, open, with_repository};
+use crate::{COMMIT, REPOSITORY, open, with_api};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Refusing {
+    status: StatusCode,
+    headers: &'static [(&'static str, &'static str)],
+    documentation: String,
+    requests: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Cloud for Refusing {
+    async fn answer(&self, _: Request<Bytes>) -> Reply {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let mut refused = reply(self.status, json!({ "message": "refused", "documentation_url": self.documentation }).to_string());
+        refused.headers_mut().extend(self.headers.iter().filter_map(|(name, value)| Some((name.parse::<HeaderName>().ok()?, value.parse().ok()?))));
+        refused
+    }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn with_publisher(run: impl AsyncFnOnce(&Internet, &CodeHosts, &GitHub, Commit) -> Outcome) -> Outcome {
-    let folder = TempDir::new()?;
-    let hosts = CodeHosts::new(folder.path(), State { repositories: vec![("acme/shop", 1_296_269)], ..State::default() });
-    online(hosts.clone(), async |internet| {
-        let github = open("shop").await?;
-        run(internet, &hosts, &github, github.commit("7638417db6d59f3c431d3e1f261cc637155684cd")?).await
-    })
-}
+const LIMITS: &str = "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api";
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [REPOSITORIES]
+
+#[rstest]
+#[case::https("https://github.com/acme/shop.js.git")]
+#[case::page("https://github.com/acme/shop.js/")]
+#[case::login("https://x-access-token:ghs_1@github.com/acme/shop.js.git")]
+#[case::ssh("git@github.com:acme/shop.js.git")]
+#[case::ssh_url("ssh://git@github.com/acme/shop.js.git")]
+#[case::ssh_over_port_443("ssh://git@ssh.github.com:443/acme/shop.js.git")]
+#[case::git("git://github.com/acme/shop.js.git")]
+#[case::mixed_case_host("https://GitHub.com/acme/shop.js.git")]
+#[case::other_host("https://gitlab.com/acme/shop.git", None)]
+#[case::https_to_the_ssh_host("https://ssh.github.com/acme/shop.git", None)]
+#[case::folder("/srv/github.com/acme/shop.git", None)]
+#[case::owner_alone("https://github.com/acme", None)]
+#[case::pull_request_page("https://github.com/acme/shop/pull/3", None)]
+fn an_address_names_a_repository_at_github_alone(#[case] address: &str, #[case(default(Some("acme/shop.js")))] expected: Option<&str>) {
+    let found = RepositoryName::from_address(address);
+    assert_eq!(found.as_ref().ok().map(ToString::to_string).as_deref(), expected, "{address}: {found:?}");
+}
+
+#[test]
+fn the_origin_is_found_from_a_folder_inside_the_clone() -> Outcome {
+    let folder = TempDir::new()?;
+    git(folder.path(), &["init", "--quiet"])?;
+    git(folder.path(), &["remote", "add", "origin", "git@github.com:acme/shop.git"])?;
+    let inner = folder.path().join("apps/web");
+    fs_err::create_dir_all(&inner)?;
+    assert_eq!(RepositoryName::origin(&inner)?.to_string(), "acme/shop");
+    Ok(())
+}
+
+#[test]
+fn a_renamed_repository_is_read_by_its_id() -> Outcome {
+    let state = State { pulls: [(7, [pull(COMMIT, None)].into())].into(), ..State::default() };
+    with_api(state, async |_, hosts, github, _| {
+        let former = open("store").await?;
+        hosts.state().repositories = vec![("acme/market", REPOSITORY)];
+        assert_eq!((former.id(), former.pull(7_u64.try_into()?).await?.head.sha.as_str()), (github.id(), COMMIT), "acme/store renamed twice");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_commit_of_another_repository_is_refused_before_it_is_read() -> Outcome {
+    with_api(State::default(), async |_, _, github, commit| {
+        let (foreign, scratch) = (Commit { repository: NonZero::<u64>::MIN, ..commit }, TempDir::new()?);
+        let refused = (github.checkout(foreign, None, scratch.path()).await, github.merged_pulls([foreign], "main").await);
+        assert_matches!(refused, (Err(GitHubError::OtherRepository { .. }), Err(GitHubError::OtherRepository { .. })));
+        Ok(())
+    })
+}
+
 // --- [REVISIONS]
 
+#[rstest]
+#[case::nested("team/checkout/next", COMMIT)]
+#[case::reserved_url_characters("fix#12%20&next", "6dcb09b5b57875f334f61aebed695e2e4193db5e")]
+fn a_branch_resolves_to_its_tip(#[case] branch: &str, #[case] tip: &str) -> Outcome {
+    let branches = Answers(|request| match request.uri().path() {
+        "/repos/acme/shop" => Some(json!({ "id": REPOSITORY, "default_branch": "main", "clone_url": "https://github.com/acme/shop.git" })),
+        "/repositories/1296269/git/ref/heads/team/checkout/next" => Some(json!({ "object": { "sha": COMMIT } })),
+        "/repositories/1296269/git/ref/heads/fix%2312%2520&next" => Some(json!({ "object": { "sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e" } })),
+        _ => None,
+    });
+    online(branches, async |_| {
+        assert_eq!(open("shop").await?.head(branch).await?.id.to_string(), tip, "{branch}");
+        Ok(())
+    })
+}
+
 #[test]
-fn a_rename_preserves_the_repository_id_and_branch_head() -> Outcome {
-    with_repository([], async |repo| {
-        let previous = open("store").await?;
-        assert_eq!((previous.id(), previous.head("main").await?), (repo.github.id(), repo.github.head("main").await?), "acme/store renamed to acme/shop");
+fn every_pull_request_that_merged_a_commit_into_the_branch_is_found() -> Outcome {
+    let merged = |number: u64, branch: &str, at: Option<&str>| json!({ "number": number, "base": { "ref": branch, "sha": COMMIT, "repo": null }, "merged_at": at });
+    let day = Some("2026-12-29T10:00:00Z");
+    let elsewhere = (10..110).map(|number| merged(number, "release", day));
+    let merges = [merged(1, "main", day), merged(2, "main", None)].into_iter().chain(elsewhere).chain([merged(3, "main", day)]).collect();
+    with_api(State { merges: [(COMMIT.to_owned(), merges)].into(), ..State::default() }, async |_, _, github, commit| {
+        let expected = [1_u64, 3].map(NonZero::try_from).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(github.merged_pulls([commit], "main").await?, expected, "merged into main on two pages");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_merged_group_names_each_pull_request_without_asking_for_what_one_of_them_brought() -> Outcome {
+    const FIRST: &str = "1111111111111111111111111111111111111111";
+    const SECOND: &str = "2222222222222222222222222222222222222222";
+    const MERGE: &str = "3333333333333333333333333333333333333333";
+    const SQUASH: &str = "4444444444444444444444444444444444444444";
+
+    let hosts = Answers(|request| {
+        let merged = |number: u64| json!([{ "number": number, "base": { "ref": "main", "sha": COMMIT, "repo": null }, "merged_at": "2026-12-29T10:00:00Z" }]);
+        let path = request.uri().path();
+        match path.strip_prefix("/repositories/1296269/").unwrap_or(path).split('/').collect::<Vec<_>>().as_slice() {
+            ["", "repos", "acme", "shop"] => Some(json!({ "id": REPOSITORY, "default_branch": "main", "clone_url": "https://github.com/acme/shop.git" })),
+            ["commits", MERGE, "pulls"] => Some(merged(7)),
+            ["commits", SQUASH, "pulls"] => Some(merged(8)),
+            ["pulls", "7", "commits"] => Some(json!([{ "sha": FIRST }, { "sha": SECOND }])),
+            ["pulls", "8", "commits"] => Some(json!([{ "sha": COMMIT }])),
+            _ => None,
+        }
+    });
+    online(hosts, async |_| {
+        let github = open("shop").await?;
+        let commits = [FIRST, SECOND, MERGE, SQUASH].iter().map(|sha| github.commit(sha)).collect::<Result<Vec<_>, _>>()?;
+        let expected = [7_u64, 8].map(NonZero::try_from).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(github.merged_pulls(commits, "main").await?, expected, "a merge of two commits and a squash");
         Ok(())
     })
 }
 
 #[rstest]
-#[case::plain("next")]
-#[case::nested("team/checkout/next")]
-#[case::reserved_url_characters("fix#12%20&next")]
-fn a_branch_resolves_to_its_tip(#[case] branch: &str) -> Outcome {
-    with_repository([], async |repo| {
-        git(&repo.hosts.repository("acme/shop"), &["branch", branch, "HEAD~1"])?;
-        assert_eq!(repo.github.head(branch).await?, repo.commit("HEAD~1")?, "{branch}");
+#[case::running([(173, None)].into(), false)]
+#[case::deleted(BTreeMap::new(), true)]
+fn a_run_goes_on_until_it_has_a_conclusion_or_somebody_deletes_it(#[case] conclusions: BTreeMap<u64, Option<&'static str>>, #[case] has_ended: bool) -> Outcome {
+    with_api(State { conclusions, ..State::default() }, async |_, _, github, _| {
+        let run = Run { id: 173_u64.try_into()?, attempt: 2_u64.try_into()?, url: "https://github.com/acme/shop/actions/runs/173".parse()? };
+        assert_eq!(github.has_ended(&run).await?, has_ended, "{run:?}");
         Ok(())
     })
 }
 
-#[test]
-fn a_missing_branch_returns_not_found() -> Outcome {
-    with_repository([], async |repo| {
-        assert_matches!(repo.github.head("gone").await, Err(GitHubError::GitHub(error)) if error.status() == Some(StatusCode::NOT_FOUND), "missing branch");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_pull_request_survives_deletion_of_its_head_repository() -> Outcome {
-    with_repository([], async |repo| {
-        let pull = repo.github.pull(PULL_NUMBER.try_into()?).await?;
-        assert_eq!((pull.is_open, pull.merged, pull.base.repository.map(|base| base.id), pull.head.repository), (true, false, Some(repo.github.id()), None), "{pull:?}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_rate_limit_reports_its_reset_time() -> Outcome {
-    with_repository([], async |repo| {
-        repo.hosts.state().spent = Some(PULL_NUMBER);
-        let result = repo.github.pull(PULL_NUMBER.try_into()?).await;
-        assert_matches!(result, Err(GitHubError::Limited { until, .. }) if until.as_second() == 1_798_172_769, "rate limit for pull request {PULL_NUMBER}");
-        Ok(())
-    })
-}
-
-// --- [PUBLICATIONS]
-
-#[test]
-fn losing_authority_during_lookup_prevents_the_comment() -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        let pull = NonZero::<u64>::MIN;
-        let observed = hosts.clone();
-        let client = github.clone().fenced(move || {
-            let listed = observed.state().comments.contains_key(&pull.get());
-            ready((!listed).ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied)))
-        });
-        let result = client.comment(PublicationAttempt::Initial, pull, &source.id.to_string()).await;
-        assert_matches!((result, internet.written()), (Err(GitHubError::GitHub(ProviderError::NotSent(cause))), 0)
-            if cause.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied), "authority lost while listing comments for {source:?}");
-        Ok(())
-    })
-}
-
-#[test]
-fn resuming_by_id_refuses_a_different_repository() -> Outcome {
-    let replaced = Answers(|_| Some(json!({ "id": 2, "default_branch": "main", "clone_url": "https://github.com/acme/other.git" })));
-    online(replaced, async |_| {
-        let client = Client::hosted(Provider::Github, "https://api.github.com")?;
-        let requested = NonZero::<u64>::MIN;
-        assert_matches!(GitHub::by_id(client, requested).await, Err(GitHubError::WrongOrigin { source_id, available }) if source_id == requested && available.get() == 2);
-        Ok(())
-    })
-}
+// --- [LIMITS]
 
 #[rstest]
-#[case::comment(async |github: &GitHub, attempt, _: Commit, log: &Url| github.comment(attempt, NonZero::<u64>::MIN, log.as_str()).await)]
-#[case::deployment(async |github: &GitHub, attempt, source: Commit, _: &Url| github.deployment(attempt, source, "pull request", true, Some("run-42")).await)]
-#[case::commit_status(async |github: &GitHub, attempt, source: Commit, log: &Url| github.commit_status(attempt, source, "preview", CommitState::Success, "Deployed", log).await)]
-#[case::deployment_status(async |github: &GitHub, attempt, _: Commit, log: &Url| github.deployment_status(attempt, NonZero::<u64>::MIN, DeploymentState::Success, Some(log), None).await)]
-fn a_lost_reply_recovers_a_publication_missing_from_the_first_lookup<T: Debug + PartialEq>(
-    #[case] publish: impl AsyncFn(&GitHub, PublicationAttempt, Commit, &Url) -> Result<T, GitHubError>,
-) -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        hosts.state().stale_reads = 1;
-        let log = "https://github.com/acme/shop/actions/runs/42".parse()?;
-        let lost = Arc::new(Line::new(Fault::Unanswered, 0));
-        let recovered = internet.losing_writes(&lost, Loss::Closed, publish(github, PublicationAttempt::Initial, source, &log)).await?;
-        {
-            let mut state = hosts.state();
-            assert_eq!((mem::take(&mut state.listed_latest), internet.written()), (true, 1), "confirmation before reopening {source:?}");
-            state.stale_reads = 1
+#[case::spent(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "4102444800")], "", Some(4_102_444_800))]
+#[case::named_pause(StatusCode::TOO_MANY_REQUESTS, &[("retry-after", "3600")], "", None)]
+#[case::unnamed(StatusCode::TOO_MANY_REQUESTS, &[], "", None)]
+#[case::secondary(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")], "#about-secondary-rate-limits", None)]
+fn a_limit_says_until_when_and_is_asked_once(#[case] status: StatusCode, #[case] headers: &'static [(&'static str, &'static str)], #[case] section: &str, #[case] reset: Option<i64>) -> Outcome {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let documentation = format!("{LIMITS}{section}");
+    online(Refusing { status, headers, documentation, requests: Arc::clone(&requests) }, async |_| {
+        let before = Timestamp::now();
+        let error = open("shop").await.err().ok_or("a limited request succeeded")?;
+        let GitHubError::Limited { until, .. } = error else { return Err(error.into()) };
+        let least = match (reset, headers) {
+            (Some(reset), _) => Timestamp::from_second(reset)?,
+            (None, [("retry-after", _)]) => before + Duration::from_hours(1),
+            (None, _) => before + Duration::from_mins(1),
         };
-        let reopened = open("shop").await?;
-        let recorded = publish(&reopened, PublicationAttempt::Recovery, source, &log).await?;
-        assert_eq!((recorded, hosts.state().listed_latest, internet.written()), (recovered, true, 0), "publication after reopening {source:?}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_former_owner_can_find_a_cancelled_status_but_cannot_replace_it() -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        let id = NonZero::<u64>::MIN;
-        let progress = async |client: &GitHub, attempt, state| client.deployment_status(attempt, id, state, None, None).await;
-        let cancelled = Arc::new(Line::new(Fault::KilledAfter, 0));
-        let posting = cancelled.until_killed(progress(github, PublicationAttempt::Initial, DeploymentState::InProgress));
-        assert_matches!(internet.losing_writes(&cancelled, Loss::Closed, posting).await, None, "interrupted progress for {source:?}");
-        hosts.state().stale_reads = 3;
-        let former = github.clone().fenced(|| ready(Err(io::Error::from(io::ErrorKind::PermissionDenied))));
-        progress(&former, PublicationAttempt::Recovery, DeploymentState::InProgress).await?;
-        assert_eq!(internet.written(), 1, "recovering accepted progress for {source:?}");
-        let refused = progress(&former, PublicationAttempt::Recovery, DeploymentState::Success).await;
-        assert_matches!((refused, internet.written()), (Err(GitHubError::GitHub(ProviderError::NotSent(_))), 0), "stale success for {source:?}");
-        Ok(())
-    })
-}
-
-#[test]
-fn recovery_refuses_to_repeat_a_deployment_without_a_task() -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        let deploy = async |repository: &GitHub, attempt| repository.deployment(attempt, source, "preview", true, None).await;
-        let lost = Arc::new(Line::new(Fault::Unanswered, 0));
-        let first = internet.losing_writes(&lost, Loss::Closed, deploy(github, PublicationAttempt::Initial)).await;
-        assert_matches!((first, hosts.state().deployments.len(), internet.written()), (Err(GitHubError::GitHub(error)), 1, 1) if !error.is_rejected(), "lost deployment of {source:?}");
-        let retry = deploy(&open("shop").await?, PublicationAttempt::Recovery).await;
-        assert_matches!((retry, internet.written()), (Err(GitHubError::GitHub(error)), 0) if error.is_rejected() && error.refusal().is_some(), "recovery of {source:?}");
+        assert!(least <= until && until <= least + Duration::from_mins(1), "{until} for a limit until {least}");
+        assert_eq!(requests.load(Ordering::Relaxed), 1, "requests during the limit");
         Ok(())
     })
 }
 
 #[rstest]
-#[case::repeated(r#"<?page=1>; rel="next""#, 1)]
-#[case::ambiguous(r#"<?page=2&page=4>; rel="next""#, 1)]
-#[case::duplicate_relation("<?page=1>; rel=last; REL=next", 1)]
-#[case::duplicate_link("<?page=1>; rel=last, <?page=1>; rel=last", 1)]
-#[case::missing_next(r#"<?page=2>; rel="last""#, 1)]
-#[case::truncated_relation(r#"<?page=2>; rel="next"#, 101)]
-#[case::empty_advertised_page(r#"<?page=2>; rel="next""#, 1)]
-#[case::missing_tail(r#"<?page=2>; rel="next", <?page=3>; rel="last""#, 101)]
-fn incomplete_pagination_leaves_comment_recovery_unresolved(#[case] links: &'static str, #[case] older: usize) -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        let pull = NonZero::<u64>::MIN;
-        let body = source.id.to_string();
-        let posted = github.comment(PublicationAttempt::Initial, pull, &body).await?;
-        {
-            let mut state = hosts.state();
-            let prior = (2..).take(older).map(|id| comment(id, &id.to_string()));
-            state.comments.entry(pull.get()).or_default().extend(prior);
-            state.stale_reads = 4;
-            state.links = Some(links)
-        };
-        let retry = github.comment(PublicationAttempt::Recovery, pull, &body).await;
-        assert_matches!((retry, internet.written()), (Err(GitHubError::GitHub(ProviderError::Sdk { .. })), 1), "incomplete lookup for {posted:?} with {links}");
-        hosts.state().stale_reads = 0;
-        assert_eq!((github.comment(PublicationAttempt::Recovery, pull, &body).await?, internet.written()), (posted, 0), "recovery after a complete lookup with {links}");
-        Ok(())
-    })
-}
-
-#[test]
-fn an_older_status_with_broken_pagination_cannot_authorize_a_new_post() -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        let id = NonZero::<u64>::MIN;
-        let status = async |attempt, state| github.deployment_status(attempt, id, state, None, None).await;
-        status(PublicationAttempt::Initial, DeploymentState::InProgress).await?;
-        status(PublicationAttempt::Initial, DeploymentState::Success).await?;
-        {
-            let mut held = hosts.state();
-            held.stale_reads = 4;
-            held.links = Some(r#"<?page=1>; rel="next""#)
-        };
-        let retry = status(PublicationAttempt::Recovery, DeploymentState::Success).await;
-        assert_matches!((retry, internet.written()), (Err(GitHubError::GitHub(ProviderError::Sdk { .. })), 2), "stale status for {source:?}");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::exact_page(100, None, 1)]
-#[case::hidden_tail(101, None, 0)]
-#[case::relative_link(101, Some(r#"<?labels=red,blue&page=2>; title="Older, archived"; rel="next"; type="application/json", <?page=2>; rel=last"#), 0)]
-fn a_full_page_requires_reading_the_next_page_before_posting(#[case] count: u64, #[case] links: Option<&'static str>, #[case] posts: usize) -> Outcome {
-    with_publisher(async |internet, hosts, github, source| {
-        let pull = NonZero::<u64>::MIN;
-        let text = |id: u64| format!("{} {id}", source.id);
-        let history = (1..=count).map(|id| comment(id, &text(id))).collect();
-        hosts.state().comments.insert(pull.get(), history);
-        hosts.state().links = links;
-        let published = github.comment(PublicationAttempt::Initial, pull, &text(101)).await?;
-        assert_eq!((published.id.get(), internet.written()), (101, posts), "after {count} comments");
+#[case::lacking_right(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")])]
+#[case::unfinished_answer(StatusCode::ACCEPTED, &[])]
+fn another_refusal_is_no_limit(#[case] status: StatusCode, #[case] headers: &'static [(&'static str, &'static str)]) -> Outcome {
+    online(Refusing { status, headers, documentation: "https://docs.github.com/rest/repos/repos#get-a-repository".to_owned(), requests: Arc::default() }, async |_| {
+        assert_matches!(open("shop").await, Err(GitHubError::GitHub(_)), "{status}");
         Ok(())
     })
 }

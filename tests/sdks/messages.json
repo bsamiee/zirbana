@@ -19,15 +19,15 @@
             { "id": 0, "colour": ["red"] }
         ],
         "refused": [
-            { "payload": { "id": "7" }, "path": "/id", "reason": "expected integer, found string" },
-            { "payload": { "id": 7.5 }, "path": "/id", "reason": "expected integer, found number" },
-            { "payload": { "id": true }, "path": "/id", "reason": "expected integer, found boolean" },
-            { "payload": { "id": 7, "total": null }, "path": "/total", "reason": "expected number, found null" },
-            { "payload": { "id": 7, "paid": 0 }, "path": "/paid", "reason": "expected boolean, found integer" },
-            { "payload": { "id": 7, "refund": {} }, "path": "/refund", "reason": "expected null, found object" },
-            { "payload": { "note": "7" }, "path": "", "reason": "lacks the field id" },
-            { "payload": [7], "path": "", "reason": "expected object, found array" },
-            { "payload": null, "path": "", "reason": "expected object, found null" }
+            { "payload": { "id": "7" }, "path": "/id" },
+            { "payload": { "id": 7.5 }, "path": "/id" },
+            { "payload": { "id": true }, "path": "/id" },
+            { "payload": { "id": 7, "total": null }, "path": "/total" },
+            { "payload": { "id": 7, "paid": 0 }, "path": "/paid" },
+            { "payload": { "id": 7, "refund": {} }, "path": "/refund" },
+            { "payload": { "note": "7" }, "path": "", "field": "id" },
+            { "payload": [7], "path": "" },
+            { "payload": null, "path": "" }
         ]
     },
     {
@@ -40,10 +40,10 @@
         },
         "admitted": [{ "lines/all": [] }, { "lines/all": [{ "sku": "a" }, { "sku": "b" }] }],
         "refused": [
-            { "payload": { "lines/all": [{ "sku": "a" }, { "sku": 2 }] }, "path": "/lines~1all/1/sku", "reason": "expected string, found integer" },
-            { "payload": { "lines/all": [{ "sku": "a", "count": 2 }] }, "path": "/lines~1all/0", "reason": "has an unknown field count" },
-            { "payload": { "lines/all": [{ "sku": "a" }, {}] }, "path": "/lines~1all/1", "reason": "lacks the field sku" },
-            { "payload": { "lines/all": { "0": { "sku": "a" } } }, "path": "/lines~1all", "reason": "expected array, found object" }
+            { "payload": { "lines/all": [{ "sku": "a" }, { "sku": 2 }] }, "path": "/lines~1all/1/sku" },
+            { "payload": { "lines/all": [{ "sku": "a", "count": 2 }] }, "path": "/lines~1all/0", "field": "count" },
+            { "payload": { "lines/all": [{ "sku": "a" }, {}] }, "path": "/lines~1all/1", "field": "sku" },
+            { "payload": { "lines/all": { "0": { "sku": "a" } } }, "path": "/lines~1all" }
         ]
     },
     {
@@ -55,38 +55,107 @@
         },
         "admitted": [{ "label": "a", "children": [{ "label": "b", "children": [] }, { "label": "c" }] }],
         "refused": [
-            { "payload": { "label": "a", "children": [{ "label": "b", "children": [{ "children": [] }] }] }, "path": "/children/0/children/0", "reason": "lacks the field label" }
+            { "payload": { "label": "a", "children": [{ "label": "b", "children": [{ "children": [] }] }] }, "path": "/children/0/children/0", "field": "label" }
         ]
     },
     {
         "name": "other fields of one type",
         "schema": { "type": "object", "properties": { "tenant": { "type": "string" } }, "required": [], "additionalProperties": { "type": "integer" } },
         "admitted": [{}, { "tenant": "acme", "visits": 3 }],
-        "refused": [{ "payload": { "tenant": "acme", "visits~daily": "3" }, "path": "/visits~0daily", "reason": "expected integer, found string" }]
+        "refused": [{ "payload": { "tenant": "acme", "visits~daily": "3" }, "path": "/visits~0daily" }]
     },
     {
         "name": "constants",
         "schema": { "type": "array", "items": { "enum": ["open", 1, false] } },
         "admitted": [["open", 1, 1.0, false]],
         "refused": [
-            { "payload": ["open", "Open"], "path": "/1", "reason": "expected \"open\" or 1 or false" },
-            { "payload": [true], "path": "/0", "reason": "expected \"open\" or 1 or false" },
-            { "payload": [0], "path": "/0", "reason": "expected \"open\" or 1 or false" }
+            { "payload": ["open", "Open"], "path": "/1" },
+            { "payload": [true], "path": "/0" },
+            { "payload": [0], "path": "/0" }
         ]
     },
     {
         "name": "any of several types",
         "schema": { "anyOf": [{ "type": "number" }, { "type": "integer" }, { "type": "null" }] },
         "admitted": [1, 0.5, null],
-        "refused": [{ "payload": "1", "path": "", "reason": "matches none of its declared types" }]
+        "refused": [{ "payload": "1", "path": "" }]
     },
     {
         "name": "exactly one of several types",
         "schema": { "oneOf": [{ "type": "number" }, { "type": "integer" }, { "type": "null" }] },
         "admitted": [0.5, null],
         "refused": [
-            { "payload": "1", "path": "", "reason": "matches none of its declared types" },
-            { "payload": 1, "path": "", "reason": "matches more than one of its declared types" }
+            { "payload": "1", "path": "" },
+            { "payload": 1, "path": "" }
         ]
+    },
+    {
+        "name": "a tagged union with its type outside",
+        "schema": {
+            "type": ["object", "null"],
+            "required": ["kind"],
+            "anyOf": [
+                { "properties": { "kind": { "const": "card" }, "last4": { "type": "string", "pattern": "^\\d{4}$" } }, "required": ["last4"] },
+                { "properties": { "kind": { "const": "bank" }, "until": { "$ref": "#/anyOf/0/properties/last4", "default": "0000" } } }
+            ]
+        },
+        "admitted": [null, { "kind": "card", "last4": "4242" }, { "kind": "bank", "until": "0427" }],
+        "refused": [
+            { "payload": { "kind": "card", "last4": "424" }, "path": "" },
+            { "payload": { "kind": "bank", "until": "soon" }, "path": "" },
+            { "payload": { "last4": "4242" }, "path": "", "field": "kind" },
+            { "payload": "card", "path": "" }
+        ]
+    },
+    {
+        "name": "a list whose items have places",
+        "schema": { "type": "array", "prefixItems": [{ "type": "string", "minLength": 2 }, { "type": "integer", "minimum": 1 }], "items": false, "minItems": 1 },
+        "admitted": [["ab"], ["ab", 1]],
+        "refused": [
+            { "payload": [], "path": "" },
+            { "payload": ["a"], "path": "/0" },
+            { "payload": ["ab", 0], "path": "/1" }
+        ]
+    },
+    {
+        "name": "a map with its own names",
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "patternProperties": { "^-?\\d+$": { "type": "number", "multipleOf": 0.1 } },
+            "additionalProperties": false
+        },
+        "admitted": [{ "7": 0.3, "-7": 4 }],
+        "refused": [
+            { "payload": { "7": 0.35 }, "path": "/7" },
+            { "payload": { "seven": 1 }, "path": "", "field": "seven" }
+        ]
+    },
+    {
+        "name": "an extended object that refuses other fields",
+        "schema": {
+            "$defs": { "Base": { "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] } },
+            "allOf": [{ "$ref": "#/$defs/Base" }],
+            "properties": { "note": { "type": "string" } },
+            "unevaluatedProperties": false
+        },
+        "admitted": [{ "id": 7, "note": "a" }],
+        "refused": [
+            { "payload": { "id": "7" }, "path": "/id" },
+            { "payload": { "id": 7, "colour": "red" }, "path": "", "field": "colour" }
+        ]
+    },
+    {
+        "name": "a format, which annotates",
+        "schema": { "type": "object", "properties": { "at": { "type": "string", "format": "date-time" }, "size": { "type": "integer", "format": "uint8" }, "key": { "type": "string", "contentEncoding": "base64" } } },
+        "admitted": [{ "at": "2026-12-29T10:00:00", "size": 256, "key": "%" }, {}],
+        "refused": [{ "payload": { "at": 7 }, "path": "/at" }]
+    },
+    {
+        "name": "integers past 2^53",
+        "is_exact": true,
+        "schema": { "type": "array", "items": { "type": "integer", "maximum": 9007199254740993 } },
+        "admitted": [[9007199254740993, -9223372036854775808, 9007199254740992.0]],
+        "refused": [{ "payload": [9007199254740994], "path": "/0" }]
     }
 ]

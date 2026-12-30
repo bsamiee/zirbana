@@ -1,25 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::SignedDuration;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::configuration::{Middleware, Router, Routes, Service, host_rule, normalize_hostname};
+use super::configuration::{Middleware, Router, Routes, Section, Server, Service, host_rule, normalize_hostname, reached, without_provider};
 use super::health::{Unreadiness, UnreadyBackend};
-use super::routes::Endpoint;
+use super::routes::{Endpoint, attribution};
 use super::startup::EntryPoint;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-pub struct LoadedConfiguration {
-    #[serde(default, deserialize_with = "from_files")]
+// --- [REPORT]
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Report {
     routers: BTreeMap<String, Loaded<Router>>,
-    #[serde(default, deserialize_with = "from_files")]
     middlewares: BTreeMap<String, Loaded<Middleware>>,
-    #[serde(default, deserialize_with = "from_files")]
     services: BTreeMap<String, Loaded<Service>>,
+    tcp_routers: BTreeMap<String, Loaded<Router>>,
+    tcp_middlewares: BTreeMap<String, Loaded<Middleware>>,
+    tcp_services: BTreeMap<String, Loaded<Service>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +39,8 @@ impl<T> Loaded<T> {
     fn active(&self) -> Option<&T> { self.configuration.as_ref().filter(|_| self.errors.is_empty()) }
 }
 
+// --- [ISSUES]
+
 #[derive(Debug, Clone)]
 pub(super) enum ConfigurationIssue {
     Rejected(String),
@@ -50,29 +55,96 @@ impl ConfigurationIssue {
     }
 }
 
+// --- [CONFIGURATION]
+
+#[derive(Debug)]
+struct LoadedSection {
+    routers: BTreeMap<String, Loaded<Router>>,
+    middlewares: BTreeMap<String, Loaded<Middleware>>,
+    services: BTreeMap<String, Loaded<Service>>,
+}
+
+impl LoadedSection {
+    fn services_of(&self, routes: impl IntoIterator<Item: AsRef<str>>) -> BTreeMap<&str, &Service> {
+        let services = routes.into_iter().filter_map(|name| Some(self.routers.get(name.as_ref())?.configuration.as_ref()?.service.as_str()));
+        reached(services, |name| self.services.get(name)?.configuration.as_ref())
+    }
+
+    fn endpoints(&self) -> impl Iterator<Item = Endpoint> { self.services.values().filter_map(|loaded| loaded.configuration.as_ref()).flat_map(Service::endpoints) }
+
+    fn issues(&self, section: &Section) -> impl Iterator<Item = ConfigurationIssue> {
+        let middlewares = issues("middleware", &self.middlewares, &section.middlewares, Middleware::eq);
+        let services = issues("service", &self.services, &section.services, Service::is_loaded_as);
+        issues("router", &self.routers, &section.routers, Router::is_loaded_as).chain(middlewares).chain(services)
+    }
+
+    fn unhealthy(&self, section: &Section) -> impl Iterator<Item = UnreadyBackend> {
+        section.monitored().filter_map(|(service, server, health)| {
+            let status = self.services.get(service).and_then(|loaded| loaded.servers.get(server.key()).cloned());
+            let is_up = status.as_deref() == Some("UP");
+            (!is_up).then_some(UnreadyBackend { request: health.request(server, server.endpoint()?), reason: Unreadiness::Reported(status) })
+        })
+    }
+
+    fn section(&self, recorded: &Section, installed: &Section) -> Section {
+        let routers = reported(&self.routers, &recorded.routers, installed.routers.keys().map(String::as_str), Router::is_loaded_as);
+        let services = installed.services.keys().map(String::as_str).merge(self.services_of(routers.keys()).into_keys());
+        let services = reported(&self.services, &recorded.services, services, Service::is_loaded_as);
+        let transports = services.values().filter_map(Service::transport).filter_map(|name| {
+            let name = without_provider(name);
+            Some((name.to_owned(), recorded.transports.get(name).or_else(|| installed.transports.get(name))?.clone()))
+        });
+        let middlewares = reported(&self.middlewares, &recorded.middlewares, installed.middlewares.keys().map(String::as_str), Middleware::eq);
+        let transports = transports.collect();
+        Section { routers, middlewares, services, transports }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(from = "Report")]
+pub struct LoadedConfiguration {
+    http: LoadedSection,
+    tcp: LoadedSection,
+}
+
+impl From<Report> for LoadedConfiguration {
+    fn from(Report { routers, middlewares, services, tcp_routers, tcp_middlewares, tcp_services }: Report) -> Self {
+        Self {
+            http: LoadedSection { routers: by_name(routers), middlewares: by_name(middlewares), services: by_name(services) },
+            tcp: LoadedSection { routers: by_name(tcp_routers), middlewares: by_name(tcp_middlewares), services: by_name(tcp_services) },
+        }
+    }
+}
+
 impl LoadedConfiguration {
     // --- [ROUTES]
 
     #[must_use]
-    pub fn routed_service(&self, route: &str) -> Option<&str> { self.routers.get(route).and_then(Loaded::active).map(|router| without_provider(&router.service)) }
+    pub fn is_enabled(&self, route: &str) -> bool { [&self.http, &self.tcp].iter().any(|section| section.routers.get(route).and_then(Loaded::active).is_some()) }
+
+    #[must_use]
+    pub fn revisions(&self, route: &str) -> BTreeSet<&str> {
+        let services = [&self.http, &self.tcp].into_iter().flat_map(|section| section.services_of([route]).into_keys());
+        services.filter_map(attribution).map(|(_, revision)| revision).collect()
+    }
 
     #[must_use]
     pub fn routes_host(&self, entry_point: EntryPoint<'_>, host: &str) -> bool {
         let rule = host_rule(&normalize_hostname(host));
-        let mut active = self.routers.values().filter_map(Loaded::active);
+        let mut active = self.http.routers.values().filter_map(Loaded::active);
         active.any(|router| !router.service.ends_with("@internal") && router.entry_points.contains(entry_point.name) && router.rule.starts_with(&rule))
     }
+
+    pub(super) fn routers(&self) -> impl Iterator<Item = &str> { self.http.routers.keys().map(String::as_str) }
+
+    pub(super) fn orders_certificates(&self) -> bool { self.http.routers.contains_key("acme-http@internal") }
 
     // --- [FILES]
 
     pub fn files(&self) -> impl Iterator<Item = &str> {
-        self.services.iter().filter_map(|(name, loaded)| {
-            let file = name.strip_suffix(".yml")?;
-            let marker = match loaded.configuration.as_ref()? {
-                Service::LoadBalancer { servers, .. } => servers.iter().exactly_one().ok(),
-                Service::Weighted { .. } => None,
-            }?;
-            (marker.url.len() == 2 * Sha256::output_size() && marker.url.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(file)
+        self.markers().filter_map(|(name, servers)| {
+            let marker = servers.iter().exactly_one().ok()?.key();
+            name.strip_suffix(".yml").filter(|_| marker.len() == 2 * Sha256::output_size() && marker.bytes().all(|byte| byte.is_ascii_hexdigit()))
         })
     }
 
@@ -80,74 +152,29 @@ impl LoadedConfiguration {
     pub fn serves(&self, file: &str, routes: &Routes) -> bool { self.issues(file, routes).is_some_and(|issues| issues.is_empty()) }
 
     #[must_use]
-    pub fn routes(&self, recorded: &Routes, installed: &Routes) -> Routes {
-        let routers = reported(&self.routers, &recorded.routers, installed.routers.keys().map(String::as_str), Router::is_loaded_as);
-        let services = installed.services.keys().map(String::as_str).merge(self.services_of(routers.keys()).into_keys());
-        let services = reported(&self.services, &recorded.services, services, Service::is_loaded_as);
-        let transports = services.values().filter_map(|service| match service {
-            Service::LoadBalancer { servers_transport: Some(name), .. } => {
-                let name = without_provider(name);
-                Some((name.to_owned(), recorded.transports.get(name).or_else(|| installed.transports.get(name))?.clone()))
-            }
-            Service::LoadBalancer { servers_transport: None, .. } | Service::Weighted { .. } => None,
-        });
-        let middlewares = reported(&self.middlewares, &recorded.middlewares, installed.middlewares.keys().map(String::as_str), Middleware::eq);
-        let transports = transports.collect();
-        Routes { routers, middlewares, services, transports }
-    }
+    pub fn routes(&self, recorded: &Routes, installed: &Routes) -> Routes { Routes { http: self.http.section(&recorded.http, &installed.http), tcp: self.tcp.section(&recorded.tcp, &installed.tcp) } }
 
     pub(super) fn issues(&self, file: &str, routes: &Routes) -> Option<Vec<ConfigurationIssue>> {
-        let loaded = self.services.get(&Routes::file_name(file)).map(|marker| marker.configuration.as_ref());
-        (loaded == routes.marker().ok()?.as_ref().map(Some)).then(|| {
-            let middlewares = issues("middleware", &self.middlewares, &routes.middlewares, Middleware::eq);
-            let services = issues("service", &self.services, &routes.services, Service::is_loaded_as);
-            issues("router", &self.routers, &routes.routers, Router::is_loaded_as).chain(middlewares).chain(services).collect()
-        })
+        let marker = (!routes.is_empty()).then(|| routes.marker()).transpose().ok()?;
+        let is_loaded = self.is_marked(&Routes::file_name(file), marker.as_ref());
+        is_loaded.then(|| self.http.issues(&routes.http).chain(self.tcp.issues(&routes.tcp)).collect())
     }
+
+    pub(super) fn markers(&self) -> impl Iterator<Item = (&str, &[Server])> { self.http.services.iter().filter_map(|(name, loaded)| Some((name.as_str(), loaded.configuration.as_ref()?.servers()))) }
+
+    pub(super) fn is_marked(&self, name: &str, marker: Option<&Service>) -> bool { self.http.services.get(name).map(|loaded| loaded.configuration.as_ref()) == marker.map(Some) }
 
     // --- [BACKENDS]
 
-    fn services_of(&self, routes: impl IntoIterator<Item: AsRef<str>>) -> BTreeMap<&str, &Service> {
-        let mut pending = routes.into_iter().filter_map(|name| Some(self.routers.get(name.as_ref())?.configuration.as_ref()?.service.as_str())).collect::<Vec<_>>();
-        let mut visited = BTreeMap::new();
-        while let Some(name) = pending.pop().map(without_provider) {
-            if let Some(service) = self.services.get(name).and_then(|loaded| loaded.configuration.as_ref())
-                && visited.try_insert(name, service).is_ok()
-                && let Service::Weighted { services, .. } = service
-            {
-                pending.extend(services.iter().map(|child| child.name.as_str()));
-            }
-        }
-        visited
-    }
+    #[must_use]
+    pub fn endpoints(&self) -> BTreeSet<Endpoint> { self.http.endpoints().chain(self.tcp.endpoints()).collect() }
 
-    pub(super) fn endpoints_of(&self, routes: impl IntoIterator<Item: AsRef<str>>) -> impl Iterator<Item = Endpoint> { self.services_of(routes).into_values().flat_map(Service::endpoints) }
-
-    pub(super) fn endpoints(&self) -> impl Iterator<Item = Endpoint> { self.services.values().filter_map(|loaded| loaded.configuration.as_ref()).flat_map(Service::endpoints) }
-
-    pub(super) fn unhealthy(&self, routes: &Routes) -> Vec<UnreadyBackend> {
-        let reported = routes.targets().map(|(service, endpoint, health)| {
-            let url = format!("http://{endpoint}");
-            let status = self.services.get(service).and_then(|loaded| loaded.servers.get(&url).cloned());
-            UnreadyBackend { request: health.request(endpoint), reason: Unreadiness::Reported(status) }
-        });
-        reported.filter(|backend| !matches!(&backend.reason, Unreadiness::Reported(Some(status)) if status == "UP")).collect()
-    }
+    pub(super) fn unhealthy(&self, routes: &Routes) -> Vec<UnreadyBackend> { self.http.unhealthy(&routes.http).chain(self.tcp.unhealthy(&routes.tcp)).collect() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [NAMES]
-
-fn from_files<'wire, D, T>(deserializer: D) -> Result<BTreeMap<String, Loaded<T>>, D::Error>
-where
-    D: Deserializer<'wire>,
-    T: Deserialize<'wire>,
-{
-    Ok(BTreeMap::<String, Loaded<T>>::deserialize(deserializer)?.into_iter().filter_map(|(name, loaded)| Some((name.strip_suffix("@file")?.to_owned(), loaded))).collect())
-}
-
-pub(super) fn without_provider(name: &str) -> &str { name.strip_suffix("@file").unwrap_or(name) }
+fn by_name<T>(reported: BTreeMap<String, Loaded<T>>) -> BTreeMap<String, Loaded<T>> { reported.into_iter().map(|(name, loaded)| (without_provider(&name).to_owned(), loaded)).collect() }
 
 // --- [COMPARISON]
 

@@ -35,9 +35,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let written = written.fetch_one(&mut *transaction).await?;
             assert_eq!((&written.fee, &written.media, &written.tags), (&row.fee, &row.media, &row.tags));
         }
-        if is_kept { transaction.commit().await? } else { transaction.rollback().await? }
+        if is_kept {
+            transaction.commit().await?;
+        } else {
+            assert_eq!(db::clear().execute(&mut *transaction).await?.rows_affected(), 2);
+            transaction.rollback().await?;
+        }
     }
-    let overlap = db::overlap(Some(&[Some(1), None]), None, Some(&[Some(3)]), Some(&7.into())).fetch_one(&pool).await?;
-    assert_eq!((overlap.grid, overlap.has_three, overlap.rounded), (Some(vec![Some(1), None]), Some(true), Some(7.into())));
+    let [given, span] = [sqlx::postgres::types::PgRange::from(1..=4), sqlx::postgres::types::PgRange::from(1..5)];
+    let overlap = db::overlap(Some(&[Some(1), None]), None, Some(&[Some(3)]), Some(&7.into()), Some(&given)).fetch_one(&pool).await?;
+    assert_eq!((overlap.grid, overlap.has_three, overlap.rounded, overlap.span), (Some(vec![Some(1), None]), Some(true), Some(7.into()), Some(span)));
     Ok(())
 }

@@ -13,9 +13,8 @@ pub struct Schedule {
     pub overlap: Overlap = Overlap::Skip,
 }
 
-#[record(Copy, Default)]
+#[record(Copy)]
 pub enum Overlap {
-    #[default]
     Skip,
     Queue,
     Allow,

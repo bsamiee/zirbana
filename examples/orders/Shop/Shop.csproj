@@ -7,5 +7,6 @@
   <ItemGroup>
     <PackageReference Include="Npgsql" Version="11.0.0" />
     <PackageReference Include="Zirbana.Engine" Version="0.0.0" />
+    <ProjectReference Include="../Messaging/Messaging.csproj" />
   </ItemGroup>
 </Project>

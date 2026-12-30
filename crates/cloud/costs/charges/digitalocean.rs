@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt, future::join3, stream};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, stream, stream::BoxStream};
 use jiff::{
     Timestamp, ToSpan,
     civil::{Date, date},
@@ -11,11 +11,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use zirbana_accounts::{Provider, ProviderError, digitalocean::Client, http::pages};
 
-use super::{Balance, Billing, Charge, Statement};
+use super::{Balance, Billing, Charge, Entry};
+use crate::rates::Currency;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CURRENCY: &str = "USD";
 const FIRST_INSIGHT: Date = date(2025, 12, 1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -49,40 +49,39 @@ struct Insight {
 
 #[async_trait]
 impl Billing for Client {
-    async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
-        let team = async { self.team().await?.ok_or_else(|| Provider::Digitalocean.refuse("the account", "it reports no billing team")) };
-        let read_balance = self.get::<Balances>(["customers", "my", "balance"], &[]);
-        let (team, reported_balance, charges) = join3(team, read_balance, charges(self, period.clone()).collect::<Vec<_>>()).await;
-        let balances = reported_balance
-            .iter()
-            .flat_map(|balance| {
-                let amounts = [("account", balance.account_balance), ("month to date", balance.month_to_date_balance), ("usage", balance.month_to_date_usage)];
-                amounts.map(|(name, amount)| Balance { name, amount, billing_currency: CURRENCY, reported: balance.generated_at })
-            })
-            .collect();
-        let (account, team_failure) = team.map_or_else(|error| (None, Some(error)), |id| (Some(id), None));
-        let missing =
-            (period.start < FIRST_INSIGHT && !period.is_empty()).then(|| Provider::Digitalocean.refuse(format_args!("charges before {FIRST_INSIGHT}"), "Billing Insights has no data for those dates"));
-        let charges = charges.into_iter().chain([missing, team_failure, reported_balance.err()].into_iter().flatten().map(Err));
-        Ok(Statement { balances, ..Statement::new(Provider::Digitalocean, account, period, charges) })
+    fn supplier(&self) -> Provider { Provider::Digitalocean }
+
+    fn entries(&self, period: Range<Date>, _: Timestamp) -> Vec<BoxStream<'_, Result<Entry, ProviderError>>> {
+        let team = async move { self.team().await?.map(Entry::Account).ok_or_else(|| Provider::Digitalocean.refuse("the account", "it reports no billing team")) };
+        let missing = (period.start < FIRST_INSIGHT).then(|| Entry::Omission(format!("charges before {FIRST_INSIGHT}, for which Billing Insights has no data")));
+        let charges = insights(self, period).map(|row| row.and_then(|row| charge(row).map(Entry::Charge)));
+        vec![team.into_stream().boxed(), balances(self).boxed(), stream::iter(missing.map(Ok)).chain(charges).boxed()]
     }
 }
 
-fn charges(client: &Client, period: Range<Date>) -> impl Stream<Item = Result<Charge, ProviderError>> + '_ {
-    let last = period.end.saturating_sub(1.day());
-    let starts = period.start.max(FIRST_INSIGHT).series(31.days()).take_while(move |start| *start < period.end);
-    stream::iter(starts)
-        .flat_map(move |start| {
-            let end = start.saturating_add(30.days()).min(last);
-            pages(Provider::Digitalocean, 1, move |page| insights(client, start, end, page))
-        })
-        .map(|row| row.and_then(charge))
+fn balances(client: &Client) -> impl Stream<Item = Result<Entry, ProviderError>> + Send + '_ {
+    let read = async move {
+        let Balances { account_balance, generated_at: reported, month_to_date_balance, month_to_date_usage } = client.get(["customers", "my", "balance"], &[]).await?;
+        let amounts = [("account", account_balance), ("month to date", month_to_date_balance), ("usage", month_to_date_usage)];
+        Ok::<_, ProviderError>(stream::iter(amounts.map(|(name, amount)| Ok(Entry::Balance(Balance { name, amount, billing_currency: Currency::USD, reported })))))
+    };
+    read.try_flatten_stream()
 }
 
-async fn insights(client: &Client, start: Date, last: Date, page: u64) -> Result<(Vec<Value>, Result<Option<u64>, ProviderError>), ProviderError> {
-    let path = ["billing", "my", "insights", &start.to_string(), &last.to_string()];
-    let insights = client.get::<Insights>(path, &[("page", &page.to_string()), ("per_page", "200")]).await?;
-    Ok((insights.data_points, Ok((page < insights.total_pages).then(|| page + 1))))
+fn insights(client: &Client, period: Range<Date>) -> impl Stream<Item = Result<Value, ProviderError>> + Send + '_ {
+    let last = period.end.saturating_sub(1.day());
+    let starts = period.start.max(FIRST_INSIGHT).series(31.days()).take_while(move |start| *start < period.end);
+    stream::iter(starts).flat_map(move |start| {
+        let dates = [start, start.saturating_add(30.days()).min(last)].map(|date| date.to_string());
+        pages(Provider::Digitalocean, 1_u64, move |page| {
+            let [first, last] = dates.clone();
+            async move {
+                let path = ["billing", "my", "insights", &first, &last];
+                let Insights { total_pages, data_points } = client.get(path, &[("page", &page.to_string()), ("per_page", "200")]).await?;
+                Ok((data_points, Ok((page < total_pages).then(|| page + 1))))
+            }
+        })
+    })
 }
 
 fn charge(row: Value) -> Result<Charge, ProviderError> {
@@ -91,7 +90,7 @@ fn charge(row: Value) -> Result<Charge, ProviderError> {
     Ok(Charge {
         period_start: insight.start_date,
         billed_cost: insight.total_amount,
-        billing_currency: CURRENCY.to_owned(),
+        billing_currency: Currency::USD,
         region_id: nonempty(insight.region),
         sku_id: nonempty(insight.sku),
         resource_group: nonempty(insight.group_description),

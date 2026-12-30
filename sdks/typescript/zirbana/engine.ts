@@ -6,9 +6,9 @@ import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { decodeInteger, encodeNumber } from '#exchange';
-import type { Backend, OperationResult, Operations, Progress } from '#operations';
-import { isResult, OperationError, readProgress } from '#reply';
+import { decode, encode } from '#exchange';
+import type { Backend, OperationResult, Operations, Progress, SuggestedCall } from '#operations';
+import { findRun, isResult, OperationError, readProgress } from '#reply';
 import manifest from 'zirbana/package.json' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -16,6 +16,9 @@ import manifest from 'zirbana/package.json' with { type: 'json' };
 type Invocation = {
     [Name in keyof Operations]: [name: Name, input: Operations[Name]['input'], options?: OperationOptions | undefined];
 }[keyof Operations];
+
+/** The call that a failure states as `next`. */
+type Suggestion = [next: SuggestedCall, options?: OperationOptions | undefined];
 
 type Piped<Stdio, Place extends 0 | 1 | 2, Stream> = (Stdio extends readonly unknown[] ? Stdio[Place] : Stdio) extends StdioPipe ? Stream : null;
 
@@ -93,7 +96,8 @@ class Engine {
         const child = this.start(args, { stdio: ['ignore', 'pipe', 'pipe'], timeout });
         using _stopping = signal && addAbortListener(signal, () => { child.kill(); });
         await once(child, 'spawn');
-        const [stdout, stderr] = [collectOutput(child.stdout), collectOutput(child.stderr)];
+        const stdout = collectOutput(child.stdout);
+        const stderr = collectOutput(child.stderr);
         await once(child, 'exit');
         await setImmediate();
         await setImmediate();
@@ -103,15 +107,20 @@ class Engine {
         return { status: child.exitCode, signal: child.signalCode, timedOut: child.killed, stdout: stdout.join(''), stderr: stderr.join('') };
     }
 
-    async invoke<Call extends Invocation>(...args: Call): Promise<OperationResult<Operations[Call[0]]['output']>> {
-        const [name, input, { signal, timeout, definition, onProgress } = {}] = args;
+    /** Calls an operation and returns its result or its failure. */
+    invoke<Call extends Invocation>(...args: Call): Promise<OperationResult<Operations[Call[0]]['output']>>;
+    /** Makes the call that a failure suggests as `next`, as the engine stated it. */
+    invoke(next: SuggestedCall, options?: OperationOptions): Promise<OperationResult<unknown>>;
+    async invoke(...args: Invocation | Suggestion): Promise<OperationResult<unknown>> {
+        const [name, input, { signal, timeout, definition, onProgress } = {}]: readonly [name: keyof Operations, input: unknown, options?: OperationOptions | undefined] =
+            typeof args[0] === 'string' ? args : [args[0].name, args[0].arguments, args[1]];
         signal?.throwIfAborted();
-        const request = [input, definition].filter((value) => value !== undefined).map((value) => JSON.stringify(value, encodeNumber)).join('\n');
+        const request = [input, definition].filter((value) => value !== undefined).map((value) => encode(value)).join('\n');
         const child = this.start(['--progress', onProgress === undefined ? 'none' : 'json', 'internal', 'operation', name], { timeout });
         const ended = once(child, 'close');
         using _stopping = signal && addAbortListener(signal, () => { child.kill(); });
         const response = text(child.stdout);
-        const progress = readProgress(child.stderr, args);
+        const progress = readProgress(child.stderr, findRun(args), onProgress);
         const sent = pipeline(Readable.from([request]), child.stdin).catch((error: unknown) => error);
         const [output, { diagnostics, follow }, , interrupted] = await Promise.all([response, progress, ended, sent]).catch(async (error: unknown) => {
             child.kill();
@@ -120,8 +129,8 @@ class Engine {
             throw error;
         });
         try {
-            const reply: unknown = JSON.parse(output, decodeInteger);
-            if (isResult(reply)) return reply as OperationResult<Operations[Call[0]]['output']>;
+            const reply = decode(output);
+            if (isResult(reply)) return reply;
             throw new SyntaxError('Incomplete operation result');
         } catch (cause) {
             signal?.throwIfAborted();
@@ -140,4 +149,4 @@ const collectOutput = (stream: Readable): readonly string[] => {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { type Child, Engine, type EngineOptions, type Invocation, OperationError, type OperationOptions, type Output, type RunOptions, type StartOptions };
+export { type Child, Engine, type EngineOptions, type Invocation, OperationError, type OperationOptions, type Output, type RunOptions, type StartOptions, type Suggestion };

@@ -1,3 +1,4 @@
+use core::iter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{collections::BTreeMap, collections::BTreeSet, io};
@@ -7,8 +8,11 @@ use serde::Deserialize;
 use tokio::task::spawn_blocking;
 use zirbana::decoding::read;
 
-use super::{Library, Reader, Target, Workspace, nearest};
+use super::{Workspace, nearest};
+use crate::access::Library;
 use crate::errors::{ProjectError, inaccessible, refused};
+use crate::reader::{Language, Reader};
+use crate::typescript::SOURCE_IMPORTS;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,8 +23,15 @@ const LIBRARY: &str = "zirbana";
 
 #[derive(Deserialize)]
 enum Reply {
-    Located(PathBuf),
-    Refused { project: PathBuf, reason: String },
+    #[serde(rename_all = "camelCase")]
+    Located {
+        folder: PathBuf,
+        imports_source: bool,
+    },
+    Refused {
+        project: PathBuf,
+        reason: String,
+    },
     Unavailable(String),
 }
 
@@ -36,19 +47,24 @@ struct Manifest {
 pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path) -> Result<Reader, ProjectError> {
     let folder = &folder.components().collect::<PathBuf>();
     let (start, root) = (folder.clone(), workspace.root.clone());
-    let discovered = spawn_blocking(move || Ok::<_, ProjectError>((discover_configs(&start, &root).map_err(inaccessible(&start))?, find_library(&start, &root)?)));
-    let (configs, library) = discovered.await.map_err(|stopped| inaccessible(folder)(stopped.into())).flatten()?;
-    let Some(config) = configs.first() else { return Ok(Reader::within(folder, Target::TypeScript, library)) };
-    let javascript = configs.iter().all(|path| path.ends_with("jsconfig.json"));
-    let target = if javascript { Target::JavaScript } else { Target::TypeScript };
+    let discovered = spawn_blocking(move || Ok::<_, ProjectError>((discover_configs(&start, &root).map_err(inaccessible(&start))?, dependencies(&start, &root)?)));
+    let (configs, dependencies) = discovered.await.map_err(|stopped| inaccessible(folder)(stopped.into())).flatten()?;
+    let library = if dependencies.contains(LIBRARY) { Library::Referenced } else { Library::Embedded };
+    let reader = |folder: &Path, language, imports_source: bool| {
+        let features = dependencies.into_iter().chain(imports_source.then(|| SOURCE_IMPORTS.to_owned())).collect();
+        Reader { features, ..Reader::within(folder, language, library) }
+    };
+    let Some(first) = configs.first() else { return Ok(reader(folder, Language::TypeScript, true)) };
+    let (scripts, typed): (Vec<_>, Vec<_>) = configs.iter().partition(|path| path.ends_with("jsconfig.json"));
+    let (language, projects) = if typed.is_empty() { (Language::JavaScript, scripts) } else { (Language::TypeScript, typed) };
     let compiler = std::path::absolute(workspace.toolchain.compiler_root.unwrap_or(&workspace.root)).map_err(inaccessible(folder))?;
     let mut command = Command::new("node");
     command.current_dir(&workspace.root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]);
-    command.args([&compiler, &Reader::within(Path::new(""), target, library).path, folder]).args(configs.iter().filter(|path| javascript || !path.ends_with("jsconfig.json")));
-    match workspace.evaluate(command, config, COMPILER, &[]).await? {
-        Reply::Located(parent) => Ok(Reader::within(&parent, target, library)),
+    command.args([&compiler, &Reader::within(Path::new(""), language, library).path, folder]).args(projects);
+    match workspace.evaluate(command, first, COMPILER, &[]).await? {
+        Reply::Located { folder, imports_source } => Ok(reader(&folder, language, imports_source)),
         Reply::Refused { project, reason } => Err(ProjectError::Refused { project, reason }),
-        Reply::Unavailable(reason) => Err(ProjectError::Unavailable { tool: COMPILER, project: config.clone(), reason }),
+        Reply::Unavailable(reason) => Err(ProjectError::Unavailable { tool: COMPILER, project: first.clone(), reason }),
     }
 }
 
@@ -62,9 +78,9 @@ fn discover_configs(folder: &Path, root: &Path) -> io::Result<BTreeSet<PathBuf>>
     searched.find_or_last(|found| !found.as_ref().is_ok_and(BTreeSet::is_empty)).unwrap_or_else(|| Ok(BTreeSet::new()))
 }
 
-fn find_library(folder: &Path, root: &Path) -> Result<Library, ProjectError> {
+fn dependencies(folder: &Path, root: &Path) -> Result<BTreeSet<String>, ProjectError> {
     let manifest = nearest(folder, root, &["package.json"])?;
     let manifest = manifest.map(|(file, text)| read::<Manifest>(text.as_bytes()).map_err(|error| refused(&file, format_args!("holds no package manifest: {error}")))).transpose()?;
     let Manifest { dependencies, peer_dependencies } = manifest.unwrap_or_default();
-    Ok(if dependencies.contains_key(LIBRARY) || peer_dependencies.contains_key(LIBRARY) { Library::Referenced } else { Library::Embedded })
+    Ok(iter::chain(dependencies, peer_dependencies).map(|(name, _)| name).collect())
 }

@@ -2,7 +2,7 @@
 
 `zirbana-fixtures` lends a Rust test the services its app declares in [Zirbana](../../../README.md): databases, queues, event streams, buckets, caches and key-value stores, or the running app itself. Each fixture has names and logins of its own, so tests run side by side and see nothing of each other.
 
-`fixture` starts the `zirbana` command, and the crate has no other part of the engine. It builds on stable Rust and works in every async runtime, on Linux and macOS.
+`fixture` starts the `zirbana` command, and the crate has no other part of the engine. It builds on stable Rust from 1.100 and works in every async runtime, on Linux and macOS.
 
 ## [01]-[LEASE]
 
@@ -19,7 +19,7 @@ zirbana-fixtures = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 zirbana-jobs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["resources"] }
 ```
 
-`zirbana generate` then writes `resources.rs`, with a constant for each resource. This test commits an order and its receipt together:
+`zirbana generate` then writes `resources/mod.rs`, with a constant for each resource. This test commits an order and its receipt together:
 
 ```rust
 use std::error::Error;
@@ -47,7 +47,8 @@ async fn an_order_sends_its_receipt() -> Result<(), Box<dyn Error>> {
 - Lease a queue or stream together with the database it belongs to. Alone, it gets a database of its own
 - `resources::RECEIPTS.queue()` lends a whole queue where the app only sends or only receives, so the test can take the other side
 - Databases have the declared schema and extensions, and no rows. The engine reads the SQL files anew for each fixture
-- Constants have a request only when the app depends on `zirbana-resources`. Without generated code, state one with `Resource::with_request`
+- Constants can be leased only when the app depends on `zirbana-resources`. Other resources do not compile here
+- Without generated code, `Resource::with_request` states what to lease
 
 ### [01.1]-[APP_CODE]
 
@@ -75,17 +76,19 @@ Open clients after the fixture. Rust drops them first then, so they close before
 
 Fixtures whose servers would start alike share them, across all test processes on the computer. The last one leaves the servers running for 10 more seconds. They keep their data in memory.
 
-`own` starts servers for one fixture, which the test can stop, crash and start:
+`own` starts servers for one fixture. Each connection then is a `Container`, which the test can stop, crash and start:
 
 ```rust
-let db = fixture(resources::DB).own().await?;
+let shop = fixture((resources::DB, resources::CART)).own().await?;
+let (db, cart) = &*shop;
+let session = PgConnection::connect(&db.url).await?;
 db.crash().await?;
 db.start().await?;
 ```
 
 - `stop` ends a server as an orderly shutdown does. `crash` kills it, so nothing is flushed
 - `start` returns when the server is ready. Address, logins and committed data stay
-- For a tuple, name the resource whose server is meant, as in `shop.crash(resources::DB)`
+- Resources on one server go away together, as a queue does with its database
 
 ## [04]-[RUNNING_APP]
 
@@ -97,10 +100,12 @@ use shop::resources::{self, processes};
 let shop = fixture(resources::APP).await?;
 let page = reqwest::get(&shop.process(processes::WEB)?.url).await?;
 let db = shop.resource(resources::DB)?;
-shop.crash(processes::WORKER).await?;
+shop.process(processes::WORKER)?.crash().await?;
 ```
 
-- Every process can be stopped, crashed and started, as it belongs to this fixture alone. Resources need `own` for that
+- Every process is a `Container`, as it belongs to this fixture alone. Resources are one after `own`
+- What `process` and `resource` return borrows the fixture, so nothing acts on a lease that has ended
+- Constants of another app give the error `Absent`, also when both apps have a `db`
 - `public_url` has a host name of its own for each fixture, so their cookies stay apart
 - `Engine::environment` sets variables for the app, which otherwise has those of the test process
 
@@ -112,12 +117,14 @@ For [`rstest`](https://docs.rs/rstest), return the fixture from an async functio
 
 ```rust
 #[rstest::fixture]
-async fn db() -> Fixture<Resource<RelationalDatabase>> { fixture(resources::DB).await.unwrap() }
+async fn db() -> Fixture<RelationalDatabase> { fixture(resources::DB).await.unwrap() }
 
 #[rstest]
 #[tokio::test]
-async fn an_order_needs_a_customer(#[future(awt)] db: Fixture<Resource<RelationalDatabase>>) {}
+async fn an_order_needs_a_customer(#[future(awt)] db: Fixture<RelationalDatabase>) {}
 ```
+
+With `own`, the type is `Fixture<Container<RelationalDatabase>>`. A tuple has one type for each resource, and a running app is `Fixture<RunningApp>`.
 
 Fixtures in a `static` last until the test process ends, as Rust drops no statics.
 
@@ -130,13 +137,21 @@ let db = engine.fixture(resources::DB).await?;
 
 ## [06]-[FAILURES]
 
-| [INDEX] | [ERROR]      | [MEANING]                                                                        |
-| :-----: | :----------- | :------------------------------------------------------------------------------- |
-|  [01]   | `Start`      | No `zirbana` at `Engine::executable`                                             |
-|  [02]   | `Refused`    | Engine refused, and `message` says why. For an invalid field, `data` is its path |
-|  [03]   | `Ended`      | `zirbana` ended. It wrote the cause to standard error                            |
-|  [04]   | `Absent`     | Resource or process that the leased app no longer has. Run `zirbana generate`    |
-|  [05]   | `Undeclared` | Constant without a request                                                       |
-|  [06]   | `Unreadable` | Answer that no `zirbana` of this version gives                                   |
+| [INDEX] | [ERROR]      | [MEANING]                                                                     | [NEXT]                                  |
+| :-----: | :----------- | :---------------------------------------------------------------------------- | :-------------------------------------- |
+|  [01]   | `Start`      | No `zirbana` at `Engine::executable`                                          | Install it, or set its path             |
+|  [02]   | `Invalid`    | Request with a wrong `field`, such as an extension that no image has          | Correct the field                       |
+|  [03]   | `Refused`    | Refusal of the engine, as `message` says. Its `class` is below                | See below                               |
+|  [04]   | `Ended`      | `zirbana` ended, also for calls after that                                    | Read standard error, and lease again    |
+|  [05]   | `Absent`     | Resource or process of another `app`, or one this app no longer has           | Lease that app, or `zirbana generate`   |
+|  [06]   | `Unset`      | Connection without a field that its type reads, or with another kind of value | `zirbana generate`, or correct the type |
+|  [07]   | `Unreadable` | Line that no `zirbana` of this version writes                                 | Bring `zirbana` and this crate together |
+|  [08]   | `Request`    | Text given to `with_request` that is no JSON                                  | Correct it                              |
+
+Each `class` asks something else of you:
+- `Retry` and `Unavailable`: something was busy or did not answer, such as Docker or a registry. The same request can succeed later
+- `Refused`: what you asked for or declared has to change, such as a schema that PostgreSQL rejects
+- `Forbidden`: a right or a login is missing
+- `Defect`: the engine failed by itself. Report it
 
 One fixture takes a key once, and resources whose definitions agree in `local`. Lease others in a fixture of their own. After `Ended`, the next fixture starts another `zirbana`.

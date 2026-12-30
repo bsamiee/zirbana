@@ -27,25 +27,69 @@ pub(crate) const REVISION: &str = "configuration.revision";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
+#[display("{schema}.{name}")]
+pub struct QualifiedName {
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "f64", description = "Part of a whole, above zero and up to one, such as `0.5`.", extend("exclusiveMinimum" = 0, "maximum" = 1)))]
+#[serde(try_from = "f64", into = "f64")]
+#[display("{}%", f64::from(_0.get()) / 1e4)]
+pub struct Fraction(NonZero<u32>);
+
+impl Fraction {
+    pub const HALF: Self = Self(const { NonZero::new(500_000).unwrap() });
+
+    #[cfg(feature = "client")]
+    pub(crate) fn of(self, amount: u64) -> u64 { u64::try_from(u128::from(amount) * u128::from(self.0.get()) / 1_000_000).unwrap_or(amount) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("a part of a whole is above zero and at most one, and {0} is not")]
+pub struct InvalidFraction(f64);
+
+impl TryFrom<f64> for Fraction {
+    type Error = InvalidFraction;
+
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "The fraction lies between zero and one")]
+    fn try_from(fraction: f64) -> Result<Self, Self::Error> {
+        let millionths = (0.0..=1.0).contains(&fraction).then(|| (fraction * 1.0e6).round() as u32);
+        millionths.and_then(NonZero::new).map(Self).ok_or(InvalidFraction(fraction))
+    }
+}
+
+impl From<Fraction> for f64 {
+    fn from(Fraction(millionths): Fraction) -> Self { Self::from(millionths.get()) / 1.0e6 }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleNames {
     pub writer: String,
     pub reader: String,
     pub owner: String,
     pub editor: String,
+    pub viewer: String,
     pub additional: Vec<String>,
 }
 
 impl RoleNames {
     #[must_use]
     pub fn derived(database: &str) -> Self {
-        Self { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), editor: format!("{database}_write"), additional: Vec::new() }
+        let named = |purpose: &str| format!("{database}_{purpose}");
+        Self { writer: database.to_owned(), reader: named("read"), owner: named("owner"), editor: named("write"), viewer: named("view"), additional: Vec::new() }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner, &self.editor].into_iter().chain(&self.additional).map(String::as_str) }
+    pub fn iter(&self) -> impl Iterator<Item = &str> { self.runtime().into_iter().chain([self.owner.as_str()]).chain(self.groups()).chain(self.additional.iter().map(String::as_str)) }
 
     #[must_use]
     pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
+
+    #[must_use]
+    pub fn groups(&self) -> [&str; 2] { [&self.editor, &self.viewer] }
 
     #[must_use]
     pub fn database_owner(&self, declared_schema: bool) -> &str { if declared_schema { &self.owner } else { &self.writer } }
@@ -168,7 +212,29 @@ impl Installation {
 pub fn is_reserved(setting: &str) -> bool {
     matches!(
         setting,
-        REVISION | "config_file" | "data_directory" | "hba_file" | "ident_file" | "include" | "include_dir" | "include_if_exists" | "listen_addresses" | "port" | "unix_socket_directories"
+        REVISION
+            | "archive_command"
+            | "archive_library"
+            | "archive_mode"
+            | "archive_timeout"
+            | "config_file"
+            | "data_directory"
+            | "hba_file"
+            | "ident_file"
+            | "include"
+            | "include_dir"
+            | "include_if_exists"
+            | "listen_addresses"
+            | "port"
+            | "primary_conninfo"
+            | "primary_slot_name"
+            | "recovery_target_timeline"
+            | "restore_command"
+            | "ssl"
+            | "ssl_cert_file"
+            | "ssl_key_file"
+            | "synchronous_standby_names"
+            | "unix_socket_directories"
     )
 }
 

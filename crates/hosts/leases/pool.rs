@@ -1,5 +1,4 @@
 use core::future::{pending, ready};
-use core::mem;
 use core::num::NonZero;
 use core::ops::Deref;
 use core::time::Duration;
@@ -10,6 +9,7 @@ use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use backon::{ExponentialBuilder, Retryable};
+use futures::future::{FutureExt, LocalBoxFuture};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -27,6 +27,14 @@ pub trait Shared {
     fn recycle(&self, value: &Self::Value) -> impl Future<Output = Result<Option<Self::Value>, Self::Error>> { ready(Ok(Some(value.clone()))) }
 
     fn close(&self, key: &Self::Key) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
+pub impl(self) trait Drain<Error> {
+    fn is_settled(&self) -> bool;
+
+    fn expire(&self) -> LocalBoxFuture<'_, !>;
+
+    fn drain(&self) -> LocalBoxFuture<'_, Vec<Error>>;
 }
 
 // --- [STATUS]
@@ -52,6 +60,15 @@ enum Slot<V> {
     Closed,
     Open(V),
     Unclosed(Option<String>),
+}
+
+impl<V> Slot<V> {
+    fn closed(outcome: &Result<(), impl core::error::Error>) -> Self {
+        match outcome {
+            Ok(()) => Self::Closed,
+            Err(error) => Self::Unclosed(Some(Report::new(error).to_string())),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -117,16 +134,17 @@ impl<S: Shared> Pool<S> {
     pub async fn join(&self, key: S::Key, open: impl AsyncFnOnce() -> Result<S::Value, S::Error>) -> Result<Member<'_, S>, S::Error> {
         let (membership, slot) = self.enter(key);
         let mut slot = slot.lock().await;
-        let recycled = match &*slot {
-            Slot::Open(value) => self.shared.recycle(value).await?,
-            Slot::Closed | Slot::Unclosed(_) => None,
-        };
-        let value = match recycled {
-            Some(value) => value,
-            None => {
-                self.close(&membership.key, &mut slot).await?;
-                *slot = Slot::Unclosed(None);
-                open().await?
+        let value = loop {
+            match &*slot {
+                Slot::Open(value) => match self.shared.recycle(value).await? {
+                    Some(value) => break value,
+                    None => *slot = Slot::Unclosed(None),
+                },
+                Slot::Unclosed(_) => self.close(&membership.key, &mut slot).await?,
+                Slot::Closed => {
+                    *slot = Slot::Unclosed(None);
+                    break open().await?;
+                }
             }
         };
         *slot = Slot::Open(value.clone());
@@ -144,24 +162,6 @@ impl<S: Shared> Pool<S> {
 
     // --- [CLOSING]
 
-    pub async fn expire(&self) -> ! {
-        let vacancies = stream::poll_fn(|context| self.vacancies.lock().poll_recv(context));
-        let closing = vacancies.for_each_concurrent(None, async |vacancy| {
-            if vacancy.ended.run_until_cancelled(sleep(self.grace)).await.is_some() {
-                let attempts = (|| self.close_vacant(&vacancy)).retry(ExponentialBuilder::new().without_max_times());
-                drop(attempts.notify(|error, delay| tracing::warn!(error = %Report::new(error), ?delay, "could not close a shared resource, so it is tried again")).await);
-            }
-        });
-        closing.await;
-        pending().await
-    }
-
-    pub async fn drain(&self) -> Vec<S::Error> {
-        let places = mem::take(&mut *self.places.lock());
-        let closing = stream::iter(places).map(async |(key, Place { slot, .. })| self.close(&key, &mut *slot.lock().await).await.err());
-        closing.buffer_unordered(usize::MAX).filter_map(ready).collect().await
-    }
-
     async fn close_vacant(&self, Vacancy { key, slot, ended }: &Vacancy<S::Key, S::Value>) -> Result<(), S::Error> {
         let mut slot = slot.lock().await;
         if ended.is_cancelled() { Ok(()) } else { self.close(key, &mut slot).await }
@@ -172,8 +172,9 @@ impl<S: Shared> Pool<S> {
             Slot::Closed => (),
             Slot::Open(_) | Slot::Unclosed(_) => {
                 *slot = Slot::Unclosed(None);
-                self.shared.close(key).await.inspect_err(|error| *slot = Slot::Unclosed(Some(Report::new(error).to_string())))?;
-                *slot = Slot::Closed;
+                let outcome = self.shared.close(key).await;
+                *slot = Slot::closed(&outcome);
+                outcome?;
             }
         }
         match self.places.lock().entry(key.clone()) {
@@ -186,9 +187,6 @@ impl<S: Shared> Pool<S> {
     // --- [STATUS]
 
     #[must_use]
-    pub fn is_settled(&self) -> bool { self.status().into_values().all(|occupancy| matches!(occupancy, Occupancy { members: 0, state: State::Unclosed(Some(_)) })) }
-
-    #[must_use]
     pub fn status(&self) -> BTreeMap<S::Key, Occupancy> {
         let state = |place: &Place<S::Value>| match place.slot.try_lock().as_deref() {
             Err(_) | Ok(Slot::Closed) => State::Changing,
@@ -196,6 +194,27 @@ impl<S: Shared> Pool<S> {
             Ok(Slot::Unclosed(reason)) => State::Unclosed(reason.clone()),
         };
         self.places.lock().iter().map(|(key, place)| (key.clone(), Occupancy { members: place.tenure.members(), state: state(place) })).collect()
+    }
+}
+
+impl<S: Shared> Drain<S::Error> for Pool<S> {
+    fn is_settled(&self) -> bool { self.status().into_values().all(|occupancy| matches!(occupancy, Occupancy { members: 0, state: State::Unclosed(Some(_)) })) }
+
+    fn expire(&self) -> LocalBoxFuture<'_, !> {
+        let vacancies = stream::poll_fn(|context| self.vacancies.lock().poll_recv(context));
+        let closing = vacancies.for_each_concurrent(None, async |vacancy| {
+            if vacancy.ended.run_until_cancelled(sleep(self.grace)).await.is_some() {
+                let attempts = (|| self.close_vacant(&vacancy)).retry(ExponentialBuilder::new().without_max_times());
+                drop(attempts.notify(|error, delay| tracing::warn!(error = %Report::new(error), ?delay, "could not close a shared resource, so it is tried again")).await);
+            }
+        });
+        closing.then(|()| pending()).boxed_local()
+    }
+
+    fn drain(&self) -> LocalBoxFuture<'_, Vec<S::Error>> {
+        let places = self.places.lock().iter().map(|(key, place)| (key.clone(), Arc::clone(&place.slot))).collect::<Vec<_>>();
+        let closing = stream::iter(places).map(async |(key, slot)| self.close(&key, &mut *slot.lock().await).await.err());
+        closing.buffer_unordered(usize::MAX).filter_map(ready).collect().boxed_local()
     }
 }
 

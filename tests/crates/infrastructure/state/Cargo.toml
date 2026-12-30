@@ -18,14 +18,15 @@ path = "main.rs"
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
-derive_more = { workspace = true, features = ["display", "error", "from"] }
+derive_more = { workspace = true, features = ["display"] }
 jiff.workspace = true
 object_store.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["time"] }
 zirbana-faults.workspace = true
 zirbana-state.workspace = true
 
 [dev-dependencies]
+derive_more = { workspace = true, features = ["display", "error", "from"] }
 futures.workspace = true
 http.workspace = true
 object_store = { workspace = true, features = ["aws"] }
@@ -33,8 +34,10 @@ proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 zirbana-postgres-tests.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }

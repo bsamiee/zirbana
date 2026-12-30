@@ -1,0 +1,8 @@
+<Project>
+  <Target Name="RemoveValidatorAnalyzers" AfterTargets="ResolveLockFileAnalyzers">
+    <ItemGroup>
+      <ValidatorReference Include="@(PackageReference)" Condition="'%(Identity)' == 'Corvus.Text.Json'" />
+      <Analyzer Remove="@(Analyzer)" Condition="'@(ValidatorReference)' == '' And '%(Analyzer.NuGetPackageId)' == 'Corvus.Text.Json'" />
+    </ItemGroup>
+  </Target>
+</Project>

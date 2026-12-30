@@ -5,13 +5,12 @@ use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
 use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
-use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{PUBLIC_ADDRESSES, Reference, ResourceType, Subscription};
-use zirbana_accounts::{Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission, azure};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Natives, Observation, Operation, Ownership, ProviderError, Refusal, Submission, azure};
 
 use super::{NETWORKS, PROVIDER, attached, observed, owned, parent_resource_id, rewrite, sibling_resource_id, unsettled, update_subnet_attachment};
 use crate::networks::named;
@@ -39,10 +38,10 @@ struct Gateway {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn is_supported(prefix: IpNet, nat: &NatSpec) -> bool {
+pub(super) fn is_supported(nat: &NatSpec) -> bool {
     let TimeoutSeconds { tcp, udp, icmp } = nat.timeouts;
     let is_timed = udp.or(icmp).is_none() && tcp.is_none_or(|tcp| (240..=7_200).contains(&tcp.get()) && tcp.get().is_multiple_of(60));
-    is_timed && nat.size.is_none() && nat.uplink.is_none_or(|uplink| uplink == prefix) && nat.addresses.len() <= 16
+    is_timed && nat.size.is_none() && nat.addresses.len() <= 16
 }
 
 #[async_trait]
@@ -50,6 +49,7 @@ impl Kind<Subscription> for NatGateway {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = NAT_GATEWAYS;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { attaches_subnets: true, ..NatGatewayCapabilities::default() } }
 
@@ -62,7 +62,7 @@ impl Kind<Subscription> for NatGateway {
         let state = unsettled(provisioning_state.as_ref()).unwrap_or(if public_ip_addresses.is_empty() && public_ip_prefixes.is_empty() { State::Stale } else { State::Active });
         let tcp = idle_timeout_in_minutes.and_then(|minutes| minutes.checked_mul(NonZero::new(60)?));
         let timeouts = TimeoutSeconds { tcp, ..TimeoutSeconds::default() };
-        let found = observed(native, Self { state, size: None, placements, addresses: BTreeSet::new(), timeouts })?;
+        let found = observed(native, Self { state, size: None, placements, uplink: None, addresses: BTreeSet::new(), timeouts })?;
         let own = found.owning_request().filter(|_| state == State::Stale).map(|owner| own_address(&found.identity.id, owner));
         let held = join_all(public_ip_addresses.iter().filter_map(|held| held.id.as_deref()).chain(own.as_deref()).map(|id| account.fetch(PUBLIC_ADDRESSES, id))).await;
         let addresses = held.into_iter().filter_map(Result::transpose).filter_map_ok(|held| address(&held)).collect::<Result<_, _>>()?;

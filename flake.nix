@@ -84,7 +84,10 @@
             ];
             definition = rec {
               project.name = "zirbana";
-              sandbox.environment = project.name;
+              sandbox = {
+                environment = project.name;
+                machine = "xlarge";
+              };
               base.environment = "bp-builder";
               run = {
                 env.CARGO_INCREMENTAL = "0";

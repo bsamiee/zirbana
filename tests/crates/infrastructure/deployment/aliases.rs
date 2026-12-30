@@ -6,21 +6,21 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::{Document, Project, Version};
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Id, Segment};
+use zirbana::{Document, Project, project::Version};
 use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::FailureClass;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::rotation::{Requested, rotate};
 use zirbana_deployment::state::Snapshot;
-use zirbana_state::{Environment, Files, Scope, StateFailure};
+use zirbana_state::{Files, Partition, Scope, StateFailure};
 
 use crate::environments::{Checkout, holder};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFrGTZGIBXlo14kHzAQ8/8DxTdT92uxYu+4pHZ7LpVu";
+pub(crate) const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFrGTZGIBXlo14kHzAQ8/8DxTdT92uxYu+4pHZ7LpVu";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -54,13 +54,14 @@ async fn a_server_known_by_its_host_key_is_shared_through_every_login_of_its_mac
     let staging = |machines: Value| json!({ "id": "environment:staging", "machines": machines });
     let (web, next) = (literal!(Name, "web"), staging(json!([{ "id": "machine:api", "capacity": { "ssh": { "host": "web.example.com", "user": next } } }])));
     let trial = Checkout::of(document(&json!([{ "id": "environment:production", "machines": [declared(&web, "203.0.113.7")] }, next]))?)?;
-    trial.update(|state| state.hosts.insert(web.clone(), HOST_KEY.to_owned())).await?;
+    let (enrolled, api) = (Id::try_from(web.clone())?, "machine:api".parse()?);
+    trial.update(|state| state.hosts.insert(enrolled, HOST_KEY.to_owned())).await?;
     let applied = document(&json!([staging(applied)]))?.environments.pop().ok_or("the applied definition holds no environment")?;
     let claim = trial.store.open(&literal!(Name, "staging"), Scope::everything(), &holder()).await?;
     claim
         .update(|state| {
             state.declared = Some(Box::new(applied));
-            Ok::<_, StateFailure>(state.hosts.insert(literal!(Name, "api"), HOST_KEY.to_owned()))
+            Ok::<_, StateFailure>(state.hosts.insert(api, HOST_KEY.to_owned()))
         })
         .await?;
     claim.release().await?;
@@ -78,13 +79,14 @@ async fn a_preview_finds_the_servers_that_production_recorded(#[case] recorded: 
     let mut document = document(&json!([{ "id": "environment:production", "machines": [standing] }, { "id": "environment:pr-7", "machines": [passing] }]))?;
     document.environments.iter_mut().filter(|named| *named.id.name() == preview).for_each(|named| named.preview = true);
     let trial = Checkout::of(document)?;
+    let web = Id::try_from(web)?;
     trial.update(|state| state.hosts.extend(recorded.map(|key| (web, key.to_owned())))).await?;
 
     let root = Path::from(trial.document.backend.as_ref()).join(".previews").join(preview.as_ref());
-    let state = Environment { store: Arc::new(Files::new(EngineHome::User(&trial.host.home).path(Location::Store))), root, .. };
+    let state = Partition { store: Arc::new(Files::new(EngineHome::User(&trial.host.home).path(Location::Store))), root, .. };
     let claim = state.claim::<Address, Snapshot>(Scope::everything(), &holder()).await?;
     let mut enrolled = Snapshot::default();
-    enrolled.hosts.insert(preview.clone(), HOST_KEY.to_owned());
+    enrolled.hosts.insert(preview.clone().try_into()?, HOST_KEY.to_owned());
     claim.set(Segment::Machine(preview.clone()).into(), Some(enrolled)).await?;
     claim.release().await?;
     assert_eq!(trial.is_login_shared(&preview, preview.clone()).await?, is_shared);

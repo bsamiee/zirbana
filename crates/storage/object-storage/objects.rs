@@ -1,49 +1,16 @@
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::{future::ready, num::NonZero};
+use core::{future::ready, num::NonZero, time::Duration};
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::types::{DeleteMarkerEntry, MultipartUpload, Object, ObjectVersion};
-use aws_sdk_s3::{operation::head_object::HeadObjectOutput, primitives::DateTime};
+use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+use aws_sdk_s3::presigning::PresigningConfig;
+use aws_sdk_s3::primitives::DateTime;
+use aws_sdk_s3::types::{ChecksumMode, DeleteMarkerEntry, MultipartUpload, Object, ObjectLockEventHold, ObjectLockRetention, ObjectLockRetentionMode, ObjectVersion};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Either;
-use serde::{Deserialize, Serialize};
 use zirbana_accounts::{ProviderError, Refusal, present};
 
 use crate::s3::{ObjectStorage, with_subject};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, strum::Display, strum::VariantArray)]
-#[serde(rename_all = "camelCase")]
-pub enum ObjectProperty {
-    #[strum(to_string = "Content-Type")]
-    ContentType,
-    #[strum(to_string = "Content-Encoding")]
-    ContentEncoding,
-    #[strum(to_string = "Content-Disposition")]
-    ContentDisposition,
-    #[strum(to_string = "Content-Language")]
-    ContentLanguage,
-    #[strum(to_string = "Cache-Control")]
-    CacheControl,
-    Expires,
-    #[strum(to_string = "website redirects")]
-    WebsiteRedirect,
-    #[strum(to_string = "user metadata")]
-    UserMetadata,
-    #[strum(to_string = "object tags")]
-    Tags,
-    #[strum(to_string = "version ID")]
-    VersionId,
-    #[strum(to_string = "modification time")]
-    LastModified,
-    #[strum(to_string = "retention")]
-    Retention,
-    #[strum(to_string = "legal holds")]
-    LegalHold,
-    #[strum(to_string = "event holds")]
-    EventHold,
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -71,7 +38,7 @@ impl ObjectStorage {
                 (versions.chain(markers).collect(), page.is_truncated, [page.next_key_marker, page.next_version_id_marker])
             })
         });
-        let supported = self.capabilities.keeps_versions().ok_or_else(|| self.provider.refuse(bucket, Refusal::Unsupported("it keeps no object versions")));
+        let supported = self.require(bucket, self.capabilities.require_versions());
         stream::once(ready(supported.map(|()| versions))).try_flatten()
     }
 
@@ -126,8 +93,10 @@ impl ObjectStorage {
 // --- [OBJECTS]
 
 impl ObjectStorage {
-    pub async fn head_object(&self, bucket: &str, key: &str, version: Option<&str>) -> Result<Option<HeadObjectOutput>, ProviderError> {
-        let request = self.s3.head_object().bucket(bucket).key(key).set_version_id(self.object_version(key, version)?);
+    pub async fn head_object(&self, bucket: &str, key: &str, version: Option<&str>) -> Result<Option<HeadObjectOutput>, ProviderError> { self.head(bucket, key, version, None).await }
+
+    pub(crate) async fn head(&self, bucket: &str, key: &str, version: Option<&str>, checksums: Option<ChecksumMode>) -> Result<Option<HeadObjectOutput>, ProviderError> {
+        let request = self.s3.head_object().bucket(bucket).key(key).set_version_id(self.object_version(key, version)?).set_checksum_mode(checksums);
         let head = match Box::pin(request.send()).await {
             Err(error) if error.code() == Some("NoSuchBucket") => Err(self.read_error("read the object's metadata")(with_subject(bucket, error))),
             answer => present(answer.map_err(self.read_error("read the object's metadata"))),
@@ -140,9 +109,16 @@ impl ObjectStorage {
         .transpose()
     }
 
+    pub async fn signed_address(&self, bucket: &str, key: &str, valid: Duration) -> Result<(String, Vec<(String, String)>), ProviderError> {
+        const OPERATION: &str = "sign the address of the object";
+        let validity = PresigningConfig::expires_in(valid.max(Duration::from_secs(1))).map_err(ProviderError::sdk(self.provider, OPERATION))?;
+        let request = self.s3.get_object().bucket(bucket).key(key).presigned(validity).await.map_err(self.read_error(OPERATION))?;
+        Ok((request.uri().to_owned(), request.headers().map(|(header, value)| (header.to_owned(), value.to_owned())).collect()))
+    }
+
     pub async fn delete_object(&self, bucket: &str, key: &str, version: Option<&str>) -> Result<(), ProviderError> { self.remove_object(bucket, key, version, None, false).await }
 
-    pub(crate) async fn remove_object(&self, bucket: &str, key: &str, version: Option<&str>, etag: Option<String>, bypass: bool) -> Result<(), ProviderError> {
+    pub(crate) async fn remove_object(&self, bucket: &str, key: &str, version: Option<&str>, etag: Option<String>, bypasses_governance: bool) -> Result<(), ProviderError> {
         let request = self
             .s3
             .delete_object()
@@ -150,7 +126,7 @@ impl ObjectStorage {
             .key(key)
             .set_version_id(self.object_version(key, version)?)
             .set_if_match(etag)
-            .set_bypass_governance_retention((bypass && self.capabilities.object_lock).then_some(true));
+            .set_bypass_governance_retention(self.capabilities.longest_retention_days.filter(|_| bypasses_governance).map(|_| true));
         match request.send().await {
             Ok(deleted) => match self.require_version(key, version, deleted.version_id()) {
                 Err(_) if deleted.version_id().is_none() => {
@@ -166,23 +142,56 @@ impl ObjectStorage {
     }
 
     pub(crate) fn object_version(&self, key: &str, version: Option<&str>) -> Result<Option<String>, ProviderError> {
-        match version {
-            Some("") => Err(self.provider.refuse(key, Refusal::Invalid("its version is empty"))),
-            Some(_) if !self.capabilities.keeps_versions() => Err(self.provider.refuse(key, Refusal::Unsupported("it keeps no object versions"))),
-            value => Ok(value.map(str::to_owned)),
-        }
+        let selected = version.map(|version| {
+            self.capabilities.require_versions()?;
+            (!version.is_empty()).then(|| version.to_owned()).ok_or(Refusal::Invalid("its version is empty"))
+        });
+        self.require(key, selected.transpose())
     }
 
     pub(crate) fn require_version(&self, key: &str, requested: Option<&str>, received: Option<&str>) -> Result<(), ProviderError> {
         match requested {
-            Some(version) if received != Some(version) && !(version == "null" && received.is_none()) =>
-                Err(ProviderError::incomplete(self.provider, format_args!("{key}@{version} returned version {received:?}"))),
+            Some(version) if unique_version(requested) != unique_version(received) => Err(ProviderError::incomplete(self.provider, format_args!("{key}@{version} returned version {received:?}"))),
             _ => Ok(()),
         }
     }
 }
 
+pub(crate) fn unique_version(id: Option<&str>) -> Option<&str> { id.filter(|id| !matches!(*id, "" | "null")) }
+
 pub(crate) fn is_missing_object(code: Option<&str>) -> bool { matches!(code, Some("NoSuchKey" | "NoSuchVersion")) }
+
+// --- [HOLDS]
+
+impl ObjectStorage {
+    pub async fn retain_until(&self, bucket: &str, key: &str, version: &str, until: DateTime, mode: &ObjectLockRetentionMode) -> Result<(), ProviderError> {
+        self.require(bucket, self.capabilities.require_retention())?;
+        let selected = self.object_version(key, Some(version))?;
+        if Some(until) <= self.now() {
+            return Ok(());
+        }
+        let subject = format!("{bucket}/{key}@{version}");
+        let answer = self.read("read the retention of an object version", self.s3.get_object_retention().bucket(bucket).key(key).set_version_id(selected).send()).await;
+        let current = answer.map_err(ProviderError::unread(&subject))?.and_then(|answer| answer.retention);
+        let is_retained = |current: &ObjectLockRetention| {
+            let has_mode = [Some(&ObjectLockRetentionMode::Compliance), Some(mode)].contains(&current.mode());
+            has_mode && current.retain_until_date >= Some(until)
+        };
+        if current.as_ref().is_some_and(is_retained) {
+            return Ok(());
+        }
+        let mut extended = current.unwrap_or_else(|| ObjectLockRetention::builder().build());
+        let fixed = extended.retain_until_date.filter(|_| extended.event_hold != Some(ObjectLockEventHold::On));
+        extended.mode = extended.mode.filter(|current| *current == ObjectLockRetentionMode::Compliance).or_else(|| Some(mode.clone()));
+        extended.retain_until_date = fixed.max(Some(until));
+        match self.s3.put_object_retention().bucket(bucket).key(key).version_id(version).retention(extended).send().await {
+            Err(error) if is_missing_object(error.code()) => Err(self.provider.refuse(subject, Refusal::Absent)),
+            answer => answer.map(drop).map_err(|error| self.write_error("extend the retention of an object version")(with_subject(subject, error))),
+        }
+    }
+}
+
+// --- [CONCURRENCY]
 
 pub(crate) async fn write_objects<T, E>(writes: impl Iterator<Item = impl Future<Output = Result<T, E>>>, concurrency: NonZero<usize>) -> Result<Vec<T>, E> {
     let has_failed = AtomicBool::new(false);

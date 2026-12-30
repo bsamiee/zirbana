@@ -21,5 +21,8 @@ select array(select distinct (select option_value from pg_db_role_setting, pg_op
                 (select min(version) from collations where version <> pg_collation_actual_version(oid))) as outdated_collation,
        exists (select from objects o join pg_namespace s on s.oid = o.namespace
                where not starts_with(s.nspname, 'pg_') and s.nspname <> 'information_schema' and s.nspname <> all($2)
-                 and not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)) as has_objects
+                 and not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)) as has_objects,
+       (select coalesce(jsonb_object_agg(rolname, pg_has_role(r.oid, 'USAGE') and pg_has_role(r.oid, 'SET') or pg_has_role(r.oid, 'MEMBER WITH ADMIN OPTION')), '{}')
+        from pg_roles r where r.oid = d.datdba or not starts_with(rolname, 'pg_') and (not rolsuper or pg_has_role(r.oid, 'USAGE'))
+          and exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = r.oid and deptype = 'o' and dbid = d.oid)) as owners
 from pg_database d where d.datname = current_database()

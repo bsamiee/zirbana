@@ -69,7 +69,7 @@ async def handle(job):
     def invoice(key):
         return Path(folder) / f'{job.idempotency_key(\"order\")}.{key}'
 
-    async def quote(tx):
+    async def quote(_, tx):
         row = await tx.execute('INSERT INTO ledger VALUES (7) RETURNING amount')
         return (await row.fetchone())[0]
 
@@ -92,7 +92,7 @@ async def handle(job):
         case 'steps':
             async with await AsyncConnection.connect(url) as connection:
                 amount = await job.step_in_transaction('quote', connection, quote)
-                paid = await job.step('order', lambda: job.step_external('charge', lookup, charge))
+                paid = await job.step('order', lambda steps: steps.step_external('charge', lookup, charge))
                 await job.complete_in_transaction(connection, settle)
 
 queue = QueueReceiver(store='postgres', url=url, pool_url=url, name='uploads', tls=False)
@@ -121,7 +121,7 @@ using Zirbana;
 QueueConnection queue = new("postgres", args[0], args[0], "uploads", false);
 using CancellationTokenSource stop = new();
 using PosixSignalRegistration drain = PosixSignalRegistration.Create(PosixSignal.SIGTERM, signal => { signal.Cancel = true; stop.Cancel(); });
-WorkOptions options = new() { Retry = new(Initial: TimeSpan.FromMilliseconds(10)) };
+WorkOptions options = new() { Retry = new() { Initial = TimeSpan.FromMilliseconds(10) } };
 await new Engine { Executable = args[1] }.WorkAsync(queue, async (job, cancelled) =>
 {
     if (job.Payload.GetProperty("kind").GetString() == "reject") return Outcome.Failed("no such upload");
@@ -173,7 +173,7 @@ async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends
     let pool = installed(&server, language, &[local(QUEUE)]).await?;
     sqlx::raw_sql("CREATE TABLE ledger (amount integer)").execute(&pool).await?;
     for kind in ["settle", "reject", "steps"] {
-        Schema::default().send(&pool, QUEUE, &NewJob::new(&json!({ "kind": kind }))?).await?;
+        Schema::default().queue(QUEUE).typed().send(&pool, &NewJob::new(&json!({ "kind": kind }))?).await?;
     }
     let mut url = pool.connect_options().to_url_lossy();
     url.set_query(None);

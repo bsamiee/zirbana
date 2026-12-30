@@ -33,9 +33,6 @@ async fn statistics_report_usage_while_running_and_exit_state_until_removal() ->
     engine.remove(&id).await?;
     assert_eq!(engine.memory(&id).await?, None, "{id} was removed");
     let gone = engine.statistics(&id, None, Instant::now() + ENDING).await;
-    assert_matches!(
-        (gone.sample, gone.container),
-        (Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })), Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })))
-    );
+    assert_matches!((gone.sample, gone.container), (Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })), Err(DockerError::Missing { .. })));
     Ok(())
 }

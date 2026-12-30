@@ -1,5 +1,6 @@
 use core::{iter, num::NonZero, time::Duration};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
 use serde_json::value::RawValue;
@@ -7,26 +8,57 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
 use crate::job::{DeadLetterCause, Envelope, Lease};
-use crate::worker::workflow::{Answer, Operation, Reservation};
-use crate::worker::{Draining, WorkerConfig};
+use crate::operation::{Answer, Operation, Reservation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) trait Store: Send + Sync + 'static {
-    fn lease(&self, request: &LeaseRequest, config: &WorkerConfig) -> impl Future<Output = Result<Leased, JobsError>> + Send;
+    fn lease(&self, request: &LeaseRequest, worker: &WorkerRecord) -> impl Future<Output = Result<Leased, JobsError>> + Send;
 
-    fn update(&self, changes: &[(Lease, DeliveryChange)], config: &WorkerConfig) -> impl Future<Output = Result<Vec<LeaseStatus>, JobsError>> + Send;
+    fn update(&self, changes: &[(Lease, DeliveryChange)], worker: &WorkerRecord) -> impl Future<Output = Result<Vec<LeaseStatus>, JobsError>> + Send;
 
     fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<ScheduleState, JobsError>> + Send;
 
-    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<Answer, JobsError>> + Send;
+    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<StepRecord, JobsError>> + Send;
+
+    fn observe(&self, worker: &WorkerRecord) -> impl Future<Output = ()> + Send;
 
     #[cfg(feature = "postgres")]
     fn postgres(&self) -> Option<&crate::Postgres> { None }
+}
 
-    fn observe_draining(&self, _worker: Uuid, _states: watch::Receiver<Option<Draining>>, _config: &WorkerConfig) -> impl Future<Output = ()> + Send { async {} }
+// --- [WORKERS]
+
+#[derive(Debug)]
+pub(crate) struct WorkerRecord {
+    pub(crate) id: Uuid,
+    pub(crate) config: Arc<WorkerConfig>,
+    pub(crate) activity: watch::Receiver<WorkerActivity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkerActivity {
+    pub slots: u16,
+    pub settled: u64,
+    pub handled: Duration,
+    pub handling: BTreeMap<Uuid, Instant>,
+    pub settling: BTreeSet<Uuid>,
+    pub is_leasing: bool,
+    pub draining: Option<Draining>,
+}
+
+impl WorkerActivity {
+    #[must_use]
+    pub fn handling_time(&self, now: Instant) -> Duration { self.handled + self.handling.values().map(|started| now.saturating_duration_since(*started)).sum::<Duration>() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Draining {
+    pub handling_until: Instant,
+    pub until: Instant,
 }
 
 // --- [LEASES]
@@ -47,8 +79,14 @@ impl LeaseRequest {
 
 #[derive(Debug)]
 pub(crate) struct Leased {
-    pub(crate) envelopes: Vec<Envelope>,
+    pub(crate) grants: Vec<LeaseGrant>,
     pub(crate) next_visible: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LeaseGrant {
+    pub(crate) envelope: Envelope,
+    pub(crate) remaining: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -57,6 +95,7 @@ pub(crate) enum DeliveryChange {
     Renew,
     Done,
     Release,
+    Expire,
     #[display("retry")]
     Retry {
         delay: Duration,
@@ -73,7 +112,7 @@ pub(crate) enum DeliveryChange {
 #[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
 pub(crate) enum LeaseStatus {
     Applied,
-    #[cfg(feature = "postgres")]
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "Jobs in memory are locked by nobody else"))]
     Busy,
     Lost,
     Diverged,
@@ -99,12 +138,18 @@ pub(crate) struct StepRequest {
     pub(crate) receipt: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum StepRecord {
+    Answered(Answer),
+    Suspended,
+}
+
 impl StepRequest {
-    pub(crate) fn answer(&self, result: Option<Box<RawValue>>, unknown: bool, receipt: Option<String>) -> Answer {
+    pub(crate) fn record(&self, result: Option<Box<RawValue>>, unknown: bool, receipt: Option<String>) -> StepRecord {
         match (result, self.operation.suspends()) {
-            (Some(result), _) => Answer::Recorded(result),
-            (None, false) => Answer::Opened(Reservation { key: self.id, unknown, receipt }),
-            (None, true) => Answer::Suspended,
+            (Some(result), _) => StepRecord::Answered(Answer::Recorded(result)),
+            (None, false) => StepRecord::Answered(Answer::Opened(Reservation { key: self.id, unknown, receipt })),
+            (None, true) => StepRecord::Suspended,
         }
     }
 }

@@ -13,11 +13,13 @@ use bollard::models::EventMessageTypeEnum::{CONTAINER, VOLUME};
 use bollard::models::VolumeCreateRequest;
 use bollard::query_parameters::{EventsOptions, RemoveVolumeOptions};
 use futures::{StreamExt, TryStreamExt};
+use itertools::Itertools;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sysexits::ExitCode;
 use tempfile::TempDir;
@@ -29,20 +31,25 @@ use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
-use zirbana_faults::Line;
+use zirbana_faults::Failpoint;
 use zirbana_leases::server::wait_ready;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod checkout;
+#[cfg(target_os = "linux")]
+pub(crate) mod deployment;
 pub(crate) mod endpoint;
+pub(crate) mod examples;
 pub(crate) mod fixtures;
 #[cfg(target_os = "linux")]
-pub(crate) mod machine;
+pub(crate) mod machines;
 #[cfg(target_os = "linux")]
 pub(crate) mod names;
 pub(crate) mod services;
 pub(crate) mod stores;
+#[cfg(target_os = "linux")]
+pub(crate) mod suppliers;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,34 +60,92 @@ pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "Applied")]
 pub(crate) struct Report {
-    #[serde(skip)]
     pub(crate) status: Option<ExitStatus>,
     #[cfg(target_os = "linux")]
     pub(crate) release: Option<DeploymentIdentity>,
     #[cfg(target_os = "linux")]
-    #[serde(default)]
     pub(crate) released: BTreeSet<String>,
-    #[serde(default)]
     pub(crate) withheld: BTreeMap<String, BTreeMap<String, Value>>,
+    pub(crate) rolling: BTreeMap<String, Value>,
     pub(crate) failures: Vec<String>,
+    told: String,
+}
+
+#[derive(Deserialize)]
+struct Variant<T> {
+    value: T,
+}
+
+#[derive(Deserialize)]
+struct Applied {
+    #[cfg(target_os = "linux")]
+    release: Option<DeploymentIdentity>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    released: BTreeSet<String>,
+    #[serde(default)]
+    unfinished: BTreeMap<String, Unfinished>,
+    failures: Vec<String>,
+    unscheduled: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Unfinished {
+    Pending(String),
+    Failed(String),
+    Withheld(BTreeMap<String, Value>),
+    Rolling(Value),
+}
+
+impl From<Applied> for Report {
+    fn from(applied: Applied) -> Self {
+        let unfinished = applied.unfinished.into_iter().map(|(address, unfinished)| match unfinished {
+            Unfinished::Withheld(needs) => (Some((address, needs)), None, None),
+            Unfinished::Rolling(rollout) => (None, Some((address, rollout)), None),
+            Unfinished::Pending(reason) | Unfinished::Failed(reason) => (None, None, Some(format!("{address}: {reason}"))),
+        });
+        let (withheld, rolling, failures): (Vec<_>, Vec<_>, Vec<_>) = unfinished.multiunzip();
+        Self {
+            status: None,
+            #[cfg(target_os = "linux")]
+            release: applied.release,
+            #[cfg(target_os = "linux")]
+            released: applied.released,
+            withheld: withheld.into_iter().flatten().collect(),
+            rolling: rolling.into_iter().flatten().collect(),
+            failures: failures.into_iter().flatten().chain(applied.failures).chain(applied.unscheduled).collect(),
+            told: String::new(),
+        }
+    }
 }
 
 impl Report {
     pub(crate) fn read(output: &Output) -> Result<Self, Box<dyn Error>> {
-        let report = zirbana::decoding::read::<Self>(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
-        match (ExitCode::try_from(output.status), report.failures.as_slice()) {
-            (Ok(ExitCode::Ok), []) | (Ok(ExitCode::DataErr | ExitCode::Unavailable | ExitCode::TempFail | ExitCode::NoPerm), [_, ..]) => Ok(Self { status: Some(output.status), ..report }),
-            _ => Err(format!("the exit disagrees with the deployment report: {output:?}").into()),
-        }
+        const WAITING_FOR_A_PERSON: i32 = 3;
+        let report = variant::<Self>(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        let agrees = match (ExitCode::try_from(output.status), report.failures.as_slice()) {
+            (Ok(ExitCode::Ok), []) => report.rolling.is_empty(),
+            (Ok(ExitCode::DataErr | ExitCode::Unavailable | ExitCode::TempFail | ExitCode::NoPerm), [_, ..]) => true,
+            (Err(_), []) => output.status.code() == Some(WAITING_FOR_A_PERSON) && !report.rolling.is_empty(),
+            (Ok(_) | Err(_), _) => false,
+        };
+        agrees
+            .then_some(Self { status: Some(output.status), told: String::from_utf8_lossy(&output.stderr).into_owned(), ..report })
+            .ok_or_else(|| format!("the exit disagrees with the deployment report: {output:?}").into())
     }
 
     pub(crate) fn whole(self) -> Result<(), Box<dyn Error>> {
-        (self.status.is_none_or(|status| status.success()) && self.failures.is_empty() && self.withheld.is_empty()).ok_or_else(|| format!("incomplete deployment: {self:?}").into())
+        (self.status.is_none_or(|status| status.success()) && self.failures.is_empty() && self.withheld.is_empty() && self.rolling.is_empty())
+            .ok_or_else(|| format!("incomplete deployment, which ended with `{}`: {self:?}", self.told.lines().next_back().unwrap_or_default()).into())
     }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn variant<T: DeserializeOwned>(printed: &[u8]) -> Result<T, Box<dyn Error>> { Ok(zirbana::decoding::read::<Variant<T>>(printed)?.value) }
 
 pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
 
@@ -106,18 +171,18 @@ fn signal_child(parent: Option<u32>, signal: Signal) -> io::Result<()> {
     .map_err(Into::into)
 }
 
-pub(crate) async fn interrupt_worker(line: &Line, command: &mut Command, signal: Signal) -> io::Result<bool> {
+pub(crate) async fn interrupt_worker(point: &Failpoint, command: &mut Command, signal: Signal) -> io::Result<bool> {
     let follower = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let parent = follower.id();
     let mut ending = pin!(follower.wait_with_output());
-    let (output, sent) = match line.interrupt(&mut ending, || signal_child(parent, signal)).await?.transpose()? {
+    let (output, sent) = match point.interrupt(&mut ending, || signal_child(parent, signal)).await?.transpose()? {
         Some(output) => (output, None),
         None => (ending.await?, Some(signal)),
     };
     match (sent, ExitCode::try_from(output.status)) {
-        (None, Ok(ExitCode::Ok)) if !line.intercepted() => Ok(false),
-        (Some(_), Ok(ExitCode::Unavailable)) | (Some(Signal::INT), Ok(ExitCode::TempFail)) => Ok(true),
-        _ => Err(io::Error::other(format!("{line}, intercepted {}, signal {sent:?}, {output:?}", line.intercepted()))),
+        (None, Ok(ExitCode::Ok)) if !point.is_reached() => Ok(false),
+        (Some(_), Ok(ExitCode::TempFail)) => Ok(true),
+        _ => Err(io::Error::other(format!("{point}, intercepted {}, signal {sent:?}, {output:?}", point.is_reached()))),
     }
 }
 
@@ -136,8 +201,6 @@ pub(crate) fn own(docker: &Docker, objects: &[Object<'_>]) -> io::Result<()> {
     };
     zirbana_docker_tests::own(Some(&engine), objects)
 }
-
-pub(crate) fn own_project(docker: &Docker, project: &str) -> io::Result<()> { own(docker, &[Object::Labelled(&NAMESPACE.key(Label::Project), project)]) }
 
 pub(crate) fn own_home(docker: &Docker, home: &Path) -> io::Result<String> {
     let identity = home_identity(EngineHome::User(home))?;
@@ -159,9 +222,7 @@ pub(crate) async fn running(docker: &Docker, project: &Project) -> Result<BTreeM
     Ok(named.collect::<Option<_>>().ok_or("Docker omitted a container's name or ID")?)
 }
 
-pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> {
-    let marker = unique("events");
-    own(docker, &[Object::Named(&marker)])?;
+pub(crate) async fn changes<T>(docker: &Docker, project: &Project, marker: &str, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> {
     let filters = HashMap::from([("type".to_owned(), ["container", "volume"].map(str::to_owned).into())]);
     let options = EventsOptions { since: Some("0".to_owned()), until: None, filters: Some(filters) };
     let mut events = pin!(docker.api().events(Some(options)).fuse());
@@ -185,7 +246,7 @@ pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Fu
         Err("Docker ended its events".into())
     };
     let open = async {
-        let volume = VolumeCreateRequest { name: Some(marker.clone()), ..VolumeCreateRequest::default() };
+        let volume = VolumeCreateRequest { name: Some(marker.to_owned()), ..VolumeCreateRequest::default() };
         docker.api().create_volume(volume).await?;
         Ok::<_, Box<dyn Error>>(())
     };
@@ -195,7 +256,7 @@ pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Fu
             Ok(()) => work.await,
             Err(error) => Err(error),
         };
-        let closed = docker.api().remove_volume(&marker, None::<RemoveVolumeOptions>).await;
+        let closed = docker.api().remove_volume(marker, None::<RemoveVolumeOptions>).await;
         let value = result?;
         closed?;
         Ok(value)

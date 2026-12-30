@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::TryStreamExt;
 use itertools::Itertools;
-use jiff::{Timestamp, fmt::friendly::Direction};
+use jiff::{SignedDuration, Timestamp, fmt::friendly::Direction};
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::trace::v1::Span;
@@ -15,7 +15,7 @@ use sqlx_sqlite::SqliteRow;
 use uuid::Uuid;
 
 use super::errors::{Exception, is_failed, nonempty};
-use super::{Page, Query, QueryKind, Request, elapsed, joined, quoted, severity_name};
+use super::{Filter, Page, Query, QueryKind, Scope, elapsed, list, literal, severity_name};
 use crate::ServiceIdentity;
 use crate::signals::{attributes::labels, timestamp};
 use crate::storage::database::UnixNanos;
@@ -63,7 +63,7 @@ impl fmt::Display for Trace {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let failed = self.spans.iter().filter(|span| span.failed).count();
         let spans = format!("{failed} of {} spans failed", self.spans.len());
-        out.write_str(&joined(" · ", [self.start.to_string(), format!("trace {}", self.id), elapsed(self.duration_ns.into(), Direction::Auto), spans]))?;
+        out.write_str(&list(" · ", [self.start.to_string(), format!("trace {}", self.id), elapsed(SignedDuration::from_nanos(self.duration_ns.cast_signed()), Direction::Auto), spans]))?;
         self.spans.iter().try_for_each(|span| write!(out, "\n{span}"))?;
         self.events.iter().try_for_each(|event| event.write(out, 4))
     }
@@ -122,8 +122,8 @@ impl fmt::Display for TraceSpan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let indent = 4 + 2 * self.depth as usize;
         let failed = if self.failed { "failed".to_owned() } else { String::new() };
-        let took = elapsed(self.duration_ns.into(), Direction::Auto);
-        write!(out, "{:indent$}{}", "", joined(" · ", [self.name.clone(), took, failed, quoted(self.message.as_deref()), self.service.to_string()]))?;
+        let took = elapsed(SignedDuration::from_nanos(self.duration_ns.cast_signed()), Direction::Auto);
+        write!(out, "{:indent$}{}", "", list(" · ", [self.name.clone(), took, failed, literal(self.message.as_deref()), self.service.to_string()]))?;
         self.events.iter().try_for_each(|event| event.write(out, indent + 2))
     }
 }
@@ -159,8 +159,8 @@ impl TraceEvent {
 
     fn write(&self, out: &mut fmt::Formatter<'_>, indent: usize) -> fmt::Result {
         let severity = self.severity.and_then(severity_name).unwrap_or_default().to_owned();
-        let thrown = self.exception.as_ref().map_or_default(|thrown| joined(" · ", [thrown.kind.clone().unwrap_or_default(), quoted(thrown.message.as_deref()), thrown.place()]));
-        write!(out, "\n{:indent$}{}", "", joined(" · ", [self.at.to_string(), severity, self.name.clone().unwrap_or_default(), quoted(self.body.as_deref()), thrown]))?;
+        let thrown = self.exception.as_ref().map_or_default(|thrown| list(" · ", [thrown.kind.clone().unwrap_or_default(), literal(thrown.message.as_deref()), thrown.place()]));
+        write!(out, "\n{:indent$}{}", "", list(" · ", [self.at.to_string(), severity, self.name.clone().unwrap_or_default(), literal(self.body.as_deref()), thrown]))?;
         let stacktrace = self.attributes.get(EXCEPTION_STACKTRACE).and_then(Value::as_str).unwrap_or_default();
         stacktrace.lines().try_for_each(|line| write!(out, "\n{:1$}{line}", "", indent + 2))
     }
@@ -174,17 +174,17 @@ struct TraceRecords {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Request for Query<TraceFilter> {
-    type Response = Page<Trace>;
+impl Filter for TraceFilter {
+    type Record = Trace;
 
     const KIND: QueryKind = QueryKind::Traces;
 
-    async fn answer(&self, store: &TelemetryStore, now: Timestamp) -> Result<Page<Trace>, StoreError> {
-        let mut scope = store.scope(self, now, self.filter.trace, None).await?;
-        let stored = sqlx::query(include_str!("traces.sql")).bind(scope.selection.parameters(&self.filter)?).fetch(&mut *scope.snapshot);
+    async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<Trace>, StoreError> {
+        let (mut snapshot, selection) = store.select(query, now, Scope { after: query.after, trace: query.filter.trace, .. }).await?;
+        let stored = sqlx::query(include_str!("traces.sql")).bind(selection.parameters(&query.filter)?).fetch(&mut *snapshot);
         let (traces, total) = stored.err_into::<StoreError>().try_fold((BTreeMap::new(), 0), |(traces, _), row| ready(with_batch(traces, &row))).await?;
         let traces = traces.into_iter().filter_map(|(id, records)| Trace::new(id, records));
-        Ok(scope.page(traces.sorted_by_cached_key(|trace| Reverse((end(trace.start, trace.duration_ns), trace.id.clone()))).collect(), total))
+        Ok(selection.page(traces.sorted_by_cached_key(|trace| Reverse((end(trace.start, trace.duration_ns), trace.id.clone()))).collect(), total))
     }
 }
 

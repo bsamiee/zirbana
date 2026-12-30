@@ -10,9 +10,9 @@ public sealed class IncusEndpoint : Choice
 {
     private IncusEndpoint(object value) : base(value) { }
 
-    public static IncusEndpoint Unix(string @unix) => new(new Fields(("unix", @unix)));
+    public static IncusEndpoint Unix(string unix) => new(new Fields(("unix", unix)));
 
-    public static IncusEndpoint Https(string @https) => new(new Fields(("https", @https)));
+    public static IncusEndpoint Https(string https) => new(new Fields(("https", https)));
 }
 
 /// <summary>Image and network of an Incus VM to create.</summary>
@@ -46,6 +46,6 @@ public static class Incus
     /// <param name="launch">Image and network of the VM to create.</param>
     /// <param name="memory">Memory limit of the VM.</param>
     /// <param name="pool">Storage pool of the machine's independent disks.</param>
-    public static IncusMachine Machine(IncusEndpoint @endpoint, string @project, long? @cpus = null, string? @credential = null, IncusLaunch? @launch = null, string? @memory = null, string? @pool = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Incus.Machine", new(sourceFilePath, sourceLineNumber)) { Tag = "incus.machine", Fields = [("cpus", @cpus), ("credential", @credential), ("endpoint", @endpoint), ("launch", @launch), ("memory", @memory), ("pool", @pool), ("project", @project)] });
+    public static IncusMachine Machine(IncusEndpoint endpoint, string project, long? cpus = null, string? credential = null, IncusLaunch? launch = null, string? memory = null, string? pool = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Incus.Machine", new(sourceFilePath, sourceLineNumber)) { Tag = "incus.machine", Fields = [("endpoint", endpoint), ("project", project), ("cpus", cpus), ("credential", credential), ("launch", launch), ("memory", memory), ("pool", pool)] });
 }

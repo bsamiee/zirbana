@@ -5,12 +5,10 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from zirbana._values import Declaration, build
-import zirbana
-
+lazy import zirbana
 lazy from zirbana._lists import ListOf
 
 __all__ = ["ObjectStorage", "R2", "Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
-
 
 
 class Tunnel(Declaration):

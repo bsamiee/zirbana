@@ -1,37 +1,43 @@
-create type jobs.job_outcome as enum ('done', 'cancelled', 'failed', 'attempts', 'diverged', 'invalid');
+create type jobs.job_outcome as enum ('done', 'cancelled', 'failed', 'attempts', 'expired', 'diverged', 'invalid');
 create type jobs.lease_status as enum ('applied', 'busy', 'lost', 'diverged');
 create type jobs.operation_kind as enum ('step', 'effect', 'sleep', 'wait');
 create type jobs.conflict_resolution as enum ('requeue', 'discard');
 create type jobs.history as enum ('keep', 'discard');
+create type jobs.lease_grant as (id uuid, delivery uuid, attempt int, enqueued timestamptz, deadline timestamptz, remaining bigint, headers jsonb, payload json, "position" bigint);
+create type jobs.consumer as (version text, living_versions text[], staying_versions text[], is_leaving boolean);
 create domain jobs.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');
 
 create table jobs.installation (
-    one              boolean primary key default true check (one),
-    origin           uuid not null default uuidv7(),
-    forked_at        timestamptz not null default '-infinity',
-    schedules_from   timestamptz not null default '-infinity',
-    clock_offset     interval not null default '0',
-    clock_read_at    timestamptz not null default clock_timestamp(),
-    floor_sampled_at timestamptz,
-    floor_writers    text[]
+    one               boolean primary key default true check (one),
+    origin            uuid not null default uuidv7(),
+    recoverable_since timestamptz,
+    schedules_from    timestamptz not null default '-infinity',
+    clock_offset      interval not null default '0',
+    clock_read_at     timestamptz not null default clock_timestamp(),
+    floor_sampled_at  timestamptz,
+    floor_writers     text[]
 );
 
 create table jobs.queue (
-    name                    text primary key,
-    address                 text,
-    stream                  boolean not null default false,
-    remote_app              text,
-    remote_database         text,
-    route                   uuid not null default uuidv7(),
-    retention               interval,
-    visible_from            timestamptz not null default '-infinity',
-    senders                 text[] not null default '{}',
-    pruned_through          bigint not null default 0,
-    receipts_pruned_through bigint not null default 0,
+    name                     text primary key,
+    address                  text,
+    stream                   boolean not null default false,
+    stored                   boolean not null,
+    destination              text,
+    receiver                 uuid,
+    moving                   uuid,
+    route                    uuid not null default uuidv7(),
+    former                   jsonb not null default '{}',
+    retention                interval,
+    recoverable_since        timestamptz,
+    visible_from             timestamptz not null default '-infinity',
+    senders                  text[] not null default '{}',
+    pruned_through           bigint not null default 0,
+    receipts_pruned_through  bigint not null default 0,
     pruned_accepted_position bigint not null default 0,
-    paused                  boolean not null default false,
-    retired                 boolean not null default false,
-    check (remote_app is not null or retention is not null)
+    paused                   boolean not null default false,
+    retired                  boolean not null default false,
+    check (not stored or destination is null and (receiver is null or moving is not null and receiver = moving) and recoverable_since is null and retention is not null)
 );
 
 create table jobs.schedule (
@@ -42,30 +48,35 @@ create table jobs.schedule (
 );
 
 create table jobs.job (
-    id              uuid primary key,
-    queue           text not null,
-    message         json not null,
-    headers         jobs.headers not null default '{}',
-    key             text,
-    key_retention   interval,
-    attempt         int not null default 0 check (attempt >= 0),
-    delivery        uuid,
-    settled         uuid,
-    lease_version   text,
-    run_version     text,
-    routed          boolean not null default false,
-    visible_at      timestamptz not null,
-    enqueued_at     timestamptz not null,
-    finished_at     timestamptz,
-    outcome         jobs.job_outcome,
-    stream_group    text not null default '',
-    stream_position bigint,
-    ordering_key    text,
-    failure         text,
+    id                      uuid primary key,
+    queue                   text not null,
+    message                 json not null,
+    headers                 jobs.headers not null default '{}',
+    key                     text,
+    key_retention           interval,
+    attempt                 int not null default 0 check (attempt >= 0),
+    delivery                uuid,
+    settled                 uuid,
+    lease_version           text,
+    run_version             text,
+    routed                  boolean not null default false,
+    visible_at              timestamptz not null,
+    suspended               boolean not null default false,
+    deadline                timestamptz,
+    deadline_after          interval,
+    enqueued_at             timestamptz not null,
+    finished_at             timestamptz,
+    outcome                 jobs.job_outcome,
+    stream_group            text not null default '',
+    stream_position         bigint,
+    ordering_key            text,
+    failure                 text,
     has_pending_effects     boolean not null default false,
     dead_letter_released_at timestamptz,
     check ((stream_group = '') = (stream_position is null)),
-    check (finished_at is null or delivery is null),
+    check ((deadline is null) = (deadline_after is null)),
+    check (finished_at is null or delivery is null and not suspended),
+    check (delivery is null or not suspended),
     check ((finished_at is null) = (outcome is null)),
     check (finished_at is not null or not has_pending_effects)
 );
@@ -78,26 +89,32 @@ create table jobs.key_claim (
     primary key (queue, key)
 );
 
-create table jobs.worker_version (
-    queue           text not null,
-    stream_group    text not null default '',
-    version         text not null,
-    first_leased_at timestamptz not null,
-    present_until   timestamptz not null default '-infinity',
-    primary key (queue, stream_group, version)
+create table jobs.worker (
+    id             uuid primary key,
+    queue          text not null,
+    stream_group   text not null default '',
+    process        text,
+    release        text,
+    replica        text,
+    version        text,
+    slots          int not null,
+    settled        bigint not null,
+    handled        interval not null,
+    handling       uuid[] not null,
+    settling       uuid[] not null,
+    leasing        boolean not null,
+    handling_until timestamptz,
+    shutdown_until timestamptz,
+    present_until  timestamptz not null,
+    check ((process is null) = (release is null)),
+    check ((handling_until is null) = (shutdown_until is null))
 );
 
-create table jobs.draining_worker (
-    id               uuid primary key,
-    process          bigint not null,
-    queue            text not null,
-    stream_group     text,
-    version          text,
-    handling        uuid[] not null,
-    settling        uuid[] not null,
-    leasing         boolean not null,
-    handling_until   timestamptz not null,
-    shutdown_until   timestamptz not null
+create table jobs.draining_origin (
+    process    text not null,
+    release    text not null,
+    drained_at timestamptz not null,
+    primary key (process, release)
 );
 
 create table jobs.workflow_step (
@@ -134,11 +151,11 @@ create table jobs.outbox (
     key_retention     interval,
     signal            text,
     delay             interval,
+    deadline          interval,
     sent_at           timestamptz not null default clock_timestamp(),
     digest            bytea not null,
     acknowledged_at   timestamptz,
     accepted_position bigint,
-    retention         interval,
     conflicted_at     timestamptz,
     refusal           text,
     check (acknowledged_at is null or conflicted_at is null),
@@ -146,9 +163,11 @@ create table jobs.outbox (
 );
 
 create table jobs.inbox_position (
-    origin   uuid primary key,
-    position bigint not null default 0,
-    pruned   jsonb not null default '{}'
+    origin      uuid primary key,
+    position    bigint not null default 0,
+    accepted    jsonb not null default '{}',
+    pruned      jsonb not null default '{}',
+    reported_at jsonb not null default '{}'
 );
 
 create table jobs.inbox (
@@ -157,12 +176,14 @@ create table jobs.inbox (
     queue           text not null,
     outbox_position bigint not null,
     digest          bytea not null,
-    primary key (id, origin)
+    primary key (id, origin),
+    unique (origin, queue, outbox_position)
 );
 
 create table jobs.stream (
     name           text primary key,
     number         int generated always as identity unique,
+    generation     uuid not null default uuidv7(),
     next_position  bigint not null default 0,
     partition_size bigint not null check (partition_size > 0),
     max_bytes      bigint
@@ -178,21 +199,25 @@ create table jobs.stream_buffer (
 );
 
 create table jobs.stream_record (
-    stream   text not null,
-    position bigint not null,
-    id       uuid not null,
-    key      text,
-    sent_at  timestamptz not null,
-    payload  json not null,
-    headers  jobs.headers not null,
+    stream    text not null,
+    position  bigint not null,
+    id        uuid not null,
+    key       text,
+    sent_at   timestamptz not null,
+    stored_at timestamptz not null,
+    payload   json not null,
+    headers   jobs.headers not null,
     primary key (stream, position)
 ) partition by range (stream, position);
 
 create table jobs.stream_partition (
-    stream         text not null,
-    first_position bigint not null,
-    end_position   bigint not null,
-    relation       regclass not null,
+    stream              text not null,
+    first_position      bigint not null,
+    end_position        bigint not null,
+    relation            regclass not null,
+    newest_sent_at      timestamptz,
+    preceding_stored_at timestamptz,
+    retired             boolean not null default false,
     primary key (stream, first_position)
 );
 
@@ -208,19 +233,23 @@ create table jobs.consumer_group (
 create index job_ready on jobs.job (queue, stream_group, visible_at, id) where finished_at is null;
 create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where finished_at is null and ordering_key is not null;
 create unique index job_ordered_delivery on jobs.job (queue, stream_group, ordering_key) where delivery is not null and ordering_key is not null;
+create unique index job_leased on jobs.job (queue, stream_group, delivery) include (visible_at) where delivery is not null;
+create index job_suspended on jobs.job (queue, stream_group, visible_at) where suspended;
+create index job_run on jobs.job (queue, stream_group, run_version, visible_at) where finished_at is null and run_version is not null;
+create index job_deadline on jobs.job (queue, deadline) where finished_at is null and deadline is not null;
 create index job_position on jobs.job (queue, stream_group, stream_position) where finished_at is null and stream_group <> '';
 create index key_claim_expiry on jobs.key_claim (expires_at) where expires_at is not null;
 create index job_expiring on jobs.job (queue, finished_at) where finished_at is not null and not (has_pending_effects or outcome >= 'failed' and dead_letter_released_at is null);
 create index job_dead on jobs.job (queue, finished_at, id) include (stream_group) where has_pending_effects or outcome >= 'failed';
 create index job_dead_key on jobs.job (queue, (coalesce(key, ordering_key)), finished_at, id) where (has_pending_effects or outcome >= 'failed') and coalesce(key, ordering_key) is not null;
+create index worker_present on jobs.worker (queue, stream_group, present_until);
 create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and result is null;
 create index workflow_step_pending on jobs.workflow_step (job) where kind = 'effect' and result is null;
 create index workflow_step_parent on jobs.workflow_step (job, (coalesce(parent, job)));
 create index signal_expiry on jobs.signal (expires_at);
 create index outbox_open on jobs.outbox (queue, position) where acknowledged_at is null and conflicted_at is null;
 create index outbox_position on jobs.outbox (queue, position);
-create index outbox_expiry on jobs.outbox (((acknowledged_at at time zone 'UTC') + coalesce(retention, interval '0'))) where acknowledged_at is not null;
+create index outbox_acknowledged on jobs.outbox (queue, acknowledged_at) where acknowledged_at is not null;
 create index outbox_accepted on jobs.outbox (queue, accepted_position) where accepted_position is not null;
 create index outbox_conflicts on jobs.outbox (queue, conflicted_at, id) where conflicted_at is not null;
-create index inbox_origin on jobs.inbox (origin, queue, outbox_position);
 create index stream_buffer_order on jobs.stream_buffer (stream, sent_at, id);

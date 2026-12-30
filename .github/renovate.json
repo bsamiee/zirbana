@@ -13,6 +13,16 @@
         "\"(?<depName>[^:\"\\s]+):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[0-9a-f]+)\""
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "crates/containers/build/ecosystems/python.rs"
+      ],
+      "matchStrings": [
+        "\"(?<depName>poetry)==(?<currentValue>[^\"]+)\""
+      ],
+      "datasourceTemplate": "pypi"
     }
   ],
   "packageRules": [

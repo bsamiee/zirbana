@@ -1,12 +1,15 @@
-use core::{fmt, iter, num::NonZero};
+use core::{fmt, iter, net::SocketAddr, num::NonZero};
+use std::collections::BTreeSet;
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::{path::PathBuf, sync::Arc};
 
-use bollard::{errors::Error, models::ContainerState};
+use bollard::errors::Error;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
+use zirbana_machine::MachineError;
+use zirbana_machine::docker::PreparationError;
 use zirbana_registry::RegistryError;
 use zirbana_service_manager::supervision::Signal;
 #[cfg(feature = "ssh")]
@@ -14,69 +17,28 @@ use zirbana_ssh::SshError;
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::CommandError;
 
-use crate::{containers::files::FileOwner, containers::health::NotReady, containers::ports, projects::Owner, projects::plan::Resource};
+use crate::containers::Exit;
+use crate::ownership::{Conflict, ConflictOwner, Resource};
+use crate::ports::{self, ContainerPort};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Conflict {
-    pub name: String,
-    pub owner: ConflictOwner,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConflictOwner {
-    Container(Option<String>),
-    Network(Option<String>),
-    NetworkSettings(NEVec<String>),
-    Session(Owner),
-    ForeignEndpoint(String),
-    ForeignNetwork { container: String },
-    Volume,
-    Replacement,
-    Serving,
-    Unselected(Resource),
-}
-
-impl fmt::Display for Conflict {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { name, owner } = self;
-        let mut outside = |kind: &str, id: Option<&String>| {
-            write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{}`", id.get(..12).unwrap_or(id))))
-        };
-        match owner {
-            ConflictOwner::Container(id) => outside("container", id.as_ref()),
-            ConflictOwner::Network(id) => outside("network", id.as_ref()),
-            ConflictOwner::Volume => outside("volume", None),
-            ConflictOwner::Session(Owner { session, engine, .. }) => write!(out, "`{name}` belongs to the session `{session}` in scope `{engine}`. End that session, then repeat this"),
-            ConflictOwner::NetworkSettings(settings) => write!(out, "network `{name}` differs in {}", settings.iter().format(", ")),
-            ConflictOwner::ForeignEndpoint(id) => write!(out, "network `{name}` has an endpoint of container `{id}` outside this change"),
-            ConflictOwner::ForeignNetwork { container } => write!(out, "container `{container}` is attached to network `{name}`, which this project does not own"),
-            ConflictOwner::Replacement => write!(out, "an unfinished replacement of `{name}` holds containers this change cannot settle"),
-            ConflictOwner::Serving => write!(out, "clients still use both `{name}` and its predecessor"),
-            ConflictOwner::Unselected(resource) => write!(out, "`{name}` needs a change of {resource}, which is not part of this selection"),
-        }
-    }
-}
-
-impl From<Conflict> for DockerError {
-    fn from(conflict: Conflict) -> Self { Self::Conflict(NEVec::new(conflict)) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartFailure {
-    Network,
-    Volume { device: PathBuf },
-}
-
-impl StartFailure {
-    #[must_use]
-    pub fn read(state: &ContainerState) -> Option<Self> {
-        let message = state.error.as_deref()?;
-        let volume = message.split_once("failed to mount local volume: mount ").and_then(|(_, mount)| mount.split_once(':'));
-        let network = message.contains("failed to set up container networking").then_some(Self::Network);
-        volume.map(|(device, _)| Self::Volume { device: device.into() }).or(network)
-    }
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum NotReady {
+    #[display("it exited{}{}", exit.as_ref().map_or_default(|exit| format!(" with {exit}")), appended(output.as_deref()))]
+    Exited { exit: Option<Exit>, output: Option<String> },
+    #[display("it is paused")]
+    Paused,
+    #[display("no probe completed before the deadline")]
+    Unprobed,
+    #[display("`{command}` last exited {status}{}", appended(output.as_deref()))]
+    Failed { command: String, status: u32, output: Option<String> },
+    #[display("its gRPC server at {server} is not ready: {reason}")]
+    Unhealthy { server: SocketAddr, reason: String },
+    #[display("the host reached no server at published port {} before the deadline", _0.iter().join(", "))]
+    Unpublished(BTreeSet<ContainerPort>),
+    #[display("its caller stopped waiting")]
+    Abandoned,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -108,7 +70,7 @@ pub enum DockerError {
     #[error(transparent)]
     Unreachable(#[from] ConnectionError),
     #[error("Docker was asked to change nothing more")]
-    Fenced(#[source] Box<dyn core::error::Error + Send + Sync>),
+    Fenced(#[source] io::Error),
     #[error("Docker operation on `{subject}` timed out")]
     TimedOut { subject: String, source: tokio::time::error::Elapsed },
     #[error("Docker reported no `{subject}`")]
@@ -137,8 +99,8 @@ pub enum DockerError {
     OutputLimit { container: String, limit: usize },
     #[error("`{path}` in container `{container}` is no regular file")]
     NotRegularFile { container: String, path: String },
-    #[error("container `{container}` knows no {owner}")]
-    UnknownOwner { container: String, owner: FileOwner },
+    #[error("container `{container}` knows no user or group `{name}`")]
+    UnknownAccount { container: String, name: String },
     #[error("container `{container}` has to run before its files can change")]
     Stopped { container: String },
     #[error("the program of container `{container}` ignores SIG{signal}, so it would keep the former file. Reload it by a signal it handles or by a command, or let the file replace the container")]
@@ -147,6 +109,8 @@ pub enum DockerError {
     Unretainable { name: String },
     #[error("uploading `{path}` to container `{name}` would overwrite what its {holder} holds")]
     Occupied { name: String, path: String, holder: &'static str },
+    #[error("container `{container}` runs with volume `{volume}`")]
+    VolumeInUse { volume: String, container: String },
     #[error("network namespace of container `{container}` is shared, so its connections are not its own")]
     SharedNetwork { container: String },
     #[error("a container lifetime must be positive, got {time}")]
@@ -155,6 +119,10 @@ pub enum DockerError {
     ImageChanged { image: String, digest: Digest },
     #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
+    #[error(transparent)]
+    Machine(#[from] MachineError),
+    #[error(transparent)]
+    Preparation(#[from] PreparationError),
     #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]
@@ -176,11 +144,53 @@ impl DockerError {
     }
 
     #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Cleanup { failure, .. } => failure.kind(),
+            Self::Unreachable(ConnectionError::Socket { .. }) if self.is_stopped() => ErrorKind::ConnectionRefused,
+            Self::Unreachable(ConnectionError::Socket { source, .. }) => source.kind(),
+            #[cfg(feature = "ssh")]
+            Self::Unreachable(ConnectionError::Ssh(source)) => source.kind(),
+            Self::Engine(Error::IOError { err }) | Self::Operation { source: Error::IOError { err }, .. } | Self::Io(err) => err.kind(),
+            Self::Terminal(TerminalError { source, .. }) => source.kind(),
+            Self::Machine(source) => source.kind(),
+            Self::Preparation(source) => source.kind(),
+            Self::Registry(source) => source.kind(),
+            Self::Engine(Error::RequestTimeoutError) | Self::OwnerTimeout | Self::TimedOut { .. } => ErrorKind::TimedOut,
+            Self::Engine(_) | Self::Operation { .. } => answered(self.status()),
+            Self::Fenced(source) => source.kind(),
+            Self::Conflict(conflicts) if conflicts.iter().all(|conflict| matches!(conflict.owner, ConflictOwner::Session(_))) => ErrorKind::ResourceBusy,
+            Self::ImageChanged { .. } | Self::InputChanged { .. } | Self::PortAllocated { .. } | Self::VolumeInUse { .. } => ErrorKind::ResourceBusy,
+            Self::Conflict(_) | Self::Occupied { .. } => ErrorKind::AlreadyExists,
+            Self::Encode(_) | Self::Malformed { .. } => ErrorKind::InvalidData,
+            Self::OutputLimit { .. } => ErrorKind::FileTooLarge,
+            Self::Exited { .. }
+            | Self::IgnoredSignal { .. }
+            | Self::ImageStore { .. }
+            | Self::Lifetime { .. }
+            | Self::NotRegularFile { .. }
+            | Self::Outdated { .. }
+            | Self::SharedNetwork { .. }
+            | Self::Stopped { .. }
+            | Self::UnknownAccount { .. }
+            | Self::Unretainable { .. }
+            | Self::UnsupportedHost { .. } => ErrorKind::InvalidInput,
+            Self::EventsLost { .. } | Self::Missing { .. } | Self::NotReady { .. } => ErrorKind::Other,
+        }
+    }
+
+    #[must_use]
+    pub fn is_transient(&self) -> bool { self.is_disconnected() || self.status().is_some_and(|status| status >= 500) || matches!(self.kind(), ErrorKind::ResourceBusy | ErrorKind::TimedOut) }
+
+    #[must_use]
     pub fn is_stopped(&self) -> bool { matches!(self, Self::Unreachable(ConnectionError::Socket { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)) }
 
-    pub(crate) fn is_disconnected(&self) -> bool {
+    #[must_use]
+    pub fn is_disconnected(&self) -> bool {
         match self {
             Self::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == ErrorKind::PermissionDenied => false,
+            #[cfg(feature = "ssh")]
+            Self::Unreachable(ConnectionError::Ssh(source)) => source.is_retryable(),
             Self::Engine(Error::IOError { err }) | Self::Operation { source: Error::IOError { err }, .. } | Self::Io(err) => err.kind() != ErrorKind::InvalidData,
             Self::Unreachable(_) | Self::TimedOut { .. } | Self::Engine(Error::HyperResponseError { .. }) | Self::Operation { source: Error::HyperResponseError { .. }, .. } => true,
             refused => matches!(refused.status(), Some(502..=504)),
@@ -213,7 +223,7 @@ impl From<Error> for DockerError {
         match source {
             Error::IOError { err } => match Self::from(err) {
                 Self::Io(err) => Self::Engine(Error::IOError { err }),
-                held => held,
+                reached => reached,
             },
             source => match &source {
                 Error::DockerResponseServerError { status_code: 400, message } if message.contains(" is too new") => Self::Outdated { source },
@@ -224,10 +234,14 @@ impl From<Error> for DockerError {
     }
 }
 
+impl From<Conflict> for DockerError {
+    fn from(conflict: Conflict) -> Self { Self::Conflict(NEVec::new(conflict)) }
+}
+
 impl From<io::Error> for DockerError {
     fn from(source: io::Error) -> Self {
-        let held = source.downcast::<Self>().or_else(|other| other.downcast::<Error>().map(Self::from));
-        held.unwrap_or_else(|other| lost_connection(&other).map_or(Self::Io(other), Self::Unreachable))
+        let own = source.downcast::<Self>().or_else(|other| other.downcast::<Error>().map(Self::from));
+        own.unwrap_or_else(|other| lost_connection(&other).map_or(Self::Io(other), Self::Unreachable))
     }
 }
 
@@ -236,6 +250,19 @@ impl From<DockerError> for NEVec<DockerError> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn answered(status: Option<u16>) -> ErrorKind {
+    match status {
+        Some(401 | 403) => ErrorKind::PermissionDenied,
+        Some(404) => ErrorKind::NotFound,
+        Some(408) => ErrorKind::TimedOut,
+        Some(409 | 412 | 429) => ErrorKind::ResourceBusy,
+        Some(400..500) => ErrorKind::InvalidInput,
+        _ => ErrorKind::Other,
+    }
+}
+
+fn appended(output: Option<&str>) -> String { output.map(str::trim_end).filter(|output| !output.is_empty()).map_or_default(|output| format!(": {output}")) }
 
 fn lost_connection(error: &(dyn core::error::Error + 'static)) -> Option<ConnectionError> {
     iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {

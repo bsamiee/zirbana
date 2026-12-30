@@ -1,10 +1,12 @@
 use core::iter;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use async_trait::async_trait;
+use futures::future::{OptionFuture, join};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
-use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
+use jiff::{SignedDuration, Timestamp, fmt::rfc2822::DateTimeParser};
+use reqwest::header::{DATE, ETAG, HeaderValue, IF_MATCH};
 use reqwest::{Certificate, Identity, Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -13,9 +15,12 @@ use uuid::Uuid;
 
 use crate::errors::ProviderError;
 use crate::http;
-use crate::provider::{Operation, OperationReceipt, Progress, Provider, Submission};
-use crate::resource::{Location, Lookup, Observation};
-use crate::supplier::{Kind, Natives, Scope};
+use crate::natives::{Kind, Natives};
+use crate::operations::{Operation, OperationReceipt, Progress};
+use crate::orders::Submission;
+use crate::provider::Provider;
+use crate::resource::{Location, Lookup, NativeScope, Observation};
+use crate::supplier::{Scope, Supplier};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -84,6 +89,22 @@ impl Client {
         response.decode::<Envelope<T>>().map(|answer| Some((answer.metadata, etag)))
     }
 
+    pub async fn unfinished(&self) -> Result<Vec<Task>, ProviderError> {
+        let by_status = self.read::<BTreeMap<String, Vec<Task>>>(&["operations"], &[("recursion", "1")]).await?;
+        Ok(by_status.into_values().flatten().filter(|task| task.class == Class::Task && !task.status.is_final()).collect())
+    }
+
+    pub async fn members(&self) -> Result<Vec<Member>, ProviderError> { self.read(&["cluster", "members"], &[("recursion", "1")]).await }
+
+    pub async fn member(&self, name: &str) -> Result<Option<Member>, ProviderError> { self.find(&["cluster", "members", name], &[]).await }
+
+    pub async fn booted_at(&self, member: &str) -> Result<Option<Timestamp>, ProviderError> {
+        let response = self.api.send(self.api.request(Method::GET, ["cluster", "members", member, "state"])?).await?;
+        let answered_at = response.headers.get(DATE).and_then(|date| DateTimeParser::new().parse_timestamp(date.to_str().ok()?).ok());
+        let Envelope { metadata: MemberState { sysinfo } } = response.decode()?;
+        Ok(answered_at.and_then(|at| at.checked_sub(SignedDuration::from_secs(sysinfo.uptime)).ok()))
+    }
+
     pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
         self.submit_to(None, method, path, etag, body).await
     }
@@ -111,8 +132,72 @@ struct Failure {
 #[derive(Deserialize)]
 struct Background {
     id: String,
-    status_code: u16,
+    #[serde(rename = "status_code")]
+    status: Status,
     err: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub created_at: Timestamp,
+    pub resources: Option<BTreeMap<String, Vec<String>>>,
+    class: Class,
+    #[serde(rename = "status_code")]
+    status: Status,
+}
+
+impl Task {
+    fn concerns(&self, project: &str, path: &str) -> bool {
+        self.resources.iter().flat_map(BTreeMap::values).flatten().any(|address| match address.split_once('?') {
+            None => address == path,
+            Some((resource, query)) => resource == path && query.split('&').filter_map(|pair| pair.strip_prefix("project=")).all(|name| name == project),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Class {
+    Task,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
+#[serde(from = "u16")]
+pub enum Status {
+    Stopped,
+    Running,
+    Frozen,
+    Error,
+    Ready,
+    Success,
+    Failure,
+    Cancelled,
+    #[display("status {_0}")]
+    Other(u16),
+}
+
+impl Status {
+    #[must_use]
+    pub const fn is_final(self) -> bool { matches!(self, Self::Success | Self::Failure | Self::Cancelled | Self::Other(200..)) }
+}
+
+impl From<u16> for Status {
+    fn from(code: u16) -> Self {
+        match code {
+            102 => Self::Stopped,
+            103 => Self::Running,
+            110 => Self::Frozen,
+            112 => Self::Error,
+            113 => Self::Ready,
+            200 => Self::Success,
+            400 => Self::Failure,
+            401 => Self::Cancelled,
+            code => Self::Other(code),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,6 +205,36 @@ struct Named {
     #[serde(alias = "fingerprint")]
     name: String,
     snapshots: Option<Vec<Value>>,
+}
+
+// --- [CLUSTERS]
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Member {
+    pub server_name: String,
+    pub status: MemberStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum MemberStatus {
+    Evacuated,
+    Evacuating,
+    Offline,
+    Online,
+    Restoring,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct MemberState {
+    sysinfo: SystemInformation,
+}
+
+#[derive(Deserialize)]
+struct SystemInformation {
+    uptime: i64,
 }
 
 // --- [PROJECTS]
@@ -132,12 +247,12 @@ pub trait Native<T>: DeserializeOwned {
 pub struct Project {
     pub client: Client,
     pub pool: Option<String>,
-    pub location: Location,
+    pub member: Option<String>,
 }
 
 impl Project {
     #[must_use]
-    pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
+    pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, member: None } }
 
     pub async fn current<T: Kind<Self, Native = Row>, N: Native<T>>(&self, found: &Observation<T>) -> Result<(N, HeaderValue), ProviderError> {
         let id = &found.identity.id;
@@ -150,8 +265,28 @@ impl Project {
     pub async fn post<T: Kind<Self, Native = Row>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
         let path = T::ENDPOINT.at(&id)?;
         let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
-        let operation = self.client.submit_to(self.location.region.as_deref(), Method::POST, collection, None, Some(body)).await?;
+        let operation = self.client.submit_to(self.member.as_deref(), Method::POST, collection, None, Some(body)).await?;
         Ok(Submission::new(id, operation))
+    }
+
+    pub async fn order<T: Kind<Self, Native = Row>>(&self, id: String, body: impl Future<Output = Result<Value, ProviderError>>) -> Result<Submission, ProviderError> {
+        let (unfinished, body) = join(self.unfinished::<T>(&id), body).await;
+        match unfinished? {
+            Some(operation) => Ok(Submission::new(id, operation)),
+            None => self.post::<T>(id, body?).await,
+        }
+    }
+
+    pub async fn ordered<T: Kind<Self, Native = Row>>(&self, id: &str) -> Result<Option<Observation<T>>, ProviderError> {
+        let current = Supplier::<T>::find(self, Lookup::Id(id)).await?;
+        let unfinished = OptionFuture::from(current.is_some().then(|| self.unfinished::<T>(id))).await.transpose()?.flatten();
+        Ok(current.map(|current| Observation { ready: current.ready && unfinished.is_none(), ..current }))
+    }
+
+    pub async fn unfinished<T: Kind<Self, Native = Row>>(&self, id: &str) -> Result<Option<Operation>, ProviderError> {
+        let path = format!("/1.0/{}", T::ENDPOINT.at(id)?.join("/"));
+        let tasks = self.client.unfinished().await?.into_iter().filter(|task| task.concerns(self.client.project(), &path));
+        Ok(tasks.min_by_key(|task| task.created_at).map(|task| Operation::new(PROVIDER, task.id.into())))
     }
 }
 
@@ -159,7 +294,7 @@ impl Project {
 impl Scope for Project {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn location(&self) -> &Location { &self.location }
+    fn native_scope(&self, _: Option<&Location>) -> NativeScope { NativeScope { provider: PROVIDER.to_string(), location: Location::default() } }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", self.client.api.host, self.client.project()))) }
 
@@ -168,9 +303,9 @@ impl Scope for Project {
         match self.client.find::<Background>(&["operations", &id], &[]).await? {
             None => Ok(Progress::Expired),
             Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
-            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending { after: None }),
-            Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
-            Some(Background { status_code, err, .. }) => Ok(Progress::Failed { reason: format!("{id} returned {status_code}: {err}") }),
+            Some(Background { status: Status::Success, .. }) => Ok(Progress::Finished),
+            Some(Background { status, err, .. }) if status.is_final() || status == Status::Error => Ok(Progress::Failed { reason: format!("operation {id} ended with {status}: {err}") }),
+            Some(_) => Ok(Progress::Pending { after: None }),
         }
     }
 }

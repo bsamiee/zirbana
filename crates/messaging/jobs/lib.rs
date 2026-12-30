@@ -3,43 +3,45 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "bindings")]
-pub mod bindings;
-#[cfg(feature = "postgres")]
-pub mod postgres;
-#[cfg(feature = "resources")]
-pub mod resources;
-
-#[cfg(feature = "runtime")]
-mod delivery;
-#[cfg(feature = "runtime")]
-mod errors;
-#[cfg(feature = "runtime")]
-mod job;
-#[cfg(feature = "runtime")]
-mod memory;
-#[cfg(feature = "runtime")]
-mod message;
 mod schedule;
-#[cfg(feature = "runtime")]
-mod store;
-#[cfg(feature = "runtime")]
-mod worker;
+
+cfg_select! {
+    feature = "runtime" => {
+        #[cfg(feature = "bindings")]
+        pub mod bindings;
+        #[cfg(feature = "postgres")]
+        pub mod postgres;
+        #[cfg(feature = "resources")]
+        pub mod resources;
+
+        mod configuration;
+        mod errors;
+        mod job;
+        mod memory;
+        mod message;
+        #[cfg_attr(not(feature = "bindings"), expect(unreachable_pub, reason = "Only `bindings` makes the calls of a worker in another language public"))]
+        mod operation;
+        mod store;
+        mod worker;
+
+        pub use configuration::{RetryPolicy, WorkerConfig, WorkerOrigin};
+        pub use errors::{ErrorCode, JobsError, Pause, StepError};
+        pub use job::{
+            CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, IntoOutcome, JobStatus, Jobs, Lease, NewJob, NewRecord, Occurrence,
+            OccurrenceError, Outcome, PendingEffect, Records, Replay, StreamOrigin,
+        };
+        pub use memory::MemoryQueue;
+        pub use message::{MessageSchema, MessageSchemaError, Mismatch};
+        pub use operation::{Operation, SignalResult};
+        #[cfg(feature = "postgres")]
+        pub use postgres::Postgres;
+        pub use store::{Draining, WorkerActivity};
+        pub use worker::Worker;
+        pub use worker::delivery::{Cancellation, Delivery, EffectOutcome, Settlement, Steps};
+    }
+    _ => {}
+}
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-#[cfg(feature = "runtime")]
-pub use delivery::{Delivery, EffectOutcome, SignalResult};
-#[cfg(feature = "runtime")]
-pub use errors::{ErrorCode, JobsError, StepError};
-#[cfg(feature = "runtime")]
-pub use job::{CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, JobStatus, Lease, NewJob, Outcome, PendingEffect, Replay, StreamOrigin};
-#[cfg(feature = "runtime")]
-pub use memory::MemoryQueue;
-#[cfg(feature = "runtime")]
-pub use message::{MessageSchema, MessageSchemaError, Mismatch};
-#[cfg(feature = "postgres")]
-pub use postgres::Postgres;
 pub use schedule::{Cron, DstRule, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};
-#[cfg(feature = "runtime")]
-pub use worker::{Draining, RetryPolicy, Worker, WorkerConfig, workflow::Operation};

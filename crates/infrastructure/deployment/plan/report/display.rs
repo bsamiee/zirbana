@@ -1,5 +1,4 @@
 use core::fmt;
-use std::error::Report;
 
 use itertools::Itertools;
 use serde::Serialize;
@@ -10,14 +9,14 @@ use zirbana::daemon::Daemon;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::{Duration, Size};
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Id, Segment};
 use zirbana::schedule::Schedule;
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement};
+use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
 use zirbana_provisioning::graph::waiting;
 use zirbana_service_manager::supervision::Limits;
 
-use super::{Application, Archiving, ObservedContainer, Plan, Process, Resource, Scope, Service};
+use super::{AppImage, Application, Archiving, BuildSource, MachineImage, ObservedContainer, Plan, Process, Resource, Scope, Service};
 use crate::continuity::Coverage;
 use crate::plan::values::Inputs;
 
@@ -34,13 +33,18 @@ impl fmt::Display for Plan {
         }
         self.awaiting_restore.iter().try_for_each(|(address, needs)| writeln!(out, "{address} {}", waiting(needs)))?;
         self.imports.iter().try_for_each(|(contract, import)| writeln!(out, "Import {contract}{import}"))?;
+        self.rollouts.iter().try_for_each(|(app, rollout)| writeln!(out, "Rollout of app {app}: {rollout}"))?;
+        self.described().try_for_each(|(process, callers)| {
+            writeln!(out, "`{process}` describes other answers. Apps that call it: {}", callers.iter().format_with(", ", |app, out| out(&format_args!("`{app}`"))))
+        })?;
         if let Scope::Named { selection, .. } = &self.scope
             && !selection.is_empty()
         {
             self.selected_apps().try_for_each(|(app, _)| writeln!(out, "Included app {app}"))?;
             selection.affected().try_for_each(|(address, reasons)| writeln!(out, "affected {address} outside this change: {}", reasons.iter().format(", ")))?;
         }
-        self.unsettled(out)?;
+        self.unsettled().try_for_each(|reason| writeln!(out, "unresolved: {reason}"))?;
+        self.notes().iter().try_for_each(|note| writeln!(out, "note: {note}"))?;
         self.drift.iter().filter(|report| !report.differences.is_empty() || !report.unread.is_empty()).try_for_each(|report| write!(out, "{report}"))?;
         if let Scope::Local { exec, observed, .. } = &self.scope {
             writeln!(out, "Up selects [{}]", self.applications.keys().format(", "))?;
@@ -59,8 +63,9 @@ impl fmt::Display for Plan {
         self.instances.iter().try_for_each(|(name, service)| write!(out, "instance {name} {service}"))?;
         self.volumes.iter().try_for_each(|volume| {
             write!(out, "{}", volume.id)?;
-            volume.disk.iter().try_for_each(|disk| write!(out, " on {disk}"))?;
-            volume.on.iter().try_for_each(|machine| write!(out, " at {machine}"))?;
+            volume.storage.iter().try_for_each(|storage| write!(out, " on {storage}"))?;
+            let on = (!volume.on.is_empty()).then(|| volume.on.iter().format(", "));
+            on.iter().try_for_each(|on| write!(out, " at {on}"))?;
             writeln!(out)
         })?;
         self.containers.iter().try_for_each(|container| {
@@ -88,11 +93,11 @@ impl fmt::Display for Plan {
             writeln!(out, " ({keep})")?;
             self.program(out, &id.into(), "  environment")
         })?;
-        if let Scope::Named { choices, routes, images, inventory, basis, ingress, private_paths, archiving, .. } = &self.scope {
+        if let Scope::Named { choices, routes, images, inventory, basis, ingress, archiving, .. } = &self.scope {
             choices.iter().try_for_each(|(workload, choice)| write!(out, "{workload} {choice}"))?;
             basis.iter().try_for_each(|basis| writeln!(out, "State revision {basis}"))?;
             ingress.iter().try_for_each(|ingress| writeln!(out, "Ingress on {ingress}"))?;
-            private_paths.iter().try_for_each(|(from, to, path)| writeln!(out, "Private route from {from} to {to}, {path}"))?;
+            inventory.paths.iter().try_for_each(|path| writeln!(out, "{path}"))?;
             archiving.iter().try_for_each(|archiving| write!(out, "{archiving}"))?;
             routes.iter().try_for_each(|route| writeln!(out, "{route}"))?;
             writeln!(out, "Inventory")?;
@@ -100,20 +105,6 @@ impl fmt::Display for Plan {
             write!(out, "{inventory}")?;
         }
         Ok(())
-    }
-}
-
-impl Plan {
-    fn unsettled(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.failures().try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
-        self.unconnected().try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
-        if self.backup_unavailable() {
-            writeln!(out, "unresolved: scheduled backups need durable data on a machine of this environment")?;
-        }
-        self.inventory().into_iter().try_for_each(|inventory| {
-            inventory.missing.iter().try_for_each(|item| writeln!(out, "missing: {item}"))?;
-            inventory.notes.iter().try_for_each(|note| writeln!(out, "note: {note}"))
-        })
     }
 }
 
@@ -163,10 +154,9 @@ impl fmt::Display for ObservedContainer {
 }
 
 impl Plan {
-    fn application(&self, out: &mut fmt::Formatter<'_>, name: &Name, Application { source, capture, image, access, resources, processes }: &Application) -> fmt::Result {
+    fn application(&self, out: &mut fmt::Formatter<'_>, name: &Name, Application { source, access, resources, processes }: &Application) -> fmt::Result {
         writeln!(out, "app {name} from {source}")?;
-        capture.iter().try_for_each(|capture| writeln!(out, "  source captured as {capture}"))?;
-        image.iter().try_for_each(|image| writeln!(out, "  image {image}"))?;
+        self.artifacts.get(name).into_iter().try_for_each(|image| write!(out, "{image}"))?;
         access.iter().try_for_each(|access| writeln!(out, "  Up connects through {access}"))?;
         resources.iter().try_for_each(|(key, Resource { address, category, role, supplier, .. })| {
             write!(out, "  resource {key} ({category})")?;
@@ -188,6 +178,28 @@ impl Plan {
         let Some(Inputs { variables, files }) = self.inputs.get(address) else { return Ok(()) };
         variables.iter().try_for_each(|(name, input)| writeln!(out, "{variable} {name} {input}"))?;
         files.iter().try_for_each(|(path, input)| writeln!(out, "{:1$}file {path} {input}", "", variable.len() - variable.trim_start().len()))
+    }
+}
+
+impl fmt::Display for AppImage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Build { capture, sources, builders } => {
+                writeln!(out, "  image built from the files captured as {capture}")?;
+                builders.iter().try_for_each(|(platform, builder)| writeln!(out, "    {platform} on {builder}"))?;
+                sources.iter().try_for_each(|(input, BuildSource { pin, former })| match former {
+                    Some(former) => writeln!(out, "    {input} at {pin}, before at {former}"),
+                    None => writeln!(out, "    {input} at {pin}"),
+                })
+            }
+            Self::Copy { from } => writeln!(out, "  image copied from {from}"),
+            Self::Image { image } => writeln!(out, "  image {image}"),
+            Self::Open { reason } => writeln!(out, "  image decided during the apply, as {reason}"),
+            Self::Transfer { images } => images.iter().try_for_each(|(machine, MachineImage { image, from })| match from {
+                Some(from) => writeln!(out, "  image {image} on {machine}, sent over by {from}"),
+                None => writeln!(out, "  image {image} on {machine}"),
+            }),
+        }
     }
 }
 
@@ -219,13 +231,14 @@ impl fmt::Display for Process {
 
 impl fmt::Display for Service {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, memory, cpus, volume, .. }, bridge, proxy, ready, roles } = self;
+        let Self { instance: Instance { category, shares, hosting, memory, cpus, volume, .. }, major, bridge, proxy, ready, roles } = self;
         write!(out, "({category})")?;
-        self.instance.placed.engine().iter().try_for_each(|engine| write!(out, " {engine}"))?;
+        hosting.engine().iter().try_for_each(|engine| write!(out, " {engine}"))?;
         major.iter().try_for_each(|major| write!(out, " {major}"))?;
         match hosting {
-            Hosting::Machine { on, .. } => on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?,
-            Hosting::Provider(offering) => write!(out, " at {offering}")?,
+            Hosting::Machines { on, .. } if on.is_empty() => {}
+            Hosting::Machines { on, .. } => write!(out, " on {}", on.iter().map(Id::name).format(", "))?,
+            Hosting::Provider { offering, .. } => write!(out, " at {offering}")?,
             Hosting::Unserved(_) => out.write_str(", which no deployment can run")?,
         }
         if !bridge.is_empty() {

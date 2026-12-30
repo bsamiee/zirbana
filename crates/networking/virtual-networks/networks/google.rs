@@ -1,29 +1,37 @@
 use core::future::ready;
+use core::net::{IpAddr, Ipv6Addr};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
-use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringRequest};
-use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
+use google_cloud_compute_v1::model::networks::{self, AddPeeringRequest, RemovePeeringRequest};
+use google_cloud_compute_v1::model::subnetwork::{Ipv6AccessType, StackType};
+use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork, subnetworks};
+use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Location, Native, Path, described, last, region_of, resource_path};
+use zirbana_accounts::google::compute_engine::{Location, Native, Path, current, described, last, region_of, resource_path};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, present};
+use zirbana_accounts::{
+    Discovery, Guarantees, Idempotency, Kind, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier, present, uncontended,
+};
 
 use super::{Claim, NAME, Networks, named};
-use crate::resources::{NatGateway, Network, NetworkCapabilities, NetworkRanges, Occupant, Peering, PeeringRequest, Reach, State, Subnet, SubnetRequest};
+use crate::resources::{Ipv6Access, Ipv6Assignment, Ipv6Ranges, NatGateway, Network, NetworkCapabilities, NetworkRanges, Occupant, Peering, PeeringRequest, Reach, State, Subnet, SubnetRequest};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod firewall;
 mod nat_gateway;
+mod policies;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Google;
+
+const INTERNAL_IPV6: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xFD20, 0, 0, 0, 0, 0, 0, 0)), 20);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -33,7 +41,7 @@ impl Networks for Project {
         Some(match claim {
             Claim::Subnet(range, _) if !range.addr().is_ipv4() || !(4..=29).contains(&range.prefix_len()) => Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29"),
             Claim::Subnet(_, subnet) if subnet.location.is_none() => return region_of(self, &self.location).err()?.refusal(),
-            Claim::NatGateway(range, nat) if nat.size.is_some() || nat.uplink.is_some_and(|uplink| uplink != range) => Refusal::Unsupported("Cloud NAT takes no size and no uplink"),
+            Claim::NatGateway(_, nat) if nat.size.is_some() => Refusal::Unsupported("Cloud NAT takes no size"),
             Claim::Route { destination, via: Some(_), .. } if spec.subnets.keys().any(|range| range.contains(&destination)) =>
                 Refusal::Invalid("a static route cannot lead into a subnet of its network"),
             _ => return None,
@@ -83,14 +91,23 @@ impl Kind<Project> for Network {
     type Native = model::Network;
 
     const ENDPOINT: &'static str = NAME;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
-    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ranges: NetworkRanges::OfSubnets, routes: &[], admits: Reach::Nothing, .. } }
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ranges: NetworkRanges::OfSubnets, ipv6: Some(Ipv6Ranges::Internal { within: INTERNAL_IPV6 }), admits: Reach::Nothing, .. } }
 
-    async fn observe(_: &Project, native: model::Network) -> Result<Observation<Self>, ProviderError> { native.observation(true, Self::default()) }
+    async fn observe(_: &Project, native: model::Network) -> Result<Observation<Self>, ProviderError> {
+        let prefixes = native.internal_ipv_6_range.iter().map(|range| range.parse()).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
+        native.observation(true, Self { prefixes, ..Self::default() })
+    }
 
     async fn create(project: &Project, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        project.insert::<Self, _>(&spec, owner, model::Network::new().set_description(owner).set_auto_create_subnetworks(false)).await
+        let body = model::Network::new().set_description(owner).set_auto_create_subnetworks(false).set_enable_ula_internal_ipv_6(spec.ipv6);
+        project.insert::<Self, _>(&spec, owner, body).await
+    }
+
+    async fn apply(project: &Project, found: &Observation<Self>, _: &&NetworkSpec, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let call = networks::PatchRequest::new().set_network(model::Network::at(project, found)?.name).set_body(model::Network::new().set_enable_ula_internal_ipv_6(true));
+        call.submit(project).await.map(Some)
     }
 }
 
@@ -99,7 +116,7 @@ impl Kind<Project> for Subnet {
     type Native = Subnetwork;
 
     const ENDPOINT: &'static str = NAME;
-    const MARKS: bool = false;
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn id(project: &Project, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         let region = wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?;
@@ -111,12 +128,34 @@ impl Kind<Project> for Subnet {
         let ranges = own.chain(native.secondary_ip_ranges.iter().filter_map(|range| range.ip_cidr_range.as_ref()));
         let prefixes = ranges.map(|range| range.parse()).collect::<Result<BTreeSet<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
         let ready = native.state.as_ref().is_none_or(|state| *state == model::subnetwork::State::Ready);
-        native.observation(ready, Self { network: linked(native.network.as_deref()), prefixes, assigns_ipv6: false, location: last(native.region.as_deref()), default: false })
+        let ipv6 = native.ipv_6_access_type.as_ref().filter(|_| native.stack_type == Some(StackType::Ipv4Ipv6)).and_then(|access| match access {
+            Ipv6AccessType::Internal => Some(Ipv6Access::Internal),
+            Ipv6AccessType::External => Some(Ipv6Access::External),
+            _ => None,
+        });
+        native.observation(ready, Self { network: linked(native.network.as_deref()), prefixes, ipv6, location: last(native.region.as_deref()), default: false })
     }
 
     async fn create(project: &Project, wanted: SubnetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = Subnetwork::new().set_description(owner).set_network(wanted.network).set_ip_cidr_range(wanted.prefix.to_string());
-        project.insert::<Self, _>(&wanted, owner, body).await
+        project.insert::<Self, _>(&wanted, owner, numbered(body, wanted.ipv6)).await
+    }
+
+    async fn apply(project: &Project, found: &Observation<Self>, wanted: &SubnetRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let send = async || {
+            let (path, native) = current::<Subnetwork, _>(project, found).await?;
+            let body = numbered(Subnetwork::new().set_or_clear_fingerprint(native.fingerprint), wanted.ipv6);
+            subnetworks::PatchRequest::new().set_region(path.place.name()).set_subnetwork(path.name).set_body(body).submit(project).await
+        };
+        uncontended(project.limits(), is_stale, send).await.map(Some)
+    }
+}
+
+fn numbered(native: Subnetwork, ipv6: Ipv6Assignment) -> Subnetwork {
+    match ipv6 {
+        Ipv6Assignment::Unmanaged | Ipv6Assignment::Absent => native,
+        Ipv6Assignment::Access(Ipv6Access::Internal) => native.set_stack_type(StackType::Ipv4Ipv6).set_ipv_6_access_type(Ipv6AccessType::Internal),
+        Ipv6Assignment::Access(Ipv6Access::External) => native.set_stack_type(StackType::Ipv4Ipv6).set_ipv_6_access_type(Ipv6AccessType::External),
     }
 }
 
@@ -124,6 +163,8 @@ impl Kind<Project> for Subnet {
 
 #[async_trait]
 impl Supplier<Peering> for Project {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+
     fn list(&self) -> Discovery<'_, Peering> { model::Network::list(self, None).map_ok(|native| stream::iter(peerings(&native).into_iter().map(Ok))).try_flatten().boxed() }
 
     async fn find_order(&self, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Peering>>, ProviderError> {
@@ -139,8 +180,6 @@ impl Supplier<Peering> for Project {
         let call = call.set_body(NetworksAddPeeringRequest::new().set_network_peering(peering));
         Ok(Submission::new(format!("{}/{name}", wanted.network), call.submit(self).await?))
     }
-
-    fn marks(&self) -> bool { false }
 
     async fn apply(&self, _: &Observation<Peering>, _: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
 

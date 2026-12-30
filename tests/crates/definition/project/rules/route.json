@@ -1,0 +1,199 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        { "id": "app:shop", "source": { "node": { "path": "./shop" } }, "processes": { "web": { "port": 3000 }, "work": {} } },
+        { "id": "app:idle", "source": { "files": { "folder": "./idle" } } }
+    ],
+    "environments": [
+        {
+            "id": "environment:production",
+            "apps": ["app:shop"],
+            "zone": { "related": { "cloudflare.zone": { "id": "zone:example.com" } } },
+            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
+            "ingress": { "entrances": "machine:web", "ttl": 300 },
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700 }, { "id": "container:silent", "image": "busybox:1.37.0" }],
+            "routes": [
+                { "related": { "target": "app:shop/process:web" } },
+                { "refused": { "target": "container:search", "path": "/" } },
+                { "related": { "target": "container:search", "path": "/search" } },
+                { "refused": { "target": "container:search", "path": "/%73e%61rch" } },
+                { "target": "container:search", "path": "/search/a/b" },
+                { "target": "container:search", "path": "/search/a%2Fb" },
+                { "target": "container:search", "path": "/", "visibility": "private" },
+                { "related": { "target": "identity" } },
+                { "refused": { "target": "container:search", "subdomain": "auth", "path": "/docs" } },
+                { "target": { "refused": "app:shop/process:work" }, "path": "/work" },
+                { "target": { "refused": "app:idle/process:web" }, "path": "/idle" },
+                { "target": { "refused": "container:silent" }, "path": "/silent" },
+                { "target": { "refused": "container:ghost" }, "path": "/ghost" },
+                { "target": { "refused": "app:shop" }, "path": "/app" },
+                { "target": "container:search", "subdomain": "tunnel", "edge": { "related": { "cloudflare.tunnel": {} } } },
+                { "target": "container:search", "subdomain": "adopted", "edge": { "refused": { "cloudflare.tunnel": { "adopt": "edge", "cache": true } } } },
+                { "target": "container:search", "subdomain": "inner", "visibility": "private", "edge": { "refused": { "cloudflare.tunnel": {} } } },
+                { "target": "container:search", "zone": { "externalZone": { "id": "zone:example.net" } }, "edge": { "refused": { "cloudflare.tunnel": {} } } },
+                { "target": "container:search", "zone": { "aws.route53": { "id": "zone:example.org" } } },
+                { "target": "container:search", "zone": { "google.dns": { "id": "zone:example.edu", "project": "studio", "existing": "edu" } } },
+                { "target": "container:search", "subdomain": "billed", "zone": { "refused": { "cloudflare.zone": { "id": "zone:example.com", "credential": "BILLED" } } } },
+                { "related": { "target": "container:search", "subdomain": "staging", "path": "/old" } },
+                { "related": { "target": "container:search", "subdomain": "*" } }
+            ]
+        },
+        {
+            "id": "environment:staging",
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+            "label": "staging",
+            "machines": [{ "id": "machine:staging", "capacity": { "ssh": { "host": "203.0.113.8" } } }],
+            "ingress": { "entrances": "machine:staging" },
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700 }],
+            "routes": [
+                { "refused": { "target": "app:shop/process:web" } },
+                { "target": "app:shop/process:web", "visibility": "private" },
+                { "related": { "target": "container:search", "subdomain": "auth" } },
+                { "refused": { "target": "identity" } },
+                { "related": { "target": "container:search", "subdomain": "mixed" } },
+                { "refused": { "target": "container:search", "subdomain": "mixed", "path": "/files", "edge": { "cloudflare.tunnel": { "cache": true } } } },
+                { "target": "container:search", "subdomain": "mixed", "visibility": "private" },
+                { "target": "container:search", "subdomain": { "refused": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }
+            ]
+        },
+        {
+            "id": "environment:several",
+            "zone": { "refused": { "externalZone": { "id": "zone:example.app" } } }
+        },
+        {
+            "refused": {
+                "id": "environment:unreached",
+                "zone": { "externalZone": { "id": "zone:example.app" } },
+                "routes": [{ "target": "app:shop/process:web", "subdomain": "shop" }, { "target": "app:idle/process:web", "subdomain": "idle" }]
+            }
+        },
+        {
+            "id": "environment:unlocated",
+            "zone": { "digitalocean.zone": { "id": "zone:example.dev" } },
+            "machines": [{ "id": "machine:named", "capacity": { "ssh": { "host": "box.internal" } } }],
+            "ingress": { "refused": { "entrances": "machine:named" } },
+            "routes": [{ "target": "app:shop/process:web", "visibility": "private" }, { "target": "app:shop/process:web", "subdomain": "shop" }]
+        },
+        {
+            "id": "environment:named",
+            "zone": { "cloudflare.zone": { "id": "zone:example.page" } },
+            "machines": [{ "id": "machine:inner", "capacity": { "ssh": { "host": "inner.internal" } } }],
+            "ingress": { "entrances": "machine:inner" },
+            "routes": [{ "target": "app:shop/process:web", "visibility": "private" }, { "target": "app:shop/process:web", "edge": { "cloudflare.tunnel": {} } }]
+        },
+        {
+            "id": "environment:derived",
+            "apps": ["app:shop"],
+            "zone": { "related": { "externalZone": { "id": "zone:example.info" } } },
+            "machines": [{ "id": "machine:derived", "capacity": { "ssh": { "host": "203.0.113.9" } } }],
+            "ingress": { "entrances": "machine:derived" }
+        },
+        {
+            "id": "environment:doubled",
+            "apps": ["app:shop"],
+            "zone": { "refused": { "externalZone": { "id": "zone:example.info" } } },
+            "machines": [{ "id": "machine:doubled", "capacity": { "ssh": { "host": "203.0.113.10" } } }],
+            "ingress": { "entrances": "machine:doubled" }
+        },
+        {
+            "id": "environment:rivals",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+            "machines": [
+                { "id": "machine:rival", "capacity": { "ssh": { "host": "203.0.113.11" } } },
+                { "id": "machine:spare", "capacity": { "ssh": { "host": "spare.internal" } } },
+                { "id": "machine:quoted", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } }
+            ],
+            "ingress": {
+                "entrances": [{ "related": "machine:rival" }, { "machine": "machine:spare", "addresses": ["203.0.113.12"] }, { "refused": "machine:rival" }, { "refused": "machine:quoted" }],
+                "trustedProxies": ["198.51.100.0/24", { "refused": "203.0.113.7/24" }],
+                "certificates": { "email": "ops@example.com", "challenge": { "refused": "http" } }
+            },
+            "containers": [
+                { "id": "container:search", "image": "busybox:1.37.0", "port": 7700, "env": { "HOST": { "refused": { "output": { "from": "route:*.example.com", "field": "host" } } } } }
+            ],
+            "grants": [{ "from": { "refused": "container:search" }, "to": ["tools/production"] }],
+            "routes": [
+                { "refused": { "related": { "target": "container:search", "subdomain": "*" } } },
+                { "related": { "target": "app:shop/process:web", "subdomain": "named" } },
+                { "target": "identity", "subdomain": { "refused": "*.users" } }
+            ]
+        },
+        {
+            "id": "environment:customers",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.shop" } },
+            "machines": [{ "id": "machine:east", "capacity": { "ssh": { "host": "203.0.113.13" } } }, { "id": "machine:west", "capacity": { "ssh": { "host": "203.0.113.14" } } }],
+            "ingress": { "entrances": ["machine:east", "machine:west"], "certificates": { "email": "ops@example.com" } },
+            "routes": [
+                { "related": { "target": "app:shop/process:web" } },
+                { "target": "app:shop/process:web", "subdomain": "shop", "zone": { "externalZone": { "id": "zone:customer.example" } } }
+            ]
+        },
+        {
+            "id": "environment:inside",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.shop" } },
+            "machines": [{ "id": "machine:inside", "capacity": { "ssh": { "host": "203.0.113.18" } } }],
+            "ingress": { "entrances": "machine:inside" },
+            "routes": [
+                { "refused": { "target": "app:shop/process:web", "visibility": "private" } },
+                { "target": "app:shop/process:web", "subdomain": "shop", "visibility": "private", "zone": { "externalZone": { "id": "zone:customer.example" } } }
+            ]
+        },
+        {
+            "id": "environment:untimed",
+            "apps": ["app:shop"],
+            "zone": { "digitalocean.zone": { "id": "zone:example.work" } },
+            "machines": [{ "id": "machine:untimed", "capacity": { "ssh": { "host": "203.0.113.19" } } }],
+            "ingress": { "refused": { "entrances": "machine:untimed" } },
+            "routes": [{ "target": "app:shop/process:web", "visibility": "private" }]
+        },
+        {
+            "id": "environment:unproven",
+            "apps": ["app:shop"],
+            "zone": { "externalZone": { "id": "zone:example.cafe" } },
+            "machines": [{ "id": "machine:unproven", "capacity": { "ssh": { "host": "203.0.113.15" } } }],
+            "ingress": { "entrances": "machine:unproven", "certificates": { "refused": { "email": "ops@example.com" } } },
+            "routes": [{ "related": { "target": "app:shop/process:web", "subdomain": "*" } }]
+        },
+        {
+            "id": "environment:unwritable",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.bar" } },
+            "machines": [{ "id": "machine:unwritable", "capacity": { "ssh": { "host": "203.0.113.16" } } }],
+            "ingress": { "entrances": "machine:unwritable", "certificates": { "email": "ops@example.com", "challenge": { "refused": { "externalZone": { "id": "zone:example.pub" } } } } }
+        },
+        {
+            "id": "environment:asked",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.club" } },
+            "machines": [{ "id": "machine:asked", "capacity": { "ssh": { "host": "203.0.113.17" } } }],
+            "ingress": { "entrances": "machine:asked", "certificates": { "email": "ops@example.com", "challenge": { "refused": "http" } } },
+            "routes": [{ "related": { "target": "app:shop/process:web", "subdomain": "*.eu" } }]
+        },
+        {
+            "id": "environment:clustered",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.cloud" } },
+            "clusters": [{ "id": "cluster:main", "distribution": { "kubernetes": {} } }],
+            "ingress": {
+                "entrances": [
+                    { "related": { "cluster": "cluster:main", "name": "public", "listener": "https" } },
+                    { "cluster": "cluster:main", "name": "public", "listener": "http", "namespace": "gateways" },
+                    { "refused": { "cluster": "cluster:main", "name": "public", "listener": "https" } },
+                    { "cluster": { "refused": "cluster:ghost" }, "name": "public", "listener": "https" }
+                ],
+                "certificates": { "refused": { "email": "ops@example.com" } },
+                "trustedProxies": { "refused": ["198.51.100.0/24"] }
+            },
+            "routes": [
+                { "target": "app:shop/process:web" },
+                { "target": "app:shop/process:web", "subdomain": "inside", "visibility": { "refused": "private" } },
+                { "target": "app:shop/process:web", "subdomain": "tunnel", "edge": { "refused": { "cloudflare.tunnel": {} } } }
+            ]
+        },
+        { "id": "environment:bare", "routes": [{ "refused": { "target": "app:shop/process:web" } }] }
+    ]
+}

@@ -29,6 +29,8 @@ fn is_tree(path: &[Segment]) -> bool {
     }
 }
 
+fn steps_into_message(path: &[Segment]) -> usize { path.iter().skip_while(|part| !matches!(part, Segment::Key(key) if key == "message")).count() }
+
 fn is_record(value: &Value) -> bool { value.as_object().is_some_and(|fields| !fields.keys().any(|key| is_entry(key))) }
 
 fn assert_refused_at(document: &Value, places: &Places, sources: &SourceMap, path: &Pointer, invalid: &Value) -> Result<(), Box<dyn Error>> {
@@ -98,7 +100,7 @@ fn invalid_types_and_unknown_fields_point_to_their_record() -> Result<(), Box<dy
     for document in documents(false) {
         let (stated, places) = Places::of(&document);
         let sources = places.map()?;
-        for path in places.iter() {
+        for path in places.iter().filter(|path| steps_into_message(&path.0) <= 1) {
             let value = field(&stated, &path.0).ok_or("missing document field")?;
             let option = path.0.iter().map(|part| match part {
                 Segment::Key(key) if !is_entry(key) => Some(key.clone()),
@@ -106,7 +108,8 @@ fn invalid_types_and_unknown_fields_point_to_their_record() -> Result<(), Box<dy
             });
             if seen.insert((option.collect_vec(), value.is_string())) {
                 let nul = value.as_str().map(|text| Value::String(format!("{text}\0")));
-                let extra = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
+                let record = value.as_object().filter(|_| is_record(value) && steps_into_message(&path.0) == 0);
+                let extra = record.map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
                 let mistyped = if is_tree(&path.0) { json!([]) } else { json!(-0.5) };
                 let invalid = [Some(mistyped), value.is_object().then(|| json!([])), nul, extra];
                 invalid.iter().flatten().try_for_each(|wrong| assert_refused_at(&stated, &places, &sources, path, wrong))?;
@@ -125,6 +128,15 @@ fn excluded_values_fail_at_the_field_that_accepts_the_example() -> Result<(), Bo
 }
 
 // --- [DECODING]
+
+#[test]
+fn the_schema_of_a_message_keeps_keywords_that_only_its_tool_knows() -> Result<(), Box<dyn Error>> {
+    let message = json!({ "type": "object", "x-table": "orders" });
+    let app = json!({ "id": "app:shop", "source": { "node": { "path": "shop" } }, "resources": { "sent": { "queue": { "message": message } } } });
+    let document = Document::decode(json!({ "schema": Version::VERSION, "backend": "studio", "apps": [app] }).to_string().as_bytes())?;
+    assert_eq!(serde_json::to_value(&document)?.pointer("/apps/0/resources/sent/queue/message"), Some(&message));
+    Ok(())
+}
 
 #[test]
 fn a_second_document_is_a_syntax_error_at_the_root() -> Result<(), Box<dyn Error>> {
@@ -185,66 +197,37 @@ fn invalid_numbers_report_the_received_integer_and_allowed_range(#[case] stated:
 #[case::fields_of_a_record_in_order(r#""apps":[{"id":"app:web","source":{"node":["./web"]}}]"#, json!(["apps", 0, "source", "node"]))]
 #[case::kind_without_options(r#""state":"aws.s3""#, json!(["state", "aws.s3"]))]
 #[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, json!(["state"]))]
-#[case::message_keyword_no_type_states(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{"id":{"type":"string","pattern":"^a"}}}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message", "properties", "id", "pattern"]), &["pattern", "type"]
+#[case::message_no_payload_can_be(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":false}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["true"]
 )]
-#[case::message_of_any_value(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"properties":{"id":{}}}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message", "properties", "id"]), &["type", "anyOf"]
+#[case::message_of_another_draft(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"$schema":"http://json-schema.org/draft-07/schema#","type":"string"}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["#/$schema", "$schema"]
 )]
-#[case::message_of_any_fields(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object"}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["properties", "additionalProperties"]
+#[case::message_with_a_part_of_another_draft(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"properties":{"id":{"$id":"id.json","$schema":"http://json-schema.org/draft-07/schema#","type":"string"}}}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["json-schema:///id.json#", "$schema"]
 )]
-#[case::message_of_two_types(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"string","items":{"type":"string"}}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["type"]
-)]
-#[case::message_whose_type_excludes_its_values(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"integer","enum":["open"]}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["type"]
-)]
-#[case::message_without_a_required_field(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{},"required":["id"]}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["required", "properties"]
-)]
-#[case::message_of_a_definition_it_lacks(
-    r##""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"$defs":{"Item":{"type":"string"}},"type":"array","items":{"$ref":"#/$defs/Line"}}}}}}]"##,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["Line", "$defs"]
+#[case::message_type_the_draft_lacks(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{"id":{"type":"text"}}}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["#/properties/id/type"]
 )]
 #[case::message_that_stands_for_itself(
     r##""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"$defs":{"Line":{"anyOf":[{"type":"null"},{"$ref":"#"}]}},"$ref":"#/$defs/Line"}}}}}]"##,
-    json!(["apps", 0, "resources", "sent", "queue", "message"])
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &[]
 )]
 #[case::message_reference_to_another_document(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"array","items":{"$ref":"line.json"}}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message", "items", "$ref"]), &["#", "line.json"]
-)]
-#[case::message_definitions_out_of_reach(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"array","items":{"$defs":{"Line":{"type":"string"}},"type":"string"}}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message", "items"]), &["$defs"]
-)]
-#[case::message_whose_type_has_no_fields(
-    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"string","additionalProperties":false}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["type"]
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &[]
 )]
 #[case::unknown_word(r#""state":"aws.s4""#, json!(["state"]), &["aws.s4", "aws.s3"])]
 #[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, json!(["state"]), &["aws.s3"])]
 #[case::option_twice(r#""local":{"postgres":{"jit":true,"jit":false}}"#, json!(["local", "postgres"]), &["jit"])]
-#[case::text_with_nul(r#""registry":"hush\u0000""#, json!(["registry"]))]
 #[case::login_in_a_repository(r#""registry":"studio:hush@registry.internal/shop""#, json!(["registry"]))]
-#[case::password_that_breaks_an_address(
-    r#""state":{"postgresStore":{"url":"postgresql://studio:hush/x@state.internal/studio"}}"#,
-    json!(["state", "postgresStore", "url"])
-)]
 #[case::secret_in_place_of_its_reference(
     r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#,
     json!(["apps", 0, "settings", "stripeKey"]), &[], Some("secret")
-)]
-#[case::variable_no_process_can_hold(
-    r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#,
-    json!(["local", "containers", 0, "env", "TOKEN"])
 )]
 #[case::login_in_a_host(
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#,

@@ -1,0 +1,42 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "environments": [
+        {
+            "id": "environment:production",
+            "mesh": { "wireguard.network": { "range": "10.77.0.0/24" } },
+            "machines": [
+                { "id": "machine:web", "capacity": { "ssh": { "host": "web.internal" } } },
+                { "id": "machine:spare", "capacity": { "ssh": { "host": "spare.internal" } } },
+                { "id": "machine:quoted", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } }
+            ],
+            "networks": [{ "id": "network:main", "blocks": [{ "related": "10.42.64.0/20" }] }],
+            "clusters": [
+                {
+                    "id": "cluster:main",
+                    "distribution": {
+                        "k3s": {
+                            "version": "v1.37.4+k3s1",
+                            "servers": { "refused": [{ "related": "machine:web" }, { "refused": "machine:ghost" }] },
+                            "pods": { "refused": "10.42.0.0/16" },
+                            "services": { "refused": { "refused": "10.77.0.7/16" } }
+                        }
+                    }
+                },
+                {
+                    "id": "cluster:spare",
+                    "distribution": {
+                        "k3s": {
+                            "version": "v1.37.4+k3s1",
+                            "servers": ["machine:spare"],
+                            "agents": [{ "refused": "machine:web" }, { "refused": "machine:quoted" }],
+                            "pods": "10.44.0.0/16",
+                            "services": { "refused": "10.44.128.0/17" }
+                        }
+                    }
+                },
+                { "id": "cluster:team", "distribution": { "kubernetes": { "egress": ["198.51.100.0/24", { "refused": "203.0.113.7/24" }] } } }
+            ]
+        }
+    ]
+}

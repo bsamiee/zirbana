@@ -14,22 +14,22 @@ use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, LOG_IOSTREAM, LOG_RECORD_UID, PROCESS_PID};
 use tokio_util::sync::CancellationToken;
-use zirbana::daemon::MONITOR;
+use zirbana::daemon::HostDuty;
 use zirbana::quantities::Duration;
-use zirbana_docker::{Label, Project};
+use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{LogEntry, LogItem, LogQuery, LogSource, LogStart, ServiceId, ServiceManager, Severity};
 use zirbana_telemetry::ServiceIdentity;
-use zirbana_telemetry::receive::Limits;
+use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{OutputStream, log_record, output_record};
 use zirbana_telemetry::storage::JournalEntry;
 
 use crate::DeploymentError;
-use crate::host::ownership::WorkloadLabel;
+use crate::host::ownership::journal_labels;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::observation::metrics::Daemons;
-use crate::observation::{Recorder, workload};
+use crate::observation::{Recorder, container_name, workload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,7 +59,7 @@ impl Collector<'_> {
             if let Err(unrecorded) = self.record(journal, &[lost], now).await {
                 tracing::warn!(error = %Report::new(unrecorded), cause = %error, "Could not retain journal failure");
             }
-            let Some(()) = stop.run_until_cancelled(tokio::time::sleep(Limits::default().delivery_interval)).await else { break };
+            let Some(()) = stop.run_until_cancelled(tokio::time::sleep(Forwarding::INTERVAL)).await else { break };
         }
     }
 
@@ -82,8 +82,8 @@ impl Collector<'_> {
     }
 
     async fn record(&self, journal: Journal, entries: &[JournalEntry], received: Timestamp) -> Result<(), DeploymentError> {
-        let Recorder { store, destination } = self.recorder;
-        Ok(store.record_journal(journal.into(), entries, received, destination.as_slice(), |error| self.failure(journal, received, error)).await?)
+        let Recorder { store, destinations } = self.recorder;
+        Ok(store.record_journal(journal.into(), entries, received, destinations, |error| self.failure(journal, received, error)).await?)
     }
 
     // --- [RECORDS]
@@ -129,7 +129,7 @@ impl Collector<'_> {
         ];
         let attributes = attributes.into_iter().filter_map(|(key, value)| Some(KeyValue::new(key, value?.to_owned())));
         let record = LogRecord { attributes: record.attributes.into_iter().chain(Attributes::from(attributes).0).collect(), ..record };
-        (workload(self.identity, component.as_ref(), name.or_else(|| field("CONTAINER_NAME")), release), record)
+        (workload(self.identity, component.as_ref(), container_name(component.as_ref(), name, field("CONTAINER_NAME")), release), record)
     }
 
     fn service(&self, entry: &LogEntry, at: Timestamp) -> Option<(ServiceIdentity, LogRecord)> {
@@ -161,17 +161,12 @@ impl Collector<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn labels(project: &Project) -> [String; 3] {
-    let namespace = &project.namespace;
-    [namespace.key(Label::Name), namespace.key(WorkloadLabel::Component), namespace.key(WorkloadLabel::Release)]
-}
-
 pub(super) async fn collect(project: &Project, identity: &ServiceIdentity, daemons: &Daemons, recorder: Recorder<'_>, age: Duration, stop: &CancellationToken) {
     let prefix = service_prefix(project);
-    let monitor = ServiceId::new(format!("{prefix}{MONITOR}"), Scope::System);
+    let monitor = ServiceId::new(format!("{prefix}{}", HostDuty::Monitor), Scope::System);
     let services = LogSource::Services { ids: NEVec::from((monitor, daemons.services.iter().cloned().collect())), login: daemons.login.clone() };
     let containers = LogSource::Matches(NEVec::new(("CONTAINER_TAG".to_owned(), format!("{}.{project}", project.namespace))));
-    let labels = labels(project).map(|label| label.replace(|character: char| !character.is_ascii_alphanumeric(), "_").to_ascii_uppercase());
-    let collector = Collector { identity, recorder, manager: manager(Machine::Local, &daemons.home), prefix, labels, age };
+    let labels = journal_labels(project).map(|label| label.replace(|character: char| !character.is_ascii_alphanumeric(), "_").to_ascii_uppercase());
+    let collector = Collector { identity, recorder, manager: manager(Machine::LOCAL, &daemons.home), prefix, labels, age };
     Box::pin(join(collector.collect(Journal::Containers, containers, stop), collector.collect(Journal::Services, services, stop))).await;
 }

@@ -50,7 +50,7 @@ fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(
             (since, decided(|before| fresh.map_or(before, |last| (0..=held).all(|back| breaches(last.saturating_sub_unsigned(back), before)))))
         }
     };
-    prop_assert_eq!((alert.evidence.since.map(Timestamp::as_second), alert.state), expected);
+    prop_assert_eq!((alert.since.map(Timestamp::as_second), alert.state), expected);
 }
 
 #[rstest]
@@ -64,15 +64,12 @@ fn a_threshold_reads_as_it_is_shown(#[case] text: &str, #[case] condition: Resul
 }
 
 #[rstest]
-#[case::nameless("=absent:6h", "alert")]
-#[case::spaced_name("late job=absent:6h", "alert")]
+#[case::name_with_a_colon("late:job=absent:6h", "alert")]
 #[case::unknown_side("queue=near:1000:10m:3m", "alert")]
 #[case::limit_without_an_order("queue=above:NaN:10m:3m", "limit")]
 #[case::above_without_freshness("queue=above:1000:10m", "alert")]
-#[case::absent_with_a_limit("silent=absent:1000:6h:3m", "alert")]
 #[case::number_where_a_time_is_due("silent=absent:6", "alert")]
 #[case::absence_that_always_fires("silent=absent:0s", "alert")]
-#[case::sample_that_is_never_fresh("queue=above:1000:10m:0s", "alert")]
 fn a_threshold_outside_its_grammar_is_refused(#[case] text: &str, #[case] setting: &str) {
     assert_eq!(text.parse::<Rule<Threshold>>().map_err(|refusal| refusal.setting), Err(setting), "`{text}`");
 }

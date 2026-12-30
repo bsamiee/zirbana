@@ -2,9 +2,9 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Owner, Provider, ProviderError, cloudflare::Client};
+use zirbana_accounts::{Owner, ProviderError, cloudflare::Client};
 
-use crate::hostnames::hostname;
+use crate::hostnames::Hostname;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -23,12 +23,12 @@ impl CacheRules {
     pub const fn new(client: Client, zone: String) -> Self { Self { client, zone } }
 
     pub async fn respect_origin(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
-        let host = hostname(host, Provider::Cloudflare)?;
+        let host = Hostname::parse(host)?.to_string();
         reconcile(async || self.publish(&host, owner).await).await
     }
 
     pub async fn withdraw(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
-        let reference = reference(&hostname(host, Provider::Cloudflare)?, owner);
+        let reference = reference(Hostname::parse(host)?.as_ref(), owner);
         let remove = async || match self.ruleset().await?.as_ref() {
             Some(set) if let Some((current, _)) = set.find(&reference) => self.client.delete(["zones", &self.zone, "rulesets", &set.id, "rules", &current.id]).await,
             _ => Ok(()),

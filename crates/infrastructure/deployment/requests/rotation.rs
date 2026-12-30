@@ -4,10 +4,11 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::Address;
 
-use super::{Reply, declared, report_variants};
+use super::{Answered, Operation, Reply, Single, declared, operations, report_variants};
 use crate::DeploymentError;
 use crate::errors::refused;
 use crate::host::{Host, Run};
+use crate::state::work::rotation::Direction;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,24 +33,33 @@ pub struct Rotate {
     pub withdraw: bool,
 }
 
+impl Operation for Rotate {
+    type Answer<'answer> = Single<RotateReport<'answer>>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { environment, addresses, id, apply, interrupt, withdraw } = self;
+        declared(lifetime, host, Some(&environment), async |run, document| {
+            let requested = Requested { addresses: addresses.into_iter().collect(), id, interrupt, withdraw };
+            if !apply {
+                let plan = Box::pin(crate::rotation::plan(run, document, host, &environment, requested)).await?;
+                let sent = reply.send(&RotateReport::Plan(&plan));
+                return Answered::with(sent, plan.failures());
+            }
+            let (rotation, failure) = Box::pin(crate::rotation::rotate(run, document, host, &environment, requested)).await?;
+            let sent = reply.send(&RotateReport::Rotated(&rotation));
+            let unsupported = rotation.unsupported.iter().filter(|_| rotation.phase.direction() == Direction::Forward).map(|(address, reason)| refused(address, reason.as_str()));
+            Answered::with(sent, failure.into_iter().chain(unsupported))
+        })
+        .await
+    }
+}
+
 report_variants!(RotateReport { Plan(Plan), Rotated(Rotated) });
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub(super) async fn rotate(Rotate { environment, addresses, id, apply, interrupt, withdraw }: Rotate, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Rotate>) -> Result<(), DeploymentError> {
-    declared(lifetime, host, Some(&environment), async |run, document| {
-        let requested = Requested { addresses: addresses.into_iter().collect(), id, interrupt, withdraw };
-        if !apply {
-            let plan = Box::pin(crate::rotation::plan(run, document, host, &environment, requested)).await?;
-            let sent = reply.send(&RotateReport::Plan(&plan)).err();
-            return DeploymentError::all(sent.into_iter().chain(plan.failures()));
-        }
-        let (rotation, failure) = Box::pin(crate::rotation::rotate(run, document, host, &environment, requested)).await?;
-        let sent = reply.send(&RotateReport::Rotated(&rotation)).err();
-        let unsupported = rotation.unsupported.iter().map(|(address, reason)| refused(address, reason.as_str()));
-        DeploymentError::all(sent.into_iter().chain(failure).chain(unsupported))
-    })
-    .await
+operations! {
+    rotate: Change Rotate, "Show which programs new credentials replace, or issue them and retire the former ones";
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

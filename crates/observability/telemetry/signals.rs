@@ -10,7 +10,7 @@ use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics, ScopeMetr
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use opentelemetry_proto::transform::common::tonic::Attributes;
-use opentelemetry_semantic_conventions::SCHEMA_URL;
+use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::Protocol;
@@ -22,6 +22,10 @@ pub(crate) mod attributes;
 mod logs;
 #[cfg(feature = "storage")]
 pub(crate) mod stack_traces;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.46.0";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,8 +57,8 @@ pub(crate) trait Grouped {
     fn retain(&mut self, keep: &mut dyn FnMut(&mut Self::Record) -> bool);
 }
 
-macro_rules! grouped {
-    ($($request:ident { $groups:ident: { $scopes:ident: { $records:ident: $record:ident } } })+) => {$(
+macro_rules! batches {
+    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } } }))+) => {$(
         impl Grouped for $request {
             type Record = $record;
 
@@ -76,25 +80,31 @@ macro_rules! grouped {
                 });
             }
         }
+
+        impl FromIterator<$group> for Batch {
+            fn from_iter<I: IntoIterator<Item = $group>>(resources: I) -> Self { Self::$signal($request { $groups: resources.into_iter().collect() }) }
+        }
+
+        impl Batch {
+            pub fn $records(&self) -> impl Iterator<Item = (&[KeyValue], &$record)> {
+                let request = if let Self::$signal(request) = self { Some(request) } else { None };
+                request.into_iter().flat_map(Grouped::records)
+            }
+        }
+
+        #[must_use]
+        pub fn $groups(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, $records: Vec<$record>) -> $group {
+            let resource = Resource { attributes: Attributes::from(attributes).0, ..Resource::default() };
+            let scope = $scope { scope: Some(instrumentation_scope()), $records, schema_url: SCHEMA_URL.to_owned() };
+            $group { resource: Some(resource), $scopes: vec![scope], schema_url: SCHEMA_URL.to_owned() }
+        }
     )+};
 }
 
-grouped! {
-    ExportMetricsServiceRequest { resource_metrics: { scope_metrics: { metrics: Metric } } }
-    ExportLogsServiceRequest { resource_logs: { scope_logs: { log_records: LogRecord } } }
-    ExportTraceServiceRequest { resource_spans: { scope_spans: { spans: Span } } }
-}
-
-impl FromIterator<ResourceMetrics> for Batch {
-    fn from_iter<I: IntoIterator<Item = ResourceMetrics>>(resources: I) -> Self { Self::Metrics(ExportMetricsServiceRequest { resource_metrics: resources.into_iter().collect() }) }
-}
-
-impl FromIterator<ResourceLogs> for Batch {
-    fn from_iter<I: IntoIterator<Item = ResourceLogs>>(resources: I) -> Self { Self::Logs(ExportLogsServiceRequest { resource_logs: resources.into_iter().collect() }) }
-}
-
-impl FromIterator<ResourceSpans> for Batch {
-    fn from_iter<I: IntoIterator<Item = ResourceSpans>>(resources: I) -> Self { Self::Traces(ExportTraceServiceRequest { resource_spans: resources.into_iter().collect() }) }
+batches! {
+    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } } })
+    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } } })
+    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } } })
 }
 
 impl Batch {
@@ -119,6 +129,15 @@ impl Batch {
         }
     }
 
+    #[must_use]
+    pub fn to_protobuf(&self) -> Vec<u8> {
+        match self {
+            Self::Metrics(request) => request.encode_to_vec(),
+            Self::Logs(request) => request.encode_to_vec(),
+            Self::Traces(request) => request.encode_to_vec(),
+        }
+    }
+
     // --- [RECORDS]
 
     #[must_use]
@@ -130,30 +149,6 @@ impl Batch {
         }
     }
 
-    pub fn metrics(&self) -> impl Iterator<Item = (&[KeyValue], &Metric)> {
-        let request = match self {
-            Self::Metrics(request) => Some(request),
-            Self::Logs(_) | Self::Traces(_) => None,
-        };
-        request.into_iter().flat_map(Grouped::records)
-    }
-
-    pub fn log_records(&self) -> impl Iterator<Item = (&[KeyValue], &LogRecord)> {
-        let request = match self {
-            Self::Logs(request) => Some(request),
-            Self::Metrics(_) | Self::Traces(_) => None,
-        };
-        request.into_iter().flat_map(Grouped::records)
-    }
-
-    pub fn spans(&self) -> impl Iterator<Item = (&[KeyValue], &Span)> {
-        let request = match self {
-            Self::Traces(request) => Some(request),
-            Self::Metrics(_) | Self::Logs(_) => None,
-        };
-        request.into_iter().flat_map(Grouped::records)
-    }
-
     #[must_use]
     pub fn record_count(&self) -> usize { self.metrics().flat_map(|(_, metric)| points(metric)).count() + self.log_records().count() + self.spans().count() }
 
@@ -162,28 +157,6 @@ impl Batch {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [RESOURCES]
-
-#[must_use]
-pub fn resource_metrics(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, metrics: Vec<Metric>) -> ResourceMetrics {
-    let scope = ScopeMetrics { scope: Some(instrumentation_scope()), metrics, schema_url: SCHEMA_URL.to_owned() };
-    ResourceMetrics { resource: Some(resource(attributes)), scope_metrics: vec![scope], schema_url: SCHEMA_URL.to_owned() }
-}
-
-#[must_use]
-pub fn resource_logs(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, log_records: Vec<LogRecord>) -> ResourceLogs {
-    let scope = ScopeLogs { scope: Some(instrumentation_scope()), log_records, schema_url: SCHEMA_URL.to_owned() };
-    ResourceLogs { resource: Some(resource(attributes)), scope_logs: vec![scope], schema_url: SCHEMA_URL.to_owned() }
-}
-
-#[must_use]
-pub fn resource_spans(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, spans: Vec<Span>) -> ResourceSpans {
-    let scope = ScopeSpans { scope: Some(instrumentation_scope()), spans, schema_url: SCHEMA_URL.to_owned() };
-    ResourceSpans { resource: Some(resource(attributes)), scope_spans: vec![scope], schema_url: SCHEMA_URL.to_owned() }
-}
-
-fn resource(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> Resource { Resource { attributes: Attributes::from(attributes).0, ..Resource::default() } }
 
 pub(crate) fn instrumentation_scope() -> InstrumentationScope {
     InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }

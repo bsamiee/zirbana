@@ -2,19 +2,19 @@
 
 #![cfg_attr(rustfmt, rustfmt::skip)]
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-crate::declaration::handle! {
-    /// NetBird network that already connects the machines.
-    Network = crate::declaration::Kind { builder: "network", tag: Some("netbird.network"), identity: None, shared: None, segment: None, child: None };
-}
-
-impl Network {
-    pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", crate::declaration::Content::text(credential))) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-/// NetBird network that already connects the machines.
-#[track_caller]
-pub fn network(endpoint: impl Into<String>) -> Network { Network(crate::declaration::Declaration::new(&Network::KIND).with("endpoint", crate::declaration::Content::text(endpoint))) }
+crate::declaration::handle! {
+    /// NetBird network, hosted or on your own server.
+    pub fn network(
+        /// Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.
+        endpoint: String,
+    ) -> Network {
+        kind { tag: "netbird.network" }
+        options {
+            credential: String;
+            /// Names of the groups that machines join. Policies of the network admit these groups.
+            groups: [String];
+        }
+    }
+}

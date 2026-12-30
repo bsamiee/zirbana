@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{Metadata, Permissions};
 use std::hash::RandomState;
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{self, Path, PathBuf};
 
@@ -122,6 +122,12 @@ impl Batch {
     pub fn placements(self, changed: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> { self.steps.into_iter().filter(|step| changed.contains(step.outermost())).map(|step| step.placement).collect() }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Occupied {
+    Refuse,
+    Exchange,
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Exchange,
@@ -179,10 +185,8 @@ impl Staged<'_> {
         let Self { path, content, temporary } = self;
         let has_group = !matches!(content, Content::File { owner: None, .. });
         let attributes = |file: &Metadata| (file.len(), file.mode(), file.uid(), has_group.then(|| file.gid()));
-        let bytes = |file: &Path| fs_err::File::open(file).map(|file| BufReader::new(file).bytes().map(Result::ok));
-        let has_same_bytes = || bytes(temporary).is_ok_and(|left| bytes(path).is_ok_and(|right| left.eq(right)));
         let is_linked = (staged.dev(), staged.ino()) == (current.dev(), current.ino());
-        let is_same_file = is_linked || staged.is_file() && attributes(staged) == attributes(current) && has_same_bytes();
+        let is_same_file = is_linked || staged.is_file() && attributes(staged) == attributes(current) && has_same_bytes(temporary, path)?;
         Ok(is_same_file || staged.is_symlink() && current.is_symlink() && fs_err::read_link(temporary)? == fs_err::read_link(path)?)
     }
 
@@ -210,6 +214,25 @@ fn replacement_error<E: Into<io::Error>>(path: &Path) -> impl FnOnce(E) -> io::E
     move |source| {
         let source = source.into();
         io::Error::new(source.kind(), format!("could not replace `{}`: {source}", path.display()))
+    }
+}
+
+fn has_same_bytes(staged: &Path, current: &Path) -> io::Result<bool> {
+    let open = |path: &Path| match fs_err::File::open(path) {
+        Err(unreadable) if unreadable.kind() == ErrorKind::PermissionDenied => Ok(None),
+        file => file.map(BufReader::new).map(Some),
+    };
+    let Some((mut staged, mut current)) = open(staged)?.zip(open(current)?) else { return Ok(false) };
+    loop {
+        let (left, right) = (staged.fill_buf()?, current.fill_buf()?);
+        match left.len().min(right.len()) {
+            0 => break Ok(left.len() == right.len()),
+            length if left.get(..length) == right.get(..length) => {
+                staged.consume(length);
+                current.consume(length);
+            }
+            _ => break Ok(false),
+        }
     }
 }
 
@@ -256,7 +279,7 @@ pub fn place(placements: impl IntoIterator<Item: Into<Placement>>) -> io::Result
     Ok(batch.placements(&changed))
 }
 
-pub(super) fn exchange(staged: &Path, path: &Path) -> io::Result<()> { renameat_with(CWD, staged, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path)) }
+fn exchange(staged: &Path, path: &Path) -> io::Result<()> { renameat_with(CWD, staged, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path)) }
 
 fn copy_entry(source: &Path, metadata: &Metadata, destination: &Path, batch: &str) -> io::Result<()> {
     let finish = || preserve_owner(destination, metadata).and_then(|()| fs_err::set_permissions(destination, metadata.permissions())).and_then(|()| sync(destination));
@@ -269,9 +292,12 @@ fn copy_entry(source: &Path, metadata: &Metadata, destination: &Path, batch: &st
             entries.try_for_each(|entry| entry.and_then(|entry| copy_entry(&entry.path(), &entry.metadata()?, &destination.join(entry.file_name()), batch)))?;
             finish()
         }
+        kind if kind.is_file() => match fs_err::hard_link(source, destination) {
+            Ok(()) => sync(destination),
+            Err(_) => fs_err::copy(source, destination).and_then(|_| finish()),
+        },
         _ if fs_err::hard_link(source, destination).is_ok() => Ok(()),
         kind if kind.is_symlink() => symlink(fs_err::read_link(source)?, destination),
-        kind if kind.is_file() => fs_err::copy(source, destination).and_then(|_| finish()),
         _ => Err(ErrorKind::Unsupported).map_err(replacement_error(source)),
     }
 }
@@ -291,6 +317,34 @@ pub fn create_folder(folder: &Path) -> io::Result<()> {
     let missing = folder.ancestors().take_while(|ancestor| !fs_err::exists(ancestor).unwrap_or(false)).count();
     fs_err::create_dir_all(&folder)?;
     folder.ancestors().skip(1).take(missing).try_for_each(sync)
+}
+
+pub fn rename(from: &Path, to: &Path, occupied: Occupied) -> io::Result<()> { sync_folder(from).and_then(|()| move_synced(from, to, occupied)) }
+
+pub(super) fn move_synced(from: &Path, to: &Path, occupied: Occupied) -> io::Result<()> {
+    let (from, to) = (path::absolute(from)?, prepare_parent(to)?);
+    match (occupied, existing(fs_err::symlink_metadata(&to))?) {
+        (Occupied::Refuse, Some(_)) => Err(ErrorKind::AlreadyExists).map_err(replacement_error(&to)),
+        (Occupied::Exchange, Some(_)) => exchange(&from, &to),
+        (Occupied::Refuse | Occupied::Exchange, None) => fs_err::rename(&from, &to).map_err(|refused| match refused.kind() {
+            ErrorKind::DirectoryNotEmpty => io::Error::new(ErrorKind::AlreadyExists, refused),
+            _ => refused,
+        }),
+    }?;
+    sync(parent(&to)).and_then(|()| sync(parent(&from)))
+}
+
+pub(super) fn sync_folder(folder: &Path) -> io::Result<()> {
+    let sync_entry = |entry: io::Result<fs_err::DirEntry>| {
+        let entry = entry?;
+        match entry.file_type()? {
+            kind if kind.is_dir() => sync_folder(&entry.path()),
+            kind if kind.is_file() => sync(&entry.path()),
+            _ => Ok(()),
+        }
+    };
+    fs_err::read_dir(folder)?.try_for_each(sync_entry)?;
+    sync(folder)
 }
 
 pub(super) fn prepare_parent(file: &Path) -> io::Result<PathBuf> {

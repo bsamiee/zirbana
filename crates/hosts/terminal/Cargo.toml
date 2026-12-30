@@ -22,7 +22,7 @@ required-features = ["status-lines"]
 [features]
 schema = ["serde", "dep:schemars"]
 serde = ["dep:serde"]
-program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
+program = ["dep:clap", "clap/error-context", "clap/std", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
 status-lines = ["dep:bytesize", "dep:jiff", "dep:unicode-truncate", "dep:unicode-width", "dep:vte"]
 
 [dependencies]
@@ -31,12 +31,11 @@ clap = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "display"] }
 jiff = { workspace = true, features = ["std"], optional = true }
 libc.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "pipe", "process", "pty", "termios"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "pty", "termios"] }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde = { workspace = true, optional = true }
 shlex.workspace = true
 sysexits = { workspace = true, optional = true }
-tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
 tokio-util.workspace = true
@@ -46,12 +45,19 @@ unicode-truncate = { workspace = true, features = ["std"], optional = true }
 unicode-width = { workspace = true, optional = true }
 vte = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["stdio", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile.workspace = true
+
 [dev-dependencies]
 fs-err.workspace = true
 futures.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 temp-env = { workspace = true, features = ["async_closure"] }
+tempfile.workspace = true
 vt100.workspace = true
 
 [lints]

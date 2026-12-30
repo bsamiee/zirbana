@@ -1,12 +1,15 @@
+use core::iter;
+
 use itertools::Itertools;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
 use zirbana_accounts::{Declaration, Holder, Identity, ObjectReference, Records, Refusal, Survey, SyncStatus};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, online, swept};
-use zirbana_compute::disks::Attachment;
+use zirbana_compute::addresses::Address;
+use zirbana_compute::attachments::Attachment;
 use zirbana_compute::inventory::{AttachmentDeclaration, Compute, Declared, Inventory};
-use zirbana_compute::machines::{Change, Size};
+use zirbana_compute::machines::{Change, Machine, Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,7 +22,7 @@ struct SurveySummary {
 
 impl SurveySummary {
     fn new<T>(survey: Survey<T>) -> Self {
-        let rows = survey.resources.into_iter().map(|held| (held.found.identity.id, held.holder, held.declared));
+        let rows = survey.resources.into_iter().map(|resource| (resource.found.identity.id, resource.holder, resource.declared));
         Self { resources: rows.sorted_by(|(left, ..), (right, ..)| left.cmp(right)).collect(), absent: survey.absent, unread: survey.failures.len() }
     }
 }
@@ -45,17 +48,19 @@ fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
 }
 
 async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
-    let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1", None), ("2001:db8::1", "2001:db8::1@2025-06-01T00:00:00Z", None)];
-    let objects = recorded.map(|(id, immutable, owner)| ObjectReference { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, account: None, scope: None });
+    let identity = |id: &str, immutable: &str| Identity { id: id.to_owned(), immutable: immutable.to_owned() };
+    let addresses = [("192.0.2.1", "192.0.2.1"), ("2001:db8::1", "2001:db8::1@2025-06-01T00:00:00Z")];
+    let addresses = addresses.map(|(id, immutable)| ObjectReference::new::<Address>(identity(id, immutable), None));
+    let objects = iter::once(ObjectReference::new::<Machine>(identity("1", "1"), Some(Uuid::from_u128(1)))).chain(addresses).collect();
     let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), .. });
-    let wanted = Declared {
+    let declared = Declared {
         machines: ["4", "5"].map(|id| Declaration::new(id, [Change::Resize(&size)])).into(),
         disks: vec![(AttachmentDeclaration { id: "data", attachment: Some(&web) }, None), (AttachmentDeclaration { id: "gone", .. }, None)],
         snapshots: vec![Declaration::new("nightly", [])],
         images: vec![Declaration::new("golden", [])],
         addresses: vec![AttachmentDeclaration { id: "192.0.2.1", attachment: Some(&web) }],
     };
-    let Inventory { machines, disks, snapshots, images, addresses } = compute.survey(&Records { objects: objects.into(), requests: [Uuid::from_u128(2)].into() }, &wanted).await;
+    let Inventory { machines, disks, snapshots, images, addresses } = compute.survey(&Records { objects, requests: [Uuid::from_u128(2)].into() }, &declared).await;
     [
         SurveySummary::new(machines),
         disks.map_or_default(SurveySummary::new),
@@ -81,7 +86,7 @@ fn an_inventory_names_who_holds_each_resource_and_what_a_declaration_changes_or_
         ];
         let addresses = vec![row("192.0.2.1", Holder::Project, &[("owner", SyncStatus::Synced), assigned]), row("192.0.2.2", Holder::Unrecorded, &[]), row("2001:db8::1", Holder::Unrecorded, &[])];
         let others = [row("data", Holder::Nobody, &[owner, attached]), row("nightly", Holder::Nobody, &[owner]), row("golden", Holder::Nobody, &[owner])];
-        let [disks, snapshots, images] = others.map(|held| vec![held]);
+        let [disks, snapshots, images] = others.map(|row| vec![row]);
         let want = [(machines, vec![]), (disks, vec!["gone".to_owned()]), (snapshots, vec![]), (images, vec![]), (addresses, vec![])];
         assert_eq!(surveyed(team).await, want.map(|(resources, absent)| SurveySummary { resources, absent, unread: 0 }));
         Ok(())
@@ -94,17 +99,30 @@ fn a_kind_that_could_not_be_read_is_unread_and_never_absent_while_the_others_sta
         let intact = &surveyed(team).await;
         for &(fault, loss) in internet.losses() {
             swept(fault, async |line| {
-                let found = internet.losing(line, loss, surveyed(team)).await;
-                for (cut, whole) in found.iter().zip(intact) {
+                let survey = internet.losing(line, loss, surveyed(team)).await;
+                for (cut, whole) in survey.iter().zip(intact) {
                     assert!(cut == whole || cut.unread > 0, "{line} {loss} goes unsaid: {cut:?}");
                     assert!(cut.absent.iter().all(|id| whole.absent.contains(id)), "{line} {loss} counts as absence: {cut:?}");
                 }
-                let shortened = found.iter().zip(intact).filter(|(cut, whole)| cut.resources.len() != whole.resources.len()).count();
-                assert!(shortened <= 1, "{line} {loss} reaches the other kinds: {found:?}");
+                let shortened = survey.iter().zip(intact).filter(|(cut, whole)| cut.resources.len() != whole.resources.len()).count();
+                assert!(shortened <= 1, "{line} {loss} reaches the other kinds: {survey:?}");
                 Ok(())
             })
             .await?;
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_disk_declared_at_a_machine_nobody_read_is_said_to_be_uncompared() -> Outcome {
+    account(async |_, team| {
+        let gone = Attachment { machine: "9".to_owned(), .. };
+        let declared = Declared { disks: vec![(AttachmentDeclaration { id: "data", attachment: Some(&gone) }, None)], ..Declared::default() };
+        let compute: &dyn Compute = team;
+        let disks = compute.survey(&Records::default(), &declared).await.disks.map(SurveySummary::new);
+        let data = ("data".to_owned(), Holder::Nobody, vec![("owner", SyncStatus::OutOfSync)]);
+        assert_eq!(disks, Some(SurveySummary { resources: vec![data], absent: Vec::new(), unread: 1 }));
         Ok(())
     })
 }

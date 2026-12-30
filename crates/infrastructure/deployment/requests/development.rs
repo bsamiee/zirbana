@@ -14,12 +14,12 @@ use zirbana::reference::Address;
 use zirbana_configuration::Written;
 use zirbana_placement::selection::Target;
 
-use super::{Project, Reply, declared, defined};
+use super::{Answered, Operation, Project, Reply, Single, Watch, Watched, declared, defined, operations};
 use crate::DeploymentError;
 use crate::definition::Definition;
 use crate::definition::disclosure::Printable;
 use crate::development::environment::Scope;
-use crate::development::{self, checkouts, cleanup, copies};
+use crate::development::{self, Update, checkouts, cleanup, copies};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
 
@@ -36,6 +36,19 @@ pub struct Up {
     #[schemars(description = "Let scheduled processes, daemons and queues run in a checkout that holds a copy, from their next time on")]
     #[serde(default)]
     pub schedules: bool,
+}
+
+impl Operation for Up {
+    type Answer<'answer> = Watch<Update<'answer>>;
+
+    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { names, schedules } = self;
+        let starting = schedules.then(|| declared(run, host, None, async |run, document| copies::start_schedules(run, document, host).await));
+        OptionFuture::from(starting).await.transpose()?;
+        let targets = names.into_iter().map(Target::Component).collect::<BTreeSet<_>>();
+        let scope = Scope::Session(Some(targets).filter(|targets| !targets.is_empty()));
+        reply.send_each(async |send| Box::pin(development::up(run, host, scope, send)).await).await
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -58,6 +71,14 @@ pub struct CopyData {
     pub schedules: bool,
 }
 
+impl Operation for CopyData {
+    type Answer<'answer> = Single<copies::Copied>;
+
+    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        reply.send(&defined(run, host, None, async |run, definition| Box::pin(copies::copy(run, definition, host, self)).await).await?)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(from = "String")]
 #[schemars(with = "String", description = "Folder of another checkout of this backend, relative to this one, or the name of an environment with sanitized archives")]
@@ -78,9 +99,31 @@ pub struct Config {
     pub schema: bool,
 }
 
+impl Operation for Config {
+    type Answer<'answer> = Single<Evaluated<'answer>>;
+
+    fn project(&self) -> Project { if self.schema { Project::Directory } else { Project::Required } }
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        if self.schema {
+            reply.send(&Evaluated::Schema(Document::schema().to_value()))
+        } else {
+            defined(lifetime, host, None, async |_, definition| reply.send(&Evaluated::Document(definition))).await
+        }
+    }
+}
+
 #[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 pub struct Generate {}
+
+impl Operation for Generate {
+    type Answer<'answer> = Single<Written>;
+
+    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        reply.send(&declared(lifetime, host, None, async |run, document| run.bounded(async || development::configuration::write(document, &document.apps, host, run.parallel).await).await).await?)
+    }
+}
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +133,27 @@ pub struct Prune {
     pub system: bool,
 }
 
+impl Operation for Prune {
+    type Answer<'answer> = Single<cleanup::Removed>;
+
+    fn project(&self) -> Project { Project::Directory }
+
+    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let home = if self.system { EngineHome::System } else { EngineHome::User(&host.home) };
+        let stop = CancellationToken::new();
+        let mut collecting = Box::pin(cleanup::collect(home, &stop));
+        let (removed, ended) = tokio::select! {
+            biased;
+            cancel = run.interrupted() => {
+                stop.cancel();
+                (collecting.await, Some(run.ended(cancel)))
+            }
+            removed = &mut collecting => (removed, None),
+        };
+        reply.send_partial(removed?, |removed| removed.failures.into_iter().chain(ended))
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Rebind {
@@ -97,6 +161,29 @@ pub struct Rebind {
     pub engine: String,
     #[arg(long, value_name = "FOLDER", value_hint = ValueHint::DirPath, help = "Folder of the checkout, which can be deleted. Defaults to the project's folder")]
     pub folder: Option<PathBuf>,
+}
+
+impl Operation for Rebind {
+    type Answer<'answer> = Single<checkouts::Rebound>;
+
+    fn project(&self) -> Project {
+        match self.folder {
+            Some(_) => Project::Directory,
+            None => Project::Optional,
+        }
+    }
+
+    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+        let Self { engine, folder } = self;
+        let folder = match folder {
+            Some(folder) => {
+                let path = host.root.join(folder);
+                zirbana_filesystem::existing(fs_err::tokio::canonicalize(&path).await)?.unwrap_or_else(|| path.components().collect())
+            }
+            None => host.root.clone(),
+        };
+        reply.send(&run.bounded(async || checkouts::rebind(host, &folder, &engine, run.parallel).await).await?)
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
@@ -113,65 +200,19 @@ impl Printable for Evaluated<'_> {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [SESSION]
-
-pub(super) async fn up(Up { names, schedules }: Up, run: &Run, host: &Host, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
-    let starting = schedules.then(|| declared(run, host, None, async |run, document| copies::start_schedules(run, document, host).await));
-    OptionFuture::from(starting).await.transpose()?;
-    let targets = names.into_iter().map(Target::Component).collect::<BTreeSet<_>>();
-    let scope = Scope::Session(Some(targets).filter(|targets| !targets.is_empty()));
-    Box::pin(development::up(run, host, scope, &mut |update| reply.send(update))).await
-}
-
-pub(super) async fn copy(request: CopyData, run: &Run, host: &Host) -> Result<copies::Copied, DeploymentError> {
-    defined(run, host, async |run, definition| Box::pin(copies::copy(run, definition, host, request)).await).await
-}
-
-// --- [CONFIGURATION]
-
 fn document<S: Serializer>(definition: &Definition, serializer: S) -> Result<S::Ok, S::Error> { definition.document().serialize(serializer) }
 
-pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Config>) -> Result<(), DeploymentError> {
-    if schema { reply.send(&Evaluated::Schema(Document::schema().to_value())) } else { defined(lifetime, host, async |_, definition| reply.send(&Evaluated::Document(definition))).await }
+impl Watched for Update<'_> {
+    fn is_settled(&self) -> bool { self.session.settled }
 }
 
-pub(super) const fn config_project(config: &Config) -> Project { if config.schema { Project::Directory } else { Project::Required } }
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host) -> Result<Written, DeploymentError> {
-    declared(lifetime, host, None, async |run, document| run.bounded(async || crate::definition::configuration::write(document, &document.apps, host, run.parallel).await).await).await
-}
-
-// --- [CHECKOUTS]
-
-pub(super) async fn prune(Prune { system }: Prune, run: &Run, host: &Host, reply: &mut dyn Reply<Prune>) -> Result<(), DeploymentError> {
-    let home = if system { EngineHome::System } else { EngineHome::User(&host.home) };
-    let stop = CancellationToken::new();
-    let mut collecting = Box::pin(cleanup::collect(home, &stop));
-    let (removed, ended) = tokio::select! {
-        biased;
-        cancel = run.interrupted() => {
-            stop.cancel();
-            (collecting.await, Some(run.ended(cancel)))
-        }
-        removed = &mut collecting => (removed, None),
-    };
-    reply.send_partial(removed?, |removed| removed.failures.into_iter().chain(ended))
-}
-
-pub(super) const fn rebind_project(request: &Rebind) -> Project {
-    match request.folder {
-        Some(_) => Project::Directory,
-        None => Project::Optional,
-    }
-}
-
-pub(super) async fn rebind(Rebind { engine, folder }: Rebind, run: &Run, host: &Host) -> Result<checkouts::Rebound, DeploymentError> {
-    let folder = match folder {
-        Some(folder) => {
-            let path = host.root.join(folder);
-            zirbana_filesystem::existing(fs_err::tokio::canonicalize(&path).await)?.unwrap_or_else(|| path.components().collect())
-        }
-        None => host.root.clone(),
-    };
-    run.bounded(async || checkouts::rebind(host, &folder, &engine, run.parallel).await).await
+operations! {
+    up: Change Up, "Run the apps and their services locally, and follow edits";
+    copy: Replace CopyData, "Start this checkout with the data of another checkout, which goes on running, or with the sanitized data of an environment";
+    config: Read Config, "Print the evaluated definition as JSON";
+    generate: Change Generate, "Write each app's typed interface and list the files";
+    prune: Replace Prune, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left";
+    rebind: Replace Rebind, "Give up a Docker engine that is gone, with its data, and bind the checkout to the one in use";
 }

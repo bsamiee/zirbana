@@ -28,7 +28,7 @@ ssh = ["dep:russh", "dep:zirbana-ssh", "zirbana-machine/ssh", "zirbana-registry/
 backon.workspace = true
 bollard.workspace = true
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["debug", "display", "from", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "deref", "deref_mut", "display", "from", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 http.workspace = true
@@ -65,10 +65,10 @@ tracing.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
-zirbana-filesystem.workspace = true
+zirbana-filesystem = { workspace = true, features = ["tokio"] }
 zirbana-machine.workspace = true
 zirbana-registry = { workspace = true, features = ["layout"] }
-zirbana-service-manager.workspace = true
+zirbana-service-manager = { workspace = true, features = ["grpc"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 zirbana-terminal.workspace = true

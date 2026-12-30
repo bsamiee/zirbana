@@ -37,3 +37,5 @@ text! {
     ) like "https://shop.example.com"
         where |origin: &str| !origin.contains('*') && Url::parse(origin).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin);
 }
+
+crate::Rewrite! { WebOrigin }
