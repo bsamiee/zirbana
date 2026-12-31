@@ -23,7 +23,8 @@ STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 
 FROM server AS enrolled
-RUN useradd --create-home --shell /bin/bash trial \
+RUN ssh-keygen -A \
+    && useradd --create-home --shell /bin/bash trial \
     && printf '%s\n' 'Defaults:trial secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' 'trial ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/trial
 
 FROM server AS ordered
@@ -73,18 +74,17 @@ impl Container {
 
     async fn launch(system: &str, mounts: &[&str]) -> Result<(Self, Client), Box<dyn Error>> {
         const ENROLL: &str = "
-            until systemctl is-active --quiet multi-user.target; do sleep 0.1; done
             install -d -m 700 -o trial /home/trial/.ssh
             install -m 600 -o trial /dev/stdin /home/trial/.ssh/authorized_keys
             cat /etc/ssh/ssh_host_ed25519_key.pub";
         let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         let (name, address) = boot(system, "enrolled", &[&["--publish=127.0.0.1::22"], mounts].concat())?;
-        let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-c", ENROLL], &login.public_key().to_openssh()?)?)?;
+        let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-ec", ENROLL], &login.public_key().to_openssh()?)?)?;
         let trust = Trust::Keys(HostKeys { keys: vec![host_key.clone()], .. });
         let port = NonZero::try_from(address.port())?;
         let options = ClientConfig { host: address.ip().to_string().into(), port, user: "trial".into(), auth: login.into(), trust, timeout: Duration::from_secs(10), .. };
         let container = Self { name, options, host_key };
-        let client = container.connect().await?;
+        let client = container.ready().await?;
         Ok((container, client))
     }
 
@@ -116,10 +116,11 @@ impl Container {
     }
 
     async fn booted(&mut self) -> Result<Client, Box<dyn Error>> {
-        self.exec(&["sh", "-c", "until systemctl is-active --quiet multi-user.target; do sleep 0.1; done"])?;
         self.options.port = NonZero::try_from(published(&self.name)?.port())?;
-        Ok(self.connect().await?)
+        Ok(self.ready().await?)
     }
+
+    async fn ready(&self) -> Result<Client, SshError> { wait_for_login(self.options.timeout, || self.connect(), SshError::is_retryable).await }
 
     pub async fn connect(&self) -> Result<Client, SshError> { Client::open(self.options.clone()).await }
 
